@@ -72,8 +72,8 @@ type Policy struct {
 	// checks: "" accepts; otherwise a reason and an optional counter.
 	AcceptContract func(c *contract.Contract) (reason string, counter *contract.Contract)
 	// AcceptCounter decides whether a payer takes a counter-proposal that
-	// passed the fixed checks (same channel, parties, operator_output and
-	// arrangement; every pinned schedule held). Nil takes only a counter
+	// passed the fixed checks (same channel, parties and arrangement; every
+	// pinned schedule held). Nil takes only a counter
 	// whose pricing, segments and enforcement equal the proposal's: a
 	// different rate schedule or harsher terms is a commercial choice the
 	// payer's operator makes here (the pricing seam).

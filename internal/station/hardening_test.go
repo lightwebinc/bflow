@@ -497,35 +497,35 @@ func TestProposalAdmission(t *testing.T) {
 
 // TestCounterProposalPolicy: by default a payer refuses a counter that
 // changes pricing; an explicit policy takes a listed schedule; a counter
-// that changes the operator output is refused whatever the policy.
+// that changes the parties is refused whatever the policy.
 func TestCounterProposalPolicy(t *testing.T) {
 	ex := summary.ExampleSchedule()
 	exRef, _ := ex.Ref()
 	alt := &summary.Schedule{Prices: map[string]summary.Price{"egress.bytes": {Per: 1000, Sat: 2}}, Rounding: summary.RoundingCeil, Schema: summary.SchemaRates}
 	altRef, _ := alt.Ref()
 	for _, tc := range []struct {
-		name       string
-		policy     func(p, c *contract.Contract) bool
-		changeOut  bool
-		wantStatus string
+		name        string
+		policy      func(p, c *contract.Contract) bool
+		changeParty bool
+		wantStatus  string
 	}{
 		{"default refuses a pricing change", nil, false, StatusRejected},
 		{"listed schedule accepted", AcceptScheduleCounter(exRef), false, StatusAccepted},
-		{"operator output never negotiable", func(p, c *contract.Contract) bool { return true }, true, StatusRejected},
+		{"parties never negotiable", func(p, c *contract.Contract) bool { return true }, true, StatusRejected},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig(t, func(c *contract.Contract) { c.Pricing.RateScheduleRef = altRef })
 			r.pcfg.Schedules = map[string]*summary.Schedule{exRef: ex, altRef: alt}
 			r.pcfg.Policy.AcceptCounter = tc.policy
-			changeOut := tc.changeOut
+			changeParty := tc.changeParty
 			r.qcfg.Policy.AcceptContract = func(c *contract.Contract) (string, *contract.Contract) {
 				if c.Pricing.RateScheduleRef == exRef {
 					return "", nil
 				}
 				counter := *c
 				counter.Pricing.RateScheduleRef = exRef
-				if changeOut {
-					counter.Parties.Payee.OperatorOutput = "76a914111111111111111111111111111111111111111188ac"
+				if changeParty {
+					counter.Parties.Payee.Role = "router"
 				}
 				return "rate_schedule_not_held", &counter
 			}

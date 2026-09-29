@@ -94,7 +94,7 @@ func (b *ProposeBody) Encode() ([]byte, error) {
 func DecodePropose(data []byte) (*ProposeBody, error) {
 	var b ProposeBody
 	if err := canon.Unmarshal(data, BodyLimits, &b); err != nil {
-		return nil, err
+		return nil, retiredKey(data, BodyLimits, err, "contract")
 	}
 	if err := b.Contract.Validate(); err != nil {
 		return nil, err
@@ -186,7 +186,7 @@ func (b *RejectBody) Encode() ([]byte, error) {
 func DecodeReject(data []byte) (*RejectBody, error) {
 	var b RejectBody
 	if err := canon.Unmarshal(data, BodyLimits, &b); err != nil {
-		return nil, err
+		return nil, retiredKey(data, BodyLimits, err, "counter")
 	}
 	if err := b.validate(); err != nil {
 		return nil, err

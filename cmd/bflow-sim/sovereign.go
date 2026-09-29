@@ -53,8 +53,7 @@ func (s *sim) sovereignLink() error {
 		c.Pricing.RateScheduleRef = s.exRef
 		c.Settlement.PrepayCapSat = exCap
 		c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(from.IdentityKey()), Role: "station"}
-		c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(to.IdentityKey()), Role: "station",
-			OperatorOutput: c.Parties.Payee.OperatorOutput}
+		c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(to.IdentityKey()), Role: "station"}
 		qcfg := s.payeeCfg
 		qcfg.Deriver, qcfg.Board, qcfg.Policy.AcceptContract, qcfg.Escalator = to, nil, nil, nil
 		sv, err := station.NewServer(ctx, qcfg, filepath.Join(s.opt.Dir, "sovereign-"+label))

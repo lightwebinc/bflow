@@ -68,7 +68,7 @@ commits, SPV-verifies every settlement, refunds, closes.
 | `-deposit` | `100000` | LABELLED EXAMPLE: satoshis per leg; `0` means the default (value shaping is a commercial seam) |
 | `-refund-blocks` | `144` | LABELLED EXAMPLE: refund lock time above the tip, in blocks; `0` means the default. The payee refuses fewer than the larger of 6 and `confirmation_depth` + 3 |
 | `-close-after` | `0` (never) | close the channel this long after start. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain |
-| `-accept-counter-schedule` | none | take a counter-proposal that only switches to this rate-schedule ref; repeatable. Without it the payer refuses any counter that changes pricing, segments or enforcement, and never takes one that changes the channel, the parties, `operator_output` or the arrangement |
+| `-accept-counter-schedule` | none | take a counter-proposal that only switches to this rate-schedule ref; repeatable. Without it the payer refuses any counter that changes pricing, segments or enforcement, and never takes one that changes the channel, the parties or the arrangement |
 | `-lab-mine` | `true` | LAB ONLY: as on the payee |
 
 Fixed in code (labelled examples, `station.Policy`): settle fee 300,
@@ -155,7 +155,10 @@ The contract is canonical JSON, version 3: keys sorted by byte order at
 every level, no insignificant whitespace, integers only, lowercase hex,
 timestamps RFC 3339 UTC with `Z` and whole seconds. The parser refuses
 unknown keys and any input that is not already canonical; surrounding
-whitespace in the file is ignored, and the file is at most 32 KiB.
+whitespace in the file is ignored, and the file is at most 32 KiB. DESIGN's
+`operator_output` is not a version 3 key (owner ruling F9: close pays the
+payee's derived `"<channel_id> close"` key); a party carrying it is refused
+as an unknown key, and the message names it.
 `bflow-sim contract` writes one. Shown indented for reading (the golden
 `testdata/contract/contract-v3.json` is the same document in canonical form;
 its keys are lab keys):
@@ -177,7 +180,6 @@ its keys are lab keys):
   "parties": {
     "payee": {
       "identity_key": "0289957849c4fe6daaa635c2dcec8ab082f9cd32faf2bce9b3cf5de6926dbe0e73",
-      "operator_output": "76a914000000000000000000000000000000000000000088ac",
       "role": "operator"
     },
     "payer": {"identity_key": "02540319a515c4f9133cc39774f82cdf5f63d03e54a4bf4d679fbcd1008112dec8", "role": "consumer"}
@@ -216,7 +218,6 @@ its keys are lab keys):
 | `arrangement.subjects` | 1 to 64, strictly ascending, each 1 to 128 bytes of printable ASCII without spaces; for `bgw-v1`, publisher identity keys that pass the strict key gate |
 | `parties.payer.identity_key`, `parties.payee.identity_key` | 33-byte compressed keys, strict gate, and different |
 | `parties.*.role` | a token: 1 to 32 bytes of `[a-z0-9_-]`, starting with a letter |
-| `parties.payee.operator_output` | a locking script, 1 to 1,024 bytes of lowercase hex; the payer carries none. Required and validated by contract v3 but paid by nothing: close pays the payee's derived `"<channel_id> close"` key (owner ruling F9) |
 | `pricing.rate_schedule_ref` | SHA-256 of the pinned schedule's canonical bytes, 64 lowercase hex |
 | `pricing.rate_schedule_summary` | optional; an informative object (the ref is normative), at most 8 KiB |
 | `pricing.rounding` | `ceil` only |

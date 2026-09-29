@@ -134,7 +134,7 @@ func (s *Station) refundLocked(ctx context.Context, leg uint32) (chainhash.Hash,
 
 // counterRefusal decides a counter-proposal (the pricing seam, docs/seams.md)
 // and returns why it is refused, or "". Never negotiable: the channel id,
-// the parties (identity keys, roles, operator_output) and the arrangement
+// the parties (identity keys and roles) and the arrangement
 // (mode, schema, directions, subjects) must be the proposal's, and every
 // rate schedule it pins must be held. Beyond that a counter that changes
 // pricing, segments or enforcement terms is refused unless
@@ -146,7 +146,7 @@ func (s *Station) counterRefusal(c *contract.Contract) string {
 	case c.ChannelID != p.ChannelID:
 		return "channel id changed"
 	case !reflect.DeepEqual(c.Parties, p.Parties):
-		return "parties or operator_output changed"
+		return "parties changed"
 	case !reflect.DeepEqual(c.Arrangement, p.Arrangement):
 		return "arrangement changed"
 	}

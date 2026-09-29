@@ -54,7 +54,6 @@ const (
 	MaxSubjects        = 64
 	MaxSubjectLen      = 128
 	MaxSegments        = 64
-	MaxOperatorOutput  = 1024 // bytes of locking script
 	MaxIntervalSec     = 366 * 24 * 3600
 	MaxJitterPct       = 99
 	MaxPeriods         = 10_000 // lookahead and max_unsettled bounds
@@ -105,14 +104,14 @@ type Parties struct {
 	Payer Party `json:"payer"`
 }
 
-// Party is one side of the contract. Only the payee carries an
-// operator_output (DESIGN "Close"; design 3.12 R10). Since owner ruling F9
-// it is validated and paid by nothing: close pays the payee's derived
-// "<channel_id> close" key. Contract v3 keeps the field.
+// Party is one side of the contract: its identity key and role. DESIGN's
+// payee operator_output (design 3.12 R10) is not a contract v3 key: owner
+// ruling F9 has close pay the payee's derived "<channel_id> close" key, so a
+// v3 contract carrying operator_output on either party is refused as an
+// unknown key (retiredKey names it).
 type Party struct {
-	IdentityKey    string `json:"identity_key"`
-	OperatorOutput string `json:"operator_output,omitempty"`
-	Role           string `json:"role"`
+	IdentityKey string `json:"identity_key"`
+	Role        string `json:"role"`
 }
 
 // Pricing pins the rate schedule by hash. The summary is informative (DESIGN:
@@ -168,12 +167,56 @@ func invalid(format string, args ...any) error {
 func Decode(b []byte) (*Contract, error) {
 	var c Contract
 	if err := canon.Unmarshal(b, Limits, &c); err != nil {
-		return nil, err
+		return nil, retiredKey(b, Limits, err)
 	}
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	return &c, nil
+}
+
+// retiredKeys are keys DESIGN's contract has and bflow's contract v3 does
+// not, with why. They are refused like any unknown key (canon.ErrRoundTrip);
+// retiredKey only names them in the error.
+var retiredKeys = map[string]string{
+	"operator_output": "removed from contract v3 (owner ruling F9: close pays the payee's derived \"<channel_id> close\" key)",
+}
+
+// retiredKey adds to err, a refusal of doc, the path and reason of a
+// retired key doc carries under parties (at the root, or under one of
+// wrappers: "contract" in a proposal, "counter" in a reject). It runs only
+// on a refused document, which already passed canon's bounded parse.
+func retiredKey(doc []byte, lim canon.Limits, err error, wrappers ...string) error {
+	if !errors.Is(err, canon.ErrRoundTrip) {
+		return err
+	}
+	v, perr := canon.ParseLoose(doc, lim)
+	if perr != nil {
+		return err
+	}
+	prefix := ""
+	for _, w := range wrappers {
+		if inner, ok := v.Get(w); ok {
+			v, prefix = inner, w+"."
+			break
+		}
+	}
+	parties, ok := v.Get("parties")
+	if !ok {
+		return err
+	}
+	for _, side := range []string{"payee", "payer"} {
+		p, ok := parties.Get(side)
+		if !ok {
+			continue
+		}
+		for key, why := range retiredKeys {
+			if _, ok := p.Get(key); ok {
+				return fmt.Errorf("%w: %sparties.%s.%s is %s", err, prefix, side, key, why)
+			}
+		}
+	}
+	return err
 }
 
 // Encode validates c and returns its canonical bytes.
@@ -422,15 +465,6 @@ func (p *Parties) validate() error {
 	}
 	if !validToken(p.Payer.Role, MaxRoleLen) || !validToken(p.Payee.Role, MaxRoleLen) {
 		return invalid("parties role is not a token")
-	}
-	if p.Payer.OperatorOutput != "" {
-		return invalid("parties.payer carries an operator_output")
-	}
-	if err := canon.ValidHex(p.Payee.OperatorOutput, -1); err != nil || p.Payee.OperatorOutput == "" {
-		return invalid("parties.payee.operator_output: want 1 to %d bytes of lowercase hex", MaxOperatorOutput)
-	}
-	if len(p.Payee.OperatorOutput) > 2*MaxOperatorOutput {
-		return invalid("parties.payee.operator_output above %d bytes", MaxOperatorOutput)
 	}
 	return nil
 }

@@ -48,8 +48,7 @@ func exampleContract() *Contract {
 		},
 		Parties: Parties{
 			Payer: Party{IdentityKey: keys.PubKeyHex(keys.LabKey("payer").PubKey()), Role: "consumer"},
-			Payee: Party{IdentityKey: keys.PubKeyHex(keys.LabKey("payee").PubKey()), Role: "operator",
-				OperatorOutput: "76a914000000000000000000000000000000000000000088ac"},
+			Payee: Party{IdentityKey: keys.PubKeyHex(keys.LabKey("payee").PubKey()), Role: "operator"},
 		},
 		Pricing: Pricing{
 			RateScheduleRef:      exampleScheduleRef("1"),
@@ -146,8 +145,6 @@ func TestDecodeRefusals(t *testing.T) {
 		"payer key x >= p":            func(c *Contract) { c.Parties.Payer.IdentityKey = nonCanonicalKey },
 		"payer key uppercase":         func(c *Contract) { c.Parties.Payer.IdentityKey = strings.ToUpper(c.Parties.Payer.IdentityKey) },
 		"same parties":                func(c *Contract) { c.Parties.Payer.IdentityKey = c.Parties.Payee.IdentityKey },
-		"payer operator output":       func(c *Contract) { c.Parties.Payer.OperatorOutput = "00" },
-		"no operator output":          func(c *Contract) { c.Parties.Payee.OperatorOutput = "" },
 		"role not a token":            func(c *Contract) { c.Parties.Payer.Role = "Consumer" },
 		"rounding floor":              func(c *Contract) { c.Pricing.Rounding = "floor" },
 		"summary not an object":       func(c *Contract) { c.Pricing.RateScheduleSummary = json.RawMessage(`[1]`) },
@@ -403,4 +400,61 @@ func FuzzDecodeBodies(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestOperatorOutputRetired: operator_output is not a contract v3 key (owner
+// ruling F9: close pays the payee's derived "<channel_id> close" key). A v3
+// contract carrying it on either party is refused as an unknown key, in a
+// contract file, a proposal and a reject's counter, and the refusal names
+// the key and why.
+func TestOperatorOutputRetired(t *testing.T) {
+	good := mutate(t, func(*Contract) {})
+	c := exampleContract()
+	with := func(side string) []byte {
+		p := c.Parties.Payee
+		if side == "payer" {
+			p = c.Parties.Payer
+		}
+		from := []byte(`"identity_key":"` + p.IdentityKey + `","role"`)
+		to := []byte(`"identity_key":"` + p.IdentityKey + `","operator_output":"76a914000000000000000000000000000000000000000088ac","role"`)
+		b := bytes.Replace(good, from, to, 1)
+		if bytes.Equal(b, good) {
+			t.Fatalf("%s: mutation did not apply", side)
+		}
+		if _, err := canon.Parse(b, Limits); err != nil {
+			t.Fatalf("%s: mutated document is not canonical: %v", side, err)
+		}
+		return b
+	}
+	h, _ := c.HashHex()
+	for _, side := range []string{"payee", "payer"} {
+		doc := with(side)
+		for name, tc := range map[string]struct {
+			decode func() error
+			path   string
+		}{
+			"contract": {func() error { _, err := Decode(doc); return err }, "parties." + side + ".operator_output"},
+			"proposal": {func() error {
+				_, err := DecodePropose(append(append([]byte(`{"contract":`), doc...), '}'))
+				return err
+			}, "contract.parties." + side + ".operator_output"},
+			"counter": {func() error {
+				_, err := DecodeReject(append(append([]byte(`{"contract_hash":"`+h+`","counter":`), doc...), []byte(`,"reason":"rate_schedule_not_held"}`)...))
+				return err
+			}, "counter.parties." + side + ".operator_output"},
+		} {
+			err := tc.decode()
+			if !errors.Is(err, canon.ErrRoundTrip) {
+				t.Fatalf("%s, %s: not refused as an unknown key: %v", side, name, err)
+			}
+			if msg := err.Error(); !strings.Contains(msg, tc.path) || !strings.Contains(msg, "F9") {
+				t.Fatalf("%s, %s: refusal does not name the retired key: %v", side, name, err)
+			}
+		}
+	}
+	// Any other unknown key keeps the plain refusal.
+	other := bytes.Replace(good, []byte(`"role":"operator"`), []byte(`"role":"operator","zz":1`), 1)
+	if err := func() error { _, err := Decode(other); return err }(); !errors.Is(err, canon.ErrRoundTrip) || strings.Contains(err.Error(), "operator_output") {
+		t.Fatalf("another unknown key: %v", err)
+	}
 }

@@ -206,6 +206,14 @@ schedule, and its own policy; it answers `CONTRACT_ACCEPT {contract_hash}` or
 counter-proposal when it holds the counter's schedule (policy), and proposes
 it. The simulation exercises reject, counter and accept.
 
+**Contract v3 has no `operator_output`.** DESIGN's payee `operator_output`
+existed only as the close output; owner ruling F9 has close pay the payee's
+derived `"<channel_id> close"` key, and the contract format is frozen at
+first publish, so v3 drops the field. A v3 contract carrying
+`parties.payee.operator_output` or `parties.payer.operator_output`, in a
+contract file, a `CONTRACT_PROPOSE` or a reject's counter, is refused like
+any unknown key, with a message naming the key and the ruling.
+
 **PoC simplification S4.** Only the payer proposes. Segment appends
 (renegotiation) are implemented in `core/contract` and `internal/reconcile`
 but the stations do not drive a mid-channel segment round.
@@ -400,8 +408,8 @@ not that key. The verify-only agent verifies the close from the close key in
 the payee's signed key windows. The simulation checks the close pays the
 derived key, that no settlement's output 0 repeats another's, that the agent
 verified the close, and that the sum of output 0 over all settlements equals
-the close cumulative. Contract v3 still carries
-`parties.payee.operator_output`; it is validated and paid by nothing.
+the close cumulative. Contract v3 carries no close output: DESIGN's
+`parties.payee.operator_output` is not a v3 key (see Contract, above).
 Prepaid headroom left at close is at most `prepay_cap_sat`; returning it is
 an accounting matter (seams.md).
 

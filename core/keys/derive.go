@@ -63,9 +63,10 @@ func SettlementKeyID(c ChannelID, seq uint32) string {
 
 // CloseKeyID is "<channel_id> close": the payee's key for the close
 // commitment's output 0 (seq 0xFFFFFFFF). Owner ruling F9 (2026-09-29):
-// close pays a freshly derived key, never the contract's fixed
-// operator_output (design 3.12 R10), so no address is reused. It is never a
-// settlement key id, whose last word is a decimal seq.
+// close pays a freshly derived key, never a fixed output (DESIGN's
+// operator_output, design 3.12 R10, which contract v3 no longer carries), so
+// no address is reused. It is never a settlement key id, whose last word is
+// a decimal seq.
 func CloseKeyID(c ChannelID) string { return c.String() + " close" }
 
 // FundKeyID is "<channel_id> fund <leg>": each party's 2-of-2 key, on its own

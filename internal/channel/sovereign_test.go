@@ -19,8 +19,7 @@ func sovereignContract(label string, from, to *keys.LocalDeriver) *contract.Cont
 	c.Arrangement.LeafSchema = contract.SchemaFlow5V1
 	c.Arrangement.Subjects = []string{"link-a-b"}
 	c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(from.IdentityKey()), Role: "station"}
-	c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(to.IdentityKey()), Role: "station",
-		OperatorOutput: "76a914000000000000000000000000000000000000000088ac"}
+	c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(to.IdentityKey()), Role: "station"}
 	return c
 }
 

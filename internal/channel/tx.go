@@ -50,8 +50,8 @@ func TermsOf(c *contract.Contract) (Terms, error) {
 	if err != nil {
 		return Terms{}, err
 	}
-	// The contract's operator_output is validated with the contract and paid
-	// by nothing: close pays the derived "<channel_id> close" key (ruling F9).
+	// Close pays the payee's derived "<channel_id> close" key (ruling F9);
+	// the contract carries no close output.
 	return Terms{
 		Channel: id, ContractHash: h, Payer: payer, Payee: payee,
 		PrepayCapSat: c.Settlement.PrepayCapSat, Depth: uint32(c.Settlement.ConfirmationDepth),

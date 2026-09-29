@@ -120,8 +120,8 @@ that seam.
 5. **Close.** The payer sends `CLOSE {reason}` and a close commitment with
    seq `0xFFFFFFFF` paying the payee's freshly derived BRC-42 key
    `"<channel_id> close"` (owner ruling F9: addresses are never reused, so
-   the contract's fixed `operator_output` is no longer paid); the payee
-   completes and broadcasts it, closes the gate and sends `LEG_SETTLED`.
+   the contract carries no fixed close output); the payee completes and
+   broadcasts it, closes the gate and sends `LEG_SETTLED`.
 6. **Refund.** A leg whose refund has matured while unsettled (the payee
    missed its refund-safety settlement, or vanished) is refunded by the
    payer at its next step.
@@ -314,11 +314,12 @@ ruling.
 | F4 | rolling funding legs are a lab-only reading | built as the lab reading; the cooperative re-anchor used outside the lab is a seam, not built |
 | F7 | a stale funded-state feed holds one credit window, then throttles, never drops for staleness alone | built (the gate here, the router's `funded` rule in bgateway); an N-credit-window contract term is a possible later upgrade |
 | F8 | an exhausted payee key window throttles after one credit window | built: the agent reads it as a stale control input and evaluates nothing meanwhile |
-| F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | built: `floor <= cumulative <= floor + prepay_cap_sat`, and close pays `"<channel_id> close"`, carried in every key window |
+| F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | built: `floor <= cumulative <= floor + prepay_cap_sat`, and close pays `"<channel_id> close"`, carried in every key window; `operator_output` is dropped from contract v3 |
 | P2 | re-base onto bcommon v0.1.0 where bflow duplicates it | built: `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `verify` (the SPV verdict) |
 
 Questions 3 and 5 (the aggregator tee and the listener admission input,
 both network questions) and 6 (contract version 3) are outside this change
-set; bflow keeps `version: 3`. Contract v3 still carries
-`parties.payee.operator_output`, validated and paid by nothing since F9;
-whether the schema drops it is left to DESIGN's amendment.
+set; bflow keeps `version: 3`. Since F9 retired its only purpose, contract
+v3 has no `operator_output`: a contract carrying it on either party is
+refused as an unknown key, and the refusal names it
+([configuration.md](configuration.md#contract-file)).

@@ -36,8 +36,7 @@ func ExampleContract(label, schema string, subjects, metered []string) *contract
 		},
 		Parties: contract.Parties{
 			Payer: contract.Party{IdentityKey: keys.PubKeyHex(keys.LabKey("payer").PubKey()), Role: "consumer"},
-			Payee: contract.Party{IdentityKey: keys.PubKeyHex(keys.LabKey("payee").PubKey()), Role: "operator",
-				OperatorOutput: "76a914000000000000000000000000000000000000000088ac"},
+			Payee: contract.Party{IdentityKey: keys.PubKeyHex(keys.LabKey("payee").PubKey()), Role: "operator"},
 		},
 		Pricing: contract.Pricing{
 			RateScheduleRef:      ref,

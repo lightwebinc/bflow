@@ -789,7 +789,7 @@ func (w windowKeys) CloseKey() (*ec.PublicKey, error) {
 // "<channel_id> close" key, which differs from every settlement key; the key
 // holder and a verify-only payee holding only the pushed keys both accept
 // it; a close paying any other key or script (the contract's fixed
-// operator_output, a settlement key, another channel's close key) is refused
+// output DESIGN had, a settlement key, another channel's close key) is refused
 // by the verifier, and a mined close paying another key is refused by the
 // payer's settlement check.
 func TestCloseKey(t *testing.T) {
@@ -829,7 +829,9 @@ func TestCloseKey(t *testing.T) {
 	// A close paying anything but the derived close key is refused by both
 	// verifiers, on the signature (the payee rebuilds the transaction with
 	// the close key), and closes nothing.
-	op, _ := hex.DecodeString(l.c.Parties.Payee.OperatorOutput)
+	// A fixed output, as DESIGN's operator_output was (contract v3 carries
+	// none since ruling F9).
+	op, _ := hex.DecodeString("76a914000000000000000000000000000000000000000088ac")
 	next, _ := keys.PayeeSettlementKey(l.payeeD, payerID, terms.Channel, 3)
 	oldForm, _ := keys.PayeeSettlementKey(l.payeeD, payerID, terms.Channel, settle.SeqClose)
 	otherCh, _ := keys.PayeeCloseKey(l.payeeD, payerID, keys.ChannelID(h32("another channel")))
@@ -840,13 +842,13 @@ func TestCloseKey(t *testing.T) {
 		key  *ec.PublicKey
 		lock *script.Script
 	}{
-		"operator_output":             {lock: opLock},
+		"a fixed output":              {lock: opLock},
 		"settlement key 3":            {key: next},
 		"key id <channel> 4294967295": {key: oldForm},
 		"another channel's close":     {key: otherCh},
 	} {
 		cm, tx := l.forgeTo(pl, settle.SeqClose, 9_500, final, f.key, f.lock)
-		if name == "operator_output" {
+		if name == "a fixed output" {
 			forgedCm, forgedTx = cm, tx
 		}
 		for who, p := range map[string]*Payee{"key holder": l.payee, "verify-only": agent} {
@@ -880,7 +882,7 @@ func TestCloseKey(t *testing.T) {
 	if !bytes.Equal(*tx.Outputs[0].LockingScript, *closeLock) {
 		t.Fatal("the completed close does not pay the close key")
 	}
-	// The payer refuses a mined close that pays the operator output instead
+	// The payer refuses a mined close that pays the fixed output instead
 	// (the forged transaction it was made to sign, completed with the
 	// payee's real signature and mined).
 	payeeSig, err := signFund(l.payeeD, terms.Payer, terms.Channel, 1, forgedTx)
@@ -893,7 +895,7 @@ func TestCloseKey(t *testing.T) {
 	l.mine(forgedTx)
 	beef, _ := l.chain.AtomicBEEF(*forgedTx.TxID())
 	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: settle.SeqClose, Txid: *forgedTx.TxID()}, beef, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
-		t.Fatalf("payer took a close paying the operator output: %v", err)
+		t.Fatalf("payer took a close paying a fixed output: %v", err)
 	}
 }
 
