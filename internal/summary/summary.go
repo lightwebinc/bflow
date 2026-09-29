@@ -20,7 +20,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/lightwebinc/bflow/core/canon"
@@ -31,6 +30,9 @@ import (
 
 // SeqClose is the close sequence (DESIGN "Close"; design 3.11).
 const SeqClose = 0xFFFFFFFF
+
+// emptyRoot is an empty direction's leaf_root, leaf.EmptyRoot in hex.
+var emptyRoot = hex.EncodeToString(leaf.EmptyRoot[:])
 
 // MaxDims bounds the dimensions per direction (and in segment_base).
 const MaxDims = 256
@@ -57,8 +59,9 @@ func invalid(format string, a ...any) error {
 //
 // dims and segment_base are PoC additions (design 3.12 R7): dims make
 // rate(summary) a function of the summary alone, and segment_base makes it
-// forward-only across segments. leaf_root is the direction's tree root; the
-// direction root (which binds the count) is derived. Cumulatives are
+// forward-only across segments. leaf_root is the direction's RFC 6962 tree
+// root (leaf.EmptyRoot with no leaves); leaf_count is a field under
+// summary_hash, not bound into the root (ruling F2). Cumulatives are
 // channel-local.
 type Summary struct {
 	ChannelID       string               `json:"channel_id"`
@@ -102,9 +105,8 @@ func Empty(c *contract.Contract, seq uint32) *Summary {
 		SegmentBase:     SegmentBase{Units: map[string]uint64{}},
 		Seq:             seq,
 	}
-	zero := hex.EncodeToString(make([]byte, 32))
 	for _, d := range c.Arrangement.MeteredDirections {
-		s.Directions[d] = Direction{Dims: map[string]uint64{}, LeafRoot: zero}
+		s.Directions[d] = Direction{Dims: map[string]uint64{}, LeafRoot: emptyRoot}
 	}
 	return s
 }
@@ -236,8 +238,8 @@ func (d Direction) validate(name string) error {
 	if err := canon.ValidHex(d.LeafRoot, 32); err != nil {
 		return invalid("directions.%s.leaf_root: %v", name, err)
 	}
-	if d.LeafCount == 0 && d.LeafRoot != strings.Repeat("0", 64) {
-		return invalid("directions.%s has no leaves but a non-zero root", name)
+	if (d.LeafCount == 0) != (d.LeafRoot == emptyRoot) {
+		return invalid("directions.%s: leaf_count %d with leaf_root %.8s", name, d.LeafCount, d.LeafRoot)
 	}
 	return nil
 }
@@ -270,7 +272,8 @@ func (s *Summary) CheckContract(c *contract.Contract) error {
 	return nil
 }
 
-// DirectionRoots are the direction roots (count bound in) per direction.
+// DirectionRoots are the directions' tree roots (each leaf_root), what the
+// usage root combines.
 func (s *Summary) DirectionRoots() (map[string][32]byte, error) {
 	out := make(map[string][32]byte, len(s.Directions))
 	for d, dir := range s.Directions {
@@ -283,7 +286,7 @@ func (s *Summary) DirectionRoots() (map[string][32]byte, error) {
 		}
 		var r [32]byte
 		copy(r[:], b)
-		out[d] = leaf.DirectionRoot(uint32(dir.LeafCount), r)
+		out[d] = r
 	}
 	return out, nil
 }
@@ -297,7 +300,7 @@ func (s *Summary) UsageRoot() ([32]byte, error) {
 	return leaf.UsageRoot(roots)
 }
 
-// OtherRoots are the direction roots of every direction but dir: what a
+// OtherRoots are the tree roots of every direction but dir: what a
 // disclosure proof for a leaf in dir carries.
 func (s *Summary) OtherRoots(dir string) (map[string][32]byte, error) {
 	roots, err := s.DirectionRoots()

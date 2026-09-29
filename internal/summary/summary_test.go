@@ -69,7 +69,9 @@ func TestSummaryRefusals(t *testing.T) {
 		"null dims":         bytes.Replace(good, []byte(`"dims":{}`), []byte(`"dims":null`), 1),
 		"dim of other dir":  bytes.Replace(good, []byte(`"dims":{}`), []byte(`"dims":{"ingress.bytes":1}`), 1),
 		"dim class all":     bytes.Replace(good, []byte(`"dims":{}`), []byte(`"dims":{"egress.bytes.all":1}`), 1),
-		"root without leaf": bytes.Replace(good, []byte(`"leaf_root":"00`), []byte(`"leaf_root":"01`), 1),
+		"root without leaf": bytes.Replace(good, []byte(`"leaf_root":"e3`), []byte(`"leaf_root":"01`), 1),
+		"leaf without root": bytes.Replace(good, []byte(`"leaf_count":0`), []byte(`"leaf_count":1`), 1),
+		"zero empty root":   bytes.Replace(good, []byte(`"leaf_root":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`), []byte(`"leaf_root":"0000000000000000000000000000000000000000000000000000000000000000"`), 1),
 		"bad direction":     bytes.Replace(good, []byte(`"ingress":{`), []byte(`"inward":{`), 1),
 		"oversized":         append(good, bytes.Repeat([]byte(" "), Limits.MaxBytes)...),
 	}

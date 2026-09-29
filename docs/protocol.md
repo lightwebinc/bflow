@@ -313,12 +313,38 @@ once (`SettleLeg`); any other trigger asks for the next leg with
 
 ### Usage summary and Merkle tree
 
-DESIGN's duplicated-last tree with the leaf count bound into the direction
-root and the usage root (design 3.5); single-leaf disclosure proofs verify
-against the on-chain usage root alone. The simulation plays an auditor: it
-SPV-verifies a mined settlement, reads the 104-byte PPF payload from output
-1, verifies one leaf's proof against the usage root there, and shows a
-tampered leaf refused.
+Owner ruling F2 (2026-09-29): the usage-root trees are RFC 6962 before any
+on-chain anchor, built by the portfolio's routine, the `commit` package of
+bcommon v0.1.0. Each metered direction's leaves are sorted by SHA-256 of the
+leaf key, and their leaf hashes (SHA-256 of each leaf's canonical bytes) are
+the tree's 32-byte members:
+
+```text
+leaf node      = SHA-256(0x00 || leaf hash)
+interior node  = SHA-256(0x01 || left || right), split at the largest power of two below the count
+empty tree     = SHA-256 of the empty string
+usage_root     = SHA-256(0x02 || tree roots in direction order, "egress" before "ingress")
+```
+
+The summary's `leaf_root` is the direction's tree root. DESIGN's
+duplicated-last tree, which the proof of concept built until the ruling,
+needed the leaf count bound into a direction root, because `[a, b, c]` and
+`[a, b, c, c]` shared a tree root. RFC 6962 never duplicates a node and
+keeps leaves apart from interior nodes by prefix, so that binding closed
+nothing any more and is removed: nothing else depended on it. The summary
+keeps `leaf_count` as a field under `usage_summary_hash`, which the `PPF`
+payload carries, and a meter summary whose declared count or root does not
+match its leaves is still refused for proofs.
+
+A single-leaf disclosure proof is the leaf, its index, its direction's
+leaf count, its sibling path and the other direction's tree root. The index
+and count give the side of each sibling, as RFC 6962's own verification
+does; the verifier refuses an index at or above the count and a path whose
+length is not the one they give. They are not bound into the root, so a
+proof proves the leaf is in the tree, not its position. The simulation plays
+an auditor: it SPV-verifies a mined settlement, reads the 104-byte PPF
+payload from output 1, verifies one leaf's proof against the usage root
+there, and shows a tampered leaf refused.
 
 ### Net settlement (sovereign)
 

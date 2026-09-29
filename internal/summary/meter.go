@@ -223,7 +223,7 @@ func (m *MeterSummary) Period() (time.Time, time.Time) {
 	return s, e
 }
 
-// DirectionRoots are the party's declared direction roots.
+// DirectionRoots are the party's declared tree roots (each leaf_root).
 func (m *MeterSummary) DirectionRoots() (map[string][32]byte, error) {
 	out := make(map[string][32]byte, len(m.Directions))
 	for d, dir := range m.Directions {
@@ -236,12 +236,12 @@ func (m *MeterSummary) DirectionRoots() (map[string][32]byte, error) {
 		}
 		var r [32]byte
 		copy(r[:], b)
-		out[d] = leaf.DirectionRoot(uint32(dir.LeafCount), r)
+		out[d] = r
 	}
 	return out, nil
 }
 
-// UsageRoot is the party's own usage root over its declared direction roots:
+// UsageRoot is the party's own usage root over its declared tree roots:
 // what a disclosure proof from its own tree verifies against in a dispute.
 func (m *MeterSummary) UsageRoot() ([32]byte, error) {
 	roots, err := m.DirectionRoots()

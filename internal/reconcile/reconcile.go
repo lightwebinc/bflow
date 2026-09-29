@@ -368,7 +368,7 @@ func (r *Reconciler) parseSide(party string, s Side, n uint64, ps, pe string) (*
 		p.consistent = true
 		for _, d := range r.metered {
 			t, err := leaf.Build(d, byDir(p.leaves, d))
-			if err != nil || t.DirectionRoot() != declared[d] {
+			if err != nil || t.Root() != declared[d] || uint64(t.Count()) != m.Directions[d].LeafCount {
 				p.consistent = false
 				break
 			}

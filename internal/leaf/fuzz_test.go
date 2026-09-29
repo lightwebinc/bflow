@@ -52,7 +52,7 @@ func FuzzProof(f *testing.F) {
 	b, _ := p.Encode()
 	f.Add(b)
 	f.Add([]byte(`{"count":1,"direction":"egress","index":0,"leaf":{},"others":{},"path":[]}`))
-	root, _ := UsageRoot(map[string][32]byte{DirEgress: tr.DirectionRoot()})
+	root, _ := UsageRoot(map[string][32]byte{DirEgress: tr.Root()})
 	f.Fuzz(func(t *testing.T, in []byte) {
 		q, err := DecodeProof(in)
 		if err != nil {

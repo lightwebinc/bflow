@@ -9,10 +9,11 @@ import (
 )
 
 // Proof is a single-leaf disclosure proof (design 3.5): the leaf bytes, its
-// index and its direction's leaf count, its sibling path, and the other
-// metered directions' direction roots. It verifies against the on-chain
-// usage_root alone (the PPF payload of a mined settlement) and reveals
-// neither the summary, nor any aggregate, nor any other leaf.
+// index and its direction's leaf count (which shape the RFC 6962 path), its
+// sibling path, and the other metered directions' tree roots. It verifies
+// against the on-chain usage_root alone (the PPF payload of a mined
+// settlement) and reveals neither the summary, nor any aggregate, nor any
+// other leaf.
 type Proof struct {
 	Count     uint64            `json:"count"`
 	Direction string            `json:"direction"`
@@ -23,14 +24,14 @@ type Proof struct {
 }
 
 // MaxProofBytes bounds a proof document: a leaf, a path of at most 16
-// hashes, and one other direction root.
+// hashes, and one other direction's tree root.
 const MaxProofBytes = MaxLeafBytes + 4096
 
 // ProofLimits bounds a proof document before and while it is parsed.
 var ProofLimits = canon.Limits{MaxBytes: MaxProofBytes, MaxDepth: 3, MaxMembers: 64}
 
-// Prove builds leaf i's proof. others are the direction roots of every other
-// metered direction (from the summary: DirectionRoot(leaf_count, leaf_root)).
+// Prove builds leaf i's proof. others are the tree roots of every other
+// metered direction (the summary's leaf_root of each).
 func (t *Tree) Prove(i int, others map[string][32]byte) (*Proof, error) {
 	path, err := t.Path(i)
 	if err != nil {
@@ -78,8 +79,8 @@ func DecodeProof(data []byte) (*Proof, error) {
 // Verify checks the proof against a usage root and the pinned schema, and
 // returns the proved leaf. It refuses a leaf that does not parse as the
 // schema's canonical JSON (so an interior node offered as a leaf is refused),
-// a leaf in another direction, an index at or above the count, a path that
-// does not fit the count, and any root mismatch.
+// a leaf in another direction, an index at or above the count, a path whose
+// length is not RFC 6962's for that index and count, and any root mismatch.
 func (p *Proof) Verify(usageRoot [32]byte, schema string) (Leaf, error) {
 	if p.Direction != DirEgress && p.Direction != DirIngress {
 		return nil, fmt.Errorf("%w: direction %q", ErrProof, p.Direction)
@@ -106,7 +107,7 @@ func (p *Proof) Verify(usageRoot [32]byte, schema string) (Leaf, error) {
 	if err != nil {
 		return nil, err
 	}
-	roots := map[string][32]byte{p.Direction: DirectionRoot(uint32(p.Count), tree)}
+	roots := map[string][32]byte{p.Direction: tree}
 	for d, s := range p.Others {
 		if d == p.Direction || (d != DirEgress && d != DirIngress) {
 			return nil, fmt.Errorf("%w: other direction %q", ErrProof, d)

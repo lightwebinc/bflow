@@ -157,9 +157,11 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   deposit.
 - **`PPF` payload** (104 bytes): `"PPF"`, version `0x02`, the contract hash
   (32), seq (4, big-endian), the usage root (32), the summary hash (32).
-- **Usage root:** DESIGN's duplicated-last Merkle tree with the leaf count
-  bound in. A single leaf's proof verifies against the on-chain usage root
-  alone; the simulation plays that auditor.
+- **Usage root:** each metered direction's leaf hashes, sorted by leaf-key
+  hash, in an RFC 6962 tree built by bcommon's `commit` package (owner
+  ruling F2); the usage root is SHA-256(`0x02` || the tree roots, egress
+  before ingress). A single leaf's proof verifies against the on-chain usage
+  root alone; the simulation plays that auditor.
 - **Receipts:** every settlement is SPV-verified by the payer; a settlement
   whose broadcast fails is kept and retried every step, never dropped.
 

@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/lightwebinc/bcommon/commit"
 )
 
 func egressLeaves(n int) []Leaf {
@@ -22,7 +24,7 @@ func usageRootOf(t *testing.T, trees ...*Tree) [32]byte {
 	t.Helper()
 	m := map[string][32]byte{}
 	for _, tr := range trees {
-		m[tr.Direction()] = tr.DirectionRoot()
+		m[tr.Direction()] = tr.Root()
 	}
 	r, err := UsageRoot(m)
 	if err != nil {
@@ -36,18 +38,26 @@ func TestTreeShapes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if empty.Root() != ([32]byte{}) || empty.Count() != 0 {
-		t.Fatal("empty tree root is not zero")
+	if empty.Root() != sha256.Sum256(nil) || EmptyRoot != sha256.Sum256(nil) || empty.Count() != 0 {
+		t.Fatal("empty tree root is not SHA-256 of the empty string")
 	}
 	one, _ := Build(DirEgress, egressLeaves(1))
-	if one.Root() != Hash(one.Leaf(0)) {
-		t.Fatal("a single leaf's root is not its hash")
+	h1 := Hash(one.Leaf(0))
+	if one.Root() != sha256.Sum256(append([]byte{0x00}, h1[:]...)) {
+		t.Fatal("a single leaf's root is not its RFC 6962 leaf node")
 	}
 	three, _ := Build(DirEgress, egressLeaves(3))
-	h := [3][32]byte{Hash(three.Leaf(0)), Hash(three.Leaf(1)), Hash(three.Leaf(2))}
-	want := node(node(h[0], h[1]), node(h[2], h[2]))
-	if three.Root() != want {
-		t.Fatal("odd level does not duplicate its last node")
+	var l [3][32]byte
+	for i := range l {
+		h := Hash(three.Leaf(i))
+		l[i] = sha256.Sum256(append([]byte{0x00}, h[:]...))
+	}
+	nodeOf := func(a, b [32]byte) [32]byte { return sha256.Sum256(append(append([]byte{0x01}, a[:]...), b[:]...)) }
+	if three.Root() != nodeOf(nodeOf(l[0], l[1]), l[2]) {
+		t.Fatal("three leaves do not split 2 + 1 under RFC 6962")
+	}
+	if three.Root() == nodeOf(nodeOf(l[0], l[1]), nodeOf(l[2], l[2])) {
+		t.Fatal("odd level duplicated its last node")
 	}
 	// Sorted by leaf-key hash.
 	for i := 1; i < three.Count(); i++ {
@@ -64,6 +74,41 @@ func TestTreeShapes(t *testing.T) {
 	}
 }
 
+// TestPathShapeIsCommits: the side of every sibling, derived from the index
+// and the count, is the side bcommon's commit.Prove reports, and the path
+// verifies with commit.Verify, for every leaf of every tree up to 70 leaves.
+func TestPathShapeIsCommits(t *testing.T) {
+	for n := 1; n <= 70; n++ {
+		tr, err := Build(DirEgress, egressLeaves(n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < n; i++ {
+			want, err := commit.Prove(tr.hashes, i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			shape := pathShape(uint64(i), uint64(n))
+			if len(shape) != len(want) {
+				t.Fatalf("n=%d i=%d: shape of %d, commit path of %d", n, i, len(shape), len(want))
+			}
+			for j := range want {
+				if shape[j] != want[j].Left {
+					t.Fatalf("n=%d i=%d step %d: side differs from commit.Prove", n, i, j)
+				}
+			}
+			if !commit.Verify(tr.hashes[i], want, tr.Root()) {
+				t.Fatalf("n=%d i=%d: commit.Verify refused the tree's own path", n, i)
+			}
+			path, _ := tr.Path(i)
+			got, err := RootFromPath(tr.hashes[i], uint64(i), uint64(n), path)
+			if err != nil || got != tr.Root() {
+				t.Fatalf("n=%d i=%d: RootFromPath: %v", n, i, err)
+			}
+		}
+	}
+}
+
 func TestProofsEveryShape(t *testing.T) {
 	in, _ := Build(DirIngress, []Leaf{usage("cu_x", "edge-a", ClassAll, DirIngress, 5)})
 	for n := 1; n <= 33; n++ {
@@ -73,7 +118,7 @@ func TestProofsEveryShape(t *testing.T) {
 		}
 		root := usageRootOf(t, tr, in)
 		for i := 0; i < n; i++ {
-			p, err := tr.Prove(i, map[string][32]byte{DirIngress: in.DirectionRoot()})
+			p, err := tr.Prove(i, map[string][32]byte{DirIngress: in.Root()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -96,38 +141,66 @@ func TestProofsEveryShape(t *testing.T) {
 	}
 }
 
-// TestDuplicatedLastMutation: [a, b, c] and [a, b, c, c] share a tree root
-// (Bitcoin's shape), so a proof claiming a fourth leaf recomputes the same
-// tree root. The leaf count bound into the direction root refuses it.
-func TestDuplicatedLastMutation(t *testing.T) {
+// TestNoDuplicatedLastMutation: under the duplicated-last tree this
+// replaced, [a, b, c] and [a, b, c, c] shared a tree root, which is why the
+// leaf count was bound in. RFC 6962 never duplicates, so the two trees have
+// different roots, and a proof claiming a fourth leaf is refused with no
+// count binding at all.
+func TestNoDuplicatedLastMutation(t *testing.T) {
 	tr, _ := Build(DirEgress, egressLeaves(3))
 	root := usageRootOf(t, tr)
+	h := tr.hashes
+	if commit.Root([][32]byte{h[0], h[1], h[2]}) == commit.Root([][32]byte{h[0], h[1], h[2], h[2]}) {
+		t.Fatal("[a, b, c] and [a, b, c, c] share an RFC 6962 root")
+	}
 	good, _ := tr.Prove(2, nil)
 	if _, err := good.Verify(root, SchemaUsageV1); err != nil {
 		t.Fatal(err)
 	}
-	path, _ := tr.Path(2)
-	// Index 3 of 4: sibling is c itself (index 2), then the left subtree.
-	forged := [][32]byte{Hash(tr.Leaf(2)), path[1]}
-	treeRoot, err := RootFromPath(Hash(tr.Leaf(2)), 3, 4, forged)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if treeRoot != tr.Root() {
-		t.Fatal("expected the duplicated-last tree roots to coincide")
-	}
+	// Index 3 of 4: sibling c itself, then the left subtree.
+	lc := commit.LeafHash(h[2])
+	forged := [][32]byte{h[2], commit.NodeHash(commit.LeafHash(h[0]), commit.LeafHash(h[1]))}
 	p := *good
 	p.Index, p.Count = 3, 4
 	p.Path = []string{fmt.Sprintf("%x", forged[0]), fmt.Sprintf("%x", forged[1])}
 	if _, err := p.Verify(root, SchemaUsageV1); !errors.Is(err, ErrProof) {
 		t.Fatalf("duplicated-last mutation accepted: %v", err)
 	}
+	p.Path[0] = fmt.Sprintf("%x", lc)
+	if _, err := p.Verify(root, SchemaUsageV1); !errors.Is(err, ErrProof) {
+		t.Fatalf("duplicated-last mutation (leaf node sibling) accepted: %v", err)
+	}
+}
+
+// TestProofProvesMembership: the index and count shape the path and are not
+// bound into the root (RFC 6962; the summary's leaf_count, under
+// summary_hash, is what commits to the count). A proof relabelled with
+// another index and count that give the same path shape still proves only
+// what it proved, that the same leaf is in the tree; any relabelling that
+// changes the shape is refused.
+func TestProofProvesMembership(t *testing.T) {
+	tr, _ := Build(DirEgress, egressLeaves(5))
+	root := usageRootOf(t, tr)
+	base, _ := tr.Prove(1, nil)
+	same := *base
+	same.Count = 6 // index 1 of 6 has index 1 of 5's shape
+	l, err := same.Verify(root, SchemaUsageV1)
+	if err != nil || !bytes.Equal(l.Encode(), tr.Leaf(1).Encode()) {
+		t.Fatalf("a same-shape relabel did not prove the same leaf: %v", err)
+	}
+	for _, c := range []uint64{2, 3, 4, 9} {
+		p := *base
+		p.Count = c
+		if _, err := p.Verify(root, SchemaUsageV1); !errors.Is(err, ErrProof) {
+			t.Errorf("count %d: accepted", c)
+		}
+	}
 }
 
 func TestProofRefusals(t *testing.T) {
 	tr, _ := Build(DirEgress, egressLeaves(5))
 	root := usageRootOf(t, tr)
-	base, _ := tr.Prove(4, nil)
+	base, _ := tr.Prove(1, nil) // path of 3: leaf 0, node (2, 3), leaf 4
 	mut := func(f func(p *Proof)) error {
 		p := *base
 		p.Path = append([]string(nil), base.Path...)
@@ -137,11 +210,13 @@ func TestProofRefusals(t *testing.T) {
 		return err
 	}
 	cases := map[string]func(p *Proof){
-		"wrong count":         func(p *Proof) { p.Count = 6 },
+		"wrong count":         func(p *Proof) { p.Count = 3 },
+		"wrong index":         func(p *Proof) { p.Index = 0 },
 		"index at count":      func(p *Proof) { p.Index = 5 },
 		"path too long":       func(p *Proof) { p.Path = append(p.Path, p.Path[0]) },
 		"path too short":      func(p *Proof) { p.Path = p.Path[:2] },
-		"duplicate sibling":   func(p *Proof) { p.Path[0] = p.Path[1] },
+		"wrong sibling":       func(p *Proof) { p.Path[0] = p.Path[1] },
+		"siblings swapped":    func(p *Proof) { p.Path[1], p.Path[2] = p.Path[2], p.Path[1] },
 		"wrong direction":     func(p *Proof) { p.Direction = DirIngress },
 		"extra other root":    func(p *Proof) { p.Others[DirIngress] = p.Path[0] },
 		"own direction other": func(p *Proof) { p.Others[DirEgress] = p.Path[0] },
@@ -184,7 +259,7 @@ func TestUsageRootOrder(t *testing.T) {
 func TestProofGolden(t *testing.T) {
 	tr, _ := Build(DirEgress, egressLeaves(5))
 	in, _ := Build(DirIngress, nil)
-	p, _ := tr.Prove(3, map[string][32]byte{DirIngress: in.DirectionRoot()})
+	p, _ := tr.Prove(3, map[string][32]byte{DirIngress: in.Root()})
 	b, _ := p.Encode()
 	root := usageRootOf(t, tr, in)
 	doc := append([]byte(fmt.Sprintf(`{"proof":%s,"usage_root":"%x"}`, b, root)), '\n')
