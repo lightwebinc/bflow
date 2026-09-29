@@ -273,15 +273,22 @@ func TestUnattributableRefusal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	time.Sleep(200 * time.Millisecond)
-	c.Close()
-	time.Sleep(100 * time.Millisecond) // the server drops the connection from its counters
+	// Wait for the server to handle all five (a fixed sleep flaked under a
+	// loaded full-suite run), bounded.
 	unverified := 0
-	for _, e := range q.Events() {
-		if e.Kind == "lane_refused" && strings.Contains(e.Detail, "envelope unverified") {
-			unverified++
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		unverified = 0
+		for _, e := range q.Events() {
+			if e.Kind == "lane_refused" && strings.Contains(e.Detail, "envelope unverified") {
+				unverified++
+			}
+		}
+		if unverified >= 5 || time.Now().After(deadline) {
+			break
 		}
 	}
+	c.Close()
+	time.Sleep(100 * time.Millisecond) // the server drops the connection from its counters
 	if unverified != 5 {
 		t.Fatalf("%d of 5 forged commitments refused against the connection", unverified)
 	}
