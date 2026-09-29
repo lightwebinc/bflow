@@ -127,7 +127,8 @@ func serveChain(args []string) int {
 
 // exampleContract prints a canonical, LABELLED EXAMPLE contract proposal for
 // the bflow-payer daemon: lab keys by label, the example schedule, a fresh
-// channel id, effective from the next whole minute.
+// channel id, effective from the next whole minute and expiring 30 days
+// later.
 func exampleContract(args []string) int {
 	fs := flag.NewFlagSet("bflow-sim contract", flag.ExitOnError)
 	payer := fs.String("payer-lab-key", "payer", "payer lab key label")
@@ -156,6 +157,9 @@ func exampleContract(args []string) int {
 		start = time.Now().UTC().Add(*in).Truncate(time.Second)
 	}
 	c.EffectiveFrom = canon.FormatTime(start)
+	// The example's fixed expiry would fall behind a start drawn from the
+	// clock; keep its 30-day term relative to the start instead.
+	c.ExpiresAt = canon.FormatTime(start.Add(30 * 24 * time.Hour))
 	b, err := c.Encode()
 	if err == nil {
 		err = c.Validate()

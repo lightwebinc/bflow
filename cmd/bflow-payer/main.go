@@ -131,7 +131,7 @@ func run(args []string) int {
 		}
 	}()
 	started := time.Now()
-	closed := false
+	closed, closeWaiting := false, false
 	t := time.NewTicker(*tick)
 	defer t.Stop()
 	for {
@@ -155,10 +155,21 @@ func run(args []string) int {
 		}
 		st.Step(ctx)
 		if *closeAfter > 0 && !closed && time.Since(started) > *closeAfter {
-			if err := st.Close(ctx, "payer_close"); err != nil {
+			err := st.Close(ctx, "payer_close")
+			switch {
+			case err == nil:
+				closed = true
+			case errors.Is(err, station.ErrNotYet):
+				// Not yet closable (a leg that has just rolled owes nothing
+				// yet): try again at the next step, logging only once.
+				if !closeWaiting {
+					fmt.Fprintln(os.Stderr, "bflow-payer: close deferred:", err)
+					closeWaiting = true
+				}
+			default:
 				fmt.Fprintln(os.Stderr, "bflow-payer: close:", err)
+				closed = true
 			}
-			closed = true
 		}
 		if st.Info().Closed {
 			fmt.Fprintln(os.Stderr, "bflow-payer: channel closed")
