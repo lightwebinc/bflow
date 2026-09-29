@@ -71,7 +71,7 @@ func exampleContract(label string, depth uint64) *contract.Contract {
 }
 
 // summary is a stand-in for a reconciled usage summary n with rated floor
-// (core/usage and core/rates produce the real ones).
+// (internal/summary produces and rates the real ones).
 func summary(n int, floor uint64) Summary {
 	return Summary{Hash: h32(fmt.Sprintf("summary %d", n)), UsageRoot: h32(fmt.Sprintf("root %d", n)), FloorSat: floor}
 }

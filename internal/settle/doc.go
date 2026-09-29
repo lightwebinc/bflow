@@ -22,5 +22,5 @@
 //     net settlement into it.
 //
 // This package lives at internal/settle for this build step; design section
-// 6 places it at core/settle.
+// 6 placed it at core/settle; it lives here.
 package settle

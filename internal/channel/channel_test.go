@@ -764,7 +764,7 @@ func TestRefundAfterPayeeVanishes(t *testing.T) {
 }
 
 // windowKeys is a verify-only agent's settlement-key window: public keys
-// pushed by the key holder (signed descriptors are core/lane's business).
+// pushed by the key holder (signed descriptors are internal/lane's business).
 type windowKeys map[uint32]*ec.PublicKey
 
 func (w windowKeys) SettlementKey(seq uint32) (*ec.PublicKey, error) {

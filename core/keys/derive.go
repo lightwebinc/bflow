@@ -24,7 +24,7 @@ func Invoice(keyID string) string { return "2-" + ProtocolName + "-" + keyID }
 
 // ChannelID is 32 random bytes chosen by the proposer (design 3.2). Every key
 // id and lane replay counter is scoped by it, so it must be unique per
-// counterparty; the registry that enforces that belongs to core/channel.
+// counterparty; the registry that enforces that belongs to internal/channel.
 type ChannelID [32]byte
 
 // NewChannelID draws a channel id from crypto/rand.

@@ -160,7 +160,7 @@ func (l *Leg) spendInput(seq uint32) (*transaction.TransactionInput, error) {
 }
 
 // Summary is what a commitment commits to, as the caller computed it from
-// the reconciled usage summary (core/usage builds it, core/rates rates it;
+// the reconciled usage summary (internal/summary builds and rates it;
 // both are computed once per summary and cached, design 3.4 steps 6 and 7).
 type Summary struct {
 	Hash      [32]byte // SHA-256 of the canonical usage summary

@@ -417,7 +417,7 @@ func (p *Payee) InstallLeg(l Leg) error {
 //  8. ECDSA over the rebuilt sighash under the payer's funding key.
 //
 // (Frame bounds, canonical parse and the lane replay window come before, in
-// core/lane.) A refusal is counted against the channel only if env reports
+// internal/lane.) A refusal is counted against the channel only if env reports
 // the lane envelope verifies under the payer's identity; otherwise against
 // the connection. A close (seq 0xFFFFFFFF) passes the same checks and closes
 // the channel.

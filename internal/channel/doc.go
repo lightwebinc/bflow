@@ -12,7 +12,7 @@
 // and completes settlements (claim in bound mode, the station in sovereign
 // mode), and without one it is verify-only (the bound-mode agent, which gets
 // its legs and settlement keys from signed descriptors; those descriptors are
-// core/lane's and agent's business, InstallLeg and KeySource are the seam).
+// internal/lane's and bflow-agent's business, InstallLeg and KeySource are the seam).
 //
 // Leg lifetime. A leg ends when the payee freezes it: Freeze with leg k+1
 // funded, SettleLeg without one, or CompleteBest (broadcasting spends the
@@ -33,5 +33,5 @@
 // here), and the return of prepaid headroom left at close.
 //
 // This package lives at internal/channel for this build step; design section
-// 6 places it at core/channel.
+// 6 placed it at core/channel; it lives here.
 package channel

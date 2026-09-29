@@ -291,7 +291,7 @@ func (p *Payer) Best() (seq uint32, cumulativeSat uint64) {
 // total, over the reconciled summary s. The payer holds itself to the
 // payee's bounds: never below the best, never outside
 // [floor, floor + prepay_cap_sat], never above what the leg holds. How much
-// headroom to add within the cap is the payer's policy (payer package).
+// headroom to add within the cap is the payer's policy (internal/station, cmd/bflow-payer).
 func (p *Payer) Commit(cumulativeSat uint64, s Summary) (*Commitment, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
