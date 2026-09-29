@@ -74,7 +74,7 @@ configuration. bflow: one set of packages; the contract's
 | 3. The settlement layer is unit-blind | `COMMITMENT` carries cumulative satoshis and a summary hash only; units live in leaves and dims, rates in the pinned schedule. |
 | 4. One admission authority | In bound mode the gate is exported state (the feed). The broker suspend path is the named `enforce.Escalator` seam; the listener admission input is a network question (seams.md). |
 | 5. Edges hold no value | `bflow-agent` verifies with public keys only: the payer's identity from the contract, the pinned payee identity, and leg and settlement keys from payee-signed descriptors. A test asserts no agent field can hold a key and its channel core cannot counter-sign. |
-| 6. Adopt, don't reinvent | go-sdk v1.5.2 for transactions, scripts, BRC-42, BEEF, SPV; the native libsecp256k1 backend through go-sdk's `transaction/bdk`. Every externally supplied key passes the strict decred gate first (go-sdk v1.5.2 accepts x >= p). go-wallet-toolbox and ARC are seams, not used. |
+| 6. Adopt, don't reinvent | go-sdk v1.5.2 for transactions, scripts, BRC-42, BEEF, SPV; the native libsecp256k1 backend through go-sdk's `transaction/bdk`; the portfolio library bcommon v0.1.0 for RFC 6962 roots (`commit`), the anyone-counterparty derivation (`pushdrop`) and the SPV verdict (`verify`), owner ruling P2 ([seams.md](seams.md#bcommon)). Every externally supplied key passes the strict decred gate first (go-sdk v1.5.2 accepts x >= p). go-wallet-toolbox and ARC are seams, not used. |
 
 ## Terminology
 
@@ -240,8 +240,10 @@ opens leg k+1, and once k+1 is funded to depth the payee freezes leg k at
 its best, completes and broadcasts it, and sends `LEG_SETTLED`; the payer
 verifies it with SPV and moves to k+1 from the settled cumulative. Service
 does not blink: leg k keeps counting until k+1 is confirmed. The payer also
-opens k+1 early when leg k nears its deposit. Rolling legs at this cadence
-are a lab reading (design note question 4).
+opens k+1 early when leg k nears its deposit. Rolling legs are a lab-only
+reading (owner ruling F4, 2026-09-29): outside the lab the design continues
+a channel across settlements with a cooperative re-anchor (lever 8.1), which
+bflow names as a seam and does not build.
 
 ### Cardinality
 
@@ -258,11 +260,13 @@ commitment hashes is one of the payee's last reconciled summaries re-issued
 under the commitment's seq (or the empty opening summary), found by hash
 comparison.
 
-**Reading (design 3.12 R9).** DESIGN's `cumulative_sat == rate(summary)`
-becomes a floor: `rate(summary) <= cumulative_sat <= rate(summary) +
-prepay_cap_sat`. The payer's headroom policy (`Policy.HeadroomPeriods`,
-default lookahead_periods + 2 periods of its recent spend, plus the tolerance
-on the floor, within the cap) is a PoC parameter, the `HeadroomPolicy` seam.
+**Reading (design 3.12 R9, confirmed by owner ruling F9).** DESIGN's
+`cumulative_sat == rate(summary)` becomes a floor: `rate(summary) <=
+cumulative_sat <= rate(summary) + prepay_cap_sat`, checked by the payer
+before it signs and by the payee before it counts (`TestFloorAndCap`). The
+payer's headroom policy (`Policy.HeadroomPeriods`, default
+lookahead_periods + 2 periods of its recent spend, plus the tolerance on the
+floor, within the cap) is a PoC parameter, the `HeadroomPolicy` seam.
 
 **Ban budget.** A refusal counts against the channel only when the envelope
 verifies under the payer's identity; otherwise it is charged to the
@@ -354,19 +358,24 @@ transaction.
 ### Payment addresses
 
 Every settlement pays the payee's BRC-42 key `"<channel_id> <seq>"` under
-`[2, "pay per flow"]`; funding, change and refund keys add `fund`, `change`
-and `refund` key ids (design 3.8). A verify-only agent receives the payee's
-settlement keys in signed key windows (1,024 keys each) and its leg keys in
-signed leg descriptors, domain `"bflow-desc-v1"`, with a monotonic push
-counter; forged, replayed, payer-signed and wrong-channel descriptors are
-refused (tested).
+`[2, "pay per flow"]`, and the close pays its `"<channel_id> close"` key
+(below); funding, change and refund keys add `fund`, `change` and `refund`
+key ids (design 3.8). No address is reused: the close key id is never a
+settlement key id, and a test checks the close key against every key of the
+first windows. A verify-only agent receives the payee's settlement keys in
+signed key windows (1,024 keys each), each window also carrying the close
+key (one per channel: a window whose close key differs from an earlier
+window's, or equals one of its settlement keys, is refused), and its leg
+keys in signed leg descriptors, domain `"bflow-desc-v1"`, with a monotonic
+push counter; forged, replayed, payer-signed and wrong-channel descriptors
+are refused (tested).
 
 ### Transaction structure
 
 DESIGN's outputs: out 0 to the derived payee key, out 1 the PPF OP_RETURN,
 out 2 change to the payer's derived change key (omitted when zero). The
-payload is 104 bytes, DESIGN's field list (design 3.12 R4: DESIGN's text says
-105).
+payload is 104 bytes, DESIGN's field list (design 3.12 R4, owner ruling F1:
+DESIGN's text said 105); a 105-byte payload is refused (tested).
 
 ### Broadcast and proofs
 
@@ -379,12 +388,22 @@ broadcast fails is kept and retried every step, never dropped (tested).
 ### Close
 
 The payer sends `CLOSE {reason}` and a close commitment with seq
-`0xFFFFFFFF` paying the contract's operator output (design 3.11; the reused
-output is design 3.12 R10). The payee accepts it with the same checks,
+`0xFFFFFFFF` (design 3.11) whose output 0 pays the payee's freshly derived
+BRC-42 key, key id `"<channel_id> close"` under `[2, "pay per flow"]`, the
+protocol id of the settlement keys (owner ruling F9, replacing design 3.12
+R10's reused `operator_output`: addresses are never reused). The payee
+accepts it with the same checks, rebuilding the transaction with that key,
+so a close paying any other key or script fails on the signature; it
 completes and broadcasts it, closes the gate and sends `LEG_SETTLED`; the
-payer verifies it by SPV. The simulation checks the sum of output 0 over all
-settlements equals the close cumulative. Prepaid headroom left at close is
-at most `prepay_cap_sat`; returning it is an accounting matter (seams.md).
+payer verifies it by SPV and refuses a close settlement whose output 0 is
+not that key. The verify-only agent verifies the close from the close key in
+the payee's signed key windows. The simulation checks the close pays the
+derived key, that no settlement's output 0 repeats another's, that the agent
+verified the close, and that the sum of output 0 over all settlements equals
+the close cumulative. Contract v3 still carries
+`parties.payee.operator_output`; it is validated and paid by nothing.
+Prepaid headroom left at close is at most `prepay_cap_sat`; returning it is
+an accounting matter (seams.md).
 
 ### Refund
 
@@ -438,12 +457,20 @@ is delivered at the feed's token-bucket rate. The listener admission input
 and the broker's suspend primitive are seams.
 
 **Reading S10 (stale control).** design 3.14 and `docs/enforcement.md` say a
-silent control plane means "state unchanged". The bflow task asks the gate to
-keep the last known state for one credit window, then throttle. bflow
-implements the task's rule, which is the design note's R11 treatment
-generalised from an exhausted key window to any stale control input; it never
-drops. Owner question 7 of the design note (a bound on a stale feed at the
-router) is related and still open.
+silent control plane means "state unchanged". The gate keeps the last known
+state for one credit window after its control input goes stale, then
+throttles, and never drops or escalates for staleness alone: the design
+note's R11 treatment generalised from an exhausted key window to any stale
+control input. Owner ruling F7 (2026-09-29) confirms it for a stale
+funded-state feed (bgateway's router applies the same rule to the feed it
+reads); a tolerance of N credit windows as a contract term is recorded as a
+possible later upgrade and is not built. Owner ruling F8 confirms the
+bounded exhausted key window: an agent that lacks the payee key for a
+commitment's seq cannot verify payment, so it reads the condition as a stale
+control input and evaluates nothing until keys arrive, not even its last
+verified commitment against its own growing meter (that would lapse, and on a
+`drop` contract drop, a payer who may well have paid); it holds, then
+throttles, never drops (`TestExhaustedKeyWindowHoldsThenThrottles`).
 
 ## Custody and treasury
 
@@ -518,6 +545,7 @@ settlement mined with the PPF payload; one leaf proven to an auditor against
 the on-chain usage root; a tampered leaf refused; the verify-only agent
 agrees with the payee every period; the agent holds and then throttles
 during a control outage and recovers; close with seq 0xFFFFFFFF to the
-operator output; settlements conserve the cumulative; the gate closes; the
+payee's derived close key, no settlement output reused; settlements conserve
+the cumulative; the gate closes, and the agent verifies the close; the
 refund path on a second channel; the sovereign net summary agreed by both
 stations every period; the sovereign halves funded and closed.

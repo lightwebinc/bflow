@@ -216,7 +216,7 @@ its keys are lab keys):
 | `arrangement.subjects` | 1 to 64, strictly ascending, each 1 to 128 bytes of printable ASCII without spaces; for `bgw-v1`, publisher identity keys that pass the strict key gate |
 | `parties.payer.identity_key`, `parties.payee.identity_key` | 33-byte compressed keys, strict gate, and different |
 | `parties.*.role` | a token: 1 to 32 bytes of `[a-z0-9_-]`, starting with a letter |
-| `parties.payee.operator_output` | the close output's locking script, 1 to 1,024 bytes of lowercase hex; the payer carries none |
+| `parties.payee.operator_output` | a locking script, 1 to 1,024 bytes of lowercase hex; the payer carries none. Required and validated by contract v3 but paid by nothing: close pays the payee's derived `"<channel_id> close"` key (owner ruling F9) |
 | `pricing.rate_schedule_ref` | SHA-256 of the pinned schedule's canonical bytes, 64 lowercase hex |
 | `pricing.rate_schedule_summary` | optional; an informative object (the ref is normative), at most 8 KiB |
 | `pricing.rounding` | `ceil` only |

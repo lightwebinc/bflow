@@ -28,7 +28,7 @@ deposits, fees, caps, throttle rates, windows) is a labelled example.
 | BRC-103/104 sessions | the loopback lane with signed envelopes, replay window and freshness | `lane.Session` | a BRC-103 transport that gates identity keys strictly, with BRC-103 nonces replacing the lane nonce window; certificates for inter-domain peers |
 | Broadcast and receipts | the lab chain's loopback API, mining on demand, BUMPs minted by the lab chain | `station.Chain` (`Submit`, `AtomicBEEF`, header source), `settle.Broadcaster` | ARC with mined-status callbacks and BUMP receipts, or the operator's fabric-native transaction ingress lane; the BRC-135 header lane as the SPV header source |
 | Net-settle discipline | two prepay half-channels; the net SettlementSummary computed and cross-checked every period | `station.Sovereign.Net`, `settle.BuildNetTx`, `settle.CheckNetTx` | one net transaction per period from the net payer's UTXOs (DESIGN phase 6), with a contract discipline that expresses it |
-| Cooperative re-anchor | a settlement ends its leg and the next leg is funded first (design 3.12 R1) | the leg roll in `station` and `channel` | continuing a channel across settlements without a new funding transaction per settlement (design lever 8.1), required outside the lab at DESIGN's example cadence |
+| Cooperative re-anchor | a settlement ends its leg and the next leg is funded first (design 3.12 R1), a lab-only reading (owner ruling F4) | the leg roll in `station` and `channel` | continuing a channel across settlements without a new funding transaction per settlement (design lever 8.1): the design's route outside the lab, required at DESIGN's example cadence |
 
 ## Integration seams (built)
 
@@ -123,7 +123,8 @@ in `docs/protocol.md` with the frozen signature triple of `core/keys`.
 `GET /v1/tee?channel=<id>&since=<n>` on the payee's loopback HTTP address
 returns the payer's and payee's signed envelopes the channel needs (contract
 exchange, both `METER_SUMMARY` streams, accepted commitments, `LEG_SETTLED`)
-and the payee-signed leg descriptors and settlement key windows, in order.
+and the payee-signed leg descriptors and settlement key windows (each
+carrying the payee's close key too), in order.
 `station.NewAgent` follows it with public keys only; any other agent can
 verify every record from the two identity keys. The ring holds 4,096 records
 per channel; a reader that missed records it dropped also gets a `pinned`
@@ -153,11 +154,31 @@ consume.
 | bgateway forwarding | channel-shaped | the feed and the tap above |
 | bstore renewals and challenges, bbox tolls, bchat channel fees | one-shot payments | each is a discrete purchase or must stay atomic per item; a channel does not fit |
 
-## Candidates for bcommon, later
+## bcommon
 
-Each moves in its own change set after bcommon is tagged, never copied: the
-strict public-key gate, the native signature backend installer, the
-synthetic lab chain, the BRC-42 counterparty and `anyone` signature helpers,
-canonical JSON (if a second application needs it), a compact Merkle proof
-serialisation, and the atomic file writer. The `PPF` payload, the schemas and
-the key-id triples are bflow's protocol and stay here.
+bflow requires bcommon v0.1.0 from the module proxy (owner ruling P2) and
+uses it where it would otherwise duplicate it, keeping every bflow wire
+format as it was:
+
+| bcommon package | bflow uses it for |
+| --- | --- |
+| `commit` | the usage-root trees: RFC 6962 roots and inclusion paths (`internal/leaf`) |
+| `pushdrop` | the reader-side derivation under counterparty anyone (`keys.AnyonePublicKey`, the lane and descriptor verifying key) and its BRC-43 check in tests |
+| `verify` | the SPV verdict inside `settle.VerifyTx`; bflow keeps its own typed-nil tracker refusal, Atomic BEEF subject and size checks, and the depth check |
+
+Not used, because bflow has no such input or its formats differ: `guard`
+(bflow never parses a standalone BUMP; BEEF goes through go-sdk v1.5.2's
+bounded parser under `settle.MaxBEEFBytes`), `cbor` (bflow's wire formats
+are canonical JSON), `headers` (the SPV header source is the lab chain; a
+real one is the `station.Chain` seam), `goldentest` (bflow's goldens use its
+own lab keys and chain), and the carrier, minting, funding, publishing,
+wallet, lookup and resolution packages (bflow builds 2-of-2 legs and
+commitments, not committed records, and broadcasts only to the lab chain).
+
+Still candidates for bcommon, each in its own change set, never copied: the
+strict public-key gate (every key from the wire still passes bflow's
+`keys.ParsePubKey` before go-sdk or bcommon sees it), the native signature
+backend installer, the synthetic lab chain, canonical JSON (if a second
+application needs it), a compact Merkle proof serialisation, and the atomic
+file writer. The `PPF` payload, the schemas and the key-id triples are
+bflow's protocol and stay here.

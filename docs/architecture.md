@@ -113,9 +113,14 @@ that seam.
    k+1; once k+1 is funded to depth, the payee settles leg k at its best
    commitment and sends `LEG_SETTLED`, which the payer checks by SPV. Service
    does not blink: leg k keeps counting until k+1 is confirmed. The payer
-   also opens k+1 early when leg k nears its deposit.
+   also opens k+1 early when leg k nears its deposit. Rolling legs are a
+   lab-only reading (owner ruling F4): outside the lab the design continues
+   a channel across settlements with a cooperative re-anchor, which bflow
+   names and does not build ([seams.md](seams.md)).
 5. **Close.** The payer sends `CLOSE {reason}` and a close commitment with
-   seq `0xFFFFFFFF` paying the contract's `operator_output`; the payee
+   seq `0xFFFFFFFF` paying the payee's freshly derived BRC-42 key
+   `"<channel_id> close"` (owner ruling F9: addresses are never reused, so
+   the contract's fixed `operator_output` is no longer paid); the payee
    completes and broadcasts it, closes the gate and sends `LEG_SETTLED`.
 6. **Refund.** A leg whose refund has matured while unsettled (the payee
    missed its refund-safety settlement, or vanished) is refunded by the
@@ -152,11 +157,12 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   keeps its thresholds. Refund safety settles the leg at once; any other
   trigger asks for the next leg.
 - **Transaction:** output 0 pays the payee's BRC-42 key `"<channel_id>
-  <seq>"`, output 1 is the `PPF` OP_RETURN, output 2 is change to the
-  payer's derived change key (omitted when zero). Miner fees come out of the
-  deposit.
-- **`PPF` payload** (104 bytes): `"PPF"`, version `0x02`, the contract hash
-  (32), seq (4, big-endian), the usage root (32), the summary hash (32).
+  <seq>"` (`"<channel_id> close"` for the close), output 1 is the `PPF`
+  OP_RETURN, output 2 is change to the payer's derived change key (omitted
+  when zero). Miner fees come out of the deposit.
+- **`PPF` payload** (104 bytes, owner ruling F1): `"PPF"`, version `0x02`,
+  the contract hash (32), seq (4, big-endian), the usage root (32), the
+  summary hash (32).
 - **Usage root:** each metered direction's leaf hashes, sorted by leaf-key
   hash, in an RFC 6962 tree built by bcommon's `commit` package (owner
   ruling F2); the usage root is SHA-256(`0x02` || the tree roots, egress
@@ -183,7 +189,11 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   (the agent's tee, or a payee that cannot save its state) holds the last
   state for one credit window (`lookahead_periods` periods, at least one),
   then throttles a funded payer, and never drops or escalates on an outage
-  alone.
+  alone (owner ruling F7; a tolerance of N credit windows as a contract term
+  is a possible later upgrade, not built). An agent whose payee key window
+  is exhausted cannot verify payment, so it treats that the same way and
+  evaluates nothing meanwhile, not even its last verified commitment against
+  its growing meter (owner ruling F8).
 - **Funded-state feed:** each payee and agent publishes its gate on a
   `Board`: `GET /v1/funded`, `?payer=<key>`, `?subject=<id>`, and an atomic
   file (`-feed-file`). Subjects of a `bgw-v1` channel appear under
@@ -196,11 +206,13 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
 The agent follows `GET /v1/tee?channel=<id>&since=<n>` on the payee's HTTP
 address: the payer's and payee's signed envelopes the channel needs, and the
 payee-signed leg descriptors and settlement key windows (domain
-`"bflow-desc-v1"`, monotonic push counter). It checks every record from the
-payer's identity key (from the contract) and the pinned payee identity key,
-so the tee needs no trust. The ring holds 4,096 records per channel; an
-agent that falls behind it reports `ErrTeeWrapped` and holds its gate
-(resyncing it is an operations seam).
+`"bflow-desc-v1"`, monotonic push counter). Every key window also carries
+the payee's close key, one per channel, so the agent verifies a close with
+public keys only. It checks every record from the payer's identity key (from
+the contract) and the pinned payee identity key, so the tee needs no trust.
+The ring holds 4,096 records per channel; an agent that falls behind it
+reports `ErrTeeWrapped` and holds its gate (resyncing it is an operations
+seam).
 
 **Reading.** DESIGN puts the agent on the payment lane, signing the payee's
 messages through a claim sign API. claim is a later build step, so here the
@@ -289,21 +301,24 @@ The design note places the core under `core/`; this build keeps most of it
 under `internal/`. The empty `core/` and `adapters/`, `agent`, `payer` and
 `claim` placeholder packages were removed (nothing imported them).
 
-## Open owner questions
+## Owner rulings
 
-From section 11 of the design note; none is ruled yet.
+Owner rulings of 2026-09-29 that bear on bflow. F1 to F9 answer the
+design note's section 11 questions of the same number; P2 is a portfolio
+ruling.
 
-1. `PPF` payload length: 104 bytes (the fields' sum) or 105 (DESIGN's figure).
-2. Usage-root arithmetic: DESIGN's duplicated-last tree with the leaf count
-   bound in (built), or RFC 6962. Frozen at the first on-chain anchor.
-3. The 1BSV aggregator tee is not read-only: raise it as a network question
-   now, or hold (recommended).
-4. Rolling legs (a settlement ends its leg) as a lab-only reading; outside
-   the lab, cooperative re-anchor or an hours-long elapsed bound.
-5. The listener admission input reading the funded-state feed: raise now,
-   or hold with question 3.
-6. Contract version 3: fold bflow's additions into DESIGN, or keep separate.
-7. Whether a stale funded-state feed should be bounded at the router.
-8. The bounded exhausted key window (throttle after one credit window).
-9. Readings R9 (settled floor plus prepaid headroom) and R10 (fixed
-   `operator_output` at close, or a derived per-channel close key).
+| Ruling | What it says | In bflow |
+| --- | --- | --- |
+| F1 | the `PPF` payload is 104 bytes | built; `settle.PayloadLen`, and a test refuses 105 |
+| F2 | usage-root trees are RFC 6962 before any on-chain anchor | built on bcommon v0.1.0's `commit`; the leaf-count binding is removed ([protocol.md](protocol.md#usage-summary-and-merkle-tree)) |
+| F4 | rolling funding legs are a lab-only reading | built as the lab reading; the cooperative re-anchor used outside the lab is a seam, not built |
+| F7 | a stale funded-state feed holds one credit window, then throttles, never drops for staleness alone | built (the gate here, the router's `funded` rule in bgateway); an N-credit-window contract term is a possible later upgrade |
+| F8 | an exhausted payee key window throttles after one credit window | built: the agent reads it as a stale control input and evaluates nothing meanwhile |
+| F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | built: `floor <= cumulative <= floor + prepay_cap_sat`, and close pays `"<channel_id> close"`, carried in every key window |
+| P2 | re-base onto bcommon v0.1.0 where bflow duplicates it | built: `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `verify` (the SPV verdict) |
+
+Questions 3 and 5 (the aggregator tee and the listener admission input,
+both network questions) and 6 (contract version 3) are outside this change
+set; bflow keeps `version: 3`. Contract v3 still carries
+`parties.payee.operator_output`, validated and paid by nothing since F9;
+whether the schema drops it is left to DESIGN's amendment.

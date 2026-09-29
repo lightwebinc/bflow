@@ -40,7 +40,11 @@ invariants
   ok   contract propose/reject/accept     first proposal rejected with a counter pinning the payee's schedule; counter accepted
   ok   refund counter-signed first        the payee's refund signature verified before the funding transaction was broadcast
   ...
-  ok   sovereign link closed              both half-channels closed with a final settlement to each station's operator output
+  ok   close settlement                   seq 0xFFFFFFFF, output 0 2044 sat to the payee's derived close key, txid fb397a70864df7f4, SPV verified; 5 settlements, no output 0 reused
+  ...
+  ok   gate closed                        feed: closed/dropped; the verify-only agent verified the close commitment and reads closed/dropped
+  ...
+  ok   sovereign link closed              both half-channels closed with a final settlement to each station's derived close key
 
 RESULT: PASS (30 of 30 invariants held)
 ```
@@ -100,24 +104,29 @@ grep -E " settlement | close " state/payee.log
 ```
 
 ```text
-... payee 4e501267 settlement           leg 1 settled by seq 1 (leg_roll): 7500 sat to the payee key, txid 402c1182...
-... payee 4e501267 settlement           leg 2 settled by seq 5 (leg_roll): 10325 sat to the payee key, txid 070c86cf...
-... payee 4e501267 close                channel closed: seq 0xFFFFFFFF paid 2435 sat to the operator output, txid 1dfdc977...
+... payee 73a2b069 settlement           leg 1 settled by seq 1 (leg_roll): 7500 sat to the payee key, txid 51f9788e...
+... payee 73a2b069 settlement           leg 2 settled by seq 5 (leg_roll): 10325 sat to the payee key, txid 545df146...
+... payee 73a2b069 close                channel closed: seq 0xFFFFFFFF paid 2435 sat to the close key, txid b62776ff...
 ```
+
+The close pays the payee's derived `"<channel_id> close"` key, never a
+reused output.
 
 ```sh
 tail -4 state/payer.log
 ```
 
 ```text
-... payer 4e501267 close                close commitment signed: cumulative 20260 over period 5 (payer_close)
-... payer 4e501267 settlement_verified  leg 3 settled by seq 4294967295, txid 1dfdc977...: SPV verified to depth 1
-... payer 4e501267 close                channel closed on-chain
+... payer 73a2b069 close                close commitment signed: cumulative 20260 over period 5 (payer_close)
+... payer 73a2b069 settlement_verified  leg 3 settled by seq 4294967295, txid b62776ff...: SPV verified to depth 1
+... payer 73a2b069 close                channel closed on-chain
 bflow-payer: channel closed
 ```
 
 The agent's log shows it installing each leg from the payee's signed
-descriptor and seeing each `LEG_SETTLED`, holding no private key. Stop the
+descriptor and seeing each `LEG_SETTLED`, holding no private key; it
+verifies the close from the close key in the payee's signed key windows,
+and its feed (`state/agent-funded.json`) then reads `"gate":"closed"`. Stop the
 rest with an interrupt:
 
 ```sh

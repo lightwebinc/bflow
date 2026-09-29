@@ -106,7 +106,9 @@ type Parties struct {
 }
 
 // Party is one side of the contract. Only the payee carries an
-// operator_output (the close output, DESIGN "Close"; design 3.12 R10).
+// operator_output (DESIGN "Close"; design 3.12 R10). Since owner ruling F9
+// it is validated and paid by nothing: close pays the payee's derived
+// "<channel_id> close" key. Contract v3 keeps the field.
 type Party struct {
 	IdentityKey    string `json:"identity_key"`
 	OperatorOutput string `json:"operator_output,omitempty"`

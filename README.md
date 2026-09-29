@@ -8,7 +8,8 @@ agree a canonical-JSON contract, open a half-channel (a bare 2-of-2 funded
 after the payee counter-signs a timelocked refund), meter the service on both
 sides, reconcile on cumulatives (the lower value settles), and the payer
 signs cumulative commitments that the payee gates service on and settles
-on-chain with a `PPF` OP_RETURN committing to a Merkle root of the usage.
+on-chain with a `PPF` OP_RETURN committing to an RFC 6962 Merkle root of the
+usage.
 
 ```text
    bound mode: one channel, payer = consumer or publisher, payee = operator
@@ -43,8 +44,9 @@ terms acceptance, subject ownership, admission control, incentivisation,
 durable enforcement, the dispute workflow, operations, scale, BRC-103/104
 sessions, broadcast and receipts, net-settle discipline and cooperative
 re-anchor. Each is listed with its stand-in and interface in
-[docs/seams.md](docs/seams.md). Nine owner questions from the design note
-are open; see [Open owner questions](docs/architecture.md#open-owner-questions).
+[docs/seams.md](docs/seams.md). The owner's rulings of 2026-09-29 (RFC 6962
+usage roots, a derived close key, and the rest) and what bflow does for each
+are in [Owner rulings](docs/architecture.md#owner-rulings).
 
 ## Protocol of record
 
@@ -111,9 +113,12 @@ Every target runs with `GOWORK=off`, `GOPROXY=off` and `GOFLAGS=-mod=mod`
 
 ## Dependencies
 
-bflow depends on go-sdk v1.5.2 exactly. Every externally supplied public key
-passes `keys.ParsePubKey` (a strict gate on decred's secp256k1) before go-sdk
-sees it. The native signature backend is GoBDK's libsecp256k1 through
+bflow depends on go-sdk v1.5.2 exactly, and on the portfolio library
+[bcommon](https://github.com/lightwebinc/bcommon) v0.1.0 for what it shares
+with the other applications: the RFC 6962 roots (`commit`), the
+anyone-counterparty derivation (`pushdrop`) and the SPV verdict (`verify`).
+Every externally supplied public key passes `keys.ParsePubKey` (a strict
+gate on decred's secp256k1) before go-sdk or bcommon sees it. The native signature backend is GoBDK's libsecp256k1 through
 go-sdk's `transaction/bdk`, compiled in only with `-tags bdk` and cgo.
 
 ## License
