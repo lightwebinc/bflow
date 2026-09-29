@@ -1,0 +1,540 @@
+package station
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+
+	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/enforce"
+	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/lane"
+	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/sigbackend"
+	"github.com/lightwebinc/bflow/internal/summary"
+)
+
+func TestMain(m *testing.M) {
+	sigbackend.InstallDefault()
+	os.Exit(m.Run())
+}
+
+const subject = "cu_lab000000001"
+
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *clock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *clock) Set(t time.Time) {
+	c.mu.Lock()
+	c.t = t
+	c.mu.Unlock()
+}
+
+// rig is a payer station and a payee server on loopback over a lab chain.
+type rig struct {
+	t      *testing.T
+	ctx    context.Context
+	clock  *clock
+	chain  *labchain.Chain
+	client *labchain.Client
+	board  *enforce.Board
+	c      *contract.Contract
+	qcfg   Config
+	pcfg   Config
+	dir    string
+	sv     *Server
+	payer  *Station
+	link   *Link
+	cum    map[string]uint64
+}
+
+func newRig(t *testing.T, mutate func(*contract.Contract)) *rig {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	chain, err := labchain.New(labchain.Options{Seed: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(LabChainHandler(chain))
+	t.Cleanup(ts.Close)
+	addr := strings.TrimPrefix(ts.URL, "http://")
+	client, err := labchain.NewClient(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	faucet, err := NewFaucetClient(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, _ := canon.ParseTime("2026-09-28T00:00:00Z")
+	r := &rig{t: t, ctx: ctx, clock: &clock{t: start}, chain: chain, client: client, dir: t.TempDir(), cum: map[string]uint64{}}
+	r.board = enforce.NewBoard(enforce.Throttle{BytesPerSecond: 1000}, r.clock.Now)
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	sch := map[string]*summary.Schedule{ref: ex}
+	r.c = summary.ExampleContract("station test "+t.Name(), contract.SchemaUsageV1, []string{subject}, []string{contract.DirEgress, contract.DirIngress})
+	if mutate != nil {
+		mutate(r.c)
+	}
+	pol := Policy{DepositSat: 100_000, SettleFeeSat: 300, RefundFeeSat: 200, FundingFeeSat: 100, InitialSpendSat: 2_000, MineOnBroadcast: true}
+	r.qcfg = Config{Role: contract.RolePayee, Deriver: keys.LabDeriver("payee"), Schedules: sch, Chain: client, Now: r.clock.Now, Board: r.board, Policy: pol}
+	r.pcfg = Config{Role: contract.RolePayer, Deriver: keys.LabDeriver("payer"), Schedules: sch, Chain: client, Now: r.clock.Now, Policy: pol,
+		Contract: r.c, StatePath: filepath.Join(r.dir, "payer.json")}
+	r.pcfg.Wallet = &LabWallet{D: r.pcfg.Deriver, F: faucet}
+	return r
+}
+
+func (r *rig) start() {
+	r.t.Helper()
+	var err error
+	if r.sv, err = NewServer(r.ctx, r.qcfg, filepath.Join(r.dir, "payee")); err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(r.sv.Close)
+	if err := r.sv.Listen("127.0.0.1:0"); err != nil {
+		r.t.Fatal(err)
+	}
+	if r.payer == nil {
+		if r.payer, err = NewPayer(r.pcfg); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	if r.link, err = r.payer.Connect(r.ctx, r.sv.Addr()); err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(r.link.Close)
+	r.step()
+}
+
+func (r *rig) quiesce() {
+	r.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	stable := 0
+	for time.Now().Before(deadline) {
+		p, q := r.link.Stats(), r.sv.ConnStats()
+		if p.Queued == p.Written && q.Queued == q.Written && p.Written == q.Handled && q.Written == p.Handled {
+			if stable++; stable >= 3 {
+				return
+			}
+		} else {
+			stable = 0
+		}
+		time.Sleep(3 * time.Millisecond)
+	}
+	r.t.Fatal("not quiescent")
+}
+
+func (r *rig) step() {
+	r.t.Helper()
+	for i := 0; i < 2; i++ {
+		r.sv.Step(r.ctx)
+		r.quiesce()
+		r.payer.Step(r.ctx)
+		r.quiesce()
+	}
+}
+
+func (r *rig) payee() *Station {
+	r.t.Helper()
+	sts := r.sv.Stations()
+	if len(sts) != 1 {
+		r.t.Fatalf("%d payee stations", len(sts))
+	}
+	return sts[0]
+}
+
+// period meters one period of traffic on both sides (payer bytes scaled by
+// bp) and closes it.
+func (r *rig) period(n uint64, bytes, bp uint64) {
+	r.t.Helper()
+	c := r.payer.Contract()
+	ps, pe, _ := summary.PeriodBounds(c, n)
+	for _, side := range []struct {
+		name string
+		st   *Station
+		b    uint64
+	}{{"payee", r.payee(), bytes}, {"payer", r.payer, bytes * bp / 10_000}} {
+		r.cum[side.name] += side.b
+		w := &meter.UsageWire{
+			ConsumerID: subject, EdgeID: "lab-edge-1", Bytes: side.b, BytesTotal: r.cum[side.name], Epoch: 1,
+			RecordID: fmt.Sprintf("%s-%d", side.name, n), PeriodStart: canon.FormatTime(ps), PeriodEnd: canon.FormatTime(pe),
+			Classes: map[string]meter.ClassVolume{"tx": {Bytes: side.b}},
+		}
+		rd, ok, err := meter.UsageRecordConfig{Contract: c, EdgeID: "lab-edge-1"}.Map(w, 0)
+		if err != nil || !ok {
+			r.t.Fatalf("map: %v", err)
+		}
+		if _, err := side.st.Ingest(rd); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	r.clock.Set(pe.Add(3 * time.Second))
+	r.step()
+}
+
+func TestChannelRunsAndResumes(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	pi := r.payer.Info()
+	if pi.Status != StatusAccepted || pi.ActiveLeg != 1 || pi.BestSeq != 1 {
+		t.Fatalf("opening: %+v", pi)
+	}
+	for n := uint64(1); n <= 4; n++ {
+		r.period(n, 2_000_000, 9_990)
+	}
+	pi, qi := r.payer.Info(), r.payee().Info()
+	if pi.Reconciled != 4 || qi.Reconciled != 4 || pi.BestCum != qi.BestCum || qi.Gate.Action != enforce.ActionFunded {
+		t.Fatalf("after 4 periods: payer %+v payee %+v", pi, qi)
+	}
+	ph, _ := r.payer.Reconciled(4)
+	qh, _ := r.payee().Reconciled(4)
+	if ph != qh {
+		t.Fatal("the two sides reconciled different summaries")
+	}
+	// Restart both from their state files.
+	r.link.Close()
+	r.sv.Close()
+	var err error
+	if r.payer, err = Restore(r.ctx, r.pcfg); err != nil {
+		t.Fatal(err)
+	}
+	r.start()
+	pa, qa := r.payer.Info(), r.payee().Info()
+	if pa.BestSeq != pi.BestSeq || pa.BestCum != pi.BestCum || pa.Reconciled != 4 || qa.BestCum != qi.BestCum || qa.ActiveLeg != qi.ActiveLeg ||
+		len(qa.Settlements) != len(qi.Settlements) {
+		t.Fatalf("resume: payer %+v -> %+v, payee %+v -> %+v", pi, pa, qi, qa)
+	}
+	// And the channel carries on.
+	r.period(5, 2_000_000, 9_990)
+	if got := r.payer.Info(); got.Reconciled != 5 || got.BestSeq <= pi.BestSeq {
+		t.Fatalf("after resume: %+v", got)
+	}
+	// Close.
+	if err := r.payer.Close(r.ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	r.quiesce()
+	if !r.payer.Info().Closed || !r.payee().Info().Closed {
+		t.Fatal("not closed")
+	}
+}
+
+func TestContractRejected(t *testing.T) {
+	r := newRig(t, nil)
+	r.qcfg.Policy.AcceptContract = func(*contract.Contract) (string, *contract.Contract) { return "not_today", nil }
+	r.start()
+	if pi := r.payer.Info(); pi.Status != StatusRejected || len(r.sv.Stations()) != 0 {
+		t.Fatalf("rejected: %+v, %d stations", pi, len(r.sv.Stations()))
+	}
+}
+
+// TestUnattributableRefusal: a COMMITMENT whose envelope claims the payer
+// but is signed by someone else, carrying a bad payer_sig, is refused
+// against the connection, never against the channel's ban budget, and gets
+// no reply; the honest payer carries on.
+func TestUnattributableRefusal(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	q := r.payee()
+	ch := q.Channel()
+	c, err := lane.Dial(r.ctx, r.sv.Addr(), lane.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for i := 0; i < 5; i++ {
+		cm := &channel.Commitment{Channel: ch, Leg: 1, Seq: uint32(100 + i), CumulativeSat: 50_000, PayerSig: []byte{0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01}}
+		body, _ := cm.Encode()
+		e, err := lane.Seal(lane.DeriverSigner{D: keys.LabDeriver("mallory")}, ch, channel.TypeCommitment, uint64(1000+i), r.clock.Now(), body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Sender = keys.PubKeyHex(keys.LabKey("payer").PubKey()) // claims to be the payer
+		if err := c.Send(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	c.Close()
+	time.Sleep(100 * time.Millisecond) // the server drops the connection from its counters
+	unverified := 0
+	for _, e := range q.Events() {
+		if e.Kind == "lane_refused" && strings.Contains(e.Detail, "envelope unverified") {
+			unverified++
+		}
+	}
+	if unverified != 5 {
+		t.Fatalf("%d of 5 forged commitments refused against the connection", unverified)
+	}
+	qi := q.Info()
+	for reason, n := range qi.Results {
+		if reason != channel.ResultAccepted && n > 0 {
+			t.Fatalf("an unattributable refusal was counted: %v", qi.Results)
+		}
+	}
+	// The payer's commitments are still accepted (the ban budget did not move).
+	r.period(1, 2_000_000, 10_000)
+	if got := r.payer.Info(); got.BestSeq < 2 || got.Results[channel.ResultAccepted] < 2 {
+		t.Fatalf("payer after the flood: %+v", got)
+	}
+}
+
+func TestStateFileGuards(t *testing.T) {
+	r := newRig(t, nil)
+	path := filepath.Join(t.TempDir(), "s.json")
+	cfg := r.pcfg
+	cfg.StatePath = path
+	for name, body := range map[string]string{
+		"not json":      "{",
+		"float":         `{"v":1.5}`,
+		"wrong version": `{"v":9,"role":"payer","contract":{},"ops":[],"snap":{}}`,
+		"wrong role":    `{"v":1,"role":"payee","contract":{},"ops":[],"snap":{}}`,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Restore(r.ctx, cfg); err == nil {
+			t.Errorf("%s: restored", name)
+		}
+	}
+	big, _ := os.Create(path)
+	if err := big.Truncate(MaxStateBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	big.Close()
+	if _, err := Restore(r.ctx, cfg); !errors.Is(err, ErrState) {
+		t.Errorf("oversized state: %v", err)
+	}
+}
+
+func TestLoopbackClients(t *testing.T) {
+	for _, a := range []string{"192.0.2.1:80", "localhost:80", "0.0.0.0:80"} {
+		if _, err := NewFaucetClient(a); !errors.Is(err, labchain.ErrNotLoopback) {
+			t.Errorf("faucet %s: %v", a, err)
+		}
+		if _, err := NewTeeClient(a); !errors.Is(err, labchain.ErrNotLoopback) {
+			t.Errorf("tee %s: %v", a, err)
+		}
+	}
+}
+
+// fakeTee serves recorded tee records with forged ones spliced in.
+type fakeTee struct{ recs []TeeRecord }
+
+func (f *fakeTee) Tee(_ context.Context, ch string, since uint64) (*TeeResponse, error) {
+	out := &TeeResponse{Channel: ch, Next: since, Records: []TeeRecord{}}
+	if len(f.recs) > 0 {
+		out.First = f.recs[0].I
+	}
+	for _, r := range f.recs {
+		if r.I > since {
+			out.Records = append(out.Records, r)
+			out.Next = r.I
+		}
+	}
+	return out, nil
+}
+
+func TestAgentVerifiesAndRefusesForgeries(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	for n := uint64(1); n <= 3; n++ {
+		r.period(n, 2_000_000, 9_990)
+	}
+	q := r.payee()
+	ch := q.Channel()
+	real := q.Tee(0, 0).Records
+	// Splice in, right after the first genuine leg descriptor: the same
+	// descriptor replayed, one signed by the payer, and one for another
+	// channel, each under a fresh tee index.
+	var recs []TeeRecord
+	idx := uint64(0)
+	add := func(kind string, data []byte) {
+		idx++
+		recs = append(recs, TeeRecord{I: idx, Kind: kind, Data: data})
+	}
+	spliced := false
+	for _, rec := range real {
+		add(rec.Kind, rec.Data)
+		if rec.Kind == teeDesc && !spliced && strings.Contains(string(rec.Data), lane.TypeLegDescriptor) {
+			spliced = true
+			add(teeDesc, rec.Data) // replayed
+			lk, _ := keys.PayeeLegKeys(keys.LabDeriver("payee"), keys.LabKey("payer").PubKey(), ch, 2)
+			forged, _ := lane.SignDoc(keys.LabDeriver("payer"), ch, lane.NewLegDescriptor(ch, 99, channel.Leg{Index: 2, Keys: lk, DepositSat: 1, RefundLockTime: 9}))
+			b, _ := json.Marshal(forged)
+			add(teeDesc, b) // signed by the payer
+			other, _ := keys.ParseChannelID(strings.Repeat("cd", 32))
+			wrong, _ := lane.SignDoc(keys.LabDeriver("payee"), other, lane.NewLegDescriptor(other, 100, channel.Leg{Index: 2, Keys: lk, DepositSat: 1, RefundLockTime: 9}))
+			b, _ = json.Marshal(wrong)
+			add(teeDesc, b) // another channel
+		}
+	}
+	if !spliced {
+		t.Fatal("no leg descriptor on the tee")
+	}
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	ag, err := NewAgent(AgentConfig{Payee: keys.LabKey("payee").PubKey(), Channel: ch, Schedules: map[string]*summary.Schedule{ref: ex},
+		Tee: &fakeTee{recs: recs}, Now: r.clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ag.Follow(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	ai, qi := ag.Info(), q.Info()
+	if ai.Refused["descriptor"] != 3 {
+		t.Fatalf("refused %v, want 3 descriptors", ai.Refused)
+	}
+	if ai.BestCum != qi.BestCum || ai.BestSeq != qi.BestSeq || ai.Reconciled != qi.Reconciled || ai.ActiveLeg != qi.ActiveLeg {
+		t.Fatalf("agent %+v, payee %+v", ai, qi)
+	}
+	// An agent pinned to another payee follows nothing.
+	ag2, _ := NewAgent(AgentConfig{Payee: keys.LabKey("someone else").PubKey(), Channel: ch, Schedules: map[string]*summary.Schedule{ref: ex},
+		Tee: &fakeTee{recs: recs}, Now: r.clock.Now})
+	_ = ag2.Follow(r.ctx)
+	if ag2.Info().Following {
+		t.Fatal("an agent followed a contract naming another payee")
+	}
+}
+
+// TestAgentHoldsNoPrivateKey: nothing reachable from an Agent's own fields
+// is a private key or anything that can sign (design 3.8 done-check).
+func TestAgentHoldsNoPrivateKey(t *testing.T) {
+	bad := []reflect.Type{reflect.TypeOf(&ec.PrivateKey{}), reflect.TypeOf(&keys.LocalDeriver{})}
+	derIface := reflect.TypeOf((*keys.Deriver)(nil)).Elem()
+	signer := reflect.TypeOf((*lane.Signer)(nil)).Elem()
+	for _, typ := range []reflect.Type{reflect.TypeOf(Agent{}), reflect.TypeOf(AgentConfig{})} {
+		for i := 0; i < typ.NumField(); i++ {
+			f := typ.Field(i)
+			if f.Type == bad[0] || f.Type == bad[1] || f.Type == derIface || f.Type == signer {
+				t.Fatalf("%s field %s can hold a key or sign", typ.Name(), f.Name)
+			}
+		}
+	}
+	// And its channel core is verify-only: it cannot counter-sign.
+	r := newRig(t, nil)
+	r.start()
+	q := r.payee()
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	ag, err := NewAgent(AgentConfig{Payee: keys.LabKey("payee").PubKey(), Channel: q.Channel(), Schedules: map[string]*summary.Schedule{ref: ex},
+		Tee: &fakeTee{recs: q.Tee(0, 0).Records}, Now: r.clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ag.Follow(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ag.payee.AckOpen(&channel.Open{ContractHash: ag.hash, Leg: 2}, 0); err == nil || !strings.Contains(err.Error(), "verify-only") {
+		t.Fatalf("the agent's payee counter-signed or failed otherwise: %v", err)
+	}
+}
+
+// flakyChain fails the first n submissions.
+type flakyChain struct {
+	Chain
+	mu sync.Mutex
+	n  int
+}
+
+func (f *flakyChain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error) {
+	f.mu.Lock()
+	fail := f.n > 0
+	if fail {
+		f.n--
+	}
+	f.mu.Unlock()
+	if fail {
+		return chainhash.Hash{}, errors.New("lab: broadcast refused (injected)")
+	}
+	return f.Chain.Submit(ctx, raw)
+}
+
+// TestSettlementBroadcastRetried: a settlement whose broadcast fails is
+// kept and retried on the next step, never dropped.
+func TestSettlementBroadcastRetried(t *testing.T) {
+	r := newRig(t, nil)
+	flaky := &flakyChain{Chain: r.client}
+	r.qcfg.Chain = flaky
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	flaky.mu.Lock()
+	flaky.n = 1
+	flaky.mu.Unlock()
+	if err := r.payer.Close(r.ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	r.quiesce()
+	if qi := r.payee().Info(); !qi.Pending || r.payer.Info().Closed {
+		t.Fatalf("after a failed broadcast: payee pending %v, payer closed %v", qi.Pending, r.payer.Info().Closed)
+	}
+	r.step()
+	if qi := r.payee().Info(); qi.Pending || !qi.Closed || !r.payer.Info().Closed {
+		t.Fatalf("after the retry: payee %+v, payer closed %v", qi, r.payer.Info().Closed)
+	}
+}
+
+// TestRefundSafetySettlesAndChannelContinues: with no successor leg, the
+// payee settles at the refund-safety trigger; the payer verifies it, opens
+// the next leg from the settled cumulative, and the channel carries on.
+func TestRefundSafetySettlesAndChannelContinues(t *testing.T) {
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 8
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	legs := r.payer.Info().Legs
+	if len(legs) != 1 {
+		t.Fatalf("legs %+v", legs)
+	}
+	lock := legs[0].RefundLockTime
+	for {
+		h, err := r.client.CurrentHeight(r.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h+2 >= lock {
+			break
+		}
+		if _, err := r.client.Mine(r.ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.step()
+	qi := r.payee().Info()
+	if len(qi.Settlements) != 1 || qi.Settlements[0].Reason != "refund_safety" {
+		t.Fatalf("settlements %+v", qi.Settlements)
+	}
+	settled := qi.Settlements[0].Cumulative
+	r.period(2, 2_000_000, 10_000)
+	pi, qi := r.payer.Info(), r.payee().Info()
+	if pi.ActiveLeg != 2 || qi.ActiveLeg != 2 || qi.BestSeq <= 2 || qi.BestCum <= settled {
+		t.Fatalf("after the refund-safety settlement: payer %+v payee %+v", pi, qi)
+	}
+	if pi.Legs[1].Base != settled {
+		t.Fatalf("leg 2 base %d, settled %d", pi.Legs[1].Base, settled)
+	}
+	// The refund of leg 1 can never be mined now: its funding is spent.
+	if _, err := r.payer.Refund(r.ctx, 1); err == nil {
+		t.Fatal("refund of a settled leg accepted")
+	}
+}

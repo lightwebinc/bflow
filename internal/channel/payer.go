@@ -1,0 +1,551 @@
+package channel
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/settle"
+)
+
+// OpenParams are the payer's numbers for one funding leg. Choosing them
+// (deposit sizing through the treasury's value-shaping sampler, the fee
+// policy, which wallet UTXOs to spend) is commercial (design section 7); the
+// PoC passes labelled lab values.
+type OpenParams struct {
+	DepositSat uint64
+	// SettleFeeSat is the miner fee every commitment on the leg leaves
+	// unassigned, out of the payer's change (design 3.12 R3).
+	SettleFeeSat uint64
+	// RefundFeeSat is the refund's miner fee, at most SettleFeeSat (the
+	// payee refuses more: PoC reading of "checks ... fee", design 3.3).
+	RefundFeeSat uint64
+	// FundingFeeSat is the funding transaction's miner fee.
+	FundingFeeSat uint64
+	// RefundLockTime is a lab chain height (below 500,000,000).
+	RefundLockTime uint32
+	// Inputs are the payer's wallet UTXOs spent into the funding output.
+	Inputs []settle.WalletInput
+	// ChangeLock receives the funding transaction's change; required when
+	// there is change.
+	ChangeLock *script.Script
+}
+
+type payerLeg struct {
+	Leg
+	refundSat                uint64
+	payerRefund, payeeRefund []byte
+	acked, funded, settled   bool
+	signed                   bool   // the payer signed at least one commitment on this leg
+	maxSignedOut0            uint64 // the largest output 0 the payer signed on this leg
+	// provisional: the leg was settled on a bare "nothing settled" (seq 0)
+	// although the payer signed on it; ResolveLeg ends it.
+	provisional bool
+	// baseAfter is what the successor leg starts from once this leg is
+	// settled.
+	baseAfter uint64
+}
+
+// Payer is the payer's side of one channel: it funds legs, holds refunds,
+// and signs commitments. Safe for concurrent use; one lock per channel
+// (design 1.4).
+type Payer struct {
+	mu      sync.Mutex
+	t       Terms
+	d       keys.Deriver
+	legs    map[uint32]*payerLeg
+	next    uint32
+	active  uint32
+	bestSeq uint32
+	bestCum uint64
+	closed  bool
+}
+
+// NewPayer starts the payer's side of c with the payer's deriver.
+func NewPayer(c *contract.Contract, d keys.Deriver) (*Payer, error) {
+	t, err := TermsOf(c)
+	if err != nil {
+		return nil, err
+	}
+	if d == nil || !d.IdentityKey().IsEqual(t.Payer) {
+		return nil, fmt.Errorf("%w: deriver is not the contract's payer", ErrState)
+	}
+	return &Payer{t: t, d: d, legs: map[uint32]*payerLeg{}, next: 1}, nil
+}
+
+// Terms returns the channel's terms.
+func (p *Payer) Terms() Terms { return p.t }
+
+// OpenLeg builds and signs the next leg's funding transaction (held, not
+// broadcast), builds the refund and signs the payer's half of it, and
+// returns CHANNEL_OPEN. The funding transaction is released by FundingTx
+// only once HandleOpenAck has verified the payee's refund signature.
+//
+// The funding transaction's txid is fixed once it is signed, which is what
+// lets the refund spend it before broadcast. Third-party signature
+// malleation after broadcast would change the txid and orphan the refund; the
+// lab chain has no such relay, and a production payer relies on low-S
+// standardness or a trusted broadcast path (design section 7).
+func (p *Payer) OpenLeg(o OpenParams) (*Open, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case p.closed:
+		return nil, fmt.Errorf("%w: channel closed", ErrState)
+	case o.DepositSat < 1 || o.DepositSat > contract.MaxMoneySat:
+		return nil, fmt.Errorf("%w: deposit %d", ErrOpen, o.DepositSat)
+	case o.SettleFeeSat >= o.DepositSat:
+		return nil, fmt.Errorf("%w: settle fee %d not below deposit %d", ErrOpen, o.SettleFeeSat, o.DepositSat)
+	case o.RefundFeeSat > o.SettleFeeSat:
+		return nil, fmt.Errorf("%w: refund fee %d above settle fee %d", ErrOpen, o.RefundFeeSat, o.SettleFeeSat)
+	case o.FundingFeeSat > contract.MaxMoneySat:
+		return nil, fmt.Errorf("%w: funding fee", ErrOpen)
+	case o.RefundLockTime == 0 || o.RefundLockTime >= labchain.LockTimeThreshold:
+		return nil, fmt.Errorf("%w: refund lock time %d is not a height", ErrOpen, o.RefundLockTime)
+	}
+	idx := p.next
+	lk, err := keys.PayerLegKeys(p.d, p.t.Payee, p.t.Channel, idx)
+	if err != nil {
+		return nil, err
+	}
+	lock, err := FundingLock(lk)
+	if err != nil {
+		return nil, err
+	}
+	funding := transaction.NewTransaction()
+	total, pubs, err := settle.AddWalletInputs(funding, p.d, o.Inputs)
+	if err != nil {
+		return nil, err
+	}
+	if total < o.DepositSat || total-o.DepositSat < o.FundingFeeSat {
+		return nil, fmt.Errorf("%w: inputs %d below deposit %d plus fee %d", ErrOpen, total, o.DepositSat, o.FundingFeeSat)
+	}
+	funding.AddOutput(&transaction.TransactionOutput{Satoshis: o.DepositSat, LockingScript: lock})
+	if change := total - o.DepositSat - o.FundingFeeSat; change > 0 {
+		if o.ChangeLock == nil {
+			return nil, fmt.Errorf("%w: %d change and no change lock", ErrOpen, change)
+		}
+		funding.AddOutput(&transaction.TransactionOutput{Satoshis: change, LockingScript: o.ChangeLock})
+	}
+	if err := settle.SignWalletInputs(funding, p.d, o.Inputs, pubs); err != nil {
+		return nil, err
+	}
+	leg := &payerLeg{Leg: Leg{
+		Index: idx, Keys: lk, Outpoint: transaction.Outpoint{Txid: *funding.TxID(), Index: 0},
+		DepositSat: o.DepositSat, SettleFeeSat: o.SettleFeeSat, RefundLockTime: o.RefundLockTime,
+		FundingTx: funding,
+	}, refundSat: o.DepositSat - o.RefundFeeSat}
+	refund, err := BuildRefundTx(&leg.Leg, leg.refundSat)
+	if err != nil {
+		return nil, err
+	}
+	if leg.payerRefund, err = signFund(p.d, p.t.Payee, p.t.Channel, idx, refund); err != nil {
+		return nil, err
+	}
+	p.legs[idx] = leg
+	p.next++
+	return &Open{
+		ContractHash: p.t.ContractHash, Leg: idx, FundingOutpoint: leg.Outpoint,
+		DepositSat: o.DepositSat, RefundLockTime: o.RefundLockTime, RefundTx: refund.Bytes(),
+		PayerRefundSig: append([]byte(nil), leg.payerRefund...), SettleFeeSat: o.SettleFeeSat,
+	}, nil
+}
+
+// HandleOpenAck verifies the payee's refund signature under the payee's
+// funding key. Only then is the leg's funding transaction released.
+func (p *Payer) HandleOpenAck(a *OpenAck) error {
+	if a == nil {
+		return fmt.Errorf("%w: nil ack", ErrRefund)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	leg := p.legs[a.Leg]
+	if leg == nil || leg.acked {
+		return fmt.Errorf("%w: leg %d not awaiting an ack", ErrState, a.Leg)
+	}
+	refund, err := BuildRefundTx(&leg.Leg, leg.refundSat)
+	if err != nil {
+		return err
+	}
+	if err := verifyFund(leg.Keys.PayeeFund, refund, a.PayeeRefundSig); err != nil {
+		return fmt.Errorf("%w: payee refund signature: %w", ErrRefund, err)
+	}
+	leg.payeeRefund = append([]byte(nil), a.PayeeRefundSig...)
+	leg.acked = true
+	return nil
+}
+
+// FundingTx returns the leg's signed funding transaction for broadcast. It
+// is refused until the payee's refund signature has verified.
+func (p *Payer) FundingTx(leg uint32) (*transaction.Transaction, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.legs[leg]
+	if l == nil || !l.acked {
+		return nil, fmt.Errorf("%w: leg %d has no counter-signed refund", ErrState, leg)
+	}
+	return l.FundingTx, nil
+}
+
+// MarkFunded SPV-verifies the mined funding transaction to the contract's
+// confirmation depth and returns CHANNEL_FUNDED for the payee. The first
+// funded leg becomes the active leg; a later one waits for LegSettled.
+func (p *Payer) MarkFunded(ctx context.Context, leg uint32, beef []byte, tracker chaintracker.ChainTracker) (*Funded, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.legs[leg]
+	if l == nil || !l.acked || l.funded {
+		return nil, fmt.Errorf("%w: leg %d is not acked and unfunded", ErrState, leg)
+	}
+	tx, err := verifyFunding(ctx, &l.Leg, beef, tracker, p.t.Depth)
+	if err != nil {
+		return nil, err
+	}
+	l.FundingTx = tx
+	l.funded = true
+	if p.active == 0 && !p.closed {
+		// The first leg, or the successor of a leg settled with nothing
+		// funded behind it (LegSettled): it starts from that settlement.
+		switch prev := p.legs[leg-1]; {
+		case prev == nil:
+			p.active = leg
+		case prev.settled:
+			l.SettledBase = prev.baseAfter
+			p.active = leg
+		}
+	}
+	return &Funded{Leg: leg, AtomicBEEF: append([]byte(nil), beef...)}, nil
+}
+
+// verifyFunding checks funding evidence: Atomic BEEF of the outpoint's
+// transaction, SPV-verified to depth, whose output is the leg's 2-of-2 for
+// exactly the deposit.
+func verifyFunding(ctx context.Context, l *Leg, beef []byte, tracker chaintracker.ChainTracker, depth uint32) (*transaction.Transaction, error) {
+	proof, err := settle.VerifyAtomicBEEF(ctx, beef, &l.Outpoint.Txid, tracker, depth)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrFunding, err)
+	}
+	if int(l.Outpoint.Index) >= len(proof.Tx.Outputs) {
+		return nil, fmt.Errorf("%w: no output %d", ErrFunding, l.Outpoint.Index)
+	}
+	out := proof.Tx.Outputs[l.Outpoint.Index]
+	lock, err := FundingLock(l.Keys)
+	if err != nil {
+		return nil, err
+	}
+	if out.LockingScript == nil || !bytes.Equal(*out.LockingScript, *lock) || out.Satoshis != l.DepositSat {
+		return nil, fmt.Errorf("%w: output is not the leg's 2-of-2 for %d", ErrFunding, l.DepositSat)
+	}
+	return proof.Tx, nil
+}
+
+// Refund returns the leg's fully signed refund. The lab chain refuses it
+// before refund_locktime (non-final) and as a double spend once a commitment
+// on the leg is mined.
+func (p *Payer) Refund(leg uint32) (*transaction.Transaction, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.refundLocked(p.legs[leg])
+}
+
+func (p *Payer) refundLocked(l *payerLeg) (*transaction.Transaction, error) {
+	if l == nil || !l.acked {
+		return nil, fmt.Errorf("%w: leg has no counter-signed refund", ErrState)
+	}
+	tx, err := BuildRefundTx(&l.Leg, l.refundSat)
+	if err != nil {
+		return nil, err
+	}
+	u, err := multisigUnlock(l.payerRefund, l.payeeRefund)
+	if err != nil {
+		return nil, err
+	}
+	tx.Inputs[0].UnlockingScript = u
+	return tx, nil
+}
+
+// ActiveLeg is the leg commitments are signed on (0 before any is funded).
+func (p *Payer) ActiveLeg() uint32 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.active
+}
+
+// Best is the payer's best signed seq and cumulative.
+func (p *Payer) Best() (seq uint32, cumulativeSat uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.bestSeq, p.bestCum
+}
+
+// Commit signs the next commitment on the active leg: cumulativeSat owed in
+// total, over the reconciled summary s. The payer holds itself to the
+// payee's bounds: never below the best, never outside
+// [floor, floor + prepay_cap_sat], never above what the leg holds. How much
+// headroom to add within the cap is the payer's policy (payer package).
+func (p *Payer) Commit(cumulativeSat uint64, s Summary) (*Commitment, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.bestSeq >= settle.MaxSeq {
+		return nil, fmt.Errorf("%w: seq exhausted, close the channel", ErrState)
+	}
+	return p.signLocked(p.bestSeq+1, cumulativeSat, s)
+}
+
+// ReserveSeq consumes the next seq without signing a commitment, for a
+// sovereign net settlement labelled with this half-channel (settle.NetParams):
+// the recipient's "<channel_id> <seq>" key is then never reused by a later
+// commitment.
+func (p *Payer) ReserveSeq() (uint32, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.bestSeq >= settle.MaxSeq {
+		return 0, fmt.Errorf("%w: no seq to reserve", ErrState)
+	}
+	p.bestSeq++
+	return p.bestSeq, nil
+}
+
+// Close signs the close commitment (seq 0xFFFFFFFF, output 0 to the
+// contract's operator output, design 3.11) over the final summary. The payer
+// signs nothing after it.
+func (p *Payer) Close(cumulativeSat uint64, s Summary) (*Commitment, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cm, err := p.signLocked(settle.SeqClose, cumulativeSat, s)
+	if err != nil {
+		return nil, err
+	}
+	p.closed = true
+	return cm, nil
+}
+
+func (p *Payer) signLocked(seq uint32, cum uint64, s Summary) (*Commitment, error) {
+	if p.closed {
+		return nil, fmt.Errorf("%w: channel closed", ErrState)
+	}
+	l := p.legs[p.active]
+	if l == nil || !l.funded {
+		return nil, fmt.Errorf("%w: no funded leg", ErrState)
+	}
+	if cum < p.bestCum {
+		return nil, fmt.Errorf("%w: %d below best %d", ErrCumulative, cum, p.bestCum)
+	}
+	if cum < s.FloorSat {
+		return nil, fmt.Errorf("%w: %d below floor %d", ErrBelowFloor, cum, s.FloorSat)
+	}
+	if cum-s.FloorSat > p.t.PrepayCapSat {
+		return nil, fmt.Errorf("%w: %d above floor %d plus cap %d", ErrAboveCap, cum, s.FloorSat, p.t.PrepayCapSat)
+	}
+	var key = p.t.Payee // unused for a close
+	if seq != settle.SeqClose {
+		var err error
+		if key, err = keys.PayeeSettlementKeyByPayer(p.d, p.t.Payee, p.t.Channel, seq); err != nil {
+			return nil, err
+		}
+	}
+	tx, err := BuildCommitmentTx(&p.t, &l.Leg, seq, cum, s, key)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := signFund(p.d, p.t.Payee, p.t.Channel, l.Index, tx)
+	if err != nil {
+		return nil, err
+	}
+	p.bestSeq, p.bestCum = seq, cum
+	l.signed = true
+	if out0 := cum - l.SettledBase; cum > l.SettledBase && out0 > l.maxSignedOut0 {
+		l.maxSignedOut0 = out0
+	}
+	return &Commitment{
+		Channel: p.t.Channel, Leg: l.Index, Seq: seq, CumulativeSat: cum, SummaryHash: s.Hash, PayerSig: sig,
+	}, nil
+}
+
+// LegSettled handles LEG_SETTLED (design 3.9 step 5): it SPV-verifies the
+// settlement to depth, checks it spends the leg's funding output with the
+// payload and payee key of the named seq, sets the next leg's settled base to
+// what was settled, and moves commitments to the next leg. A settlement of
+// an older commitment than the best (the payee's choice) only lowers the
+// base, so the next leg's commitments pay the difference: the payer's
+// cumulative debt is unchanged. A close settlement (seq 0xFFFFFFFF) ends the
+// channel.
+//
+// With leg k+1 not yet funded (the payee settled without a successor,
+// Payee.SettleLeg), leg k is settled and no leg is active: the payer is
+// lapsed until MarkFunded activates k+1 from this settlement's base.
+//
+// Seq 0 says the leg was frozen with nothing to settle. When the payer
+// signed nothing on the leg that is certain. When it did sign (a commitment
+// lost in transit or refused by the payee), the payer cannot prove the
+// funding output unspent, and refusing would wedge an honest pair (the
+// payee's active leg is k+1, the payer's k, forever). So it is taken
+// provisionally: commitments move to leg k+1 on the leg's own base, and the
+// payer's exposure is at most the largest leg k output 0 it signed
+// (Provisional), paid twice only if a dishonest payee completes a leg k
+// commitment after all. The payer broadcasts its leg k refund at maturity
+// and reports what spent the funding output with ResolveLeg: the refund ends
+// the question, a commitment raises the successor's base by what it paid. A
+// payer unwilling to carry the exposure waits for ResolveLeg before it signs
+// on leg k+1 (payer policy, design section 7).
+func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef []byte, tracker chaintracker.ChainTracker) error {
+	if m == nil {
+		return fmt.Errorf("%w: nil message", ErrSettlement)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.legs[m.Leg]
+	if l == nil || l.settled || m.Leg != p.active {
+		return fmt.Errorf("%w: leg %d is not the active leg", ErrState, m.Leg)
+	}
+	next := p.legs[m.Leg+1]
+	if m.Seq == 0 && m.Txid != (chainhash.Hash{}) {
+		return fmt.Errorf("%w: seq 0 names a transaction", ErrSettlement)
+	}
+	base := l.SettledBase
+	if m.Seq != 0 {
+		out0, err := p.checkSettlement(ctx, l, m, beef, tracker)
+		if err != nil {
+			return err
+		}
+		base += out0
+	}
+	l.settled = true
+	l.provisional = m.Seq == 0 && l.signed
+	l.baseAfter = base
+	if m.Seq == settle.SeqClose {
+		p.closed = true
+		p.active = 0
+		return nil
+	}
+	if next == nil || !next.funded {
+		p.active = 0
+		return nil
+	}
+	next.SettledBase = base
+	p.active = m.Leg + 1
+	return nil
+}
+
+// Provisional reports whether leg was settled on a bare seq 0 although the
+// payer signed on it, and the payer's exposure until ResolveLeg: the largest
+// output 0 it signed on the leg.
+func (p *Payer) Provisional(leg uint32) (exposureSat uint64, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.legs[leg]
+	if l == nil || !l.provisional {
+		return 0, false
+	}
+	return l.maxSignedOut0, true
+}
+
+// ResolveLeg ends a provisional leg (LegSettled seq 0) with SPV evidence, to
+// depth, of the transaction that spent its funding output: the payer's own
+// refund (nothing was settled; returns 0), or a commitment on the leg (the
+// payee settled after announcing nothing). A commitment's output 0 is added
+// to the successor's settled base so the payer never pays it twice; if that
+// successor is already settled, the overpayment is returned with
+// ErrSettlement for the dispute path (design section 7).
+func (p *Payer) ResolveLeg(ctx context.Context, leg uint32, txid chainhash.Hash, beef []byte, tracker chaintracker.ChainTracker) (paidSat uint64, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.legs[leg]
+	if l == nil || !l.provisional {
+		return 0, fmt.Errorf("%w: leg %d is not provisional", ErrState, leg)
+	}
+	refund, err := p.refundLocked(l)
+	if err != nil {
+		return 0, err
+	}
+	if txid == *refund.TxID() {
+		if _, err := settle.VerifyAtomicBEEF(ctx, beef, &txid, tracker, p.t.Depth); err != nil {
+			return 0, fmt.Errorf("%w: %w", ErrSettlement, err)
+		}
+		l.provisional = false
+		return 0, nil
+	}
+	// Anything else spending the output carries the payer's signature over
+	// a commitment: learn its seq from the payload, then check it as a
+	// settlement (SPV to depth, input, payload, payee key, output 0).
+	proof, err := settle.VerifyAtomicBEEF(ctx, beef, &txid, tracker, p.t.Depth)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrSettlement, err)
+	}
+	if len(proof.Tx.Outputs) < 2 || proof.Tx.Outputs[1].LockingScript == nil {
+		return 0, fmt.Errorf("%w: output shape", ErrSettlement)
+	}
+	pl, err := settle.DecodePayloadScript(*proof.Tx.Outputs[1].LockingScript)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrSettlement, err)
+	}
+	if pl.Seq == 0 {
+		return 0, fmt.Errorf("%w: payload seq 0", ErrSettlement)
+	}
+	out0, err := p.checkSettlement(ctx, l, &LegSettled{Leg: leg, Seq: pl.Seq, Txid: txid}, beef, tracker)
+	if err != nil {
+		return 0, err
+	}
+	l.provisional = false
+	l.baseAfter += out0
+	next := p.legs[leg+1]
+	switch {
+	case next == nil || !next.funded:
+		// Not yet active: MarkFunded starts it from baseAfter.
+	case next.settled:
+		return out0, fmt.Errorf("%w: leg %d paid %d after announcing nothing, and leg %d is already settled", ErrSettlement, leg, out0, leg+1)
+	default:
+		next.SettledBase += out0
+	}
+	return out0, nil
+}
+
+func (p *Payer) checkSettlement(ctx context.Context, l *payerLeg, m *LegSettled, beef []byte, tracker chaintracker.ChainTracker) (uint64, error) {
+	proof, err := settle.VerifyAtomicBEEF(ctx, beef, &m.Txid, tracker, p.t.Depth)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrSettlement, err)
+	}
+	tx := proof.Tx
+	if len(tx.Inputs) != 1 || tx.Inputs[0].SourceTXID == nil || *tx.Inputs[0].SourceTXID != l.Outpoint.Txid || tx.Inputs[0].SourceTxOutIndex != l.Outpoint.Index {
+		return 0, fmt.Errorf("%w: does not spend leg %d's funding output", ErrSettlement, l.Index)
+	}
+	if len(tx.Outputs) < 2 || len(tx.Outputs) > 3 || tx.Outputs[0].LockingScript == nil || tx.Outputs[1].LockingScript == nil {
+		return 0, fmt.Errorf("%w: output shape", ErrSettlement)
+	}
+	pl, err := settle.DecodePayloadScript(*tx.Outputs[1].LockingScript)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrSettlement, err)
+	}
+	if pl.ContractHash != p.t.ContractHash || pl.Seq != m.Seq {
+		return 0, fmt.Errorf("%w: payload names another contract or seq", ErrSettlement)
+	}
+	want := p.t.OperatorOutput
+	if m.Seq != settle.SeqClose {
+		key, err := keys.PayeeSettlementKeyByPayer(p.d, p.t.Payee, p.t.Channel, m.Seq)
+		if err != nil {
+			return 0, err
+		}
+		lock, err := settle.P2PKH(key)
+		if err != nil {
+			return 0, err
+		}
+		want = *lock
+	}
+	if !bytes.Equal(*tx.Outputs[0].LockingScript, want) {
+		return 0, fmt.Errorf("%w: output 0 does not pay seq %d's key", ErrSettlement, m.Seq)
+	}
+	out0 := tx.Outputs[0].Satoshis
+	if out0 < 1 || out0 > l.maxOut0() {
+		return 0, fmt.Errorf("%w: output 0 %d outside the leg", ErrSettlement, out0)
+	}
+	return out0, nil
+}

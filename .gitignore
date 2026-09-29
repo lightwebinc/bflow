@@ -1,0 +1,21 @@
+# Binaries
+/bin/
+/bflow-lab
+/bflow-sim
+/bflow-agent
+/bflow-payee
+/bflow-payer
+/bflow-claim
+/bflow-audit
+*.exe
+*.so
+*.dylib
+
+# Test, fuzz and profile output
+*.test
+*.out
+*.prof
+coverage.*
+
+# Lab state written by local runs
+/state/

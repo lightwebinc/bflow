@@ -1,0 +1,524 @@
+package station
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+
+	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/enforce"
+	"github.com/lightwebinc/bflow/internal/lane"
+	"github.com/lightwebinc/bflow/internal/leaf"
+	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/settle"
+)
+
+// State file bounds (PoC bounds, not frozen). The file is checked against
+// MaxStateBytes before it is read, and parsed under stateLimits before it is
+// decoded.
+const (
+	StateVersion  = 1
+	MaxStateBytes = 256 << 20
+	maxEvents     = 512
+	maxResults    = 32
+	maxSigned     = 256
+)
+
+var stateLimits = canon.Limits{MaxBytes: MaxStateBytes, MaxDepth: 16, MaxMembers: 1 << 24}
+
+// ErrState refuses a state file: too large, malformed, of another version,
+// role or channel, or one whose journal does not replay.
+var ErrState = errors.New("station: invalid state file")
+
+// ErrRetry is a restore that needed the chain, which did not confirm what
+// the journal recorded (unreachable, or not yet caught up): the state file
+// is not known to be bad; keep it and retry.
+var ErrRetry = errors.New("station: restore needs the chain; retry later")
+
+// The persistence model. The core packages (channel, meter, reconcile) keep
+// their state in memory and export none of it, by design (their persistence
+// is an operations seam, design section 7). A station therefore journals
+// every mutating call it makes on them, with the inputs that call needs, and
+// on restart replays the journal into fresh objects in the same order: the
+// cores are deterministic in their inputs (the clock, the chain tip and the
+// chain's SPV answers are journalled with the calls that read them, so a
+// restart needs no chain; an older entry without recorded answers
+// re-verifies against the chain, and failing that the restore is retryable,
+// ErrRetry, never ErrState). Everything the station itself owns (lane
+// counters, the replay window, the gate, pending messages, trigger seeds,
+// settlement records) is plain data in the snapshot. The whole file is
+// rewritten atomically (temporary file, fsync, rename) after every step and
+// every handled message; an accepted commitment is answered only once the
+// file holding it is written. Compaction, replication and HA are the
+// operations seam; the journal grows with the channel.
+
+// op is one journalled core call.
+type op struct {
+	K    string          `json:"k"`
+	At   string          `json:"at,omitempty"`
+	H    uint32          `json:"h,omitempty"`
+	N    uint64          `json:"n,omitempty"`
+	Leg  uint32          `json:"leg,omitempty"`
+	Cum  uint64          `json:"cum,omitempty"`
+	S    *sumRef         `json:"s,omitempty"`
+	A    json.RawMessage `json:"a,omitempty"`
+	B    json.RawMessage `json:"b,omitempty"`
+	X    string          `json:"x,omitempty"`
+	Open *openRec        `json:"open,omitempty"`
+	Read *readingRec     `json:"read,omitempty"`
+	// P is what the chain answered while a funding or settlement proof was
+	// SPV-verified live (opFunded, opMarkFunded, opLegSettled): restore
+	// replays the check against these answers, not the chain, so a station
+	// restarts during a chain or header-source outage. An entry without P
+	// (an older journal, or an answer too large to record) replays against
+	// the live chain.
+	P *proofRec `json:"p,omitempty"`
+}
+
+// maxProofRoots bounds the roots one journalled SPV check records (and a
+// state file may carry for one entry).
+const maxProofRoots = 64
+
+// proofRec is the chain's answers to one SPV check: the tip it reported and
+// every (height, merkle root) it confirmed.
+type proofRec struct {
+	Tip   uint32    `json:"tip"`
+	Roots []rootRec `json:"roots"`
+}
+
+type rootRec struct {
+	H    uint32 `json:"h"`
+	Root string `json:"root"`
+}
+
+// recTracker passes SPV lookups to the live chain and records what it
+// confirmed.
+type recTracker struct {
+	t        chaintracker.ChainTracker
+	rec      proofRec
+	overflow bool
+}
+
+func (r *recTracker) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, h uint32) (bool, error) {
+	ok, err := r.t.IsValidRootForHeight(ctx, root, h)
+	if err == nil && ok && root != nil {
+		if len(r.rec.Roots) >= maxProofRoots {
+			r.overflow = true
+		} else {
+			r.rec.Roots = append(r.rec.Roots, rootRec{H: h, Root: root.String()})
+		}
+	}
+	return ok, err
+}
+
+func (r *recTracker) CurrentHeight(ctx context.Context) (uint32, error) {
+	h, err := r.t.CurrentHeight(ctx)
+	if err == nil && h > r.rec.Tip {
+		r.rec.Tip = h
+	}
+	return h, err
+}
+
+// proof is the record to journal (nil when it overflowed: that entry then
+// replays live).
+func (r *recTracker) proof() *proofRec {
+	if r.overflow {
+		return nil
+	}
+	p := r.rec
+	return &p
+}
+
+// playTracker answers from a proofRec: only the recorded roots are valid,
+// and the tip is the recorded tip.
+type playTracker struct {
+	tip   uint32
+	roots map[rootRec]bool
+}
+
+func (p *proofRec) tracker() (*playTracker, error) {
+	if len(p.Roots) > maxProofRoots {
+		return nil, fmt.Errorf("%w: %d recorded roots", ErrState, len(p.Roots))
+	}
+	t := &playTracker{tip: p.Tip, roots: make(map[rootRec]bool, len(p.Roots))}
+	for _, r := range p.Roots {
+		h, err := chainhash.NewHashFromHex(r.Root)
+		if err != nil || len(r.Root) != 64 {
+			return nil, fmt.Errorf("%w: recorded root %.64q", ErrState, r.Root)
+		}
+		t.roots[rootRec{H: r.H, Root: h.String()}] = true
+	}
+	return t, nil
+}
+
+func (t *playTracker) IsValidRootForHeight(_ context.Context, root *chainhash.Hash, h uint32) (bool, error) {
+	return root != nil && t.roots[rootRec{H: h, Root: root.String()}], nil
+}
+
+func (t *playTracker) CurrentHeight(context.Context) (uint32, error) { return t.tip, nil }
+
+// Journal kinds.
+const (
+	opOpen        = "open"      // payer OpenLeg
+	opOpenAck     = "open_ack"  // payer HandleOpenAck
+	opMarkFunded  = "funded"    // payer MarkFunded
+	opCommit      = "commit"    // payer Commit
+	opCloseCommit = "close"     // payer Close
+	opLegSettled  = "settled"   // payer LegSettled
+	opAckOpen     = "ack_open"  // payee AckOpen
+	opFunded      = "p_funded"  // payee Funded
+	opAccept      = "accept"    // payee Accept (accepted only)
+	opFreeze      = "freeze"    // payee Freeze
+	opSettleLeg   = "settle"    // payee SettleLeg
+	opComplete    = "complete"  // payee CompleteBest
+	opInstall     = "install"   // verify-only payee InstallLeg
+	opIngest      = "ingest"    // meter Ingest
+	opMeterClose  = "m_close"   // meter Close
+	opReconcile   = "reconcile" // reconciler Reconcile
+)
+
+// sumRef is a channel.Summary as journalled.
+type sumRef struct {
+	Hash  string `json:"hash"`
+	Root  string `json:"root"`
+	Floor uint64 `json:"floor"`
+}
+
+func refOf(s channel.Summary) *sumRef {
+	return &sumRef{Hash: hex.EncodeToString(s.Hash[:]), Root: hex.EncodeToString(s.UsageRoot[:]), Floor: s.FloorSat}
+}
+
+func (r *sumRef) summary() (channel.Summary, error) {
+	var s channel.Summary
+	if r == nil {
+		return s, fmt.Errorf("%w: missing summary", ErrState)
+	}
+	h, err := canon.DecodeHex(r.Hash, 32)
+	if err != nil {
+		return s, fmt.Errorf("%w: %v", ErrState, err)
+	}
+	u, err := canon.DecodeHex(r.Root, 32)
+	if err != nil {
+		return s, fmt.Errorf("%w: %v", ErrState, err)
+	}
+	copy(s.Hash[:], h)
+	copy(s.UsageRoot[:], u)
+	s.FloorSat = r.Floor
+	return s, nil
+}
+
+type inputRec struct {
+	Tx    string `json:"tx"`
+	Vout  uint32 `json:"vout"`
+	KeyID string `json:"key_id"`
+}
+
+type openRec struct {
+	Deposit    uint64     `json:"deposit"`
+	SettleFee  uint64     `json:"settle_fee"`
+	RefundFee  uint64     `json:"refund_fee"`
+	FundingFee uint64     `json:"funding_fee"`
+	LockTime   uint32     `json:"lock_time"`
+	Inputs     []inputRec `json:"inputs"`
+	Change     string     `json:"change,omitempty"`
+}
+
+func openRecOf(o channel.OpenParams) *openRec {
+	r := &openRec{Deposit: o.DepositSat, SettleFee: o.SettleFeeSat, RefundFee: o.RefundFeeSat, FundingFee: o.FundingFeeSat, LockTime: o.RefundLockTime}
+	for _, in := range o.Inputs {
+		r.Inputs = append(r.Inputs, inputRec{Tx: hex.EncodeToString(in.Tx.Bytes()), Vout: in.Vout, KeyID: in.KeyID})
+	}
+	if o.ChangeLock != nil {
+		r.Change = hex.EncodeToString(*o.ChangeLock)
+	}
+	return r
+}
+
+func (r *openRec) params() (channel.OpenParams, error) {
+	o := channel.OpenParams{DepositSat: r.Deposit, SettleFeeSat: r.SettleFee, RefundFeeSat: r.RefundFee, FundingFeeSat: r.FundingFee, RefundLockTime: r.LockTime}
+	if len(r.Inputs) > settle.MaxWalletInputs {
+		return o, fmt.Errorf("%w: %d inputs", ErrState, len(r.Inputs))
+	}
+	for _, in := range r.Inputs {
+		raw, err := canon.DecodeHex(in.Tx, -1)
+		if err != nil {
+			return o, fmt.Errorf("%w: %v", ErrState, err)
+		}
+		tx, err := transaction.NewTransactionFromBytes(raw)
+		if err != nil {
+			return o, fmt.Errorf("%w: %v", ErrState, err)
+		}
+		// Lab wallet coins are keyed to counterparty anyone (LabWallet).
+		o.Inputs = append(o.Inputs, settle.WalletInput{Tx: tx, Vout: in.Vout, KeyID: in.KeyID, Counterparty: keys.Anyone()})
+	}
+	if r.Change != "" {
+		b, err := canon.DecodeHex(r.Change, -1)
+		if err != nil {
+			return o, fmt.Errorf("%w: %v", ErrState, err)
+		}
+		s := script.Script(b)
+		o.ChangeLock = &s
+	}
+	return o, nil
+}
+
+type sampleRec struct {
+	Leaf       json.RawMessage `json:"leaf"`
+	Cumulative bool            `json:"cumulative"`
+}
+
+type readingRec struct {
+	Subject     string      `json:"subject"`
+	Direction   string      `json:"direction"`
+	PeriodStart string      `json:"period_start"`
+	PeriodEnd   string      `json:"period_end"`
+	Units       uint64      `json:"units"`
+	UnitsCum    uint64      `json:"units_cum"`
+	Epoch       uint64      `json:"epoch"`
+	RecordID    string      `json:"record_id"`
+	Leaves      []sampleRec `json:"leaves"`
+}
+
+func readingRecOf(r meter.Reading) *readingRec {
+	rr := &readingRec{
+		Subject: r.Subject, Direction: r.Direction, PeriodStart: canon.FormatTime(r.PeriodStart), PeriodEnd: canon.FormatTime(r.PeriodEnd),
+		Units: r.Units, UnitsCum: r.UnitsCum, Epoch: r.Epoch, RecordID: r.RecordID,
+	}
+	for _, s := range r.Leaves {
+		rr.Leaves = append(rr.Leaves, sampleRec{Leaf: s.Leaf.Encode(), Cumulative: s.Cumulative})
+	}
+	return rr
+}
+
+func (rr *readingRec) reading() (meter.Reading, error) {
+	r := meter.Reading{Subject: rr.Subject, Direction: rr.Direction, Units: rr.Units, UnitsCum: rr.UnitsCum, Epoch: rr.Epoch, RecordID: rr.RecordID}
+	var err error
+	if r.PeriodStart, err = canon.ParseTime(rr.PeriodStart); err != nil {
+		return r, fmt.Errorf("%w: %v", ErrState, err)
+	}
+	if r.PeriodEnd, err = canon.ParseTime(rr.PeriodEnd); err != nil {
+		return r, fmt.Errorf("%w: %v", ErrState, err)
+	}
+	for _, s := range rr.Leaves {
+		l, err := leaf.DecodeAny(s.Leaf)
+		if err != nil {
+			return r, fmt.Errorf("%w: %v", ErrState, err)
+		}
+		r.Leaves = append(r.Leaves, meter.Sample{Leaf: l, Cumulative: s.Cumulative})
+	}
+	return r, nil
+}
+
+// baseAfterPrev is the settled base a new leg starts from: its
+// predecessor's settlement when that is known, else the predecessor's base
+// (set again when the predecessor settles).
+func baseAfterPrev(legs map[uint32]*legInfo, idx uint32) uint64 {
+	prev := legs[idx-1]
+	switch {
+	case prev == nil:
+		return 0
+	case prev.State == "settled":
+		return prev.BaseAfter
+	}
+	return prev.Base
+}
+
+// legInfo is a station's own record of a leg (the channel core keeps its
+// own; this is what the station needs for policy and reports).
+type legInfo struct {
+	Index          uint32 `json:"index"`
+	DepositSat     uint64 `json:"deposit_sat"`
+	SettleFeeSat   uint64 `json:"settle_fee_sat"`
+	RefundLockTime uint32 `json:"refund_locktime"`
+	Base           uint64 `json:"base"`
+	FundingTxid    string `json:"funding_txid"`
+	State          string `json:"state"` // opened, acked, funded, settled, refunded
+	SettledSeq     uint32 `json:"settled_seq,omitempty"`
+	// BaseAfter is the cumulative the leg was settled at: the next leg's
+	// settled base (design 3.9 step 5).
+	BaseAfter  uint64 `json:"base_after,omitempty"`
+	SettleTxid string `json:"settle_txid,omitempty"`
+	RefundTxid string `json:"refund_txid,omitempty"`
+	// OpenBody and FundedBody are the payer's CHANNEL_OPEN and
+	// CHANNEL_FUNDED bodies, kept for resends.
+	OpenBody   json.RawMessage `json:"open_body,omitempty"`
+	FundedBody json.RawMessage `json:"funded_body,omitempty"`
+}
+
+// Settlement is one settlement as a station recorded it.
+type Settlement struct {
+	Leg         uint32 `json:"leg"`
+	Seq         uint32 `json:"seq"`
+	Txid        string `json:"txid"`
+	Cumulative  uint64 `json:"cumulative"`
+	Out0Sat     uint64 `json:"out0_sat"`
+	Period      uint64 `json:"period"` // reconciled period whose summary the commitment hashed (0: the empty opening summary)
+	SummaryHash string `json:"summary_hash"`
+	Reason      string `json:"reason"`
+	At          string `json:"at"`
+	Verified    bool   `json:"verified"` // payer: SPV-verified to depth
+}
+
+// pendingTx is a completed settlement waiting for a successful broadcast.
+type pendingTx struct {
+	Leg         uint32 `json:"leg"`
+	Seq         uint32 `json:"seq"`
+	Raw         string `json:"raw"`
+	Reason      string `json:"reason"`
+	Cum         uint64 `json:"cum"`
+	Out0        uint64 `json:"out0"`
+	Period      uint64 `json:"period"`
+	SummaryHash string `json:"summary_hash"`
+	Close       bool   `json:"close,omitempty"`
+}
+
+// Event is one line of a station's report log.
+type Event struct {
+	At     string `json:"at"`
+	Kind   string `json:"kind"`
+	Detail string `json:"detail"`
+}
+
+// snapshot is the station's own state.
+type snapshot struct {
+	Status       string          `json:"status"` // proposed, accepted, rejected, closed
+	RejectReason string          `json:"reject_reason,omitempty"`
+	ProposeEnv   json.RawMessage `json:"propose_env,omitempty"`
+	AcceptEnv    json.RawMessage `json:"accept_env,omitempty"`
+	AcceptedAt   string          `json:"accepted_at,omitempty"` // payee: when the contract was accepted (unfunded expiry)
+	// LegDescs: payee, the latest signed LegDescriptor of each funded leg
+	// not yet settled, kept outside the tee ring for its pinned header.
+	LegDescs       map[uint32]json.RawMessage  `json:"leg_descs,omitempty"`
+	OutSeq         uint64                      `json:"out_seq"`
+	Replay         map[string]lane.ReplayState `json:"replay"`
+	Own            map[uint64]json.RawMessage  `json:"own"`  // own signed METER_SUMMARY envelopes by period
+	Peer           map[uint64]json.RawMessage  `json:"peer"` // the peer's, awaiting reconciliation
+	Spend          enforce.Spend               `json:"spend"`
+	Legs           map[uint32]*legInfo         `json:"legs"`
+	Signed         map[uint32]uint64           `json:"signed"`                    // payer: recent seq -> cumulative signed
+	SeqPeriod      map[uint32]uint64           `json:"seq_period"`                // recent seq -> reconciled period hashed
+	Pending        json.RawMessage             `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
+	PendingSettled json.RawMessage             `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
+	PendingFunded  map[uint32]json.RawMessage  `json:"pending_funded,omitempty"`  // CHANNEL_FUNDED awaiting depth
+	Acks           map[uint32]json.RawMessage  `json:"acks,omitempty"`            // payee: OPEN_ACK bodies, for resend
+	LastSettled    json.RawMessage             `json:"last_settled,omitempty"`    // payee: last LEG_SETTLED body, for resend
+	IntentLeg      uint32                      `json:"intent_leg"`
+	Seeds          map[uint32]uint64           `json:"seeds"`
+	UnitsAtSettle  uint64                      `json:"units_at_settle"`
+	Settlements    []Settlement                `json:"settlements"`
+	Unbroadcast    []pendingTx                 `json:"unbroadcast,omitempty"`
+	Gate           *enforce.Snapshot           `json:"gate,omitempty"`
+	Flagged        uint64                      `json:"flagged"`
+	FlaggedN       []uint64                    `json:"flagged_periods,omitempty"`
+	Disputes       []json.RawMessage           `json:"disputes,omitempty"`
+	Results        map[string]uint64           `json:"results"` // COMMITMENT_RESULT reasons received or sent
+	Withhold       bool                        `json:"withhold"`
+	Closed         bool                        `json:"closed"`
+	DescCounter    uint64                      `json:"desc_counter"`
+	KeysThrough    uint32                      `json:"keys_through"`
+	Tee            []TeeRecord                 `json:"tee,omitempty"`
+	TeeNext        uint64                      `json:"tee_next"`
+	Events         []Event                     `json:"events"`
+}
+
+func newSnapshot() snapshot {
+	return snapshot{
+		Replay: map[string]lane.ReplayState{}, Own: map[uint64]json.RawMessage{}, Peer: map[uint64]json.RawMessage{},
+		Spend: *enforce.NewSpend(enforce.DefaultSpendPeriods), Legs: map[uint32]*legInfo{}, Signed: map[uint32]uint64{},
+		SeqPeriod: map[uint32]uint64{}, PendingFunded: map[uint32]json.RawMessage{}, Acks: map[uint32]json.RawMessage{},
+		Seeds: map[uint32]uint64{}, Results: map[string]uint64{}, LegDescs: map[uint32]json.RawMessage{},
+	}
+}
+
+// fillMaps replaces nil maps after a decode.
+func (s *snapshot) fillMaps() {
+	d := newSnapshot()
+	if s.Replay == nil {
+		s.Replay = d.Replay
+	}
+	if s.Own == nil {
+		s.Own = d.Own
+	}
+	if s.Peer == nil {
+		s.Peer = d.Peer
+	}
+	if s.Legs == nil {
+		s.Legs = d.Legs
+	}
+	if s.Signed == nil {
+		s.Signed = d.Signed
+	}
+	if s.SeqPeriod == nil {
+		s.SeqPeriod = d.SeqPeriod
+	}
+	if s.PendingFunded == nil {
+		s.PendingFunded = d.PendingFunded
+	}
+	if s.Acks == nil {
+		s.Acks = d.Acks
+	}
+	if s.Seeds == nil {
+		s.Seeds = d.Seeds
+	}
+	if s.Results == nil {
+		s.Results = d.Results
+	}
+	if s.LegDescs == nil {
+		s.LegDescs = d.LegDescs
+	}
+	if s.Spend.Periods == 0 {
+		s.Spend.Periods = enforce.DefaultSpendPeriods
+	}
+}
+
+// stateFile is the persisted station.
+type stateFile struct {
+	V        int             `json:"v"`
+	Role     string          `json:"role"`
+	Contract json.RawMessage `json:"contract"`
+	Ops      []op            `json:"ops"`
+	Snap     snapshot        `json:"snap"`
+}
+
+// readState reads and bounds a state file.
+func readState(path string) (*stateFile, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Size() > MaxStateBytes {
+		return nil, fmt.Errorf("%w: %d bytes", ErrState, fi.Size())
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > MaxStateBytes {
+		return nil, fmt.Errorf("%w: %d bytes", ErrState, len(b))
+	}
+	if _, err := canon.ParseLoose(b, stateLimits); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrState, err)
+	}
+	var sf stateFile
+	if err := json.Unmarshal(b, &sf); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrState, err)
+	}
+	if sf.V != StateVersion {
+		return nil, fmt.Errorf("%w: version %d", ErrState, sf.V)
+	}
+	sf.Snap.fillMaps()
+	return &sf, nil
+}
+
+func fmtTime(t time.Time) string { return canon.FormatTime(t) }

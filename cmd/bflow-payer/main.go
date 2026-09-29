@@ -1,0 +1,189 @@
+// Command bflow-payer runs a payer station: it proposes a contract, funds
+// legs from its wallet (the refund counter-signed first), meters what it
+// receives, reconciles with the payee, signs cumulative commitments (the
+// reconciled floor plus bounded headroom: payment leads service),
+// SPV-verifies every settlement, refunds a leg whose payee vanished, and
+// closes. In bound mode the payer is the consumer (or a publisher); in
+// sovereign mode it is a station paying for the carriage it receives.
+//
+//	bflow-payer -lab-key payer -contract proposal.json -payee 127.0.0.1:9600 \
+//	    -chain 127.0.0.1:18332 -state payer.json -meter usagerecord:received.jsonl
+//
+// The state file is written atomically after every step and message; with
+// an existing state file the payer resumes (the -contract flag is then
+// ignored). The wallet is the lab faucet; every deposit and fee default is a
+// LABELLED EXAMPLE. Loopback only; nothing broadcasts to a real network.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"time"
+
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/sigbackend"
+	"github.com/lightwebinc/bflow/internal/station"
+)
+
+func main() { os.Exit(run(os.Args[1:])) }
+
+func run(args []string) int {
+	fs := flag.NewFlagSet("bflow-payer", flag.ExitOnError)
+	keyFile := fs.String("key-file", "", "identity private key, 32 bytes as hex")
+	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
+	contractFile := fs.String("contract", "", "the proposal: a canonical contract v3 file (channel_id of 64 zeros draws a fresh one)")
+	payeeAddr := fs.String("payee", "127.0.0.1:9600", "the payee's payment lane (loopback)")
+	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API and faucet (loopback)")
+	statePath := fs.String("state", "", "state file (required: the payer's deposits depend on it)")
+	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
+	var schedules station.Strings
+	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labelled example)")
+	tick := fs.Duration("tick", time.Second, "step interval")
+	deposit := fs.Uint64("deposit", 100_000, "LABELLED EXAMPLE: deposit per leg (value shaping is a commercial seam)")
+	refundBlocks := fs.Uint("refund-blocks", 144, "LABELLED EXAMPLE: refund lock time above the tip, in blocks")
+	closeAfter := fs.Duration("close-after", 0, "close the channel after this long (0: run until interrupted)")
+	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
+	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast")
+	var counterRefs station.Strings
+	fs.Var(&counterRefs, "accept-counter-schedule", "take a counter-proposal that only switches to this rate schedule ref (repeatable; default: refuse counters that change pricing, segments or enforcement)")
+	_ = fs.Parse(args)
+
+	if err := install(*backend); err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+		return 2
+	}
+	if *statePath == "" {
+		fmt.Fprintln(os.Stderr, "bflow-payer: -state is required")
+		return 2
+	}
+	d, err := station.LoadDeriver(*keyFile, *labKey)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+		return 2
+	}
+	sch, err := station.LoadSchedules(schedules)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+		return 2
+	}
+	client, err := labchain.NewClient(*chainAddr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+		return 2
+	}
+	faucet, err := station.NewFaucetClient(*chainAddr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	cfg := station.Config{
+		Role: contract.RolePayer, Deriver: d, Schedules: sch, Chain: client,
+		Wallet: &station.LabWallet{D: d, F: faucet}, StatePath: *statePath,
+		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine},
+		Log: func(role contract.Role, ch string, e station.Event) {
+			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
+		},
+	}
+	if len(counterRefs) > 0 {
+		cfg.Policy.AcceptCounter = station.AcceptScheduleCounter(counterRefs...)
+	}
+	var st *station.Station
+	if _, err := os.Stat(*statePath); err == nil {
+		if st, err = station.Restore(ctx, cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payer: resume:", err)
+			return 1
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		if *contractFile == "" {
+			fmt.Fprintln(os.Stderr, "bflow-payer: no state file and no -contract to propose")
+			return 2
+		}
+		if cfg.Contract, err = station.LoadContract(*contractFile); err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payer: contract:", err)
+			return 2
+		}
+		if st, err = station.NewPayer(cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+			return 1
+		}
+	} else {
+		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+		return 1
+	}
+	am, err := station.MeterSpec(*meterSpec, st.Contract(), time.Now)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)
+		return 2
+	}
+	fmt.Fprintf(os.Stderr, "bflow-payer: channel %s, payee lane %s, signature backend %s\n", st.Channel(), *payeeAddr, sigbackend.Name())
+	var link *station.Link
+	defer func() {
+		if link != nil {
+			link.Close()
+		}
+	}()
+	started := time.Now()
+	closed := false
+	t := time.NewTicker(*tick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-t.C:
+		}
+		if link == nil || isDone(link) {
+			if link != nil {
+				link.Close()
+			}
+			if link, err = st.Connect(ctx, *payeeAddr); err != nil {
+				fmt.Fprintln(os.Stderr, "bflow-payer: connect:", err)
+				link = nil
+				continue
+			}
+		}
+		if _, err := station.Feed(ctx, am, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)
+		}
+		st.Step(ctx)
+		if *closeAfter > 0 && !closed && time.Since(started) > *closeAfter {
+			if err := st.Close(ctx, "payer_close"); err != nil {
+				fmt.Fprintln(os.Stderr, "bflow-payer: close:", err)
+			}
+			closed = true
+		}
+		if st.Info().Closed {
+			fmt.Fprintln(os.Stderr, "bflow-payer: channel closed")
+			return 0
+		}
+	}
+}
+
+func isDone(l *station.Link) bool {
+	select {
+	case <-l.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+func install(name string) error {
+	if name == "" {
+		sigbackend.InstallDefault()
+		return nil
+	}
+	b, err := sigbackend.Parse(name)
+	if err != nil {
+		return err
+	}
+	return sigbackend.Install(b)
+}

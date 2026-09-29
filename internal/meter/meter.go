@@ -1,0 +1,485 @@
+// Package meter is bflow's meter side: the adapter contract of pay-per-flow
+// docs/metering.md ("The settlement core never meters. It consumes meter
+// adapters and commits to what they report"), the Meter that turns adapter
+// readings into channel-local cumulative leaves per contract period (bflow
+// design 3.6), and three adapters:
+//
+//   - UsageRecord (bound mode): the 1BSV listener's metering record, read
+//     from a recorded file of JSON lines or a recorded aggregator pull
+//     response. It never pulls a live aggregator: the aggregator's
+//     GET /v1/usage moves the journal's served mark, so a live agent needs a
+//     read-only tee first (design 5.2, owner question 3).
+//   - BgwTap (bgateway R1.4): the router's bgw-v1 usage tap, over loopback
+//     HTTP or from a recorded file (design 5.1).
+//   - Flow5Synth (sovereign mode): deterministic synthetic flow5-v1
+//     readings. The eBPF/XDP meter is lever 8.7, not built.
+package meter
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/bits"
+	"sort"
+	"time"
+
+	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/internal/leaf"
+	"github.com/lightwebinc/bflow/internal/summary"
+)
+
+// Sample is one leaf of a reading and how to read its units.
+type Sample struct {
+	// Leaf carries the key fields and the source's unit values. Its period
+	// is the source's; the Meter rewrites it to the contract period.
+	Leaf leaf.Leaf
+	// Cumulative says the leaf's _cumulative fields are the source's own
+	// monotonic counters within the reading's Epoch (the listener's
+	// bytes_total, the router's tap cumulatives), so a lost record heals:
+	// the next surviving reading's cumulative includes the gap. When false
+	// only the deltas mean anything (the listener's per-class split) and
+	// the Meter sums them; a lost record's detail is then gone, which is
+	// what the derived "unattributed" class recovers in aggregate.
+	Cumulative bool
+}
+
+// Reading is DESIGN's adapter Reading (docs/metering.md "Adapter
+// contract"), carrying samples instead of bare leaves.
+type Reading struct {
+	// Subject is the contract subject (consumer, link or publisher).
+	Subject string
+	// Direction is the reading's primary direction; each sample's leaf
+	// carries its own (a listener record meters egress and ingress at once).
+	Direction string
+	// PeriodStart and PeriodEnd are the source's explicit period bounds; the
+	// Meter windows on PeriodEnd and never on arrival time.
+	PeriodStart, PeriodEnd time.Time
+	// Units and UnitsCum are the primary delta and the source cumulative.
+	Units, UnitsCum uint64
+	// Epoch is the source process identity; a change is a reset signal.
+	Epoch uint64
+	// RecordID is the replay dedup key.
+	RecordID string
+	// Leaves are the schema-typed detail samples.
+	Leaves []Sample
+}
+
+// Adapter is a meter source. Poll returns the readings available now; it
+// returns io.EOF once a finite source (a recorded file) is exhausted.
+type Adapter interface {
+	Poll(ctx context.Context) ([]Reading, error)
+}
+
+// Bounds and PoC defaults (not frozen; policy parameters, design section 7).
+const (
+	DefaultMaxKeys     = 4096
+	DefaultDedupWindow = 1 << 16
+	DefaultMaxAhead    = 4
+	MaxRecordIDLen     = 256
+	// MaxEpochMarks bounds the per-epoch high-water marks a key keeps; the
+	// oldest (by period_end) is evicted first.
+	MaxEpochMarks = 8
+)
+
+// Config configures a Meter.
+type Config struct {
+	Contract *contract.Contract
+	// MaxKeys bounds the leaf keys tracked (DefaultMaxKeys).
+	MaxKeys int
+	// DedupWindow bounds the remembered record ids (DefaultDedupWindow).
+	DedupWindow int
+	// MaxAhead bounds how many periods past the open one a reading may
+	// land in (DefaultMaxAhead); a reading further ahead is refused.
+	MaxAhead uint64
+}
+
+// Stats count what Ingest did.
+type Stats struct {
+	Accepted, Replayed, Stale, PreStart, Refused, TooFar, SamplesRefused uint64
+}
+
+// Errors a caller may test for with errors.Is.
+var (
+	ErrReading  = errors.New("meter: invalid reading")
+	ErrOrder    = errors.New("meter: periods close in order")
+	ErrCapacity = errors.New("meter: key capacity reached")
+)
+
+// epochMark is a key's high-water mark within one source epoch.
+type epochMark struct {
+	lastEnd time.Time // the latest period_end seen in this epoch
+	hasSrc  bool
+	src     []uint64 // the source cumulative at the epoch's last cumulative sample
+}
+
+type keyState struct {
+	tmpl leaf.Leaf
+	// marks holds a high-water mark per recently seen epoch, so a late
+	// record of an older epoch is judged against its own epoch (stale, or
+	// the difference from that epoch's last cumulative) and never resets
+	// the newer one. At most MaxEpochMarks; evicting one raises evictedEnd.
+	marks map[uint64]*epochMark
+	// evictedEnd is the latest period_end of any evicted epoch: a sample of
+	// an unknown epoch ending at or before it may be an evicted epoch's
+	// replay and is dropped (under-counting is the conservative side).
+	evictedEnd time.Time
+	local      []uint64 // channel-local cumulative, folded through the last closed period
+	emitted    []uint64 // local at the last emission
+	pending    map[uint64][]uint64
+	touched    map[uint64]bool
+}
+
+// Meter keeps channel-local cumulatives per leaf key (design 3.6): they
+// start at zero when the contract takes effect and never fall, across meter
+// restarts (an epoch change falls back to the period delta rather than a
+// negative difference), replays (record id dedup) and lost records (the
+// next cumulative reading carries the gap). A reading is assigned to the
+// contract period containing its period_end. Zero readings (idle
+// heartbeats) are kept, so "no data" differs from "no traffic".
+//
+// A Meter is not safe for concurrent use.
+type Meter struct {
+	c        *contract.Contract
+	subjects map[string]bool
+	metered  map[string]bool
+	maxKeys  int
+	maxAhead uint64
+	keys     map[string]*keyState
+	seen     map[string]struct{}
+	seenQ    []string
+	seenHead int
+	closed   uint64
+	stats    Stats
+}
+
+// New returns a Meter for c.
+func New(cfg Config) (*Meter, error) {
+	c := cfg.Contract
+	if c == nil {
+		return nil, errors.New("meter: nil contract")
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	m := &Meter{
+		c:        c,
+		subjects: map[string]bool{},
+		metered:  map[string]bool{},
+		maxKeys:  cfg.MaxKeys,
+		maxAhead: cfg.MaxAhead,
+		keys:     map[string]*keyState{},
+		seen:     map[string]struct{}{},
+	}
+	if m.maxKeys <= 0 {
+		m.maxKeys = DefaultMaxKeys
+	}
+	if m.maxAhead == 0 {
+		m.maxAhead = DefaultMaxAhead
+	}
+	w := cfg.DedupWindow
+	if w <= 0 {
+		w = DefaultDedupWindow
+	}
+	m.seenQ = make([]string, w)
+	for _, s := range c.Arrangement.Subjects {
+		m.subjects[s] = true
+	}
+	for _, d := range c.Arrangement.MeteredDirections {
+		m.metered[d] = true
+	}
+	return m, nil
+}
+
+// Stats returns the counters.
+func (m *Meter) Stats() Stats { return m.stats }
+
+// Closed is the last closed period (0 before the first).
+func (m *Meter) Closed() uint64 { return m.closed }
+
+func (m *Meter) remember(id string) {
+	if old := m.seenQ[m.seenHead]; old != "" {
+		delete(m.seen, old)
+	}
+	m.seenQ[m.seenHead] = id
+	m.seen[id] = struct{}{}
+	m.seenHead = (m.seenHead + 1) % len(m.seenQ)
+}
+
+// Ingest takes one reading. It returns false with a nil error for a replay
+// (a remembered record id), a stale reading and a reading before
+// effective_from (which only seeds the source counters); an error refuses
+// the reading as a whole. A sample of another schema, subject or unmetered
+// direction is skipped and counted, never fatal.
+func (m *Meter) Ingest(r Reading) (bool, error) {
+	if r.RecordID == "" || len(r.RecordID) > MaxRecordIDLen {
+		m.stats.Refused++
+		return false, fmt.Errorf("%w: record id of %d bytes", ErrReading, len(r.RecordID))
+	}
+	if !r.PeriodStart.Before(r.PeriodEnd) {
+		m.stats.Refused++
+		return false, fmt.Errorf("%w: period_end is not after period_start", ErrReading)
+	}
+	if _, dup := m.seen[r.RecordID]; dup {
+		m.stats.Replayed++
+		return false, nil
+	}
+	n, inChannel := summary.PeriodOf(m.c, r.PeriodEnd)
+	if inChannel && n <= m.closed {
+		// Late: its volume lands in the open period (cumulatives carry it).
+		n = m.closed + 1
+	}
+	if inChannel && n > m.closed+1+m.maxAhead {
+		m.stats.TooFar++
+		return false, fmt.Errorf("%w: period %d is more than %d past the open period", ErrReading, n, m.maxAhead)
+	}
+	m.remember(r.RecordID)
+	used := false
+	for _, s := range r.Leaves {
+		ok, err := m.sample(r, s, n, inChannel)
+		if err != nil {
+			m.stats.SamplesRefused++
+			continue
+		}
+		used = used || ok
+	}
+	switch {
+	case !inChannel:
+		m.stats.PreStart++
+		return false, nil
+	case !used && len(r.Leaves) > 0:
+		m.stats.Stale++
+		return false, nil
+	}
+	m.stats.Accepted++
+	return true, nil
+}
+
+func (m *Meter) sample(r Reading, s Sample, n uint64, inChannel bool) (bool, error) {
+	l := s.Leaf
+	if l == nil {
+		return false, fmt.Errorf("%w: nil leaf", ErrReading)
+	}
+	if l.Schema() != m.c.Arrangement.LeafSchema || !m.subjects[l.Subject()] || !m.metered[l.Direction()] {
+		return false, fmt.Errorf("%w: sample outside the contract", ErrReading)
+	}
+	if err := l.Validate(); err != nil {
+		return false, err
+	}
+	if l.Schema() == leaf.SchemaUsageV1 {
+		if u := l.(leaf.UsageV1); u.Class == leaf.ClassUnattributed {
+			return false, fmt.Errorf("%w: class %q is derived, never metered", ErrReading, u.Class)
+		}
+	}
+	key := string(l.Key())
+	st := m.keys[key]
+	if st == nil {
+		if len(m.keys) >= m.maxKeys {
+			return false, ErrCapacity
+		}
+		k := len(l.Units())
+		st = &keyState{
+			local: make([]uint64, k), emitted: make([]uint64, k),
+			pending: map[uint64][]uint64{}, touched: map[uint64]bool{},
+			marks: map[uint64]*epochMark{},
+		}
+		m.keys[key] = st
+	}
+	units := l.Units()
+	mk := st.marks[r.Epoch]
+	if s.Cumulative && mk == nil && !st.evictedEnd.IsZero() && !r.PeriodEnd.After(st.evictedEnd) {
+		return false, nil // stale: may belong to an epoch whose mark was evicted
+	}
+	if mk != nil && s.Cumulative && !r.PeriodEnd.After(mk.lastEnd) {
+		return false, nil // stale: an older record of this key in its epoch
+	}
+	add := make([]uint64, len(units))
+	for i, u := range units {
+		if s.Cumulative && mk != nil && mk.hasSrc && u.Cum >= mk.src[i] {
+			add[i] = u.Cum - mk.src[i]
+		} else {
+			// First sight of the epoch, a counter that fell within its
+			// epoch, or a delta-only source: the period delta.
+			add[i] = u.Delta
+		}
+	}
+	if mk == nil {
+		mk = &epochMark{}
+		st.addMark(r.Epoch, mk)
+	}
+	if s.Cumulative {
+		mk.src = make([]uint64, len(units))
+		for i, u := range units {
+			mk.src[i] = u.Cum
+		}
+		mk.hasSrc = true
+	} else {
+		// A delta-only sample breaks every epoch's cumulative chain: the
+		// next cumulative sample adds its own delta, never a difference that
+		// would count this sample again.
+		for _, em := range st.marks {
+			em.hasSrc = false
+		}
+	}
+	if r.PeriodEnd.After(mk.lastEnd) {
+		mk.lastEnd = r.PeriodEnd
+	}
+	if !inChannel {
+		// Before effective_from: seed the source counters only, so the first
+		// in-channel reading adds exactly the in-channel volume.
+		return true, nil
+	}
+	p := st.pending[n]
+	if p == nil {
+		p = make([]uint64, len(units))
+	}
+	for i := range p {
+		var c uint64
+		p[i], c = bits.Add64(p[i], add[i], 0)
+		if c != 0 {
+			return false, fmt.Errorf("%w: cumulative overflow", ErrReading)
+		}
+	}
+	st.pending[n] = p
+	st.touched[n] = true
+	// Keep the earliest first_seen and the latest last_seen of a flow.
+	if f, ok := l.(leaf.Flow5V1); ok {
+		if old, ok := st.tmpl.(leaf.Flow5V1); ok {
+			f.FirstSeen = min(f.FirstSeen, old.FirstSeen)
+			f.LastSeen = max(f.LastSeen, old.LastSeen)
+		}
+		l = f
+	}
+	st.tmpl = l
+	return true, nil
+}
+
+// addMark records epoch's mark, evicting the mark with the oldest lastEnd
+// (ties: the lowest epoch) when MaxEpochMarks are held.
+func (st *keyState) addMark(epoch uint64, mk *epochMark) {
+	if len(st.marks) >= MaxEpochMarks {
+		var old uint64
+		var oldMk *epochMark
+		for e, m := range st.marks {
+			if oldMk == nil || m.lastEnd.Before(oldMk.lastEnd) || (m.lastEnd.Equal(oldMk.lastEnd) && e < old) {
+				old, oldMk = e, m
+			}
+		}
+		if oldMk.lastEnd.After(st.evictedEnd) {
+			st.evictedEnd = oldMk.lastEnd
+		}
+		delete(st.marks, old)
+	}
+	st.marks[epoch] = mk
+}
+
+// Close closes period n (n must be the next period) and returns its leaves:
+// one per key with at least one reading assigned to a period up to n, each
+// carrying the period's delta and the channel-local cumulative.
+func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
+	if n != m.closed+1 {
+		return nil, fmt.Errorf("%w: close %d after %d", ErrOrder, n, m.closed)
+	}
+	start, end, err := summary.PeriodBounds(m.c, n)
+	if err != nil {
+		return nil, err
+	}
+	ps, pe := canon.FormatTime(start), canon.FormatTime(end)
+	var out []leaf.Leaf
+	names := make([]string, 0, len(m.keys))
+	for k := range m.keys {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		st := m.keys[k]
+		for q, add := range st.pending {
+			if q > n {
+				continue
+			}
+			for i := range st.local {
+				var c uint64
+				st.local[i], c = bits.Add64(st.local[i], add[i], 0)
+				if c != 0 {
+					return nil, fmt.Errorf("%w: cumulative overflow", ErrReading)
+				}
+			}
+			delete(st.pending, q)
+		}
+		touched := false
+		for q := range st.touched {
+			if q <= n {
+				touched = true
+				delete(st.touched, q)
+			}
+		}
+		if !touched || st.tmpl == nil {
+			continue
+		}
+		base := st.tmpl.Units()
+		units := make([]leaf.Unit, len(base))
+		for i, u := range base {
+			units[i] = leaf.Unit{Name: u.Name, Delta: st.local[i] - st.emitted[i], Cum: st.local[i]}
+		}
+		l, err := st.tmpl.With(nil, ps, pe, units)
+		if err != nil {
+			return nil, err
+		}
+		copy(st.emitted, st.local)
+		out = append(out, l)
+	}
+	m.closed = n
+	return out, nil
+}
+
+// Units returns the channel-local cumulative per rating dimension, including
+// the period in progress: the payee's own meter for the funded predicate's
+// owed(c) (design 3.14). A sum that would overflow saturates.
+func (m *Meter) Units() map[string]uint64 {
+	out := map[string]uint64{}
+	for _, st := range m.keys {
+		if st.tmpl == nil {
+			continue
+		}
+		base := st.tmpl.Units()
+		units := make([]leaf.Unit, len(base))
+		for i, u := range base {
+			c := st.local[i]
+			for _, add := range st.pending {
+				c = satAdd(c, add[i])
+			}
+			units[i] = leaf.Unit{Name: u.Name, Cum: c}
+		}
+		s, e := st.tmpl.Period()
+		l, err := st.tmpl.With(nil, s, e, units)
+		if err != nil {
+			continue
+		}
+		for _, d := range l.Dims() {
+			out[d.Name] = satAdd(out[d.Name], d.Cum)
+		}
+	}
+	return out
+}
+
+func satAdd(a, b uint64) uint64 {
+	s, c := bits.Add64(a, b, 0)
+	if c != 0 {
+		return ^uint64(0)
+	}
+	return s
+}
+
+// Pump polls a once and ingests every reading. It returns the number
+// accepted and the poll error (io.EOF from a finished file source). Refused
+// readings are counted in Stats, not returned.
+func Pump(ctx context.Context, a Adapter, m *Meter) (int, error) {
+	rs, err := a.Poll(ctx)
+	n := 0
+	for _, r := range rs {
+		if ok, _ := m.Ingest(r); ok {
+			n++
+		}
+	}
+	return n, err
+}

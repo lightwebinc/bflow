@@ -1,0 +1,345 @@
+package enforce
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
+)
+
+// FeedVersion is the feed's v (shared with bgateway, design 5.1; frozen at
+// first publish, design section 10 item 12).
+const FeedVersion = 1
+
+// Throttle is the token bucket a throttled subject gets (design 5.1). Its
+// numbers are an operator or tier choice (design section 7); the PoC passes
+// labelled example values.
+type Throttle struct {
+	BytesPerSecond   uint64 `json:"bytes_per_second"`
+	PacketsPerSecond uint64 `json:"packets_per_second"`
+}
+
+// Entry is one subject's state in the feed: funded|throttled|dropped.
+type Entry struct {
+	Since string `json:"since"`
+	State Action `json:"state"`
+}
+
+// PayerEntry is one payer's state across its channels: the most restrictive
+// action of its open channels (one channel per payer and operator is
+// DESIGN's cardinality; with several, a payer is funded only when every open
+// channel is). A closed channel counts only when every channel of the payer
+// is closed, so a payer that rolled to a replacement channel reads as that
+// channel, not as the closed one.
+type PayerEntry struct {
+	Channels []string `json:"channels"`
+	Gate     State    `json:"gate"`
+	Since    string   `json:"since"`
+	State    Action   `json:"state"`
+}
+
+// Feed is the funded-state feed document (design 5.1), canonical JSON:
+//
+//	{"credit_window_ms":n,"generated_at":"...","payers":{<key>:{...}},
+//	 "publishers":{<33-byte hex>:{"since":"...","state":"funded|throttled|dropped"}},
+//	 "subjects":{<id>:{...}},"throttle":{...},"v":1}
+//
+// "publishers" carries bgw-v1 subjects (the bgateway router's input, keyed
+// by publisher key exactly as design 5.1 says); "subjects" carries every
+// other schema's subjects (usage-v1 consumer ids for a listener admission
+// input, flow5-v1 link ids for a station's interface); "payers" answers the
+// per-payer question.
+//
+// A subject in several channels: within one payer, the most permissive of
+// that payer's open channels (any of its funded channels pays for it; its
+// closed channels count only when all are closed); across payers, the most
+// restrictive. So a second payer naming a subject it does not own can never
+// lift another payer's throttle or drop (subject ownership is the broker
+// record seam; the payee server also refuses such a contract).
+type Feed struct {
+	CreditWindowMS uint64                `json:"credit_window_ms"`
+	GeneratedAt    string                `json:"generated_at"`
+	Payers         map[string]PayerEntry `json:"payers"`
+	Publishers     map[string]Entry      `json:"publishers"`
+	Subjects       map[string]Entry      `json:"subjects"`
+	Throttle       Throttle              `json:"throttle"`
+	V              uint64                `json:"v"`
+}
+
+// FeedLimits bounds a feed document a consumer reads.
+var FeedLimits = canon.Limits{MaxBytes: 8 << 20, MaxDepth: 4, MaxMembers: 1 << 18}
+
+// DecodeFeed parses a feed (for consumers and tests): canonical JSON within
+// FeedLimits, v 1, and every publisher and payer key through the strict gate.
+func DecodeFeed(b []byte) (*Feed, error) {
+	var f Feed
+	if err := canon.Unmarshal(b, FeedLimits, &f); err != nil {
+		return nil, err
+	}
+	if f.V != FeedVersion {
+		return nil, fmt.Errorf("enforce: feed v %d", f.V)
+	}
+	for k := range f.Publishers {
+		if _, err := keys.ParsePubKeyHex(k); err != nil {
+			return nil, fmt.Errorf("enforce: feed publisher: %w", err)
+		}
+	}
+	for k := range f.Payers {
+		if _, err := keys.ParsePubKeyHex(k); err != nil {
+			return nil, fmt.Errorf("enforce: feed payer: %w", err)
+		}
+	}
+	return &f, nil
+}
+
+// Board collects the gates a process runs and publishes their feed. Safe for
+// concurrent use.
+type Board struct {
+	mu       sync.Mutex
+	gates    map[string]*Gate
+	throttle Throttle
+	now      func() time.Time
+}
+
+// NewBoard returns an empty board.
+func NewBoard(th Throttle, now func() time.Time) *Board {
+	if now == nil {
+		now = time.Now
+	}
+	return &Board{gates: map[string]*Gate{}, throttle: th, now: now}
+}
+
+// Add registers a gate under its channel id (replacing any before it).
+func (b *Board) Add(g *Gate) {
+	b.mu.Lock()
+	b.gates[g.Config().Channel] = g
+	b.mu.Unlock()
+}
+
+// Remove drops a channel's gate.
+func (b *Board) Remove(channel string) {
+	b.mu.Lock()
+	delete(b.gates, channel)
+	b.mu.Unlock()
+}
+
+// Gate returns a channel's gate, or nil.
+func (b *Board) Gate(channel string) *Gate {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.gates[channel]
+}
+
+func (b *Board) statuses() ([]Status, []Terms) {
+	b.mu.Lock()
+	gs := make([]*Gate, 0, len(b.gates))
+	for _, g := range b.gates {
+		gs = append(gs, g)
+	}
+	b.mu.Unlock()
+	out := make([]Status, 0, len(gs))
+	terms := make([]Terms, 0, len(gs))
+	for _, g := range gs {
+		out = append(out, g.Status())
+		terms = append(terms, g.Config().Terms)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Channel < out[j].Channel })
+	return out, terms
+}
+
+// Feed builds the feed document now.
+func (b *Board) Feed() *Feed {
+	sts, terms := b.statuses()
+	f := &Feed{
+		GeneratedAt: canon.FormatTime(b.now()), Payers: map[string]PayerEntry{},
+		Publishers: map[string]Entry{}, Subjects: map[string]Entry{}, Throttle: b.throttle, V: FeedVersion,
+	}
+	for i, t := range terms {
+		ms := uint64(t.CreditWindow() / time.Millisecond)
+		if i == 0 || ms < f.CreditWindowMS {
+			f.CreditWindowMS = ms
+		}
+	}
+	// open[payer]: the payer has at least one channel that is not closed.
+	open := map[string]bool{}
+	for _, st := range sts {
+		if st.State != StateClosed {
+			open[st.Payer] = true
+		}
+	}
+	counts := func(st Status) bool { return st.State != StateClosed || !open[st.Payer] }
+	// Subjects: most permissive within a payer, then most restrictive
+	// across payers.
+	type subj struct {
+		pub bool
+		id  string
+	}
+	per := map[subj]map[string]Entry{}
+	for _, st := range sts {
+		if !counts(st) {
+			continue
+		}
+		for _, s := range st.Subjects {
+			k := subj{st.Schema == contract.SchemaBgwV1, s}
+			m := per[k]
+			if m == nil {
+				m = map[string]Entry{}
+				per[k] = m
+			}
+			if cur, ok := m[st.Payer]; !ok || st.Action.rank() < cur.State.rank() {
+				m[st.Payer] = Entry{Since: st.Since, State: st.Action}
+			}
+		}
+	}
+	for k, m := range per {
+		dst := f.Subjects
+		if k.pub {
+			dst = f.Publishers
+		}
+		for _, e := range m {
+			if cur, ok := dst[k.id]; !ok || e.State.rank() > cur.State.rank() {
+				dst[k.id] = e
+			}
+		}
+	}
+	for _, st := range sts {
+		pe, ok := f.Payers[st.Payer]
+		if counts(st) && (!ok || pe.State == "" || st.Action.rank() > pe.State.rank()) {
+			pe.State, pe.Gate, pe.Since = st.Action, st.State, st.Since
+		}
+		pe.Channels = append(pe.Channels, st.Channel)
+		f.Payers[st.Payer] = pe
+	}
+	return f
+}
+
+// Encode is the feed's canonical bytes.
+func (f *Feed) Encode() ([]byte, error) { return canon.Marshal(f) }
+
+// PayerStatus answers GET /v1/funded?payer=<key>.
+type PayerStatus struct {
+	Action         Action   `json:"action"`
+	Channels       []Status `json:"channels"`
+	CreditWindowMS uint64   `json:"credit_window_ms"`
+	Gate           State    `json:"gate"`
+	GeneratedAt    string   `json:"generated_at"`
+	Payer          string   `json:"payer"`
+	Since          string   `json:"since"`
+	V              uint64   `json:"v"`
+}
+
+// ErrUnknownPayer is returned for a payer with no channel on the board.
+var ErrUnknownPayer = errors.New("enforce: no channel for this payer")
+
+// Payer returns one payer's status. The key passes the strict gate first.
+func (b *Board) Payer(hexKey string) (*PayerStatus, error) {
+	pub, err := keys.ParsePubKeyHex(hexKey)
+	if err != nil {
+		return nil, err
+	}
+	want := keys.PubKeyHex(pub)
+	f := b.Feed()
+	pe, ok := f.Payers[want]
+	if !ok {
+		return nil, ErrUnknownPayer
+	}
+	sts, _ := b.statuses()
+	ps := &PayerStatus{
+		Action: pe.State, Gate: pe.Gate, Since: pe.Since, Payer: want, V: FeedVersion,
+		GeneratedAt: f.GeneratedAt, CreditWindowMS: f.CreditWindowMS,
+	}
+	for _, st := range sts {
+		if st.Payer == want {
+			ps.Channels = append(ps.Channels, st)
+		}
+	}
+	return ps, nil
+}
+
+// maxQuery bounds the query string the handler reads.
+const maxQuery = 256
+
+// Handler serves the feed read-only:
+//
+//	GET /v1/funded                 the whole feed
+//	GET /v1/funded?payer=<key>     one payer (400 for a key the strict gate refuses, 404 when unknown)
+//	GET /v1/funded?subject=<id>    one subject's entry (404 when unknown)
+func (b *Board) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/funded", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			writeErr(w, http.StatusMethodNotAllowed, "method")
+			return
+		}
+		if len(r.URL.RawQuery) > maxQuery {
+			writeErr(w, http.StatusBadRequest, "query too long")
+			return
+		}
+		q := r.URL.Query()
+		switch {
+		case q.Has("payer"):
+			ps, err := b.Payer(q.Get("payer"))
+			switch {
+			case errors.Is(err, ErrUnknownPayer):
+				writeErr(w, http.StatusNotFound, "unknown payer")
+			case err != nil:
+				writeErr(w, http.StatusBadRequest, "payer key refused")
+			default:
+				writeDoc(w, ps)
+			}
+		case q.Has("subject"):
+			s := q.Get("subject")
+			f := b.Feed()
+			e, ok := f.Subjects[s]
+			if !ok {
+				e, ok = f.Publishers[s]
+			}
+			if !ok {
+				writeErr(w, http.StatusNotFound, "unknown subject")
+				return
+			}
+			writeDoc(w, struct {
+				Entry
+				Subject string `json:"subject"`
+			}{e, s})
+		default:
+			writeDoc(w, b.Feed())
+		}
+	})
+	return mux
+}
+
+func writeDoc(w http.ResponseWriter, v any) {
+	b, err := canon.Marshal(v)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "encode")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(b)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	b, _ := canon.Marshal(map[string]string{"error": msg})
+	_, _ = w.Write(b)
+}
+
+// WriteFile writes the feed atomically to path (for a consumer that polls a
+// file instead of HTTP).
+func (b *Board) WriteFile(path string) error {
+	doc, err := b.Feed().Encode()
+	if err != nil {
+		return err
+	}
+	return AtomicWrite(path, doc, 0o644)
+}

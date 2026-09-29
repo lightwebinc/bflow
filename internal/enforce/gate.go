@@ -1,0 +1,357 @@
+package enforce
+
+import (
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/lightwebinc/bflow/core/canon"
+)
+
+// State is the gate's state for one channel.
+type State string
+
+// Gate states.
+const (
+	StateFunded     State = "funded"
+	StateLapsed     State = "lapsed"
+	StateDelinquent State = "delinquent"
+	StateClosed     State = "closed"
+)
+
+// Action is what the gate asks the datapath to do: the feed vocabulary of
+// design 5.1 (frozen with the feed, design section 10 item 12).
+type Action string
+
+// Actions.
+const (
+	ActionFunded    Action = "funded"
+	ActionThrottled Action = "throttled"
+	ActionDropped   Action = "dropped"
+)
+
+// rank orders actions from permissive to restrictive.
+func (a Action) rank() int {
+	switch a {
+	case ActionFunded:
+		return 0
+	case ActionThrottled:
+		return 1
+	}
+	return 2
+}
+
+// Reasons a status carries.
+const (
+	ReasonFunded       = "funded"
+	ReasonLapse        = "commitments_behind_delivery"
+	ReasonDelinquent   = "delinquent"
+	ReasonControlStale = "control_stale"
+	ReasonClosed       = "closed"
+)
+
+// GateConfig describes one channel's gate.
+type GateConfig struct {
+	Channel  string   // channel id, hex
+	Payer    string   // payer identity key, hex (already through the strict gate)
+	Schema   string   // leaf schema: the feed lists bgw-v1 subjects as publishers
+	Subjects []string // contract subjects
+	Terms    Terms
+	// Escalator is the durable path; nil records nothing and keeps the lapse
+	// action (as "notify").
+	Escalator Escalator
+	// StaleAfter is how long the control input may be silent before the
+	// gate holds its state (default one period). The hold lasts one credit
+	// window; then a funded subject is throttled.
+	StaleAfter time.Duration
+	// Now is the clock; default time.Now.
+	Now func() time.Time
+}
+
+// Status is a gate's exported state.
+type Status struct {
+	Channel    string   `json:"channel_id"`
+	Payer      string   `json:"payer"`
+	Schema     string   `json:"schema"`
+	Subjects   []string `json:"subjects"`
+	State      State    `json:"state"`
+	Action     Action   `json:"action"`
+	Reason     string   `json:"reason"`
+	Since      string   `json:"since"`
+	LapseSince string   `json:"lapse_since,omitempty"`
+	Stale      bool     `json:"stale"`
+	Escalated  bool     `json:"escalated"`
+	Inputs     Inputs   `json:"inputs"`
+	// UnderCapped: the predicate needs more headroom than the contract lets
+	// a commitment carry (design 3.14: exported so it is visible before the
+	// channel lapses under its own terms).
+	UnderCapped bool `json:"under_capped"`
+}
+
+// Snapshot is a gate's persisted state.
+type Snapshot struct {
+	State       State  `json:"state"`
+	Action      Action `json:"action"`
+	Reason      string `json:"reason"`
+	Since       string `json:"since"`
+	LapseSince  string `json:"lapse_since,omitempty"`
+	LastControl string `json:"last_control,omitempty"`
+	Escalated   bool   `json:"escalated"`
+	Inputs      Inputs `json:"inputs"`
+}
+
+// Gate is one channel's fast-path gate. Safe for concurrent use.
+type Gate struct {
+	mu          sync.Mutex
+	cfg         GateConfig
+	state       State
+	action      Action
+	reason      string
+	since       time.Time
+	lapseSince  time.Time
+	lastControl time.Time
+	escalated   bool
+	stale       bool
+	in          Inputs
+	capSat      uint64
+	onChange    func(Status)
+}
+
+// NewGate starts a gate funded (nothing delivered, nothing owed) with its
+// control input fresh at now.
+func NewGate(cfg GateConfig) *Gate {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	now := cfg.Now()
+	return &Gate{cfg: cfg, state: StateFunded, action: ActionFunded, reason: ReasonFunded, since: now, lastControl: now}
+}
+
+// SetPrepayCap records the contract's prepay_cap_sat for the under-capped
+// gauge.
+func (g *Gate) SetPrepayCap(sat uint64) {
+	g.mu.Lock()
+	g.capSat = sat
+	g.mu.Unlock()
+}
+
+// OnChange registers a callback for state or action changes (the operator
+// notifier seam; called without the gate's lock held).
+func (g *Gate) OnChange(f func(Status)) {
+	g.mu.Lock()
+	g.onChange = f
+	g.mu.Unlock()
+}
+
+// ControlSeen marks the control input fresh at now (for a station, every
+// step; for a verify-only agent, every successful read of the key holder's
+// feed).
+func (g *Gate) ControlSeen(now time.Time) {
+	g.mu.Lock()
+	if now.After(g.lastControl) {
+		g.lastControl = now
+	}
+	g.mu.Unlock()
+}
+
+// Evaluate runs the predicate on fresh inputs at now: per tick and on every
+// verified commitment. While the control input is stale the inputs are
+// recorded but the state is held (fail functional).
+func (g *Gate) Evaluate(now time.Time, in Inputs) Status {
+	g.mu.Lock()
+	g.in = in
+	st, changed, cb := g.applyLocked(now, true)
+	g.mu.Unlock()
+	if changed && cb != nil {
+		cb(st)
+	}
+	return st
+}
+
+// Tick re-applies the timers at now with the last inputs: control staleness
+// and delinquency. It never evaluates a new predicate result.
+func (g *Gate) Tick(now time.Time) Status {
+	g.mu.Lock()
+	st, changed, cb := g.applyLocked(now, false)
+	g.mu.Unlock()
+	if changed && cb != nil {
+		cb(st)
+	}
+	return st
+}
+
+// Close marks the channel closed: dropped from here on.
+func (g *Gate) Close(now time.Time) Status {
+	g.mu.Lock()
+	changed := g.state != StateClosed
+	if changed {
+		g.state, g.action, g.reason, g.since = StateClosed, ActionDropped, ReasonClosed, now
+	}
+	st, cb := g.statusLocked(), g.onChange
+	g.mu.Unlock()
+	if changed && cb != nil {
+		cb(st)
+	}
+	return st
+}
+
+// Status returns the gate's state.
+func (g *Gate) Status() Status {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.statusLocked()
+}
+
+// Config returns the gate's configuration.
+func (g *Gate) Config() GateConfig {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cfg
+}
+
+func (g *Gate) applyLocked(now time.Time, fresh bool) (Status, bool, func(Status)) {
+	prevState, prevAction := g.state, g.action
+	if g.state == StateClosed {
+		return g.statusLocked(), false, nil
+	}
+	age := now.Sub(g.lastControl)
+	g.stale = age > g.staleAfter()
+	switch {
+	case g.stale:
+		// Hold the last known state for one credit window; past it a funded
+		// subject is throttled. Nothing is ever dropped for an outage.
+		if age > g.staleAfter()+g.cfg.Terms.CreditWindow() && g.action == ActionFunded {
+			g.action, g.reason = ActionThrottled, ReasonControlStale
+		}
+	case fresh || g.reason == ReasonControlStale:
+		g.evaluateLocked(now)
+	}
+	// Delinquency: a lapse that lasts DelinquentAfter goes to the durable
+	// path once (the Escalator decides the action, design 3.12 R12).
+	// Never while the control input is stale: the payer may have paid in
+	// the silence.
+	if g.state == StateLapsed && !g.stale && !g.escalated && !g.lapseSince.IsZero() && now.Sub(g.lapseSince) >= g.cfg.Terms.DelinquentAfter() {
+		g.escalated = true
+		act := g.cfg.Terms.lapseAction()
+		if g.cfg.Escalator != nil {
+			ev := Evidence{
+				Channel: g.cfg.Channel, Payer: g.cfg.Payer, Subjects: append([]string(nil), g.cfg.Subjects...),
+				At: canon.FormatTime(now), LapseSince: canon.FormatTime(g.lapseSince), Inputs: g.in,
+				LapseAction: g.cfg.Terms.LapseAction, DelinquencyAction: g.cfg.Terms.DelinquencyAction,
+			}
+			if a, err := g.cfg.Escalator.Escalate(ev); err == nil && a != "" {
+				act = a
+			}
+		}
+		g.state, g.action, g.reason, g.since = StateDelinquent, act, ReasonDelinquent, now
+	}
+	if g.state != prevState || g.action != prevAction {
+		if g.state != prevState {
+			g.since = now
+		}
+		return g.statusLocked(), true, g.onChange
+	}
+	return g.statusLocked(), false, nil
+}
+
+// staleAfter is how long the control input may be silent before it is
+// stale (GateConfig.StaleAfter, default one period).
+func (g *Gate) staleAfter() time.Duration {
+	if g.cfg.StaleAfter > 0 {
+		return g.cfg.StaleAfter
+	}
+	return g.cfg.Terms.Period
+}
+
+func (g *Gate) evaluateLocked(now time.Time) {
+	if Funded(g.in) {
+		if g.state != StateFunded || g.action != ActionFunded {
+			g.state, g.action, g.reason, g.since = StateFunded, ActionFunded, ReasonFunded, now
+			g.lapseSince, g.escalated = time.Time{}, false
+		}
+		return
+	}
+	switch g.state {
+	case StateFunded:
+		g.state, g.action, g.reason, g.since = StateLapsed, g.cfg.Terms.lapseAction(), ReasonLapse, now
+		g.lapseSince = now
+	case StateLapsed:
+		// Still lapsed. Re-assert the lapse action (a control-stale throttle
+		// on a funded subject that then lapses takes the contract's action).
+		g.action, g.reason = g.cfg.Terms.lapseAction(), ReasonLapse
+	case StateDelinquent:
+		// The durable path decided; the fast path does not undo it until a
+		// commitment makes the predicate true.
+	}
+}
+
+func (g *Gate) statusLocked() Status {
+	st := Status{
+		Channel: g.cfg.Channel, Payer: g.cfg.Payer, Schema: g.cfg.Schema, Subjects: append([]string(nil), g.cfg.Subjects...),
+		State: g.state, Action: g.action, Reason: g.reason, Since: canon.FormatTime(g.since),
+		Stale: g.stale, Escalated: g.escalated, Inputs: g.in,
+	}
+	if !g.lapseSince.IsZero() {
+		st.LapseSince = canon.FormatTime(g.lapseSince)
+	}
+	if g.capSat > 0 {
+		// The commitment can pay at most floor + cap; the predicate needs
+		// owed + lookahead. With the payee's meter at or above the floor,
+		// lookahead alone above the cap can never be satisfied.
+		st.UnderCapped = g.in.LookaheadSat > g.capSat
+	}
+	return st
+}
+
+// Snapshot exports the gate's state for persistence.
+func (g *Gate) Snapshot() Snapshot {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	s := Snapshot{
+		State: g.state, Action: g.action, Reason: g.reason, Since: canon.FormatTime(g.since),
+		LastControl: canon.FormatTime(g.lastControl), Escalated: g.escalated, Inputs: g.in,
+	}
+	if !g.lapseSince.IsZero() {
+		s.LapseSince = canon.FormatTime(g.lapseSince)
+	}
+	return s
+}
+
+// Restore loads a persisted state.
+func (g *Gate) Restore(s Snapshot) error {
+	switch s.State {
+	case StateFunded, StateLapsed, StateDelinquent, StateClosed:
+	default:
+		return fmt.Errorf("enforce: snapshot state %q", s.State)
+	}
+	switch s.Action {
+	case ActionFunded, ActionThrottled, ActionDropped:
+	default:
+		return fmt.Errorf("enforce: snapshot action %q", s.Action)
+	}
+	parse := func(v string) (time.Time, error) {
+		if v == "" {
+			return time.Time{}, nil
+		}
+		return canon.ParseTime(v)
+	}
+	since, err := parse(s.Since)
+	if err != nil {
+		return err
+	}
+	lapse, err := parse(s.LapseSince)
+	if err != nil {
+		return err
+	}
+	ctl, err := parse(s.LastControl)
+	if err != nil {
+		return err
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.state, g.action, g.reason, g.since, g.lapseSince, g.escalated, g.in = s.State, s.Action, s.Reason, since, lapse, s.Escalated, s.Inputs
+	if !ctl.IsZero() {
+		g.lastControl = ctl
+	}
+	return nil
+}

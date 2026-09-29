@@ -1,0 +1,393 @@
+package enforce
+
+import (
+	"bytes"
+	"encoding/json"
+	"flag"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
+)
+
+var update = flag.Bool("update", false, "rewrite golden files")
+
+var t0 = time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)
+
+func terms(lapse, delinquency string) Terms {
+	return Terms{LapseAction: lapse, DelinquencyAction: delinquency, Period: time.Minute, LookaheadPeriods: 1, MaxUnsettledPeriods: 3}
+}
+
+type clock struct{ t time.Time }
+
+func (c *clock) now() time.Time                { return c.t }
+func (c *clock) add(d time.Duration) time.Time { c.t = c.t.Add(d); return c.t }
+
+func newGate(c *clock, tm Terms, esc Escalator) *Gate {
+	return NewGate(GateConfig{
+		Channel: strings.Repeat("ab", 32), Payer: keys.PubKeyHex(keys.LabKey("payer").PubKey()),
+		Schema: contract.SchemaUsageV1, Subjects: []string{"cu_lab000000001"}, Terms: tm, Escalator: esc, Now: c.now,
+	})
+}
+
+func TestPredicate(t *testing.T) {
+	cases := []struct {
+		in   Inputs
+		want bool
+	}{
+		{Inputs{BestSat: 100, OwedSat: 60, LookaheadSat: 40}, true},
+		{Inputs{BestSat: 99, OwedSat: 60, LookaheadSat: 40}, false},
+		{Inputs{BestSat: 0, OwedSat: 0, LookaheadSat: 0}, true},
+		{Inputs{BestSat: ^uint64(0), OwedSat: ^uint64(0), LookaheadSat: 1}, false}, // overflow is never funded
+	}
+	for i, c := range cases {
+		if got := Funded(c.in); got != c.want {
+			t.Errorf("case %d: %v, want %v", i, got, c.want)
+		}
+	}
+	tm := terms(contract.LapseThrottle, "suspend")
+	if tm.CreditWindow() != time.Minute || tm.Lookahead(500) != 500 {
+		t.Fatalf("credit window %v lookahead %d", tm.CreditWindow(), tm.Lookahead(500))
+	}
+	tm.LookaheadPeriods = 0
+	if tm.CreditWindow() != time.Minute || tm.Lookahead(500) != 0 {
+		t.Fatal("strict window: credit window is still one period, lookahead zero")
+	}
+}
+
+func TestSpend(t *testing.T) {
+	s := NewSpend(3)
+	if s.Expected() != 0 {
+		t.Fatal("empty")
+	}
+	s.Observe(100)
+	if s.Expected() != 100 {
+		t.Fatalf("first period: %d", s.Expected())
+	}
+	for _, c := range []uint64{250, 300, 320, 330} {
+		s.Observe(c)
+	}
+	// Deltas over the last 3 periods: 50, 20, 10 (the 150 fell out).
+	if s.Expected() != 50 {
+		t.Fatalf("expected spend %d, want 50", s.Expected())
+	}
+}
+
+func TestLapseThrottleAndResume(t *testing.T) {
+	c := &clock{t0}
+	g := newGate(c, terms(contract.LapseThrottle, "suspend"), nil)
+	st := g.Evaluate(c.add(time.Second), Inputs{BestSat: 5000, OwedSat: 2000, LookaheadSat: 2000})
+	if st.State != StateFunded || st.Action != ActionFunded {
+		t.Fatalf("funded: %+v", st)
+	}
+	st = g.Evaluate(c.add(time.Second), Inputs{BestSat: 5000, OwedSat: 3500, LookaheadSat: 2000})
+	if st.State != StateLapsed || st.Action != ActionThrottled || st.Reason != ReasonLapse {
+		t.Fatalf("lapse: %+v", st)
+	}
+	// A verified commitment restores at once.
+	st = g.Evaluate(c.add(time.Second), Inputs{BestSat: 9000, OwedSat: 3500, LookaheadSat: 2000})
+	if st.State != StateFunded || st.Action != ActionFunded || st.LapseSince != "" {
+		t.Fatalf("resume: %+v", st)
+	}
+}
+
+func TestDropContractDrops(t *testing.T) {
+	c := &clock{t0}
+	g := newGate(c, terms(contract.LapseDrop, "suspend"), nil)
+	st := g.Evaluate(c.add(time.Second), Inputs{BestSat: 1, OwedSat: 2})
+	if st.State != StateLapsed || st.Action != ActionDropped {
+		t.Fatalf("drop contract: %+v", st)
+	}
+}
+
+func TestThrottleNeverEscalatesByItself(t *testing.T) {
+	c := &clock{t0}
+	g := newGate(c, terms(contract.LapseThrottle, "suspend"), nil)
+	g.Evaluate(c.add(time.Second), Inputs{BestSat: 1, OwedSat: 2})
+	for i := 0; i < 10; i++ {
+		g.ControlSeen(c.add(30 * time.Second))
+		st := g.Evaluate(c.t, Inputs{BestSat: 1, OwedSat: 2})
+		if st.Action == ActionDropped {
+			t.Fatalf("a throttle contract dropped without the durable path: %+v", st)
+		}
+	}
+	// With no Escalator the durable path keeps the lapse action.
+	if st := g.Status(); st.State != StateDelinquent || st.Action != ActionThrottled {
+		t.Fatalf("no escalator: %+v", st)
+	}
+}
+
+func TestDelinquencyThroughEscalator(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		delinquency string
+		want        Action
+	}{{"suspend", ActionDropped}, {"close", ActionDropped}, {"notify", ActionThrottled}} {
+		c := &clock{t0}
+		esc := &RecordEscalator{Path: filepath.Join(dir, tc.delinquency+".jsonl")}
+		g := newGate(c, terms(contract.LapseThrottle, tc.delinquency), esc)
+		in := Inputs{BestSat: 1, OwedSat: 2, Summaries: []string{strings.Repeat("0", 64)}}
+		g.Evaluate(c.add(time.Second), in)
+		// Two and a half periods in lapse: not yet.
+		g.ControlSeen(c.add(150 * time.Second))
+		if st := g.Tick(c.t); st.State != StateLapsed {
+			t.Fatalf("%s: escalated early: %+v", tc.delinquency, st)
+		}
+		g.ControlSeen(c.add(31 * time.Second))
+		st := g.Tick(c.t)
+		if st.State != StateDelinquent || st.Action != tc.want || !st.Escalated {
+			t.Fatalf("%s: %+v", tc.delinquency, st)
+		}
+		recs := esc.Records()
+		if len(recs) != 1 || recs[0].Inputs.Summaries[0] != in.Summaries[0] {
+			t.Fatalf("%s: records %+v", tc.delinquency, recs)
+		}
+		b, err := os.ReadFile(esc.Path)
+		if err != nil || bytes.Count(b, []byte("\n")) != 1 {
+			t.Fatalf("%s: record file %q %v", tc.delinquency, b, err)
+		}
+		// Escalation happens once; a commitment still restores.
+		g.ControlSeen(c.add(time.Minute))
+		g.Tick(c.t)
+		if len(esc.Records()) != 1 {
+			t.Fatal("escalated twice")
+		}
+		if st := g.Evaluate(c.t, Inputs{BestSat: 9, OwedSat: 2}); st.State != StateFunded {
+			t.Fatalf("%s: resume from delinquent: %+v", tc.delinquency, st)
+		}
+	}
+}
+
+func TestFailFunctional(t *testing.T) {
+	c := &clock{t0}
+	g := newGate(c, terms(contract.LapseDrop, "suspend"), nil)
+	g.Evaluate(c.add(time.Second), Inputs{BestSat: 5000, OwedSat: 1000, LookaheadSat: 1000})
+	// The control input goes silent. Owed grows past the best commitment
+	// (the payer may have paid; the agent cannot see it): the state holds.
+	c.add(90 * time.Second)
+	st := g.Evaluate(c.t, Inputs{BestSat: 5000, OwedSat: 9000, LookaheadSat: 1000})
+	if !st.Stale || st.State != StateFunded || st.Action != ActionFunded {
+		t.Fatalf("within the hold: %+v", st)
+	}
+	// Past stale-after plus one credit window: throttled, never dropped,
+	// although this is a drop contract.
+	st = g.Tick(c.add(time.Minute))
+	if !st.Stale || st.Action != ActionThrottled || st.Reason != ReasonControlStale || st.State != StateFunded {
+		t.Fatalf("after the hold: %+v", st)
+	}
+	for i := 0; i < 20; i++ {
+		if st = g.Tick(c.add(time.Minute)); st.Action == ActionDropped || st.State == StateDelinquent {
+			t.Fatalf("an outage alone dropped or escalated: %+v", st)
+		}
+	}
+	// Control returns with a covering commitment: funded at once.
+	g.ControlSeen(c.add(time.Second))
+	st = g.Evaluate(c.t, Inputs{BestSat: 20000, OwedSat: 9000, LookaheadSat: 1000})
+	if st.Stale || st.Action != ActionFunded {
+		t.Fatalf("control back: %+v", st)
+	}
+	// A drop the payer caused before an outage is kept through it.
+	g.Evaluate(c.add(time.Second), Inputs{BestSat: 1, OwedSat: 9000})
+	st = g.Tick(c.add(10 * time.Minute))
+	if st.Action != ActionDropped || !st.Stale {
+		t.Fatalf("payer-caused drop during an outage: %+v", st)
+	}
+}
+
+func TestSnapshotRestoreAndClose(t *testing.T) {
+	c := &clock{t0}
+	g := newGate(c, terms(contract.LapseThrottle, "suspend"), nil)
+	g.Evaluate(c.add(time.Second), Inputs{BestSat: 1, OwedSat: 2})
+	snap := g.Snapshot()
+	h := newGate(c, terms(contract.LapseThrottle, "suspend"), nil)
+	if err := h.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := g.Status(), h.Status(); a.State != b.State || a.Action != b.Action || a.LapseSince != b.LapseSince {
+		t.Fatalf("restore: %+v vs %+v", a, b)
+	}
+	if err := h.Restore(Snapshot{State: "maybe", Action: ActionFunded}); err == nil {
+		t.Fatal("bad snapshot state accepted")
+	}
+	if st := h.Close(c.add(time.Second)); st.State != StateClosed || st.Action != ActionDropped {
+		t.Fatalf("close: %+v", st)
+	}
+	if st := h.Evaluate(c.t, Inputs{BestSat: 100}); st.State != StateClosed {
+		t.Fatal("a closed gate reopened")
+	}
+}
+
+func boardFixture() (*Board, *clock) {
+	c := &clock{t0}
+	b := NewBoard(Throttle{BytesPerSecond: 125_000, PacketsPerSecond: 100}, c.now) // labelled example rates
+	g1 := newGate(c, terms(contract.LapseThrottle, "suspend"), nil)
+	g1.Evaluate(c.t, Inputs{BestSat: 10, OwedSat: 5})
+	b.Add(g1)
+	pub := keys.PubKeyHex(keys.LabKey("publisher").PubKey())
+	g2 := NewGate(GateConfig{
+		Channel: strings.Repeat("cd", 32), Payer: keys.PubKeyHex(keys.LabKey("downstream network").PubKey()),
+		Schema: contract.SchemaBgwV1, Subjects: []string{pub}, Terms: terms(contract.LapseThrottle, "suspend"), Now: c.now,
+	})
+	g2.Evaluate(c.t, Inputs{BestSat: 1, OwedSat: 5})
+	b.Add(g2)
+	return b, c
+}
+
+func TestFeedGolden(t *testing.T) {
+	b, _ := boardFixture()
+	doc, err := b.Feed().Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join("testdata", "feed-v1.json")
+	if *update {
+		if err := os.WriteFile(path, append(doc, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(append(doc, '\n'), want) {
+		t.Fatalf("feed drifted from the golden (design section 10 item 12):\n%s\n%s", doc, want)
+	}
+	f, err := DecodeFeed(bytes.TrimSpace(want))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Publishers) != 1 || len(f.Subjects) != 1 || f.CreditWindowMS != 60_000 {
+		t.Fatalf("feed %+v", f)
+	}
+	for _, e := range f.Publishers {
+		if e.State != ActionThrottled {
+			t.Fatalf("publisher %+v", e)
+		}
+	}
+	// The feed is canonical JSON; a consumer's decoder refuses anything else.
+	if _, err := DecodeFeed(append([]byte(" "), want...)); err == nil {
+		t.Fatal("non-canonical feed accepted")
+	}
+}
+
+func TestHandlerAndFile(t *testing.T) {
+	b, _ := boardFixture()
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+	get := func(q string) (int, []byte) {
+		resp, err := http.Get(srv.URL + "/v1/funded" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, body
+	}
+	payer := keys.PubKeyHex(keys.LabKey("payer").PubKey())
+	code, body := get("?payer=" + payer)
+	var ps PayerStatus
+	if code != 200 || json.Unmarshal(body, &ps) != nil || ps.Action != ActionFunded || len(ps.Channels) != 1 {
+		t.Fatalf("payer: %d %s", code, body)
+	}
+	if code, _ := get("?payer=" + keys.PubKeyHex(keys.LabKey("stranger").PubKey())); code != 404 {
+		t.Fatalf("unknown payer: %d", code)
+	}
+	// x >= p: the strict gate refuses before any lookup.
+	if code, _ := get("?payer=02" + strings.Repeat("ff", 32)); code != 400 {
+		t.Fatalf("non-canonical payer key: %d", code)
+	}
+	if code, body := get("?subject=cu_lab000000001"); code != 200 || !bytes.Contains(body, []byte(`"state":"funded"`)) {
+		t.Fatalf("subject: %d %s", code, body)
+	}
+	if code, body := get(""); code != 200 || !bytes.Contains(body, []byte(`"v":1`)) {
+		t.Fatalf("feed: %d %s", code, body)
+	}
+	resp, err := http.Post(srv.URL+"/v1/funded", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 405 {
+		t.Fatalf("POST: %d", resp.StatusCode)
+	}
+	path := filepath.Join(t.TempDir(), "funded.json")
+	if err := b.WriteFile(path); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	if _, err := DecodeFeed(raw); err != nil {
+		t.Fatalf("exported file: %v", err)
+	}
+	if ents, _ := os.ReadDir(filepath.Dir(path)); len(ents) != 1 {
+		t.Fatalf("temporary files left behind: %v", ents)
+	}
+}
+
+// TestFeedSubjectOwnership: a second payer's channel naming a subject it
+// does not own (funded, as every new gate starts) cannot lift the first
+// payer's drop: across payers a subject takes the most restrictive state.
+func TestFeedSubjectOwnership(t *testing.T) {
+	c := &clock{t: t0}
+	tm := terms(contract.LapseThrottle, "suspend")
+	victim := newGate(c, tm, &RecordEscalator{})
+	b := NewBoard(Throttle{}, c.now)
+	b.Add(victim)
+	victim.Evaluate(c.t, Inputs{OwedSat: 1000})
+	for i := 0; i < 5; i++ {
+		c.add(time.Minute)
+		victim.ControlSeen(c.t)
+		victim.Evaluate(c.t, Inputs{OwedSat: 1000})
+	}
+	if got := b.Feed().Subjects["cu_lab000000001"].State; got != ActionDropped {
+		t.Fatalf("victim subject %s, want dropped", got)
+	}
+	other := NewGate(GateConfig{
+		Channel: strings.Repeat("cd", 32), Payer: keys.PubKeyHex(keys.LabKey("mallory").PubKey()),
+		Schema: contract.SchemaUsageV1, Subjects: []string{"cu_lab000000001"}, Terms: tm, Now: c.now,
+	})
+	b.Add(other)
+	if got := b.Feed().Subjects["cu_lab000000001"].State; got != ActionDropped {
+		t.Fatalf("another payer's unfunded channel lifted the drop to %s", got)
+	}
+}
+
+// TestFeedRollover: a payer that closed its old channel and pays on a
+// replacement reads funded, as payer and as subject; with every channel
+// closed it reads closed.
+func TestFeedRollover(t *testing.T) {
+	c := &clock{t: t0}
+	tm := terms(contract.LapseThrottle, "suspend")
+	payer := keys.PubKeyHex(keys.LabKey("payer").PubKey())
+	old := newGate(c, tm, nil)
+	nw := NewGate(GateConfig{Channel: strings.Repeat("cd", 32), Payer: payer, Schema: contract.SchemaUsageV1,
+		Subjects: []string{"cu_lab000000001"}, Terms: tm, Now: c.now})
+	b := NewBoard(Throttle{}, c.now)
+	b.Add(old)
+	b.Add(nw)
+	nw.Evaluate(c.t, Inputs{BestSat: 5000, OwedSat: 1000})
+	old.Close(c.t)
+	ps, err := b.Payer(payer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.Action != ActionFunded || ps.Gate != StateFunded || len(ps.Channels) != 2 {
+		t.Fatalf("after rollover: %+v", ps)
+	}
+	if got := b.Feed().Subjects["cu_lab000000001"].State; got != ActionFunded {
+		t.Fatalf("subject after rollover %s", got)
+	}
+	nw.Close(c.t)
+	if ps, _ = b.Payer(payer); ps.Action != ActionDropped || ps.Gate != StateClosed {
+		t.Fatalf("all closed: %+v", ps)
+	}
+	if got := b.Feed().Subjects["cu_lab000000001"].State; got != ActionDropped {
+		t.Fatalf("subject with every channel closed %s", got)
+	}
+}

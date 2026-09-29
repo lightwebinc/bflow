@@ -1,0 +1,207 @@
+package station
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+
+	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/settle"
+)
+
+// Chain is what a station needs of a chain: a header source for SPV
+// (chaintracker.ChainTracker, never nil: go-sdk would substitute a network
+// tracker), submission, Atomic BEEF of a known transaction, and, on the lab
+// chain only, mining on demand. labchain.Client implements it over loopback.
+//
+// This is the broadcast seam (DESIGN "Broadcast & proofs"; design section 7):
+// ARC with BUMP receipts, or the operator's fabric-native transaction ingress
+// lane, attach here. The PoC has no real broadcast path; nothing in bflow
+// reaches a network.
+type Chain interface {
+	chaintracker.ChainTracker
+	Submit(ctx context.Context, raw []byte) (chainhash.Hash, error)
+	AtomicBEEF(ctx context.Context, txid chainhash.Hash) ([]byte, error)
+	Mine(ctx context.Context, n int) (uint32, error)
+}
+
+var _ Chain = (*labchain.Client)(nil)
+
+// Funder mints a lab UTXO to a key: the lab stand-in for a wallet that holds
+// coins. Lab only.
+type Funder interface {
+	FundKey(ctx context.Context, pub *ec.PublicKey, sats uint64) (*transaction.Transaction, error)
+}
+
+// ChainFunder funds from an in-process lab chain.
+type ChainFunder struct{ Chain *labchain.Chain }
+
+// FundKey implements Funder.
+func (f ChainFunder) FundKey(_ context.Context, pub *ec.PublicKey, sats uint64) (*transaction.Transaction, error) {
+	return f.Chain.FundKey(pub, sats)
+}
+
+// FaucetPath is the lab faucet's path on a lab chain server.
+const FaucetPath = "/v1/faucet"
+
+// maxFaucetBody bounds a faucet request or response.
+const maxFaucetBody = 64 << 10
+
+type faucetReq struct {
+	PubKey string `json:"pubkey"`
+	Sats   uint64 `json:"sats"`
+}
+
+type faucetResp struct {
+	Tx string `json:"tx"`
+}
+
+// LabChainHandler serves a lab chain's loopback API (labchain.Chain.Handler)
+// plus a faucet, POST /v1/faucet {"pubkey":<33-byte hex>,"sats":n} returning
+// {"tx":<raw hex>}: a mined lab coin to the key's P2PKH. Lab only; bind it to
+// loopback (labchain.Listen).
+func LabChainHandler(c *labchain.Chain) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/", c.Handler())
+	mux.HandleFunc("POST "+FaucetPath, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxFaucetBody+1))
+		if err != nil || len(body) > maxFaucetBody {
+			http.Error(w, "body", http.StatusBadRequest)
+			return
+		}
+		if _, err := canon.ParseLoose(body, canon.Limits{MaxBytes: maxFaucetBody, MaxDepth: 2, MaxMembers: 4}); err != nil {
+			http.Error(w, "body", http.StatusBadRequest)
+			return
+		}
+		var req faucetReq
+		if err := json.Unmarshal(body, &req); err != nil {
+			http.Error(w, "body", http.StatusBadRequest)
+			return
+		}
+		pub, err := keys.ParsePubKeyHex(req.PubKey)
+		if err != nil || req.Sats < 1 || req.Sats > contract.MaxMoneySat {
+			http.Error(w, "pubkey or sats", http.StatusBadRequest)
+			return
+		}
+		tx, err := c.FundKey(pub, req.Sats)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		b, _ := json.Marshal(faucetResp{Tx: hex.EncodeToString(tx.Bytes())})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	})
+	return mux
+}
+
+// FaucetClient funds keys from a lab chain server's faucet over loopback.
+type FaucetClient struct {
+	base string
+	hc   *http.Client
+}
+
+// NewFaucetClient refuses anything but a loopback IP literal.
+func NewFaucetClient(hostport string) (*FaucetClient, error) {
+	if err := labchain.CheckLoopback(hostport); err != nil {
+		return nil, err
+	}
+	return &FaucetClient{base: "http://" + hostport, hc: &http.Client{
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}, nil
+}
+
+// FundKey implements Funder.
+func (f *FaucetClient) FundKey(ctx context.Context, pub *ec.PublicKey, sats uint64) (*transaction.Transaction, error) {
+	b, _ := json.Marshal(faucetReq{PubKey: keys.PubKeyHex(pub), Sats: sats})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.base+FaucetPath, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := f.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFaucetBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK || len(body) > maxFaucetBody {
+		return nil, fmt.Errorf("station: faucet: %d %s", resp.StatusCode, bytes.TrimSpace(body))
+	}
+	if _, err := canon.ParseLoose(body, canon.Limits{MaxBytes: maxFaucetBody, MaxDepth: 2, MaxMembers: 4}); err != nil {
+		return nil, fmt.Errorf("station: faucet: %w", err)
+	}
+	var out faucetResp
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+	raw, err := canon.DecodeHex(out.Tx, -1)
+	if err != nil {
+		return nil, err
+	}
+	return transaction.NewTransactionFromBytes(raw)
+}
+
+// Wallet supplies a payer's funding inputs (design section 7: which UTXOs to
+// spend, and the change policy, are the treasury's or the station wallet's
+// business; value shaping of deposits is a commercial seam).
+type Wallet interface {
+	Inputs(ctx context.Context, sats uint64) ([]settle.WalletInput, *script.Script, error)
+}
+
+// LabWallet mints one lab coin per request to a fresh key of the payer's own
+// derivation (key id "bflow lab wallet <random>", counterparty anyone), and
+// sends funding change to another. Lab only.
+type LabWallet struct {
+	D keys.Deriver
+	F Funder
+}
+
+// Inputs implements Wallet.
+func (w *LabWallet) Inputs(ctx context.Context, sats uint64) ([]settle.WalletInput, *script.Script, error) {
+	if w == nil || w.D == nil || w.F == nil {
+		return nil, nil, errors.New("station: lab wallet not configured")
+	}
+	var r [8]byte
+	if _, err := rand.Read(r[:]); err != nil {
+		return nil, nil, err
+	}
+	id := "bflow lab wallet " + hex.EncodeToString(r[:])
+	pub, err := w.D.DerivePublicKey(id, keys.Anyone(), true)
+	if err != nil {
+		return nil, nil, err
+	}
+	tx, err := w.F.FundKey(ctx, pub, sats)
+	if err != nil {
+		return nil, nil, err
+	}
+	cpub, err := w.D.DerivePublicKey(id+" change", keys.Anyone(), true)
+	if err != nil {
+		return nil, nil, err
+	}
+	change, err := settle.P2PKH(cpub)
+	if err != nil {
+		return nil, nil, err
+	}
+	return []settle.WalletInput{{Tx: tx, Vout: 0, KeyID: id, Counterparty: keys.Anyone()}}, change, nil
+}

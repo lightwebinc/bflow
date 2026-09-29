@@ -1,0 +1,90 @@
+package channel
+
+import (
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
+	"github.com/lightwebinc/bflow/core/keys"
+)
+
+// Lane message types this package owns (design 3.15; names are not frozen,
+// they give way to BRC-103).
+const (
+	TypeOpen             = "CHANNEL_OPEN"
+	TypeOpenAck          = "CHANNEL_OPEN_ACK"
+	TypeFunded           = "CHANNEL_FUNDED"
+	TypeCommitment       = "COMMITMENT"
+	TypeCommitmentResult = "COMMITMENT_RESULT"
+	TypeSettleIntent     = "SETTLE_INTENT"
+	TypeLegSettled       = "LEG_SETTLED"
+	TypeClose            = "CLOSE"
+)
+
+// Open is CHANNEL_OPEN (DESIGN, plus leg and settle_fee_sat, design 3.3
+// step 3): the payer's proposal of a funding leg. The funding transaction is
+// signed but not broadcast; its txid is final, so the refund can spend it.
+type Open struct {
+	ContractHash    [32]byte
+	Leg             uint32
+	FundingOutpoint transaction.Outpoint
+	DepositSat      uint64
+	RefundLockTime  uint32
+	RefundTx        []byte // unsigned refund transaction
+	PayerRefundSig  []byte // strict DER over the refund's sighash, no sighash byte
+	SettleFeeSat    uint64
+}
+
+// OpenAck is CHANNEL_OPEN_ACK: the payee's refund signature, after which the
+// payer may broadcast the funding transaction.
+type OpenAck struct {
+	Leg            uint32
+	PayeeRefundSig []byte
+}
+
+// Funded is CHANNEL_FUNDED (design 3.3 step 4, 3.12 R6): the funding
+// transaction as Atomic BEEF, which the payee SPV-verifies with depth before
+// it counts any commitment on the leg.
+type Funded struct {
+	Leg        uint32
+	AtomicBEEF []byte
+}
+
+// Commitment is COMMITMENT (DESIGN's fields plus leg, design 3.4). It carries
+// no transaction: both sides rebuild it with BuildCommitmentTx.
+type Commitment struct {
+	Channel       keys.ChannelID
+	Leg           uint32
+	Seq           uint32
+	CumulativeSat uint64
+	SummaryHash   [32]byte
+	PayerSig      []byte // strict DER, low S, no sighash byte (SIGHASH_ALL|FORKID)
+}
+
+// ResultAccepted is the COMMITMENT_RESULT reason of an accepted commitment.
+const ResultAccepted = "accepted"
+
+// CommitmentResult is COMMITMENT_RESULT: ResultAccepted or the refusal
+// reason (Reason).
+type CommitmentResult struct {
+	Seq    uint32
+	Reason string
+}
+
+// SettleIntent is SETTLE_INTENT (design 3.9 step 1): a trigger fired on leg.
+type SettleIntent struct {
+	Leg uint32
+}
+
+// LegSettled is LEG_SETTLED (design 3.9 step 4). Seq 0 with a zero Txid
+// says the leg was frozen with nothing to settle (the payer's refund covers
+// its deposit).
+type LegSettled struct {
+	Leg  uint32
+	Seq  uint32
+	Txid chainhash.Hash
+}
+
+// Close is CLOSE {reason} (design 3.11).
+type Close struct {
+	Reason string
+}

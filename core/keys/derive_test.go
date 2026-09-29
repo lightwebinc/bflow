@@ -1,0 +1,226 @@
+package keys
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"flag"
+	"os"
+	"testing"
+
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/util"
+	"github.com/bsv-blockchain/go-sdk/wallet"
+)
+
+var update = flag.Bool("update", false, "rewrite golden files")
+
+const derivationGolden = "../../testdata/keys/derivation.json"
+
+func labChannel() ChannelID { return ChannelID(sha256.Sum256([]byte("bflow lab channel 1"))) }
+
+type derivedKey struct {
+	KeyID   string `json:"key_id"`
+	Owner   string `json:"owner"`
+	Purpose string `json:"purpose"`
+	Pub     string `json:"pub"`
+}
+
+type derivationFile struct {
+	Comment   string       `json:"comment"`
+	Protocol  []any        `json:"protocol"`
+	ChannelID string       `json:"channel_id"`
+	Payer     string       `json:"payer_identity"`
+	Payee     string       `json:"payee_identity"`
+	Keys      []derivedKey `json:"keys"`
+}
+
+// buildVectors derives every key id of design 3.8 from both sides and
+// requires the two sides to agree before writing a vector.
+func buildVectors(t *testing.T) derivationFile {
+	t.Helper()
+	payer, payee := LabDeriver("payer"), LabDeriver("payee")
+	payerID, payeeID := payer.IdentityKey(), payee.IdentityKey()
+	c := labChannel()
+	f := derivationFile{
+		Comment:   "bflow derivation vectors (design 3.8): lab keys LabKey(\"payer\"), LabKey(\"payee\"); every pub is derived on both sides and must agree.",
+		Protocol:  []any{2, ProtocolName},
+		ChannelID: c.String(),
+		Payer:     PubKeyHex(payerID),
+		Payee:     PubKeyHex(payeeID),
+	}
+	add := func(keyID, owner, purpose string, a, b *ec.PublicKey) {
+		t.Helper()
+		if !a.IsEqual(b) {
+			t.Fatalf("%s (%s): the two sides disagree", keyID, purpose)
+		}
+		f.Keys = append(f.Keys, derivedKey{KeyID: keyID, Owner: owner, Purpose: purpose, Pub: PubKeyHex(a)})
+	}
+	for _, leg := range []uint32{1, 2} {
+		pk, err := PayerLegKeys(payer, payeeID, c, leg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ek, err := PayeeLegKeys(payee, payerID, c, leg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		add(FundKeyID(c, leg), "payer", "2-of-2 first key", pk.PayerFund, ek.PayerFund)
+		add(FundKeyID(c, leg), "payee", "2-of-2 second key", pk.PayeeFund, ek.PayeeFund)
+		add(ChangeKeyID(c, leg), "payer", "commitment output 2", pk.PayerChange, ek.PayerChange)
+		add(RefundKeyID(c, leg), "payer", "refund output", pk.PayerRefund, ek.PayerRefund)
+	}
+	for _, seq := range []uint32{1, 2, 4294967294} {
+		a, err := PayeeSettlementKeyByPayer(payer, payeeID, c, seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := PayeeSettlementKey(payee, payerID, c, seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		add(SettlementKeyID(c, seq), "payee", "settlement output 0", a, b)
+	}
+	for _, who := range []struct {
+		name string
+		d    *LocalDeriver
+	}{{"payer", payer}, {"payee", payee}} {
+		self, err := who.d.DerivePublicKey(LaneKeyID(c), Anyone(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, err := LaneKey(who.d.IdentityKey(), c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		add(LaneKeyID(c), who.name, "lane and descriptor signatures, counterparty anyone", self, pub)
+	}
+	return f
+}
+
+func TestDerivationVectors(t *testing.T) {
+	f := buildVectors(t)
+	got, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = append(got, '\n')
+	if *update {
+		if err := os.WriteFile(derivationGolden, got, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(derivationGolden)
+	if err != nil {
+		t.Fatalf("%v (run go test ./core/keys -update to create it)", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("derivation vectors changed; if intended, run go test ./core/keys -update\n%s", got)
+	}
+}
+
+// TestDesignFact1 re-runs design 1.8 fact 1 with go-sdk directly: the payer's
+// GetPublicKey for the payee equals the payee's own forSelf key, and the
+// payee's PrivateKey.DeriveChild with the BRC-43 invoice gives the same point.
+func TestDesignFact1(t *testing.T) {
+	ctx := context.Background()
+	payerKey, payeeKey := LabKey("payer"), LabKey("payee")
+	pw, err := wallet.NewProtoWallet(wallet.ProtoWalletArgs{Type: wallet.ProtoWalletArgsTypePrivateKey, PrivateKey: payerKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ew, err := wallet.NewProtoWallet(wallet.ProtoWalletArgs{Type: wallet.ProtoWalletArgsTypePrivateKey, PrivateKey: payeeKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyID := SettlementKeyID(labChannel(), 1)
+	a, err := pw.GetPublicKey(ctx, wallet.GetPublicKeyArgs{
+		EncryptionArgs: wallet.EncryptionArgs{ProtocolID: Protocol, KeyID: keyID, Counterparty: Other(payeeKey.PubKey())},
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := ew.GetPublicKey(ctx, wallet.GetPublicKeyArgs{
+		EncryptionArgs: wallet.EncryptionArgs{ProtocolID: Protocol, KeyID: keyID, Counterparty: Other(payerKey.PubKey())},
+		ForSelf:        util.BoolPtr(true),
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := payeeKey.DeriveChild(payerKey.PubKey(), Invoice(keyID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.PublicKey.IsEqual(b.PublicKey) || !a.PublicKey.IsEqual(child.PubKey()) {
+		t.Fatal("design fact 1 does not hold")
+	}
+	if Invoice(keyID) != "2-pay per flow-"+labChannel().String()+" 1" {
+		t.Fatalf("invoice %q", Invoice(keyID))
+	}
+}
+
+func TestKeyIDs(t *testing.T) {
+	c := labChannel()
+	h := c.String()
+	for got, want := range map[string]string{
+		SettlementKeyID(c, 1):          h + " 1",
+		SettlementKeyID(c, 4294967294): h + " 4294967294",
+		FundKeyID(c, 0):                h + " fund 0",
+		FundKeyID(c, 12):               h + " fund 12",
+		ChangeKeyID(c, 3):              h + " change 3",
+		RefundKeyID(c, 3):              h + " refund 3",
+		LaneKeyID(c):                   h + " lane",
+	} {
+		if got != want {
+			t.Errorf("got %q want %q", got, want)
+		}
+	}
+	back, err := ParseChannelID(h)
+	if err != nil || back != c {
+		t.Fatal("channel id round trip")
+	}
+	for _, s := range []string{h[:62], h + "00", "0x" + h[2:], "A" + h[1:]} {
+		if _, err := ParseChannelID(s); err == nil {
+			t.Errorf("ParseChannelID(%q) accepted", s)
+		}
+	}
+	x, err := NewChannelID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	y, _ := NewChannelID()
+	if x == y {
+		t.Fatal("two random channel ids collided")
+	}
+}
+
+func TestLocalDeriverRefusesNil(t *testing.T) {
+	if _, err := NewLocalDeriver(nil); err == nil {
+		t.Fatal("nil root accepted")
+	}
+	if _, err := LabDeriver("x").SignDigest("k", Anyone(), make([]byte, 31)); err == nil {
+		t.Fatal("short digest signed")
+	}
+	if _, err := PayerLegKeys(LabDeriver("x"), nil, labChannel(), 1); err == nil {
+		t.Fatal("nil counterparty accepted")
+	}
+	if _, err := AnyonePublicKey(nil, "k"); err == nil {
+		t.Fatal("nil owner accepted")
+	}
+}
+
+func TestLegKeysDistinct(t *testing.T) {
+	k, err := PayerLegKeys(LabDeriver("payer"), LabKey("payee").PubKey(), labChannel(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, p := range []*ec.PublicKey{k.PayerFund, k.PayeeFund, k.PayerChange, k.PayerRefund} {
+		s := PubKeyHex(p)
+		if seen[s] {
+			t.Fatal("two leg keys coincide")
+		}
+		seen[s] = true
+	}
+}

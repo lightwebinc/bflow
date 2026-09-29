@@ -1,0 +1,339 @@
+package channel
+
+import (
+	"fmt"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
+	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/settle"
+)
+
+// Body bounds (PoC bounds, not frozen). Every decoder checks the document's
+// length before it parses, and each hex field's length before it decodes.
+const (
+	// MaxRefundTxBytes bounds an unsigned refund (one input, one output:
+	// about 85 bytes).
+	MaxRefundTxBytes = 512
+	// MaxSigBytes is the longest strict DER signature.
+	MaxSigBytes = 72
+	// MaxReasonLen bounds a CLOSE or COMMITMENT_RESULT reason.
+	MaxReasonLen = 64
+)
+
+var (
+	smallLimits  = canon.Limits{MaxBytes: 2048, MaxDepth: 2, MaxMembers: 16}
+	fundedLimits = canon.Limits{MaxBytes: 2*settle.MaxBEEFBytes + 256, MaxDepth: 2, MaxMembers: 8}
+)
+
+func wireErr(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrWire, fmt.Sprintf(format, args...))
+}
+
+// hexField decodes a hex field of at most max bytes (exactly n when n >= 0).
+func hexField(name, s string, n, max int) ([]byte, error) {
+	if max >= 0 && len(s) > 2*max {
+		return nil, wireErr("%s above %d bytes", name, max)
+	}
+	b, err := canon.DecodeHex(s, n)
+	if err != nil {
+		return nil, wireErr("%s: %v", name, err)
+	}
+	return b, nil
+}
+
+func hash32(name, s string) ([32]byte, error) {
+	var h [32]byte
+	b, err := hexField(name, s, 32, 32)
+	if err != nil {
+		return h, err
+	}
+	copy(h[:], b)
+	return h, nil
+}
+
+// txid fields are in display order (reversed), as block explorers and ARC
+// write them.
+func txidField(name, s string) (chainhash.Hash, error) {
+	if err := canon.ValidHex(s, 32); err != nil {
+		return chainhash.Hash{}, wireErr("%s: %v", name, err)
+	}
+	h, err := chainhash.NewHashFromHex(s)
+	if err != nil {
+		return chainhash.Hash{}, wireErr("%s: %v", name, err)
+	}
+	return *h, nil
+}
+
+func sigField(name, s string) ([]byte, error) {
+	b, err := hexField(name, s, -1, MaxSigBytes)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) == 0 {
+		return nil, wireErr("%s is empty", name)
+	}
+	return b, nil
+}
+
+// validReason: [a-z0-9_-], 1 to MaxReasonLen bytes, starting with a letter.
+func validReason(s string) bool {
+	if len(s) == 0 || len(s) > MaxReasonLen || s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+type openWire struct {
+	ContractHash   string `json:"contract_hash"`
+	DepositSat     uint64 `json:"deposit_sat"`
+	FundingTxid    string `json:"funding_txid"`
+	FundingVout    uint32 `json:"funding_vout"`
+	Leg            uint32 `json:"leg"`
+	PayerRefundSig string `json:"payer_refund_sig"`
+	RefundLocktime uint32 `json:"refund_locktime"`
+	RefundTx       string `json:"refund_tx"`
+	SettleFeeSat   uint64 `json:"settle_fee_sat"`
+}
+
+// Encode writes CHANNEL_OPEN's canonical body.
+func (o *Open) Encode() ([]byte, error) {
+	if len(o.RefundTx) > MaxRefundTxBytes || len(o.PayerRefundSig) > MaxSigBytes {
+		return nil, wireErr("open field above its bound")
+	}
+	return canon.Marshal(openWire{
+		ContractHash: fmt.Sprintf("%x", o.ContractHash[:]), DepositSat: o.DepositSat,
+		FundingTxid: o.FundingOutpoint.Txid.String(), FundingVout: o.FundingOutpoint.Index,
+		Leg: o.Leg, PayerRefundSig: fmt.Sprintf("%x", o.PayerRefundSig), RefundLocktime: o.RefundLockTime,
+		RefundTx: fmt.Sprintf("%x", o.RefundTx), SettleFeeSat: o.SettleFeeSat,
+	})
+}
+
+// DecodeOpen reads a canonical CHANNEL_OPEN body.
+func DecodeOpen(b []byte) (*Open, error) {
+	var w openWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("open: %v", err)
+	}
+	o := &Open{DepositSat: w.DepositSat, Leg: w.Leg, RefundLockTime: w.RefundLocktime, SettleFeeSat: w.SettleFeeSat}
+	var err error
+	if o.ContractHash, err = hash32("contract_hash", w.ContractHash); err != nil {
+		return nil, err
+	}
+	txid, err := txidField("funding_txid", w.FundingTxid)
+	if err != nil {
+		return nil, err
+	}
+	o.FundingOutpoint = transaction.Outpoint{Txid: txid, Index: w.FundingVout}
+	if o.PayerRefundSig, err = sigField("payer_refund_sig", w.PayerRefundSig); err != nil {
+		return nil, err
+	}
+	if o.RefundTx, err = hexField("refund_tx", w.RefundTx, -1, MaxRefundTxBytes); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+type openAckWire struct {
+	Leg            uint32 `json:"leg"`
+	PayeeRefundSig string `json:"payee_refund_sig"`
+}
+
+// Encode writes CHANNEL_OPEN_ACK's canonical body.
+func (a *OpenAck) Encode() ([]byte, error) {
+	if len(a.PayeeRefundSig) > MaxSigBytes {
+		return nil, wireErr("signature above its bound")
+	}
+	return canon.Marshal(openAckWire{Leg: a.Leg, PayeeRefundSig: fmt.Sprintf("%x", a.PayeeRefundSig)})
+}
+
+// DecodeOpenAck reads a canonical CHANNEL_OPEN_ACK body.
+func DecodeOpenAck(b []byte) (*OpenAck, error) {
+	var w openAckWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("open ack: %v", err)
+	}
+	sig, err := sigField("payee_refund_sig", w.PayeeRefundSig)
+	if err != nil {
+		return nil, err
+	}
+	return &OpenAck{Leg: w.Leg, PayeeRefundSig: sig}, nil
+}
+
+type fundedWire struct {
+	AtomicBEEF string `json:"atomic_beef"`
+	Leg        uint32 `json:"leg"`
+}
+
+// Encode writes CHANNEL_FUNDED's canonical body.
+func (f *Funded) Encode() ([]byte, error) {
+	if len(f.AtomicBEEF) > settle.MaxBEEFBytes {
+		return nil, wireErr("atomic_beef above %d bytes", settle.MaxBEEFBytes)
+	}
+	return canon.Marshal(fundedWire{AtomicBEEF: fmt.Sprintf("%x", f.AtomicBEEF), Leg: f.Leg})
+}
+
+// DecodeFunded reads a canonical CHANNEL_FUNDED body.
+func DecodeFunded(b []byte) (*Funded, error) {
+	var w fundedWire
+	if err := canon.Unmarshal(b, fundedLimits, &w); err != nil {
+		return nil, wireErr("funded: %v", err)
+	}
+	beef, err := hexField("atomic_beef", w.AtomicBEEF, -1, settle.MaxBEEFBytes)
+	if err != nil {
+		return nil, err
+	}
+	return &Funded{Leg: w.Leg, AtomicBEEF: beef}, nil
+}
+
+type commitmentWire struct {
+	ChannelID        string `json:"channel_id"`
+	CumulativeSat    uint64 `json:"cumulative_sat"`
+	Leg              uint32 `json:"leg"`
+	PayerSig         string `json:"payer_sig"`
+	Seq              uint32 `json:"seq"`
+	UsageSummaryHash string `json:"usage_summary_hash"`
+}
+
+// Encode writes COMMITMENT's canonical body.
+func (c *Commitment) Encode() ([]byte, error) {
+	if len(c.PayerSig) > MaxSigBytes {
+		return nil, wireErr("signature above its bound")
+	}
+	return canon.Marshal(commitmentWire{
+		ChannelID: c.Channel.String(), CumulativeSat: c.CumulativeSat, Leg: c.Leg,
+		PayerSig: fmt.Sprintf("%x", c.PayerSig), Seq: c.Seq, UsageSummaryHash: fmt.Sprintf("%x", c.SummaryHash[:]),
+	})
+}
+
+// DecodeCommitment reads a canonical COMMITMENT body.
+func DecodeCommitment(b []byte) (*Commitment, error) {
+	var w commitmentWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("commitment: %v", err)
+	}
+	id, err := keys.ParseChannelID(w.ChannelID)
+	if err != nil {
+		return nil, wireErr("channel_id: %v", err)
+	}
+	c := &Commitment{Channel: id, CumulativeSat: w.CumulativeSat, Leg: w.Leg, Seq: w.Seq}
+	if c.SummaryHash, err = hash32("usage_summary_hash", w.UsageSummaryHash); err != nil {
+		return nil, err
+	}
+	if c.PayerSig, err = sigField("payer_sig", w.PayerSig); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+type resultWire struct {
+	Reason string `json:"reason"`
+	Seq    uint32 `json:"seq"`
+}
+
+// Encode writes COMMITMENT_RESULT's canonical body.
+func (r *CommitmentResult) Encode() ([]byte, error) {
+	if !validReason(r.Reason) {
+		return nil, wireErr("reason %q", r.Reason)
+	}
+	return canon.Marshal(resultWire{Reason: r.Reason, Seq: r.Seq})
+}
+
+// DecodeCommitmentResult reads a canonical COMMITMENT_RESULT body.
+func DecodeCommitmentResult(b []byte) (*CommitmentResult, error) {
+	var w resultWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("result: %v", err)
+	}
+	if !validReason(w.Reason) {
+		return nil, wireErr("reason is not a token")
+	}
+	return &CommitmentResult{Seq: w.Seq, Reason: w.Reason}, nil
+}
+
+// ResultOf is the COMMITMENT_RESULT for an Accept outcome.
+func ResultOf(seq uint32, err error) *CommitmentResult {
+	if err == nil {
+		return &CommitmentResult{Seq: seq, Reason: ResultAccepted}
+	}
+	r := Reason(err)
+	if r == "" {
+		r = "invalid"
+	}
+	return &CommitmentResult{Seq: seq, Reason: r}
+}
+
+type settleIntentWire struct {
+	Leg uint32 `json:"leg"`
+}
+
+// Encode writes SETTLE_INTENT's canonical body.
+func (s *SettleIntent) Encode() ([]byte, error) { return canon.Marshal(settleIntentWire{Leg: s.Leg}) }
+
+// DecodeSettleIntent reads a canonical SETTLE_INTENT body.
+func DecodeSettleIntent(b []byte) (*SettleIntent, error) {
+	var w settleIntentWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("settle intent: %v", err)
+	}
+	return &SettleIntent{Leg: w.Leg}, nil
+}
+
+type legSettledWire struct {
+	Leg  uint32 `json:"leg"`
+	Seq  uint32 `json:"seq"`
+	Txid string `json:"txid"`
+}
+
+// Encode writes LEG_SETTLED's canonical body.
+func (s *LegSettled) Encode() ([]byte, error) {
+	return canon.Marshal(legSettledWire{Leg: s.Leg, Seq: s.Seq, Txid: s.Txid.String()})
+}
+
+// DecodeLegSettled reads a canonical LEG_SETTLED body.
+func DecodeLegSettled(b []byte) (*LegSettled, error) {
+	var w legSettledWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("leg settled: %v", err)
+	}
+	txid, err := txidField("txid", w.Txid)
+	if err != nil {
+		return nil, err
+	}
+	if (w.Seq == 0) != (txid == chainhash.Hash{}) {
+		return nil, wireErr("seq 0 goes with a zero txid, and only it")
+	}
+	return &LegSettled{Leg: w.Leg, Seq: w.Seq, Txid: txid}, nil
+}
+
+type closeWire struct {
+	Reason string `json:"reason"`
+}
+
+// Encode writes CLOSE's canonical body.
+func (c *Close) Encode() ([]byte, error) {
+	if !validReason(c.Reason) {
+		return nil, wireErr("reason %q", c.Reason)
+	}
+	return canon.Marshal(closeWire{Reason: c.Reason})
+}
+
+// DecodeClose reads a canonical CLOSE body.
+func DecodeClose(b []byte) (*Close, error) {
+	var w closeWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("close: %v", err)
+	}
+	if !validReason(w.Reason) {
+		return nil, wireErr("reason is not a token")
+	}
+	return &Close{Reason: w.Reason}, nil
+}

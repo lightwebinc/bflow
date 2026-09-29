@@ -1,0 +1,1233 @@
+package station
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
+	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/enforce"
+	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/lane"
+	"github.com/lightwebinc/bflow/internal/settle"
+	"github.com/lightwebinc/bflow/internal/summary"
+)
+
+// Server is a payee: it listens on the payment lane (loopback only in the
+// PoC), accepts contracts, and runs one Station per channel. In bound mode it
+// is the operator's channel service and key holder (the claim and treasury
+// stand-in: it counter-signs refunds and completes settlements); in
+// sovereign mode it is the station's payee half.
+type Server struct {
+	mu       sync.Mutex
+	propMu   sync.Mutex // serialises CONTRACT_PROPOSE handling (the admission bounds)
+	cfg      Config
+	lim      Limits
+	stateDir string
+	stations map[string]*Station
+	failed   map[string]*failedRestore
+	reg      *channel.Registry
+	preSeq   map[string]uint64
+	replay   *lane.Replay
+	verifier lane.Verifier
+	ln       *lane.Listener
+	conns    map[*lane.Conn]int // live connections -> contracts accepted on each
+	wg       sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
+}
+
+// Limits bound what unauthenticated proposers can make a payee server hold
+// (PoC bounds, labelled; admission control proper, such as identity
+// certificates, a proof of funds before acceptance or the broker's subject
+// records, is the operations seam, docs/seams.md).
+type Limits struct {
+	// MaxChannels bounds the stations a server holds (default 4096).
+	MaxChannels int
+	// MaxUnfunded bounds accepted contracts with no funded leg yet (default
+	// 64): each holds a station and a state file.
+	MaxUnfunded int
+	// MaxUnfundedPerPayer bounds them per payer identity (default 2).
+	MaxUnfundedPerPayer int
+	// MaxAcceptsPerConn bounds the contracts accepted on one connection
+	// (default 4).
+	MaxAcceptsPerConn int
+	// UnfundedTTL expires an accepted contract whose first leg is not
+	// funded within it (default 1 hour): its station and state file are
+	// dropped (its channel id stays claimed).
+	UnfundedTTL time.Duration
+	// RestoreRetry is how often a channel whose restore failed is retried
+	// (default 30 s).
+	RestoreRetry time.Duration
+}
+
+func (l *Limits) defaults() {
+	if l.MaxChannels <= 0 {
+		l.MaxChannels = 4096
+	}
+	if l.MaxUnfunded <= 0 {
+		l.MaxUnfunded = 64
+	}
+	if l.MaxUnfundedPerPayer <= 0 {
+		l.MaxUnfundedPerPayer = 2
+	}
+	if l.MaxAcceptsPerConn <= 0 {
+		l.MaxAcceptsPerConn = 4
+	}
+	if l.UnfundedTTL <= 0 {
+		l.UnfundedTTL = time.Hour
+	}
+	if l.RestoreRetry <= 0 {
+		l.RestoreRetry = 30 * time.Second
+	}
+}
+
+// failedRestore is a channel whose state file did not restore: kept on disk
+// untouched, its channel id refused to new proposals, its gate held on the
+// persisted snapshot (when it could be read), and retried by Sweep.
+type failedRestore struct {
+	path string
+	err  error
+	gate *enforce.Gate
+	next time.Time
+}
+
+// NewServer returns a payee server. cfg is the template every channel's
+// station uses (Role payee, the payee's deriver, schedules, chain, board);
+// stateDir, when set, holds one state file per channel and is restored
+// from.
+//
+// A channel whose state file does not restore does not stop the server: it
+// is logged, its file is kept, its gate is held on the persisted snapshot,
+// and Sweep retries it (a chain outage at restart is ErrRetry, not a bad
+// file).
+func NewServer(ctx context.Context, cfg Config, stateDir string) (*Server, error) {
+	cfg.Role = contract.RolePayee
+	if err := cfg.check(); err != nil {
+		return nil, err
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	sv := &Server{
+		cfg: cfg, lim: cfg.Limits, stateDir: stateDir, stations: map[string]*Station{}, failed: map[string]*failedRestore{},
+		reg: channel.NewRegistry(), preSeq: map[string]uint64{}, conns: map[*lane.Conn]int{}, ctx: cctx, cancel: cancel,
+	}
+	sv.lim.defaults()
+	// The pre-contract window only refuses duplicate proposals (which are
+	// idempotent anyway): it evicts its oldest entry rather than refuse
+	// every newcomer once full.
+	sv.replay = lane.NewReplay(lane.ReplayConfig{Freshness: cfg.Freshness, Now: cfg.Now, Evict: true})
+	if stateDir == "" {
+		return sv, nil
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		cancel()
+		return nil, err
+	}
+	ents, err := os.ReadDir(stateDir)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	for _, e := range ents {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".json") || len(name) != 64+5 {
+			continue
+		}
+		c := cfg
+		c.StatePath = filepath.Join(stateDir, name)
+		st, err := Restore(ctx, c)
+		if err != nil {
+			sv.restoreFailed(name[:64], c.StatePath, err)
+			continue
+		}
+		sv.install(st)
+	}
+	return sv, nil
+}
+
+// install registers a restored station.
+func (sv *Server) install(st *Station) {
+	chID := st.Channel()
+	payer, _ := st.Contract().PayerKey()
+	_ = sv.reg.Claim(payer, chID)
+	sv.mu.Lock()
+	sv.stations[chID.String()] = st
+	delete(sv.failed, chID.String())
+	sv.mu.Unlock()
+}
+
+// logf reports a server-level event through cfg.Log.
+func (sv *Server) logf(ch, kind, format string, args ...any) {
+	if sv.cfg.Log != nil {
+		sv.cfg.Log(contract.RolePayee, ch, Event{At: fmtTime(sv.cfg.Now().UTC()), Kind: kind, Detail: fmt.Sprintf(format, args...)})
+	}
+}
+
+// restoreFailed records a channel whose restore failed and holds its gate
+// on the persisted snapshot.
+func (sv *Server) restoreFailed(ch, path string, err error) {
+	f := &failedRestore{path: path, err: err, next: sv.cfg.Now().Add(sv.lim.RestoreRetry)}
+	g, funded := heldGate(sv.cfg, path)
+	if g != nil && g.Config().Channel == ch {
+		f.gate = g
+		if funded && sv.cfg.Board != nil {
+			sv.cfg.Board.Add(g)
+		}
+	}
+	sv.mu.Lock()
+	sv.failed[ch] = f
+	sv.mu.Unlock()
+	sv.logf(ch, "restore_failed", "%v (state file kept; gate held on its snapshot; retried every %s)", err, sv.lim.RestoreRetry)
+}
+
+// heldGate rebuilds a channel's gate from its state file alone (no journal
+// replay, no chain): the persisted gate snapshot, and whether a leg was ever
+// funded. It returns nil when the file cannot be read.
+func heldGate(cfg Config, path string) (*enforce.Gate, bool) {
+	sf, err := readState(path)
+	if err != nil {
+		return nil, false
+	}
+	c, err := contract.Decode(sf.Contract)
+	if err != nil {
+		return nil, false
+	}
+	g, err := newGateFor(c, cfg.Escalator, func() time.Time { return cfg.Now().UTC() })
+	if err != nil {
+		return nil, false
+	}
+	if sf.Snap.Gate != nil {
+		_ = g.Restore(*sf.Snap.Gate)
+	}
+	funded := false
+	for _, l := range sf.Snap.Legs {
+		if l != nil && (l.State == "funded" || l.State == "settled") {
+			funded = true
+		}
+	}
+	return g, funded
+}
+
+// Failed lists the channels whose restore failed, with the reason.
+func (sv *Server) Failed() map[string]string {
+	sv.mu.Lock()
+	defer sv.mu.Unlock()
+	out := make(map[string]string, len(sv.failed))
+	for ch, f := range sv.failed {
+		out[ch] = f.err.Error()
+	}
+	return out
+}
+
+// Sweep is the server's housekeeping, run every tick (Step runs it): it
+// retries failed restores, ticks their held gates (so a held funded gate
+// goes stale and then throttles, never drops), and expires accepted
+// contracts that were never funded within Limits.UnfundedTTL.
+func (sv *Server) Sweep(ctx context.Context) {
+	now := sv.cfg.Now()
+	sv.mu.Lock()
+	var retry []string
+	for ch, f := range sv.failed {
+		if f.gate != nil {
+			f.gate.Tick(now.UTC())
+		}
+		if !now.Before(f.next) {
+			f.next = now.Add(sv.lim.RestoreRetry)
+			retry = append(retry, ch)
+		}
+	}
+	sv.mu.Unlock()
+	sort.Strings(retry)
+	for _, ch := range retry {
+		sv.mu.Lock()
+		f := sv.failed[ch]
+		sv.mu.Unlock()
+		if f == nil {
+			continue
+		}
+		c := sv.cfg
+		c.StatePath = f.path
+		st, err := Restore(ctx, c)
+		if err != nil {
+			sv.mu.Lock()
+			f.err = err
+			sv.mu.Unlock()
+			continue
+		}
+		sv.install(st)
+		sv.logf(ch, "restore", "channel restored on retry")
+	}
+	for _, st := range sv.Stations() {
+		st.mu.Lock()
+		expire := false
+		if st.snap.Status == StatusAccepted && !st.snap.Closed && !st.gone && !st.fundedOnceLocked() {
+			if at, err := canon.ParseTime(st.snap.AcceptedAt); err == nil && now.Sub(at) >= sv.lim.UnfundedTTL {
+				expire = true
+				st.gone = true
+				st.logLocked("contract_expired", "no leg funded within %s of acceptance: station and state file dropped (the channel id stays claimed)", sv.lim.UnfundedTTL)
+			}
+		}
+		path, ch := st.cfg.StatePath, st.ch.String()
+		st.mu.Unlock()
+		if !expire {
+			continue
+		}
+		sv.mu.Lock()
+		delete(sv.stations, ch)
+		sv.mu.Unlock()
+		if sv.cfg.Board != nil {
+			if g := sv.cfg.Board.Gate(ch); g != nil && g == st.Gate() {
+				sv.cfg.Board.Remove(ch)
+			}
+		}
+		if path != "" {
+			_ = os.Remove(path)
+		}
+	}
+}
+
+// Listen starts serving the payment lane on a loopback address.
+func (sv *Server) Listen(addr string) error {
+	ln, err := lane.Listen(addr, sv.cfg.Lane, 0)
+	if err != nil {
+		return err
+	}
+	sv.mu.Lock()
+	sv.ln = ln
+	sv.mu.Unlock()
+	sv.wg.Add(1)
+	go func() {
+		defer sv.wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			sv.mu.Lock()
+			sv.conns[c] = 0
+			sv.mu.Unlock()
+			sv.wg.Add(1)
+			go func() {
+				defer sv.wg.Done()
+				sv.serveConn(c)
+				sv.mu.Lock()
+				delete(sv.conns, c)
+				sv.mu.Unlock()
+			}()
+		}
+	}()
+	return nil
+}
+
+// Addr is the lane address.
+func (sv *Server) Addr() string {
+	sv.mu.Lock()
+	defer sv.mu.Unlock()
+	if sv.ln == nil {
+		return ""
+	}
+	return sv.ln.Addr().String()
+}
+
+// Close stops the listener and every connection and waits for them.
+func (sv *Server) Close() {
+	sv.cancel()
+	sv.mu.Lock()
+	if sv.ln != nil {
+		_ = sv.ln.Close()
+	}
+	for c := range sv.conns {
+		_ = c.Close()
+	}
+	sv.mu.Unlock()
+	sv.wg.Wait()
+}
+
+// Station returns a channel's station, or nil.
+func (sv *Server) Station(channelID string) *Station {
+	sv.mu.Lock()
+	defer sv.mu.Unlock()
+	return sv.stations[channelID]
+}
+
+// Stations lists the stations by channel id.
+func (sv *Server) Stations() []*Station {
+	sv.mu.Lock()
+	defer sv.mu.Unlock()
+	ids := make([]string, 0, len(sv.stations))
+	for id := range sv.stations {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]*Station, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, sv.stations[id])
+	}
+	return out
+}
+
+// Step runs the server's Sweep and every station's step.
+func (sv *Server) Step(ctx context.Context) {
+	sv.Sweep(ctx)
+	for _, st := range sv.Stations() {
+		st.Step(ctx)
+	}
+}
+
+func (sv *Server) serveConn(c *lane.Conn) {
+	for {
+		e, raw, err := c.Recv()
+		if err != nil {
+			if errors.Is(err, lane.ErrEnvelope) {
+				continue // counted against the connection by Recv
+			}
+			return
+		}
+		sv.route(c, e, raw)
+		c.MarkHandled()
+	}
+}
+
+func (sv *Server) route(c *lane.Conn, e *lane.Envelope, raw []byte) {
+	if e.Type == contract.TypePropose {
+		sv.onPropose(c, e, raw)
+		return
+	}
+	st := sv.Station(e.ChannelID)
+	if st == nil {
+		_ = c.Fault()
+		return
+	}
+	st.Handle(sv.ctx, c, e, raw)
+}
+
+// ConnStats sums the frame counters of the server's live connections.
+func (sv *Server) ConnStats() lane.Stats {
+	sv.mu.Lock()
+	defer sv.mu.Unlock()
+	var t lane.Stats
+	for c := range sv.conns {
+		st := c.Stats()
+		t.Queued += st.Queued
+		t.Written += st.Written
+		t.Handled += st.Handled
+	}
+	return t
+}
+
+// onPropose handles CONTRACT_PROPOSE: the proposal is signed by the payer
+// party of the contract it carries, for this payee, on a channel id not used
+// with this payer before, pinning schedules this payee holds, and acceptable
+// to the payee's policy. It answers CONTRACT_ACCEPT or CONTRACT_REJECT
+// (with a counter-proposal when the policy offers one).
+func (sv *Server) onPropose(conn *lane.Conn, e *lane.Envelope, raw []byte) {
+	sv.propMu.Lock()
+	defer sv.propMu.Unlock()
+	pb, err := contract.DecodePropose(e.Body)
+	if err != nil {
+		_ = conn.Fault()
+		return
+	}
+	c := &pb.Contract
+	if c.ChannelID != e.ChannelID {
+		_ = conn.Fault()
+		return
+	}
+	if err := sv.replay.Check(e); err != nil {
+		_ = conn.Fault()
+		return
+	}
+	u, err := e.Unsigned()
+	if err != nil {
+		return
+	}
+	sig, err := hex.DecodeString(e.Sig)
+	if err != nil {
+		_ = conn.Fault()
+		return
+	}
+	role, err := contract.VerifyParty(c, e.Sender, u, sig)
+	if err != nil || role != contract.RolePayer {
+		_ = conn.Fault()
+		return
+	}
+	if err := sv.replay.Commit(e); err != nil {
+		return
+	}
+	self := sv.cfg.Deriver.IdentityKey()
+	if r, err := c.RoleOf(self); err != nil || r != contract.RolePayee {
+		sv.reject(conn, c, "not_payee", nil)
+		return
+	}
+	if old := sv.Station(c.ChannelID); old != nil {
+		old.mu.Lock()
+		same := old.hash == mustHash(c)
+		status := old.snap.Status
+		old.mu.Unlock()
+		if same && status == StatusAccepted {
+			// A resend of an accepted proposal: answer ACCEPT again on the
+			// connection that asked, without making it the channel's
+			// connection (a replayed proposal must not redirect it).
+			old.mu.Lock()
+			if b, err := (&contract.AcceptBody{ContractHash: hex.EncodeToString(old.hash[:])}).Encode(); err == nil {
+				old.snap.OutSeq++
+				if e, err := lane.Seal(lane.DeriverSigner{D: old.cfg.Deriver}, old.ch, contract.TypeAccept, old.snap.OutSeq, old.now(), b); err == nil {
+					_ = conn.Send(e)
+				}
+			}
+			old.finishLocked()
+			old.mu.Unlock()
+			return
+		}
+		sv.reject(conn, c, "channel_id_in_use", nil)
+		return
+	}
+	if reason := sv.admit(conn, c); reason != "" {
+		sv.reject(conn, c, reason, nil)
+		return
+	}
+	scfg := sv.cfg
+	if sv.stateDir != "" {
+		scfg.StatePath = filepath.Join(sv.stateDir, c.ChannelID+".json")
+	}
+	st, err := newStation(scfg, c)
+	if err != nil {
+		reason := "invalid"
+		if errors.Is(err, ErrPolicy) {
+			reason = "rate_schedule_not_held"
+		}
+		var counter *contract.Contract
+		if sv.cfg.Policy.AcceptContract != nil {
+			_, counter = sv.cfg.Policy.AcceptContract(c)
+		}
+		sv.reject(conn, c, reason, counter)
+		return
+	}
+	if sv.cfg.Policy.AcceptContract != nil {
+		if reason, counter := sv.cfg.Policy.AcceptContract(c); reason != "" {
+			sv.reject(conn, c, reason, counter)
+			return
+		}
+	}
+	payer, _ := c.PayerKey()
+	if err := sv.reg.Claim(payer, st.ch); err != nil {
+		sv.reject(conn, c, "channel_id_reused", nil)
+		return
+	}
+	st.mu.Lock()
+	sv.mu.Lock()
+	st.snap.OutSeq = sv.preSeq[c.ChannelID]
+	sv.stations[c.ChannelID] = st
+	if _, ok := sv.conns[conn]; ok {
+		sv.conns[conn]++
+	}
+	sv.mu.Unlock()
+	st.attachLocked(conn)
+	st.snap.Status = StatusAccepted
+	st.snap.AcceptedAt = fmtTime(st.now())
+	st.snap.ProposeEnv = append(json.RawMessage(nil), raw...)
+	st.teeLocked(teeEnv, raw)
+	ab, err := contract.Accept(c)
+	if err == nil {
+		var b []byte
+		if b, err = ab.Encode(); err == nil {
+			_ = st.sendLocked(contract.TypeAccept, b)
+			st.snap.AcceptEnv = st.lastSent
+		}
+	}
+	st.logLocked("contract", "accepted contract %x (%s, %s, subjects %v)", st.hash[:6], c.Arrangement.Mode, c.Arrangement.LeafSchema, c.Arrangement.Subjects)
+	// The gate goes on the board once a leg is funded (boardLocked): an
+	// unfunded contract names no subject in the feed.
+	st.finishLocked()
+	st.mu.Unlock()
+}
+
+// admit applies the admission bounds and subject ownership to a proposal
+// that verified, returning a CONTRACT_REJECT reason or "". Called under
+// propMu.
+func (sv *Server) admit(conn *lane.Conn, c *contract.Contract) string {
+	payer := c.Parties.Payer.IdentityKey
+	sv.mu.Lock()
+	_, failed := sv.failed[c.ChannelID]
+	perConn := sv.conns[conn]
+	sv.mu.Unlock()
+	switch {
+	case failed:
+		return "channel_unavailable"
+	case perConn >= sv.lim.MaxAcceptsPerConn:
+		return "too_many_contracts_on_connection"
+	}
+	if !sv.subjectAllowed(c) {
+		return "subject_not_payer"
+	}
+	sts := sv.Stations()
+	if len(sts) >= sv.lim.MaxChannels {
+		return "server_full"
+	}
+	unfunded, mine := 0, 0
+	for _, st := range sts {
+		st.mu.Lock()
+		open := !st.snap.Closed && !st.gone
+		funded := st.fundedOnceLocked()
+		other := st.c.Parties.Payer.IdentityKey
+		var held string
+		if open && other != payer {
+			for _, s := range st.c.Arrangement.Subjects {
+				if slices.Contains(c.Arrangement.Subjects, s) {
+					held = s
+					break
+				}
+			}
+		}
+		st.mu.Unlock()
+		if held != "" {
+			// Another payer's open channel pays for this subject: a second
+			// payer may not name it (the feed would otherwise merge a
+			// stranger's state into the owner's).
+			return "subject_held"
+		}
+		if open && !funded {
+			unfunded++
+			if other == payer {
+				mine++
+			}
+		}
+	}
+	switch {
+	case unfunded >= sv.lim.MaxUnfunded:
+		return "too_many_unfunded"
+	case mine >= sv.lim.MaxUnfundedPerPayer:
+		return "too_many_unfunded_for_payer"
+	}
+	return ""
+}
+
+// subjectAllowed is subject ownership at proposal time. Policy.SubjectAllowed
+// decides when set (the broker record seam); by default a bgw-v1 subject, a
+// publisher key, must be the payer's own identity key (a network paying on a
+// publisher's behalf needs that seam), and other schemas' subjects are first
+// come, first held (subjectHeld).
+func (sv *Server) subjectAllowed(c *contract.Contract) bool {
+	for _, s := range c.Arrangement.Subjects {
+		if f := sv.cfg.Policy.SubjectAllowed; f != nil {
+			if !f(c, s) {
+				return false
+			}
+			continue
+		}
+		if c.Arrangement.LeafSchema == contract.SchemaBgwV1 && s != c.Parties.Payer.IdentityKey {
+			return false
+		}
+	}
+	return true
+}
+
+func mustHash(c *contract.Contract) [32]byte {
+	h, _ := c.Hash()
+	return h
+}
+
+// reject answers CONTRACT_REJECT, signed on the proposal's channel with the
+// server's pre-contract lane counter (a later station continues it).
+func (sv *Server) reject(conn *lane.Conn, c *contract.Contract, reason string, counter *contract.Contract) {
+	rb, err := contract.Reject(c, reason, counter)
+	if err != nil {
+		if rb, err = contract.Reject(c, reason, nil); err != nil {
+			return
+		}
+	}
+	b, err := rb.Encode()
+	if err != nil {
+		return
+	}
+	ch, err := c.Channel()
+	if err != nil {
+		return
+	}
+	sv.mu.Lock()
+	sv.preSeq[c.ChannelID]++
+	seq := sv.preSeq[c.ChannelID]
+	sv.mu.Unlock()
+	e, err := lane.Seal(lane.DeriverSigner{D: sv.cfg.Deriver}, ch, contract.TypeReject, seq, sv.cfg.Now().UTC(), b)
+	if err != nil {
+		return
+	}
+	_ = conn.Send(e)
+}
+
+// --- the payee station ---
+
+func (s *Station) handlePayeeLocked(ctx context.Context, e *lane.Envelope, raw []byte) {
+	switch e.Type {
+	case channel.TypeCommitment:
+		// The lazy path defers the envelope signature, never the sender:
+		// only an envelope that names the payer can reach Accept.
+		if e.Sender != keys.PubKeyHex(s.peer) {
+			_ = s.faultLocked("commitment sender is not the payer")
+			return
+		}
+		if s.admitLocked(e, true) {
+			s.onCommitmentLocked(ctx, e, raw)
+		}
+		return
+	}
+	if !s.admitLocked(e, false) {
+		return
+	}
+	switch e.Type {
+	case channel.TypeOpen:
+		s.onOpenLocked(ctx, e)
+	case channel.TypeFunded:
+		s.onFundedLocked(ctx, e.Body)
+	case lane.TypeMeterSummary:
+		s.onPeerSummaryLocked(ctx, e, raw)
+	case channel.TypeClose:
+		cl, err := channel.DecodeClose(e.Body)
+		if err == nil {
+			s.teeLocked(teeEnv, raw)
+			s.logLocked("close_requested", "payer requested close: %s", cl.Reason)
+		}
+	default:
+		s.logLocked("lane_refused", "unexpected %s from the payer", e.Type)
+	}
+}
+
+func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
+	o, err := channel.DecodeOpen(e.Body)
+	if err != nil {
+		_ = s.faultLocked("open body")
+		return
+	}
+	if b, ok := s.snap.Acks[o.Leg]; ok {
+		_ = s.sendLocked(channel.TypeOpenAck, b) // a resend
+		return
+	}
+	h, ok := s.heightOKLocked(ctx)
+	if !ok {
+		// Never counter-sign a refund against an unknown tip: its lock time
+		// may already be final. The payer resends CHANNEL_OPEN.
+		s.logLocked("open_deferred", "leg %d: chain tip unknown, refund not counter-signed yet", o.Leg)
+		return
+	}
+	ack, err := s.payee.AckOpen(o, h)
+	if err != nil {
+		s.logLocked("open_refused", "leg %d: %v", o.Leg, err)
+		return
+	}
+	s.journal(op{K: opAckOpen, H: h, A: e.Body})
+	b, err := ack.Encode()
+	if err != nil {
+		return
+	}
+	s.snap.Acks[o.Leg] = b
+	s.snap.Legs[o.Leg] = &legInfo{
+		Index: o.Leg, DepositSat: o.DepositSat, SettleFeeSat: o.SettleFeeSat, RefundLockTime: o.RefundLockTime,
+		FundingTxid: o.FundingOutpoint.Txid.String(), State: "acked", Base: baseAfterPrev(s.snap.Legs, o.Leg),
+	}
+	_ = s.sendLocked(channel.TypeOpenAck, b)
+	s.logLocked("refund_countersigned", "leg %d: refund counter-signed before funding (deposit %d, refund lock time %d, tip %d)", o.Leg, o.DepositSat, o.RefundLockTime, h)
+}
+
+func (s *Station) onFundedLocked(ctx context.Context, body []byte) {
+	f, err := channel.DecodeFunded(body)
+	if err != nil {
+		_ = s.faultLocked("funded body")
+		return
+	}
+	rt := s.recTrackerLocked()
+	if err := s.payee.Funded(ctx, f, rt); err != nil {
+		if settle.Retryable(err) {
+			s.snap.PendingFunded[f.Leg] = append(json.RawMessage(nil), body...)
+			return
+		}
+		s.logLocked("funding_refused", "leg %d: %v", f.Leg, err)
+		return
+	}
+	delete(s.snap.PendingFunded, f.Leg)
+	s.journal(op{K: opFunded, A: body, P: rt.proof()})
+	delete(s.snap.Acks, f.Leg)
+	l := s.snap.Legs[f.Leg]
+	if l != nil {
+		l.State = "funded"
+	}
+	s.boardLocked()
+	s.logLocked("leg_funded", "leg %d funded to depth %d, SPV verified", f.Leg, s.c.Settlement.ConfirmationDepth)
+	s.pushDescriptorsLocked(f.Leg)
+	if active := s.payee.ActiveLeg(); active != 0 && active+1 == f.Leg {
+		best, err := s.payee.Freeze(active)
+		if err != nil {
+			s.logLocked("error", "freeze leg %d: %v", active, err)
+			return
+		}
+		s.journal(op{K: opFreeze, Leg: active})
+		s.settleBestLocked(ctx, active, best, "leg_roll")
+	}
+}
+
+// pushDescriptorsLocked puts the signed LegDescriptor of a funded leg, and a
+// settlement key window when the next seqs are not covered, on the tee (the
+// verify-only agent's input, design 3.8).
+func (s *Station) pushDescriptorsLocked(leg uint32) {
+	l := s.payeeLegLocked(leg)
+	if l == nil {
+		return
+	}
+	s.snap.DescCounter++
+	if sd, err := lane.SignDoc(s.cfg.Deriver, s.ch, lane.NewLegDescriptor(s.ch, s.snap.DescCounter, *l)); err == nil {
+		if b, err := json.Marshal(sd); err == nil {
+			s.teeLocked(teeDesc, b)
+			s.snap.LegDescs[leg] = b
+		}
+	}
+	for k := range s.snap.LegDescs {
+		if li := s.snap.Legs[k]; li == nil || li.State != "funded" {
+			delete(s.snap.LegDescs, k)
+		}
+	}
+	s.pushKeysLocked()
+}
+
+// pushKeysLocked pushes the next settlement key window once the best seq is
+// within a quarter window of the keys pushed.
+func (s *Station) pushKeysLocked() {
+	var seq uint32
+	if b := s.payee.Best(); b != nil && b.Commitment.Seq != settle.SeqClose {
+		seq = b.Commitment.Seq
+	}
+	w := uint32(s.cfg.Policy.KeyWindow)
+	if s.snap.KeysThrough != 0 && uint64(seq)+uint64(w/4) < uint64(s.snap.KeysThrough) {
+		return
+	}
+	first := s.snap.KeysThrough + 1
+	s.snap.DescCounter++
+	kw, err := lane.NewKeyWindow(s.cfg.Deriver, s.peer, s.ch, s.snap.DescCounter, first, int(w))
+	if err != nil {
+		return
+	}
+	sd, err := lane.SignDoc(s.cfg.Deriver, s.ch, kw)
+	if err != nil {
+		return
+	}
+	if b, err := json.Marshal(sd); err == nil {
+		s.teeLocked(teeDesc, b)
+		s.snap.KeysThrough = first + w - 1
+	}
+}
+
+// payeeLegLocked rebuilds a funded leg's public description from the
+// station's records (the keys are derived, the base is what activation set).
+func (s *Station) payeeLegLocked(leg uint32) *channel.Leg {
+	li := s.snap.Legs[leg]
+	if li == nil {
+		return nil
+	}
+	lk, err := keys.PayeeLegKeys(s.cfg.Deriver, s.peer, s.ch, leg)
+	if err != nil {
+		return nil
+	}
+	txid, err := chainhash.NewHashFromHex(li.FundingTxid)
+	if err != nil {
+		return nil
+	}
+	l := &channel.Leg{Index: leg, Keys: lk, DepositSat: li.DepositSat, SettleFeeSat: li.SettleFeeSat, RefundLockTime: li.RefundLockTime, SettledBase: li.Base}
+	l.Outpoint.Txid, l.Outpoint.Index = *txid, 0
+	return l
+}
+
+// summaryForLocked finds the reconciled summary a commitment of seq with
+// hash re-issues: one of the last three reconciled periods, or the empty
+// opening summary before any. A miss yields a summary whose hash cannot
+// match, so Accept refuses it at step 6 (summary_mismatch).
+func (s *Station) summaryForLocked(seq uint32, hash [32]byte) (channel.Summary, uint64) {
+	last := s.rec.Last()
+	for n := last; n > 0 && n+3 > last; n-- {
+		res := s.results[n]
+		if res == nil {
+			continue
+		}
+		if cs, err := s.commitSummaryLocked(res.Summary, seq); err == nil && cs.Hash == hash {
+			return cs, n
+		}
+	}
+	if last == 0 {
+		if cs, err := s.commitSummaryLocked(summary.Empty(s.c, 1), seq); err == nil && cs.Hash == hash {
+			return cs, 0
+		}
+	}
+	return channel.Summary{}, 0
+}
+
+func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw []byte) {
+	cm, err := channel.DecodeCommitment(e.Body)
+	if err != nil {
+		_ = s.faultLocked("commitment body")
+		return
+	}
+	h := s.heightLocked(ctx)
+	s.payee.SetHeight(h)
+	sum, period := s.summaryForLocked(cm.Seq, cm.SummaryHash)
+	checked, envOK := false, false
+	envCheck := func() bool {
+		checked = true
+		envOK = s.verifyLocked(e)
+		return envOK
+	}
+	ecdsa := s.payee.ECDSAVerifies()
+	attr, err := s.payee.Accept(cm, sum, envCheck)
+	if err == nil {
+		// fresh: payer_sig was verified on this call (Accept's step 8 ran).
+		// Otherwise Accept answered an exact resend of a commitment it
+		// already holds (its duplicate short-circuit) and nothing on this
+		// call proved who sent it: anyone can re-wrap an accepted
+		// commitment (the tee serves them).
+		fresh := s.payee.ECDSAVerifies() != ecdsa
+		switch {
+		case fresh && !checked:
+			// Acceptance rests on payer_sig: it advances the lane window
+			// without a second ECDSA (design 3.15) and authenticates the
+			// connection.
+			_ = s.replay.Commit(e)
+			s.authenticatedLocked()
+		case !fresh:
+			// A resend must carry the payer's envelope signature before it
+			// moves the lane window, takes the connection or is answered.
+			if !s.verifyLocked(e) {
+				return
+			}
+		}
+		if fresh {
+			s.journal(op{K: opAccept, H: h, A: e.Body, S: refOf(sum)})
+			s.snap.SeqPeriod[cm.Seq] = period
+			for k := range s.snap.SeqPeriod {
+				if len(s.snap.SeqPeriod) <= maxSigned {
+					break
+				}
+				if k+maxSigned < cm.Seq {
+					delete(s.snap.SeqPeriod, k)
+				}
+			}
+			s.teeLocked(teeEnv, raw)
+			s.logLocked("commitment", "accepted seq %d leg %d cumulative %d (floor %d, period %d)", cm.Seq, cm.Leg, cm.CumulativeSat, sum.FloorSat, period)
+		}
+		// Fail closed on durability: "accepted" is answered, and the gate
+		// moves, only once the state holding the commitment is on disk.
+		// Unanswered, the payer resends it; the resend is answered once a
+		// save succeeds.
+		if err := s.durableLocked(); err != nil {
+			s.logLocked("error", "commitment seq %d accepted but not saved: unanswered until the state file is written", cm.Seq)
+			return
+		}
+		s.snap.Results[channel.ResultAccepted]++
+		s.replyResultLocked(cm.Seq, nil)
+		if cm.Seq == settle.SeqClose {
+			s.closeSettleLocked(ctx)
+			return
+		}
+		s.pushKeysLocked()
+		s.evaluateLocked(ctx, h)
+		return
+	}
+	reason := channel.Reason(err)
+	switch attr {
+	case channel.AttrConnection:
+		_ = s.faultLocked("commitment " + reason + ", envelope unverified")
+		return
+	case channel.AttrNone:
+		if !checked && !s.verifyLocked(e) {
+			return
+		}
+	}
+	s.snap.Results[reason]++
+	s.logLocked("commitment_refused", "seq %d leg %d: %v", cm.Seq, cm.Leg, err)
+	s.replyResultLocked(cm.Seq, err)
+	if errors.Is(err, channel.ErrLegFrozen) && len(s.snap.LastSettled) > 0 {
+		_ = s.sendLocked(channel.TypeLegSettled, s.snap.LastSettled)
+	}
+}
+
+func (s *Station) replyResultLocked(seq uint32, err error) {
+	if b, e := channel.ResultOf(seq, err).Encode(); e == nil {
+		_ = s.sendLocked(channel.TypeCommitmentResult, b)
+	}
+}
+
+// evaluateLocked runs the gate and the settlement triggers (per tick and on
+// every accepted commitment).
+func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
+	if s.snap.Closed {
+		return
+	}
+	if !s.fundedOnceLocked() {
+		// Nothing funded yet: the gate is off the board and must not lapse
+		// or escalate (an unfunded proposal naming someone's subject could
+		// otherwise reach the durable path, which acts on that subject).
+		s.gate.ControlSeen(s.now())
+		return
+	}
+	now := s.now()
+	owed, err := s.owedLocked()
+	if err != nil {
+		s.logLocked("error", "owed: %v", err)
+		return
+	}
+	in := enforce.Inputs{OwedSat: owed, LookaheadSat: enforce.TermsOf(s.c).Lookahead(s.snap.Spend.Expected())}
+	if b := s.payee.Best(); b != nil {
+		in.BestSat = b.Commitment.CumulativeSat
+	}
+	for n := s.rec.Last(); n > 0 && n+2 > s.rec.Last(); n-- {
+		if res := s.results[n]; res != nil {
+			in.Summaries = append(in.Summaries, hex.EncodeToString(res.Hash[:]))
+		}
+	}
+	before := s.gate.Status()
+	if s.saveErr != nil {
+		// Not durable: the gate does not move on state a crash would lose.
+		// The station is its own control plane, so this is a stale control
+		// input: held, then throttled after a credit window, never dropped.
+		s.gate.Tick(now)
+		return
+	}
+	s.gate.ControlSeen(now) // the station is its own control plane
+	after := s.gate.Evaluate(now, in)
+	if before.State != after.State || before.Action != after.Action {
+		s.logLocked("gate", "%s/%s -> %s/%s (best %d, owed %d, lookahead %d)", before.State, before.Action, after.State, after.Action, in.BestSat, in.OwedSat, in.LookaheadSat)
+	}
+	s.triggerEvalLocked(ctx, h)
+}
+
+// triggerEvalLocked evaluates the active leg's settlement triggers (design
+// 3.9): refund safety settles at once; any other trigger asks the payer for
+// leg k+1 with SETTLE_INTENT, and leg k is settled once k+1 is funded.
+func (s *Station) triggerEvalLocked(ctx context.Context, h uint32) {
+	leg := s.payee.ActiveLeg()
+	if leg == 0 {
+		return
+	}
+	t, err := s.triggerLocked(leg)
+	if err != nil {
+		return
+	}
+	var units uint64
+	if lat := s.rec.Latest(); lat != nil {
+		for _, d := range lat.Directions {
+			units += d.UnitsCumulative
+		}
+	}
+	since := uint64(0)
+	if units > s.snap.UnitsAtSettle {
+		since = units - s.snap.UnitsAtSettle
+	}
+	prog, err := s.payee.Progress(leg, h, since)
+	if err != nil {
+		return
+	}
+	d := t.Evaluate(prog)
+	if !d.Fire {
+		return
+	}
+	if d.Reason == settle.ReasonRefundSafety {
+		best, err := s.payee.SettleLeg(leg)
+		if err != nil {
+			s.logLocked("error", "settle leg %d: %v", leg, err)
+			return
+		}
+		s.journal(op{K: opSettleLeg, Leg: leg})
+		s.settleBestLocked(ctx, leg, best, string(d.Reason))
+		return
+	}
+	if s.snap.IntentLeg == leg {
+		return
+	}
+	s.snap.IntentLeg = leg
+	if b, err := (&channel.SettleIntent{Leg: leg}).Encode(); err == nil {
+		_ = s.sendLocked(channel.TypeSettleIntent, b)
+	}
+	s.logLocked("settle_intent", "leg %d: trigger %s fired (owed on leg %d sat), asking for leg %d", leg, d.Reason, prog.OwedSinceSettleSat, leg+1)
+}
+
+// settleBestLocked completes a frozen leg's best commitment and publishes
+// it (publishLocked); a leg frozen with no commitment is announced as
+// LEG_SETTLED seq 0.
+func (s *Station) settleBestLocked(ctx context.Context, leg uint32, best *channel.Accepted, reason string) {
+	s.snap.IntentLeg = 0
+	if li := s.snap.Legs[leg]; li != nil {
+		li.State = "settled"
+	}
+	if best == nil {
+		if li := s.snap.Legs[leg]; li != nil {
+			li.BaseAfter = li.Base
+		}
+		s.logLocked("settlement", "leg %d frozen with nothing to settle (%s)", leg, reason)
+		if b, err := (&channel.LegSettled{Leg: leg}).Encode(); err == nil {
+			s.snap.LastSettled = b
+			_ = s.sendLocked(channel.TypeLegSettled, b)
+		}
+		return
+	}
+	tx, err := channel.Complete(best, s.cfg.Deriver)
+	if err != nil {
+		s.logLocked("error", "complete leg %d: %v", leg, err)
+		return
+	}
+	s.publishLocked(ctx, pendingTx{
+		Leg: leg, Seq: best.Commitment.Seq, Raw: hex.EncodeToString(tx.Bytes()), Reason: reason,
+		Cum: best.Commitment.CumulativeSat, Out0: best.Out0Sat(), Period: s.snap.SeqPeriod[best.Commitment.Seq],
+		SummaryHash: hex.EncodeToString(best.Summary.Hash[:]),
+	})
+}
+
+// closeSettleLocked completes an accepted close commitment (design 3.11),
+// publishes it and closes the gate.
+func (s *Station) closeSettleLocked(ctx context.Context) {
+	best := s.payee.Best()
+	tx, err := s.payee.CompleteBest()
+	if err != nil {
+		s.logLocked("error", "complete close: %v", err)
+		return
+	}
+	s.journal(op{K: opComplete})
+	s.snap.Closed, s.snap.Status = true, StatusClosed
+	s.gate.Close(s.now())
+	s.publishLocked(ctx, pendingTx{
+		Leg: best.Commitment.Leg, Seq: settle.SeqClose, Raw: hex.EncodeToString(tx.Bytes()), Reason: "close",
+		Cum: best.Commitment.CumulativeSat, Out0: best.Out0Sat(), Period: s.rec.Last(),
+		SummaryHash: hex.EncodeToString(best.Summary.Hash[:]), Close: true,
+	})
+}
+
+// publishLocked broadcasts a completed settlement and, once the chain has
+// it, records it and announces LEG_SETTLED. A broadcast that fails is kept
+// and retried every step: a frozen leg's settlement is never dropped.
+func (s *Station) publishLocked(ctx context.Context, p pendingTx) {
+	raw, err := hex.DecodeString(p.Raw)
+	if err != nil {
+		return
+	}
+	tx, err := transaction.NewTransactionFromBytes(raw)
+	if err != nil {
+		return
+	}
+	if err := s.broadcastLocked(ctx, tx); err != nil && !strings.Contains(err.Error(), labchain.ErrKnown.Error()) {
+		for _, q := range s.snap.Unbroadcast {
+			if q.Raw == p.Raw {
+				return
+			}
+		}
+		s.snap.Unbroadcast = append(s.snap.Unbroadcast, p)
+		s.logLocked("error", "broadcast of leg %d seq %d failed, kept for retry: %v", p.Leg, p.Seq, err)
+		return
+	}
+	kept := s.snap.Unbroadcast[:0]
+	for _, q := range s.snap.Unbroadcast {
+		if q.Raw != p.Raw {
+			kept = append(kept, q)
+		}
+	}
+	s.snap.Unbroadcast = kept
+	txid := tx.TxID()
+	s.snap.Settlements = append(s.snap.Settlements, Settlement{
+		Leg: p.Leg, Seq: p.Seq, Txid: txid.String(), Cumulative: p.Cum, Out0Sat: p.Out0, Period: p.Period,
+		SummaryHash: p.SummaryHash, Reason: p.Reason, At: fmtTime(s.now()),
+	})
+	if li := s.snap.Legs[p.Leg]; li != nil {
+		li.State, li.SettledSeq, li.SettleTxid, li.BaseAfter = "settled", p.Seq, txid.String(), p.Cum
+	}
+	if p.Close {
+		s.logLocked("close", "channel closed: seq 0xFFFFFFFF paid %d sat to the operator output, txid %s", p.Out0, txid)
+	} else {
+		if next := s.snap.Legs[p.Leg+1]; next != nil {
+			next.Base = p.Cum
+		}
+		var units uint64
+		if lat := s.rec.Latest(); lat != nil {
+			for _, d := range lat.Directions {
+				units += d.UnitsCumulative
+			}
+		}
+		s.snap.UnitsAtSettle = units
+		s.logLocked("settlement", "leg %d settled by seq %d (%s): %d sat to the payee key, txid %s", p.Leg, p.Seq, p.Reason, p.Out0, txid)
+	}
+	m := &channel.LegSettled{Leg: p.Leg, Seq: p.Seq, Txid: *txid}
+	if b, err := m.Encode(); err == nil {
+		s.snap.LastSettled = b
+		_ = s.sendLocked(channel.TypeLegSettled, b)
+	}
+}
+
+// resendLocked re-sends what a peer on a new connection may have missed:
+// this side's last two METER_SUMMARY bodies (re-sealed), the last
+// LEG_SETTLED, and refund counter-signatures of legs not yet funded.
+func (s *Station) resendLocked() {
+	last := s.rec.Last()
+	ns := make([]uint64, 0, len(s.snap.Own))
+	for n := range s.snap.Own {
+		if n+2 > last {
+			ns = append(ns, n)
+		}
+	}
+	sort.Slice(ns, func(i, j int) bool { return ns[i] < ns[j] })
+	for _, n := range ns {
+		if e, err := lane.Decode(s.snap.Own[n], 0); err == nil {
+			_ = s.sendLocked(lane.TypeMeterSummary, e.Body)
+		}
+	}
+	if s.role == contract.RolePayee {
+		if len(s.snap.LastSettled) > 0 {
+			_ = s.sendLocked(channel.TypeLegSettled, s.snap.LastSettled)
+		}
+		for _, b := range s.snap.Acks {
+			_ = s.sendLocked(channel.TypeOpenAck, b)
+		}
+	}
+}
+
+// stepPayeeLocked is the payee's periodic work.
+func (s *Station) stepPayeeLocked(ctx context.Context) {
+	for _, p := range append([]pendingTx(nil), s.snap.Unbroadcast...) {
+		s.publishLocked(ctx, p)
+	}
+	if s.snap.Status != StatusAccepted {
+		return
+	}
+	h := s.heightLocked(ctx)
+	s.payee.SetHeight(h)
+	before := s.m.Closed()
+	s.closePeriodsLocked(ctx)
+	if s.m.Closed() != before {
+		s.payee.ResetPeriod() // the ban budget is per period (design 3.4)
+	}
+	for _, body := range s.snap.PendingFunded {
+		s.onFundedLocked(ctx, body)
+	}
+	s.evaluateLocked(ctx, h)
+}
+
+// Step runs the station's periodic work at the station clock: close periods
+// and exchange summaries, retry what waits on chain depth, and (payee)
+// evaluate the gate and the triggers, or (payer) propose, fund, commit and
+// refund.
+func (s *Station) Step(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer s.finishLocked()
+	if s.role == contract.RolePayee {
+		s.stepPayeeLocked(ctx)
+		return
+	}
+	s.stepPayerLocked(ctx)
+}

@@ -1,0 +1,221 @@
+package keys
+
+import (
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"strconv"
+
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/wallet"
+
+	"github.com/lightwebinc/bflow/core/canon"
+)
+
+// ProtocolName is the BRC-43 protocol name (DESIGN "Payment addresses";
+// frozen at first publish, design section 10 item 1).
+const ProtocolName = "pay per flow"
+
+// Protocol is the BRC-43 protocol id [2, "pay per flow"].
+var Protocol = wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: ProtocolName}
+
+// Invoice is the BRC-43 invoice number for keyID: "2-pay per flow-<keyID>".
+func Invoice(keyID string) string { return "2-" + ProtocolName + "-" + keyID }
+
+// ChannelID is 32 random bytes chosen by the proposer (design 3.2). Every key
+// id and lane replay counter is scoped by it, so it must be unique per
+// counterparty; the registry that enforces that belongs to core/channel.
+type ChannelID [32]byte
+
+// NewChannelID draws a channel id from crypto/rand.
+func NewChannelID() (ChannelID, error) {
+	var c ChannelID
+	if _, err := rand.Read(c[:]); err != nil {
+		return ChannelID{}, fmt.Errorf("keys: channel id: %w", err)
+	}
+	return c, nil
+}
+
+// ParseChannelID reads 64 lowercase hex characters.
+func ParseChannelID(s string) (ChannelID, error) {
+	b, err := canon.DecodeHex(s, 32)
+	if err != nil {
+		return ChannelID{}, fmt.Errorf("keys: channel id: %w", err)
+	}
+	var c ChannelID
+	copy(c[:], b)
+	return c, nil
+}
+
+// String is the channel id's lowercase hex.
+func (c ChannelID) String() string { return fmt.Sprintf("%x", c[:]) }
+
+// Key ids (design 3.8; frozen, section 10 item 2). Integers are decimal
+// without leading zeros.
+
+// SettlementKeyID is "<channel_id> <seq>": the payee's key for settlement
+// output 0 (DESIGN). seq is 1 to 0xFFFFFFFE; close (0xFFFFFFFF) pays the
+// contract's operator_output and derives nothing (design 3.12 R10).
+func SettlementKeyID(c ChannelID, seq uint32) string {
+	return c.String() + " " + strconv.FormatUint(uint64(seq), 10)
+}
+
+// FundKeyID is "<channel_id> fund <leg>": each party's 2-of-2 key, on its own
+// base key.
+func FundKeyID(c ChannelID, leg uint32) string {
+	return c.String() + " fund " + strconv.FormatUint(uint64(leg), 10)
+}
+
+// ChangeKeyID is "<channel_id> change <leg>": the payer's commitment output 2.
+func ChangeKeyID(c ChannelID, leg uint32) string {
+	return c.String() + " change " + strconv.FormatUint(uint64(leg), 10)
+}
+
+// RefundKeyID is "<channel_id> refund <leg>": the payer's refund output.
+func RefundKeyID(c ChannelID, leg uint32) string {
+	return c.String() + " refund " + strconv.FormatUint(uint64(leg), 10)
+}
+
+// LaneKeyID is "<channel_id> lane": the sender's lane and descriptor signing
+// key, counterparty anyone.
+func LaneKeyID(c ChannelID) string { return c.String() + " lane" }
+
+// Other names a specific counterparty.
+func Other(pub *ec.PublicKey) wallet.Counterparty {
+	return wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: pub}
+}
+
+// Anyone is the BRC-42 "anyone" counterparty (private key 1), which makes a
+// derived key computable from the owner's identity key alone.
+func Anyone() wallet.Counterparty { return wallet.Counterparty{Type: wallet.CounterpartyTypeAnyone} }
+
+// Deriver is the seam where private keys live: a lab key in the PoC, a
+// treasury signer or a BRC-100 wallet in a commercial implementation (its
+// createSignature with hashToDirectlySign fits SignDigest). Every derivation
+// is under Protocol.
+type Deriver interface {
+	// IdentityKey is the party's long-lived identity key; never on-chain.
+	IdentityKey() *ec.PublicKey
+	// DerivePublicKey derives under keyID with counterparty: forSelf true
+	// gives this party's own derived key, false the counterparty's derived
+	// key as this party computes it.
+	DerivePublicKey(keyID string, counterparty wallet.Counterparty, forSelf bool) (*ec.PublicKey, error)
+	// SignDigest signs a 32-byte digest with this party's key derived under
+	// keyID and counterparty. The signature is low-S.
+	SignDigest(keyID string, counterparty wallet.Counterparty, digest []byte) (*ec.Signature, error)
+}
+
+// LocalDeriver holds a root private key in process: the PoC's lab key
+// holder and the station's own key in sovereign mode.
+type LocalDeriver struct {
+	kd *wallet.KeyDeriver
+}
+
+var _ Deriver = (*LocalDeriver)(nil)
+
+// NewLocalDeriver wraps root. A nil root is refused: go-sdk would silently
+// substitute the public "anyone" key.
+func NewLocalDeriver(root *ec.PrivateKey) (*LocalDeriver, error) {
+	if root == nil {
+		return nil, errors.New("keys: nil root key")
+	}
+	return &LocalDeriver{kd: wallet.NewKeyDeriver(root)}, nil
+}
+
+// IdentityKey implements Deriver.
+func (d *LocalDeriver) IdentityKey() *ec.PublicKey { return d.kd.IdentityKey() }
+
+// DerivePublicKey implements Deriver.
+func (d *LocalDeriver) DerivePublicKey(keyID string, counterparty wallet.Counterparty, forSelf bool) (*ec.PublicKey, error) {
+	return d.kd.DerivePublicKey(Protocol, keyID, counterparty, forSelf)
+}
+
+// DerivePrivateKey derives this party's private key under keyID. Only a
+// holder of the root key can call it; it is not part of Deriver.
+func (d *LocalDeriver) DerivePrivateKey(keyID string, counterparty wallet.Counterparty) (*ec.PrivateKey, error) {
+	return d.kd.DerivePrivateKey(Protocol, keyID, counterparty)
+}
+
+// SignDigest implements Deriver.
+func (d *LocalDeriver) SignDigest(keyID string, counterparty wallet.Counterparty, digest []byte) (*ec.Signature, error) {
+	if len(digest) != 32 {
+		return nil, fmt.Errorf("keys: digest is %d bytes, want 32", len(digest))
+	}
+	priv, err := d.DerivePrivateKey(keyID, counterparty)
+	if err != nil {
+		return nil, err
+	}
+	return priv.Sign(digest)
+}
+
+// AnyonePublicKey derives owner's key under keyID with counterparty anyone,
+// from owner's identity key alone: what a verifier holding no private key
+// computes (BRC-42 with the anyone private key 1).
+func AnyonePublicKey(owner *ec.PublicKey, keyID string) (*ec.PublicKey, error) {
+	if owner == nil {
+		return nil, errors.New("keys: nil owner key")
+	}
+	anyonePriv, _ := wallet.AnyoneKey()
+	return owner.DeriveChild(anyonePriv, Invoice(keyID))
+}
+
+// LegKeys are one funding leg's four public keys (design 3.3 step 1).
+type LegKeys struct {
+	PayerFund   *ec.PublicKey // first key of the 2-of-2
+	PayeeFund   *ec.PublicKey // second key of the 2-of-2
+	PayerChange *ec.PublicKey // commitment output 2
+	PayerRefund *ec.PublicKey // refund output
+}
+
+// PayerLegKeys derives a leg's keys on the payer's side.
+func PayerLegKeys(payer Deriver, payee *ec.PublicKey, c ChannelID, leg uint32) (LegKeys, error) {
+	return legKeys(payer, payee, c, leg, true)
+}
+
+// PayeeLegKeys derives a leg's keys on the payee's side.
+func PayeeLegKeys(payee Deriver, payer *ec.PublicKey, c ChannelID, leg uint32) (LegKeys, error) {
+	return legKeys(payee, payer, c, leg, false)
+}
+
+func legKeys(self Deriver, other *ec.PublicKey, c ChannelID, leg uint32, selfIsPayer bool) (LegKeys, error) {
+	if other == nil {
+		return LegKeys{}, errors.New("keys: nil counterparty key")
+	}
+	cp := Other(other)
+	// payerOwned derives a key on the payer's base key: forSelf on the payer's
+	// side, the counterparty's key on the payee's side.
+	payerOwned := func(id string) (*ec.PublicKey, error) { return self.DerivePublicKey(id, cp, selfIsPayer) }
+	payeeOwned := func(id string) (*ec.PublicKey, error) { return self.DerivePublicKey(id, cp, !selfIsPayer) }
+	var k LegKeys
+	var err error
+	if k.PayerFund, err = payerOwned(FundKeyID(c, leg)); err != nil {
+		return LegKeys{}, err
+	}
+	if k.PayeeFund, err = payeeOwned(FundKeyID(c, leg)); err != nil {
+		return LegKeys{}, err
+	}
+	if k.PayerChange, err = payerOwned(ChangeKeyID(c, leg)); err != nil {
+		return LegKeys{}, err
+	}
+	if k.PayerRefund, err = payerOwned(RefundKeyID(c, leg)); err != nil {
+		return LegKeys{}, err
+	}
+	return k, nil
+}
+
+// PayeeSettlementKeyByPayer is the payee's settlement key for seq as the
+// payer computes it (DESIGN: the sender derives the recipient's key).
+func PayeeSettlementKeyByPayer(payer Deriver, payee *ec.PublicKey, c ChannelID, seq uint32) (*ec.PublicKey, error) {
+	if payee == nil {
+		return nil, errors.New("keys: nil payee key")
+	}
+	return payer.DerivePublicKey(SettlementKeyID(c, seq), Other(payee), false)
+}
+
+// PayeeSettlementKey is the payee's own settlement key for seq.
+func PayeeSettlementKey(payee Deriver, payer *ec.PublicKey, c ChannelID, seq uint32) (*ec.PublicKey, error) {
+	if payer == nil {
+		return nil, errors.New("keys: nil payer key")
+	}
+	return payee.DerivePublicKey(SettlementKeyID(c, seq), Other(payer), true)
+}

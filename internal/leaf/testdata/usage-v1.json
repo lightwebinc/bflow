@@ -1,0 +1,1 @@
+{"bytes":12345,"bytes_cumulative":37035,"class":"tx","consumer_id":"cu_lab000000001","direction":"egress","edge_id":"edge-a","packets":123,"packets_cumulative":369,"period_end":"2026-09-28T00:01:00Z","period_start":"2026-09-28T00:00:00Z","schema":"usage-v1","txs":61,"txs_cumulative":183}

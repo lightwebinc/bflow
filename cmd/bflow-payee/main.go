@@ -1,0 +1,157 @@
+// Command bflow-payee runs a payee: the payment lane listener, one station
+// per channel (contract acceptance, refund counter-signing, funding checks,
+// commitment verification, reconciliation, the gate, jittered settlement
+// triggers, completion and broadcast), the funded-state feed and the tee a
+// verify-only agent follows.
+//
+// In bound mode this is the operator's channel service and key holder: the
+// claim and treasury stand-in, labelled as such. In sovereign mode it is a
+// station's payee half. State is one JSON file per channel under -state-dir,
+// written atomically after every step and message and resumed on restart.
+//
+//	bflow-payee -lab-key payee -chain 127.0.0.1:18332 -listen 127.0.0.1:9600 \
+//	    -http 127.0.0.1:9601 -state-dir /var/lib/bflow/payee -meter usagerecord:records.jsonl
+//
+// Everything binds to loopback only; the chain is the lab chain (bflow-sim
+// chain). Nothing here broadcasts to a real network.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"time"
+
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/internal/enforce"
+	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/sigbackend"
+	"github.com/lightwebinc/bflow/internal/station"
+)
+
+func main() { os.Exit(run(os.Args[1:])) }
+
+func run(args []string) int {
+	fs := flag.NewFlagSet("bflow-payee", flag.ExitOnError)
+	keyFile := fs.String("key-file", "", "identity private key, 32 bytes as hex")
+	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
+	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API (loopback)")
+	listen := fs.String("listen", "127.0.0.1:9600", "payment lane (loopback)")
+	httpAddr := fs.String("http", "127.0.0.1:9601", "funded-state feed and tee, GET /v1/funded and /v1/tee (loopback; empty disables)")
+	feedFile := fs.String("feed-file", "", "also write the funded-state feed atomically to this file every tick")
+	stateDir := fs.String("state-dir", "", "one state file per channel; resumed on restart (empty: memory only)")
+	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
+	var schedules station.Strings
+	fs.Var(&schedules, "schedule", "rate schedule file (canonical bflow-rates-v1; repeatable; default: the labelled example)")
+	tick := fs.Duration("tick", time.Second, "step interval")
+	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
+	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast")
+	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELLED EXAMPLE: the feed's throttle bytes per second")
+	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
+	_ = fs.Parse(args)
+
+	if err := install(*backend); err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+		return 2
+	}
+	d, err := station.LoadDeriver(*keyFile, *labKey)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+		return 2
+	}
+	sch, err := station.LoadSchedules(schedules)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+		return 2
+	}
+	client, err := labchain.NewClient(*chainAddr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	board := enforce.NewBoard(enforce.Throttle{BytesPerSecond: *throttleBps, PacketsPerSecond: 10}, nil)
+	cfg := station.Config{
+		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: client, Board: board,
+		Escalator: &enforce.RecordEscalator{Path: *escalations},
+		Policy:    station.Policy{MineOnBroadcast: *mine},
+		Log: func(role contract.Role, ch string, e station.Event) {
+			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
+		},
+	}
+	sv, err := station.NewServer(ctx, cfg, *stateDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+		return 1
+	}
+	for ch, why := range sv.Failed() {
+		// Never delete such a file: it holds the payee's best commitment.
+		fmt.Fprintf(os.Stderr, "bflow-payee: channel %.8s not restored (state file kept; retried by the server): %s\n", ch, why)
+	}
+	defer sv.Close()
+	if err := sv.Listen(*listen); err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+		return 1
+	}
+	if *httpAddr != "" {
+		ln, err := labchain.Listen(*httpAddr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+			return 1
+		}
+		mux := http.NewServeMux()
+		mux.Handle("/v1/funded", board.Handler())
+		mux.Handle("/v1/tee", sv.TeeHandler())
+		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		defer srv.Close()
+		go func() { _ = srv.Serve(ln) }()
+	}
+	fmt.Fprintf(os.Stderr, "bflow-payee: lane %s, identity %x, signature backend %s\n", sv.Addr(), d.IdentityKey().Compressed(), sigbackend.Name())
+	meters := map[string]meter.Adapter{}
+	t := time.NewTicker(*tick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-t.C:
+		}
+		sv.Sweep(ctx)
+		for _, st := range sv.Stations() {
+			id := st.Channel().String()
+			a, ok := meters[id]
+			if !ok {
+				if a, err = station.MeterSpec(*meterSpec, st.Contract(), time.Now); err != nil {
+					fmt.Fprintf(os.Stderr, "bflow-payee: meter for %.8s: %v\n", id, err)
+				}
+				meters[id] = a
+			}
+			if _, err := station.Feed(ctx, a, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
+				fmt.Fprintf(os.Stderr, "bflow-payee: meter %.8s: %v\n", id, err)
+			}
+			st.Step(ctx)
+		}
+		if *feedFile != "" {
+			if err := board.WriteFile(*feedFile); err != nil {
+				fmt.Fprintln(os.Stderr, "bflow-payee: feed file:", err)
+			}
+		}
+	}
+}
+
+func install(name string) error {
+	if name == "" {
+		sigbackend.InstallDefault()
+		return nil
+	}
+	b, err := sigbackend.Parse(name)
+	if err != nil {
+		return err
+	}
+	return sigbackend.Install(b)
+}

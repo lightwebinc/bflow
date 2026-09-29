@@ -1,0 +1,756 @@
+package station
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"sync"
+	"time"
+
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+
+	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/enforce"
+	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/lane"
+	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/reconcile"
+	"github.com/lightwebinc/bflow/internal/settle"
+	"github.com/lightwebinc/bflow/internal/summary"
+)
+
+// ErrTeeWrapped: the payee's tee ring dropped records this agent never read
+// (it started, or restarted, after the ring wrapped, or fell behind it). The
+// agent holds its gate (stale, then throttled; never dropped) and needs a
+// resync from a checkpoint, which is the operations seam: its reconciliation
+// cannot restart mid-stream.
+var ErrTeeWrapped = errors.New("station: the tee ring wrapped past this agent; resync needed")
+
+// TeeSource is where a verify-only agent reads the payee's tee.
+type TeeSource interface {
+	Tee(ctx context.Context, channel string, since uint64) (*TeeResponse, error)
+}
+
+// TeeClient reads a payee's tee over loopback HTTP.
+type TeeClient struct {
+	base string
+	hc   *http.Client
+}
+
+// NewTeeClient refuses anything but a loopback IP literal.
+func NewTeeClient(hostport string) (*TeeClient, error) {
+	if err := labchain.CheckLoopback(hostport); err != nil {
+		return nil, err
+	}
+	return &TeeClient{base: "http://" + hostport, hc: &http.Client{
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}, nil
+}
+
+var teeLimits = canon.Limits{MaxBytes: MaxTeeBytes, MaxDepth: 16, MaxMembers: 1 << 20}
+
+// Tee implements TeeSource: the response is bounded before it is read and
+// parsed under bounds before it is decoded.
+func (t *TeeClient) Tee(ctx context.Context, channel string, since uint64) (*TeeResponse, error) {
+	q := url.Values{"channel": {channel}, "since": {strconv.FormatUint(since, 10)}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.base+"/v1/tee?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := t.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, MaxTeeBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK || len(b) > MaxTeeBytes {
+		return nil, fmt.Errorf("station: tee: %d %.128s", resp.StatusCode, bytes.TrimSpace(b))
+	}
+	if _, err := canon.ParseLoose(b, teeLimits); err != nil {
+		return nil, fmt.Errorf("station: tee: %w", err)
+	}
+	var out TeeResponse
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// AgentConfig configures a verify-only agent.
+type AgentConfig struct {
+	// Payee is the operator's pinned payee identity (through the strict
+	// gate). The agent refuses a contract with another payee and any
+	// descriptor it did not sign.
+	Payee     *ec.PublicKey
+	Channel   keys.ChannelID
+	Schedules map[string]*summary.Schedule
+	Tee       TeeSource
+	Board     *enforce.Board
+	Escalator enforce.Escalator
+	// StaleAfter: the tee may be silent this long before the gate holds
+	// (default one period); after one more credit window a funded payer is
+	// throttled.
+	StaleAfter time.Duration
+	Grace      time.Duration // period close grace (default 2s)
+	// Tracker is the agent's header source (the BRC-135 header lane in
+	// bound mode); its tip keeps the verify-only payee's refund window
+	// current. Optional in the PoC.
+	Tracker chaintracker.ChainTracker
+	Now     func() time.Time
+	Log     func(e Event)
+}
+
+// Agent is bound mode's verify-only edge agent (DESIGN "Bound mode", design
+// 3.8): it reads its own meter, follows the channel through the payee's tee,
+// verifies every envelope and commitment with public keys only (the payer's
+// identity from the contract, the pinned payee identity, and the leg and
+// settlement keys the payee pushed in signed descriptors), reconciles the two
+// signed METER_SUMMARY streams itself, and runs its own gate. It holds no
+// private key: its channel.Payee is verify-only (no signer), and nothing in
+// it can sign.
+type Agent struct {
+	mu        sync.Mutex
+	cfg       AgentConfig
+	c         *contract.Contract
+	hash      [32]byte
+	payer     *ec.PublicKey
+	accepted  bool
+	desc      *lane.DescVerifier
+	keys      map[uint32]*ec.PublicKey
+	keysMax   uint32
+	payee     *channel.Payee
+	m         *meter.Meter
+	rec       *reconcile.Reconciler
+	gate      *enforce.Gate
+	spend     *enforce.Spend
+	sched     map[string]*summary.Schedule
+	verifier  lane.Verifier
+	lastSeq   map[string]uint64
+	own, peer map[uint64]json.RawMessage
+	results   map[uint64]*reconcile.Result
+	since     uint64
+	pendingR  []meter.Reading
+	refused   map[string]uint64
+	events    []Event
+	keyGap    bool
+	wrapped   bool
+}
+
+// NewAgent returns an agent for one channel.
+func NewAgent(cfg AgentConfig) (*Agent, error) {
+	switch {
+	case cfg.Payee == nil:
+		return nil, fmt.Errorf("%w: no pinned payee identity", ErrConfig)
+	case cfg.Tee == nil:
+		return nil, fmt.Errorf("%w: no tee source", ErrConfig)
+	case len(cfg.Schedules) == 0:
+		return nil, fmt.Errorf("%w: no rate schedules", ErrConfig)
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Grace <= 0 {
+		cfg.Grace = 2 * time.Second
+	}
+	dv, err := lane.NewDescVerifier(cfg.Payee, cfg.Channel)
+	if err != nil {
+		return nil, err
+	}
+	return &Agent{cfg: cfg, desc: dv, keys: map[uint32]*ec.PublicKey{}, lastSeq: map[string]uint64{},
+		own: map[uint64]json.RawMessage{}, peer: map[uint64]json.RawMessage{}, results: map[uint64]*reconcile.Result{},
+		refused: map[string]uint64{}, spend: enforce.NewSpend(enforce.DefaultSpendPeriods)}, nil
+}
+
+func (a *Agent) logLocked(kind, format string, args ...any) {
+	e := Event{At: fmtTime(a.cfg.Now()), Kind: kind, Detail: fmt.Sprintf(format, args...)}
+	a.events = append(a.events, e)
+	if len(a.events) > maxEvents {
+		a.events = a.events[len(a.events)-maxEvents:]
+	}
+	if a.cfg.Log != nil {
+		a.cfg.Log(e)
+	}
+}
+
+// Events returns the agent's log.
+func (a *Agent) Events() []Event {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]Event(nil), a.events...)
+}
+
+// SetTee replaces the tee source (the payee moved).
+func (a *Agent) SetTee(t TeeSource) {
+	a.mu.Lock()
+	a.cfg.Tee = t
+	a.mu.Unlock()
+}
+
+// Ingest feeds a reading from the agent's own meter adapter. Before the
+// contract is known readings are held (bounded).
+func (a *Agent) Ingest(r meter.Reading) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.m == nil {
+		if len(a.pendingR) >= 4096 {
+			return fmt.Errorf("%w: no contract yet and the hold is full", ErrNotYet)
+		}
+		a.pendingR = append(a.pendingR, r)
+		return nil
+	}
+	_, err := a.m.Ingest(r)
+	return err
+}
+
+// Follow reads the tee once and applies it, then evaluates the gate. A tee
+// that cannot be read leaves the state unchanged (fail functional): the gate
+// holds, and throttles a funded payer only after its credit window.
+func (a *Agent) Follow(ctx context.Context) error {
+	a.mu.Lock()
+	src, since := a.cfg.Tee, a.since
+	a.mu.Unlock()
+	var err error
+	for page := 0; page < 64; page++ {
+		var resp *TeeResponse
+		if resp, err = src.Tee(ctx, a.cfg.Channel.String(), since); err != nil {
+			break
+		}
+		a.mu.Lock()
+		err = a.applyLocked(ctx, resp)
+		since = a.since
+		a.mu.Unlock()
+		if err != nil || len(resp.Records) < defaultTeeMax {
+			break // a short page is the end of the tee
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.cfg.Now()
+	if a.gate != nil {
+		if err == nil && !a.keyGap {
+			a.gate.ControlSeen(now)
+		}
+		a.closePeriodsLocked()
+		if a.wrapped {
+			// It cannot verify commitments, so it evaluates nothing: the
+			// timers alone run (stale, hold, then throttle).
+			a.gate.Tick(now)
+		} else {
+			a.evaluateLocked(now)
+		}
+	}
+	return err
+}
+
+func (a *Agent) applyLocked(ctx context.Context, resp *TeeResponse) error {
+	if resp.Channel != a.cfg.Channel.String() {
+		return fmt.Errorf("%w: tee for channel %.16s", ErrState, resp.Channel)
+	}
+	if a.wrapped || resp.First > a.since+1 {
+		if !a.wrapped {
+			a.wrapped = true
+			if a.c == nil {
+				// Bind the contract (and install the funded legs) from the
+				// pinned header, so the subject stays on the board, held.
+				for _, r := range resp.Pinned {
+					switch r.Kind {
+					case teeEnv:
+						a.onEnvLocked(ctx, r.Data)
+					case teeDesc:
+						a.onDescLocked(r.Data)
+					}
+				}
+			}
+			a.logLocked("error", "tee ring starts at record %d, agent had read through %d: gate held, resync needed", resp.First, a.since)
+		}
+		return fmt.Errorf("%w: %w (records %d to %d are gone)", ErrState, ErrTeeWrapped, a.since+1, resp.First-1)
+	}
+	for _, r := range resp.Records {
+		if r.I <= a.since {
+			continue
+		}
+		switch r.Kind {
+		case teeEnv:
+			a.onEnvLocked(ctx, r.Data)
+		case teeDesc:
+			a.onDescLocked(r.Data)
+		}
+		a.since = r.I
+	}
+	return nil
+}
+
+// onEnvLocked verifies one envelope from the tee: the sender is the payer
+// or the pinned payee, its signature verifies from the identity key alone,
+// and its lane_seq advances for that sender.
+func (a *Agent) onEnvLocked(ctx context.Context, data []byte) {
+	e, err := lane.Decode(data, 0)
+	if err != nil || e.ChannelID != a.cfg.Channel.String() {
+		a.refused["envelope"]++
+		return
+	}
+	if e.Type == contract.TypePropose {
+		a.onProposeLocked(e)
+		return
+	}
+	if a.c == nil {
+		a.refused["before_contract"]++
+		return
+	}
+	pub, err := a.verifier.Verify(e)
+	if err != nil || (!pub.IsEqual(a.payer) && !pub.IsEqual(a.cfg.Payee)) {
+		a.refused["signature"]++
+		a.logLocked("refused", "%s: envelope signature or sender", e.Type)
+		return
+	}
+	if e.LaneSeq <= a.lastSeq[e.Sender] {
+		a.refused["replay"]++
+		return
+	}
+	a.lastSeq[e.Sender] = e.LaneSeq
+	fromPayee := pub.IsEqual(a.cfg.Payee)
+	switch e.Type {
+	case contract.TypeAccept:
+		ab, err := contract.DecodeAccept(e.Body)
+		if err == nil && fromPayee && ab.Accepts(a.c) == nil {
+			a.accepted = true
+			a.logLocked("contract", "payee accepted contract %x", a.hash[:6])
+		}
+	case lane.TypeMeterSummary:
+		ms, err := summary.DecodeMeterSummary(e.Body)
+		if err != nil || !a.accepted {
+			a.refused["summary"]++
+			return
+		}
+		if ms.Seq <= a.rec.Last() {
+			return
+		}
+		dst := a.peer
+		if fromPayee {
+			dst = a.own
+		}
+		if _, ok := dst[ms.Seq]; !ok {
+			dst[ms.Seq] = append(json.RawMessage(nil), data...)
+		}
+		a.reconcileLocked()
+	case channel.TypeCommitment:
+		if fromPayee {
+			a.refused["commitment_sender"]++
+			return
+		}
+		a.onCommitmentLocked(ctx, e)
+	case channel.TypeLegSettled:
+		if !fromPayee {
+			return
+		}
+		m, err := channel.DecodeLegSettled(e.Body)
+		if err != nil {
+			return
+		}
+		a.onLegSettledLocked(m)
+	}
+}
+
+func (a *Agent) onProposeLocked(e *lane.Envelope) {
+	if a.c != nil {
+		return
+	}
+	pb, err := contract.DecodePropose(e.Body)
+	if err != nil {
+		a.refused["contract"]++
+		return
+	}
+	c := &pb.Contract
+	u, err := e.Unsigned()
+	if err != nil {
+		return
+	}
+	sig, err := hex.DecodeString(e.Sig)
+	if err != nil {
+		return
+	}
+	if role, err := contract.VerifyParty(c, e.Sender, u, sig); err != nil || role != contract.RolePayer {
+		a.refused["contract"]++
+		return
+	}
+	payee, err := c.PayeeKey()
+	if err != nil || !payee.IsEqual(a.cfg.Payee) {
+		// The agent serves one operator: a contract naming any other payee
+		// is refused (design 3.8).
+		a.refused["contract_payee"]++
+		a.logLocked("refused", "contract names payee %.16s, pinned %.16s", c.Parties.Payee.IdentityKey, keys.PubKeyHex(a.cfg.Payee))
+		return
+	}
+	if err := a.bindLocked(c); err != nil {
+		a.refused["contract"]++
+		a.logLocked("refused", "contract: %v", err)
+		return
+	}
+	a.lastSeq[e.Sender] = e.LaneSeq
+	a.logLocked("contract", "following contract %x for payer %.16s", a.hash[:6], c.Parties.Payer.IdentityKey)
+}
+
+func (a *Agent) bindLocked(c *contract.Contract) error {
+	ch, err := c.Channel()
+	if err != nil {
+		return err
+	}
+	if ch != a.cfg.Channel {
+		return fmt.Errorf("channel %s", ch)
+	}
+	sched := map[string]*summary.Schedule{}
+	refs := []string{c.Pricing.RateScheduleRef}
+	for _, sg := range c.Segments {
+		refs = append(refs, sg.RateScheduleRef)
+	}
+	for _, r := range refs {
+		sc, ok := a.cfg.Schedules[r]
+		if !ok {
+			return fmt.Errorf("%w: schedule %s", ErrPolicy, r)
+		}
+		sched[r] = sc
+	}
+	payer, err := c.PayerKey()
+	if err != nil {
+		return err
+	}
+	hash, err := c.Hash()
+	if err != nil {
+		return err
+	}
+	m, err := meter.New(meter.Config{Contract: c})
+	if err != nil {
+		return err
+	}
+	rec, err := reconcile.New(reconcile.Config{Contract: c, Schedules: sched})
+	if err != nil {
+		return err
+	}
+	// Verify-only: no signer. Settlement keys come from signed key windows.
+	py, err := channel.NewPayee(c, agentKeys{a}, nil, channel.PayeePolicy{Now: a.cfg.Now})
+	if err != nil {
+		return err
+	}
+	a.c, a.hash, a.payer, a.sched, a.m, a.rec, a.payee = c, hash, payer, sched, m, rec, py
+	a.gate = enforce.NewGate(enforce.GateConfig{
+		Channel: ch.String(), Payer: keys.PubKeyHex(payer), Schema: c.Arrangement.LeafSchema,
+		Subjects: append([]string(nil), c.Arrangement.Subjects...), Terms: enforce.TermsOf(c),
+		Escalator: a.cfg.Escalator, StaleAfter: a.cfg.StaleAfter, Now: a.cfg.Now,
+	})
+	a.gate.SetPrepayCap(c.Settlement.PrepayCapSat)
+	// The gate goes on the board with the first funded leg (onDescLocked):
+	// an unfunded contract names no subject in the feed.
+	for _, r := range a.pendingR {
+		_, _ = a.m.Ingest(r)
+	}
+	a.pendingR = nil
+	return nil
+}
+
+// agentKeys is the verify-only payee's KeySource: the settlement keys the
+// payee pushed in signed windows. A seq past the last window is the
+// exhausted-window case of design 3.12 R11.
+type agentKeys struct{ a *Agent }
+
+func (k agentKeys) SettlementKey(seq uint32) (*ec.PublicKey, error) {
+	if pub := k.a.keys[seq]; pub != nil {
+		return pub, nil
+	}
+	k.a.keyGap = true
+	return nil, fmt.Errorf("no pushed key for seq %d (window through %d)", seq, k.a.keysMax)
+}
+
+func (a *Agent) onDescLocked(data []byte) {
+	if a.c == nil || len(data) > lane.MaxDescriptorBytes+1024 {
+		return
+	}
+	if _, err := canon.ParseLoose(data, canon.Limits{MaxBytes: lane.MaxDescriptorBytes + 1024, MaxDepth: 5, MaxMembers: lane.MaxKeyWindow + 64}); err != nil {
+		a.refused["descriptor"]++
+		return
+	}
+	var sd lane.SignedDoc
+	if err := json.Unmarshal(data, &sd); err != nil {
+		a.refused["descriptor"]++
+		return
+	}
+	var head struct {
+		Type string `json:"type"`
+	}
+	_ = json.Unmarshal(sd.Doc, &head)
+	switch head.Type {
+	case lane.TypeLegDescriptor:
+		l, err := a.desc.VerifyLeg(&sd)
+		if err != nil {
+			a.refused["descriptor"]++
+			a.logLocked("refused", "leg descriptor: %v", err)
+			return
+		}
+		// The payee signs a leg descriptor only for a funded leg: from the
+		// first one the channel has paid, and its gate goes on the board
+		// (even when the leg cannot be installed, as after a ring wrap).
+		if a.cfg.Board != nil && a.cfg.Board.Gate(a.cfg.Channel.String()) != a.gate {
+			a.cfg.Board.Add(a.gate)
+		}
+		if err := a.payee.InstallLeg(l); err != nil {
+			a.refused["descriptor"]++
+			a.logLocked("refused", "install leg %d: %v", l.Index, err)
+			return
+		}
+		a.logLocked("leg", "leg %d installed from the payee's signed descriptor (deposit %d)", l.Index, l.DepositSat)
+	case lane.TypeKeyWindow:
+		ks, err := a.desc.VerifyWindow(&sd)
+		if err != nil {
+			a.refused["descriptor"]++
+			a.logLocked("refused", "key window: %v", err)
+			return
+		}
+		for seq, k := range ks {
+			a.keys[seq] = k
+			if seq > a.keysMax {
+				a.keysMax = seq
+			}
+		}
+		a.keyGap = false
+	default:
+		a.refused["descriptor"]++
+	}
+}
+
+func (a *Agent) reconcileLocked() {
+	for {
+		n := a.rec.Last() + 1
+		payeeEnv, ok1 := a.own[n]
+		payerEnv, ok2 := a.peer[n]
+		if !ok1 || !ok2 {
+			return
+		}
+		res, err := reconcileEnvs(a.rec, n, payerEnv, payeeEnv)
+		if err != nil {
+			a.logLocked("error", "reconcile %d: %v", n, err)
+			return
+		}
+		delete(a.own, n)
+		delete(a.peer, n)
+		a.results[n] = res
+		delete(a.results, n-4)
+	}
+}
+
+func reconcileEnvs(rec *reconcile.Reconciler, n uint64, payerEnv, payeeEnv json.RawMessage) (*reconcile.Result, error) {
+	side := func(env json.RawMessage) (reconcile.Side, error) {
+		e, err := lane.Decode(env, 0)
+		if err != nil {
+			return reconcile.Side{}, err
+		}
+		ms, err := summary.DecodeMeterSummary(e.Body)
+		if err != nil {
+			return reconcile.Side{}, err
+		}
+		return reconcile.Side{Summary: ms, Signed: env}, nil
+	}
+	ps, err := side(payerEnv)
+	if err != nil {
+		return nil, err
+	}
+	qs, err := side(payeeEnv)
+	if err != nil {
+		return nil, err
+	}
+	return rec.Reconcile(n, uint32(n), ps, qs)
+}
+
+func (a *Agent) rateLocked(sm *summary.Summary) (uint64, error) {
+	sc, ok := a.sched[sm.RateScheduleRef]
+	if !ok {
+		return 0, ErrPolicy
+	}
+	return summary.Rate(sm, sc)
+}
+
+func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope) {
+	cm, err := channel.DecodeCommitment(e.Body)
+	if err != nil {
+		return
+	}
+	if a.cfg.Tracker != nil {
+		if h, err := a.cfg.Tracker.CurrentHeight(ctx); err == nil {
+			a.payee.SetHeight(h)
+		}
+	}
+	var sum channel.Summary
+	last := a.rec.Last()
+	cands := []*summary.Summary{}
+	for n := last; n > 0 && n+3 > last; n-- {
+		if r := a.results[n]; r != nil {
+			cands = append(cands, r.Summary)
+		}
+	}
+	if last == 0 {
+		cands = append(cands, summary.Empty(a.c, 1))
+	}
+	for _, sm := range cands {
+		w := sm.WithSeq(cm.Seq)
+		h, err := w.Hash()
+		if err != nil || h != cm.SummaryHash {
+			continue
+		}
+		root, _ := w.UsageRoot()
+		floor, err := a.rateLocked(w)
+		if err != nil {
+			continue
+		}
+		sum = channel.Summary{Hash: h, UsageRoot: root, FloorSat: floor}
+		break
+	}
+	if _, err := a.payee.Accept(cm, sum, nil); err != nil {
+		a.refused[channel.Reason(err)]++
+		a.logLocked("refused", "commitment seq %d: %v", cm.Seq, err)
+		return
+	}
+	if cm.Seq == settle.SeqClose && a.gate != nil {
+		a.gate.Close(a.cfg.Now())
+	}
+}
+
+func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
+	if m.Seq == settle.SeqClose {
+		if a.gate != nil {
+			a.gate.Close(a.cfg.Now())
+		}
+		return
+	}
+	if a.payee.ActiveLeg() != m.Leg {
+		return
+	}
+	if _, err := a.payee.Freeze(m.Leg); err != nil {
+		if _, err := a.payee.SettleLeg(m.Leg); err != nil {
+			a.logLocked("error", "leg %d settled: %v", m.Leg, err)
+		}
+	}
+	a.logLocked("leg", "leg %d settled by seq %d (payee-signed LEG_SETTLED)", m.Leg, m.Seq)
+}
+
+func (a *Agent) closePeriodsLocked() {
+	now := a.cfg.Now()
+	for {
+		n := a.m.Closed() + 1
+		_, end, err := summary.PeriodBounds(a.c, n)
+		if err != nil || now.Before(end.Add(a.cfg.Grace)) || !end.Before(a.c.End().Add(time.Second)) {
+			return
+		}
+		if _, err := a.m.Close(n); err != nil {
+			return
+		}
+		if owed, err := a.owedLocked(); err == nil {
+			a.spend.Observe(owed)
+		}
+	}
+}
+
+func (a *Agent) owedLocked() (uint64, error) {
+	ref, _, _ := a.c.ActiveSegment(a.cfg.Now())
+	sc, ok := a.sched[ref]
+	if !ok {
+		return 0, ErrPolicy
+	}
+	base := summary.SegmentBase{Units: map[string]uint64{}}
+	if lat := a.rec.Latest(); lat != nil && lat.RateScheduleRef == ref {
+		base = lat.SegmentBase
+	}
+	return summary.RateUnits(a.m.Units(), base, sc)
+}
+
+func (a *Agent) evaluateLocked(now time.Time) {
+	if a.payee.Closed() {
+		a.gate.Close(now)
+		return
+	}
+	owed, err := a.owedLocked()
+	if err != nil {
+		return
+	}
+	in := enforce.Inputs{OwedSat: owed, LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected())}
+	if b := a.payee.Best(); b != nil {
+		in.BestSat = b.Commitment.CumulativeSat
+	}
+	before := a.gate.Status()
+	after := a.gate.Evaluate(now, in)
+	if before.State != after.State || before.Action != after.Action {
+		a.logLocked("gate", "%s/%s -> %s/%s (best %d, owed %d, lookahead %d, stale %v)", before.State, before.Action, after.State, after.Action, in.BestSat, in.OwedSat, in.LookaheadSat, after.Stale)
+	}
+}
+
+// AgentInfo is a read-only view of an agent.
+type AgentInfo struct {
+	Following  bool
+	Reconciled uint64
+	BestSeq    uint32
+	BestCum    uint64
+	ActiveLeg  uint32
+	Gate       *enforce.Status
+	Refused    map[string]uint64
+	Since      uint64
+	HoldsKey   bool // always false: asserted by tests
+}
+
+// Info returns the agent's state.
+func (a *Agent) Info() AgentInfo {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	in := AgentInfo{Following: a.c != nil, Since: a.since, Refused: map[string]uint64{}}
+	for k, v := range a.refused {
+		in.Refused[k] = v
+	}
+	if a.c == nil {
+		return in
+	}
+	in.Reconciled = a.rec.Last()
+	if b := a.payee.Best(); b != nil {
+		in.BestSeq, in.BestCum = b.Commitment.Seq, b.Commitment.CumulativeSat
+	}
+	in.ActiveLeg = a.payee.ActiveLeg()
+	st := a.gate.Status()
+	in.Gate = &st
+	return in
+}
+
+// Reconciled is the agent's reconciled summary hash of period n, if kept.
+func (a *Agent) Reconciled(n uint64) ([32]byte, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r := a.results[n]; r != nil {
+		return r.Hash, true
+	}
+	return [32]byte{}, false
+}
+
+// errNoTee is what a cut tee returns (the simulation's control outage).
+var errNoTee = errors.New("station: tee unavailable")
+
+// CutTee is a TeeSource that always fails: a control-plane outage.
+type CutTee struct{}
+
+// Tee implements TeeSource.
+func (CutTee) Tee(context.Context, string, uint64) (*TeeResponse, error) { return nil, errNoTee }
+
+// Contract is the contract the agent follows (nil until the tee shows it).
+func (a *Agent) Contract() *contract.Contract {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.c
+}

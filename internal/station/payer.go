@@ -1,0 +1,688 @@
+package station
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/bits"
+	"reflect"
+	"slices"
+	"sort"
+	"sync"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/lane"
+	"github.com/lightwebinc/bflow/internal/settle"
+)
+
+// NewPayer returns a payer station for cfg.Contract (its proposal). With a
+// state path whose file exists, use Restore instead.
+func NewPayer(cfg Config) (*Station, error) {
+	cfg.Role = contract.RolePayer
+	if cfg.Contract == nil {
+		return nil, fmt.Errorf("%w: a payer needs its proposal", ErrConfig)
+	}
+	if cfg.Wallet == nil {
+		return nil, fmt.Errorf("%w: a payer needs a wallet", ErrConfig)
+	}
+	return newStation(cfg, cfg.Contract)
+}
+
+// Link is a payer's connection to its payee: a dialled lane connection and
+// its read loop.
+type Link struct {
+	conn *lane.Conn
+	wg   sync.WaitGroup
+}
+
+// Close closes the connection and waits for the read loop.
+func (l *Link) Close() {
+	_ = l.conn.Close()
+	l.wg.Wait()
+}
+
+// Done is closed when the connection is.
+func (l *Link) Done() <-chan struct{} { return l.conn.Done() }
+
+// Stats is the connection's frame counters.
+func (l *Link) Stats() lane.Stats { return l.conn.Stats() }
+
+// Connect dials the payee's lane (loopback only), starts the read loop, and
+// sends what the payee may have missed (the proposal, a pending open,
+// funding, summaries and commitment).
+func (s *Station) Connect(ctx context.Context, addr string) (*Link, error) {
+	c, err := lane.Dial(ctx, addr, s.cfg.Lane)
+	if err != nil {
+		return nil, err
+	}
+	l := &Link{conn: c}
+	s.mu.Lock()
+	s.attachLocked(c)
+	s.resendPayerLocked(ctx)
+	s.finishLocked()
+	s.mu.Unlock()
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
+		for {
+			e, raw, err := c.Recv()
+			if err != nil {
+				if errors.Is(err, lane.ErrEnvelope) {
+					continue
+				}
+				return
+			}
+			s.Handle(ctx, c, e, raw)
+			c.MarkHandled()
+		}
+	}()
+	return l, nil
+}
+
+// Close asks the payee to close the channel and signs the close commitment
+// (seq 0xFFFFFFFF, design 3.11) over the final reconciled summary.
+func (s *Station) Close(ctx context.Context, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer s.finishLocked()
+	return s.closeLocked(ctx, reason)
+}
+
+// SetWithhold makes the payer stop (true) or resume (false) signing
+// commitments: the lab's lapse injection. Resuming tops up at once.
+func (s *Station) SetWithhold(ctx context.Context, on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer s.finishLocked()
+	s.snap.Withhold = on
+	if on {
+		s.logLocked("withhold", "payer stops committing")
+		return
+	}
+	s.logLocked("withhold", "payer resumes committing")
+	s.commitLocked(ctx, "resume")
+}
+
+// Refund broadcasts leg's refund now (the lab chain refuses it before the
+// lock time, and as a double spend once a commitment on the leg is mined).
+func (s *Station) Refund(ctx context.Context, leg uint32) (chainhash.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer s.finishLocked()
+	return s.refundLocked(ctx, leg)
+}
+
+func (s *Station) refundLocked(ctx context.Context, leg uint32) (chainhash.Hash, error) {
+	tx, err := s.payer.Refund(leg)
+	if err != nil {
+		return chainhash.Hash{}, err
+	}
+	if err := s.broadcastLocked(ctx, tx); err != nil {
+		return chainhash.Hash{}, err
+	}
+	if li := s.snap.Legs[leg]; li != nil {
+		li.State, li.RefundTxid = "refunded", tx.TxID().String()
+	}
+	s.logLocked("refund", "leg %d refunded: %d sat back to the payer refund key, txid %s", leg, tx.Outputs[0].Satoshis, tx.TxID())
+	return *tx.TxID(), nil
+}
+
+// counterRefusal decides a counter-proposal (the pricing seam, docs/seams.md)
+// and returns why it is refused, or "". Never negotiable: the channel id,
+// the parties (identity keys, roles, operator_output) and the arrangement
+// (mode, schema, directions, subjects) must be the proposal's, and every
+// rate schedule it pins must be held. Beyond that a counter that changes
+// pricing, segments or enforcement terms is refused unless
+// Policy.AcceptCounter accepts it: the PoC never takes a commercial term it
+// did not propose on its own.
+func (s *Station) counterRefusal(c *contract.Contract) string {
+	p := s.c
+	switch {
+	case c.ChannelID != p.ChannelID:
+		return "channel id changed"
+	case !reflect.DeepEqual(c.Parties, p.Parties):
+		return "parties or operator_output changed"
+	case !reflect.DeepEqual(c.Arrangement, p.Arrangement):
+		return "arrangement changed"
+	}
+	refs := []string{c.Pricing.RateScheduleRef}
+	for _, sg := range c.Segments {
+		refs = append(refs, sg.RateScheduleRef)
+	}
+	for _, r := range refs {
+		if _, ok := s.cfg.Schedules[r]; !ok {
+			return "rate schedule " + r + " not held"
+		}
+	}
+	same := reflect.DeepEqual(c.Pricing, p.Pricing) && reflect.DeepEqual(c.Segments, p.Segments) && reflect.DeepEqual(c.Enforcement, p.Enforcement)
+	if s.cfg.Policy.AcceptCounter != nil {
+		if !s.cfg.Policy.AcceptCounter(p, c) {
+			return "refused by the payer's counter policy"
+		}
+		return ""
+	}
+	if !same {
+		return "pricing, segments or enforcement changed (needs an explicit counter policy)"
+	}
+	return ""
+}
+
+// AcceptScheduleCounter is a counter policy (Policy.AcceptCounter) that
+// takes a counter-proposal whose only change is its rate_schedule_ref, to
+// one of refs: the payer's operator lists the schedules it agrees to pay
+// under. Segments, enforcement and every other pricing member must be the
+// proposal's.
+func AcceptScheduleCounter(refs ...string) func(proposal, counter *contract.Contract) bool {
+	return func(p, c *contract.Contract) bool {
+		if !slices.Contains(refs, c.Pricing.RateScheduleRef) {
+			return false
+		}
+		pr := c.Pricing
+		pr.RateScheduleRef = p.Pricing.RateScheduleRef
+		return reflect.DeepEqual(pr, p.Pricing) && reflect.DeepEqual(c.Segments, p.Segments) && reflect.DeepEqual(c.Enforcement, p.Enforcement)
+	}
+}
+
+func (s *Station) proposeLocked() {
+	pb, err := contract.Propose(s.c)
+	if err != nil {
+		s.logLocked("error", "propose: %v", err)
+		return
+	}
+	b, err := pb.Encode()
+	if err != nil {
+		return
+	}
+	s.snap.Status = StatusProposed
+	_ = s.sendLocked(contract.TypePropose, b)
+	s.logLocked("contract", "proposed contract %x", s.hash[:6])
+}
+
+func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw []byte) {
+	if !s.admitLocked(e, false) {
+		return
+	}
+	switch e.Type {
+	case contract.TypeAccept:
+		ab, err := contract.DecodeAccept(e.Body)
+		if err != nil || ab.Accepts(s.c) != nil || s.snap.Status != StatusProposed {
+			return
+		}
+		s.snap.Status = StatusAccepted
+		s.snap.AcceptEnv = append(json.RawMessage(nil), raw...)
+		s.logLocked("contract", "payee accepted contract %x", s.hash[:6])
+		s.openLegLocked(ctx, "first leg")
+	case contract.TypeReject:
+		rb, err := contract.DecodeReject(e.Body)
+		if err != nil || s.snap.Status != StatusProposed {
+			return
+		}
+		s.logLocked("contract", "payee rejected: %s", rb.Reason)
+		if rb.Counter != nil && len(s.snap.Legs) == 0 {
+			if why := s.counterRefusal(rb.Counter); why != "" {
+				s.logLocked("contract", "counter-proposal refused: %s", why)
+				rb.Counter = nil
+			}
+		}
+		if rb.Counter != nil && len(s.snap.Legs) == 0 {
+			if err := s.setContract(rb.Counter); err != nil {
+				s.logLocked("error", "counter-proposal: %v", err)
+				s.snap.Status, s.snap.RejectReason = StatusRejected, rb.Reason
+				return
+			}
+			s.logLocked("contract", "taking the payee's counter-proposal %x", s.hash[:6])
+			s.proposeLocked()
+			return
+		}
+		s.snap.Status, s.snap.RejectReason = StatusRejected, rb.Reason
+	case channel.TypeOpenAck:
+		a, err := channel.DecodeOpenAck(e.Body)
+		if err != nil {
+			return
+		}
+		li := s.snap.Legs[a.Leg]
+		if li == nil || li.State != "opened" {
+			return
+		}
+		if err := s.payer.HandleOpenAck(a); err != nil {
+			s.logLocked("error", "open ack leg %d: %v", a.Leg, err)
+			return
+		}
+		s.journal(op{K: opOpenAck, A: e.Body})
+		li.State = "acked"
+		s.logLocked("refund_held", "leg %d: payee's refund signature verified; funding released", a.Leg)
+		s.fundLocked(ctx, a.Leg)
+	case channel.TypeCommitmentResult:
+		r, err := channel.DecodeCommitmentResult(e.Body)
+		if err != nil {
+			return
+		}
+		s.snap.Results[r.Reason]++
+		if len(s.snap.Pending) > 0 {
+			if cm, err := channel.DecodeCommitment(s.snap.Pending); err == nil && cm.Seq == r.Seq {
+				s.snap.Pending = nil
+			}
+		}
+		if r.Reason != channel.ResultAccepted {
+			s.logLocked("commitment_refused", "seq %d refused: %s", r.Seq, r.Reason)
+		}
+		switch r.Reason {
+		case "leg_inactive", "leg_not_funded":
+			// The payee may have missed CHANNEL_FUNDED: send it again.
+			if li := s.snap.Legs[s.payer.ActiveLeg()]; li != nil && len(li.FundedBody) > 0 {
+				_ = s.sendLocked(channel.TypeFunded, li.FundedBody)
+			}
+		}
+	case channel.TypeSettleIntent:
+		si, err := channel.DecodeSettleIntent(e.Body)
+		if err != nil {
+			return
+		}
+		if si.Leg == s.payer.ActiveLeg() && s.snap.Legs[si.Leg+1] == nil {
+			s.logLocked("settle_intent", "payee asks to settle leg %d", si.Leg)
+			s.openLegLocked(ctx, "settle intent")
+		}
+	case channel.TypeLegSettled:
+		s.onLegSettledLocked(ctx, e.Body)
+	case lane.TypeMeterSummary:
+		s.onPeerSummaryLocked(ctx, e, raw)
+	case channel.TypeClose:
+		cl, err := channel.DecodeClose(e.Body)
+		if err == nil {
+			s.logLocked("close_requested", "payee requested close: %s", cl.Reason)
+			_ = s.closeLocked(ctx, "payee_requested")
+		}
+	default:
+		s.logLocked("lane_refused", "unexpected %s from the payee", e.Type)
+	}
+}
+
+// openLegLocked opens the next funding leg (design 3.3): lab wallet inputs,
+// a refund lock time RefundBlocks above the tip, CHANNEL_OPEN. The funding
+// transaction is held until the payee's refund signature verifies.
+func (s *Station) openLegLocked(ctx context.Context, why string) {
+	if s.snap.Closed {
+		return
+	}
+	for _, l := range s.snap.Legs {
+		if l.State == "opened" || l.State == "acked" || l.State == "broadcast" {
+			return // one leg in flight at a time (the payee refuses more)
+		}
+	}
+	p := s.cfg.Policy
+	need := p.DepositSat + p.FundingFeeSat + 1_000
+	ins, change, err := s.cfg.Wallet.Inputs(ctx, need)
+	if err != nil {
+		s.logLocked("error", "wallet: %v", err)
+		return
+	}
+	tip := s.heightLocked(ctx)
+	params := channel.OpenParams{
+		DepositSat: p.DepositSat, SettleFeeSat: p.SettleFeeSat, RefundFeeSat: p.RefundFeeSat, FundingFeeSat: p.FundingFeeSat,
+		RefundLockTime: tip + p.RefundBlocks, Inputs: ins, ChangeLock: change,
+	}
+	o, err := s.payer.OpenLeg(params)
+	if err != nil {
+		s.logLocked("error", "open leg: %v", err)
+		return
+	}
+	s.journal(op{K: opOpen, Open: openRecOf(params)})
+	base := baseAfterPrev(s.snap.Legs, o.Leg)
+	s.snap.Legs[o.Leg] = &legInfo{
+		Index: o.Leg, DepositSat: o.DepositSat, SettleFeeSat: o.SettleFeeSat, RefundLockTime: o.RefundLockTime,
+		FundingTxid: o.FundingOutpoint.Txid.String(), State: "opened", Base: base,
+	}
+	b, err := o.Encode()
+	if err != nil {
+		return
+	}
+	s.snap.Legs[o.Leg].OpenBody = b
+	_ = s.sendLocked(channel.TypeOpen, b)
+	s.logLocked("open", "leg %d opened (%s): deposit %d, refund lock time %d (tip %d), funding held until the refund is counter-signed", o.Leg, why, o.DepositSat, o.RefundLockTime, tip)
+}
+
+// fundLocked broadcasts an acked leg's funding transaction (once), then
+// sends CHANNEL_FUNDED with SPV evidence once it has confirmation_depth.
+func (s *Station) fundLocked(ctx context.Context, leg uint32) {
+	li := s.snap.Legs[leg]
+	if li == nil {
+		return
+	}
+	if li.State == "acked" {
+		ftx, err := s.payer.FundingTx(leg)
+		if err != nil {
+			s.logLocked("error", "funding tx leg %d: %v", leg, err)
+			return
+		}
+		if err := s.broadcastLocked(ctx, ftx); err != nil {
+			s.logLocked("error", "broadcast funding leg %d: %v", leg, err)
+			return
+		}
+		li.State = "broadcast"
+		s.snap.PendingFunded[leg] = json.RawMessage(`{}`)
+		s.logLocked("funding", "leg %d funding broadcast, txid %s", leg, ftx.TxID())
+	}
+	if li.State != "broadcast" {
+		return
+	}
+	txid, err := chainhash.NewHashFromHex(li.FundingTxid)
+	if err != nil {
+		return
+	}
+	beef, err := s.cfg.Chain.AtomicBEEF(ctx, *txid)
+	if err != nil {
+		return // not mined yet: retried on the next step
+	}
+	rt := s.recTrackerLocked()
+	f, err := s.payer.MarkFunded(ctx, leg, beef, rt)
+	if err != nil {
+		if !settle.Retryable(err) {
+			s.logLocked("error", "funding leg %d: %v", leg, err)
+		}
+		return
+	}
+	s.journal(op{K: opMarkFunded, Leg: leg, X: hex.EncodeToString(beef), P: rt.proof()})
+	delete(s.snap.PendingFunded, leg)
+	li.State = "funded"
+	b, err := f.Encode()
+	if err != nil {
+		return
+	}
+	li.OpenBody, li.FundedBody = nil, b
+	_ = s.sendLocked(channel.TypeFunded, b)
+	s.logLocked("funded", "leg %d funded to depth, SPV verified; CHANNEL_FUNDED sent", leg)
+	if s.payer.ActiveLeg() == leg {
+		s.commitLocked(ctx, "leg funded")
+	}
+}
+
+// onLegSettledLocked verifies a settlement with SPV to depth (design 3.9
+// step 5) and moves commitments to the next leg.
+func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
+	m, err := channel.DecodeLegSettled(body)
+	if err != nil {
+		return
+	}
+	li := s.snap.Legs[m.Leg]
+	if li == nil || li.State == "settled" {
+		return // a resend
+	}
+	var beef []byte
+	if m.Seq != 0 {
+		if beef, err = s.cfg.Chain.AtomicBEEF(ctx, m.Txid); err != nil {
+			s.snap.PendingSettled = append(json.RawMessage(nil), body...)
+			return
+		}
+	}
+	rt := s.recTrackerLocked()
+	if err := s.payer.LegSettled(ctx, m, beef, rt); err != nil {
+		if settle.Retryable(err) {
+			s.snap.PendingSettled = append(json.RawMessage(nil), body...)
+			return
+		}
+		s.snap.PendingSettled = nil
+		s.logLocked("settlement_refused", "leg %d seq %d: %v", m.Leg, m.Seq, err)
+		return
+	}
+	s.journal(op{K: opLegSettled, A: body, X: hex.EncodeToString(beef), P: rt.proof()})
+	s.snap.PendingSettled = nil
+	li.State, li.SettledSeq = "settled", m.Seq
+	if m.Seq != 0 {
+		li.SettleTxid = m.Txid.String()
+	}
+	next := s.snap.Legs[m.Leg+1]
+	cum := li.Base
+	if m.Seq != 0 {
+		signed, ok := s.snap.Signed[m.Seq]
+		if !ok {
+			// The station keeps the last maxSigned seqs it signed; a
+			// settlement of an older one leaves its own records short (the
+			// channel core has the truth).
+			s.logLocked("error", "leg %d settled by seq %d, which this station no longer records", m.Leg, m.Seq)
+		}
+		cum = signed
+	}
+	li.BaseAfter = cum
+	if m.Seq == settle.SeqClose {
+		s.snap.Closed, s.snap.Status = true, StatusClosed
+	}
+	if next != nil && m.Seq != settle.SeqClose {
+		next.Base = cum
+	}
+	if m.Seq != 0 {
+		s.snap.Settlements = append(s.snap.Settlements, Settlement{
+			Leg: m.Leg, Seq: m.Seq, Txid: m.Txid.String(), Cumulative: cum, Out0Sat: cum - li.Base,
+			Period: s.snap.SeqPeriod[m.Seq], Reason: "leg_settled", At: fmtTime(s.now()), Verified: true,
+		})
+		s.logLocked("settlement_verified", "leg %d settled by seq %d, txid %s: SPV verified to depth %d", m.Leg, m.Seq, m.Txid, s.c.Settlement.ConfirmationDepth)
+	} else {
+		s.logLocked("settlement_verified", "leg %d frozen with nothing to settle", m.Leg)
+	}
+	if s.snap.Closed {
+		s.logLocked("close", "channel closed on-chain")
+		return
+	}
+	if next == nil {
+		s.openLegLocked(ctx, "settled without a successor")
+		return
+	}
+	s.commitLocked(ctx, "new leg")
+}
+
+// commitLocked signs the next commitment when it would raise the best: the
+// rated reconciled floor plus headroom (the HeadroomPolicy seam, design 3.4:
+// HeadroomPeriods periods of recent spend plus the tolerance on the floor,
+// within prepay_cap_sat), clamped to what the active leg holds. It opens the
+// next leg early when the active one is near its deposit (the DepositPolicy
+// seam).
+func (s *Station) commitLocked(ctx context.Context, why string) {
+	if s.snap.Withhold || s.snap.Closed || s.snap.Status != StatusAccepted || len(s.snap.Pending) > 0 {
+		return
+	}
+	leg := s.payer.ActiveLeg()
+	li := s.snap.Legs[leg]
+	if leg == 0 || li == nil || li.State != "funded" {
+		return
+	}
+	lat, period := s.latestLocked()
+	floor, err := s.rateLocked(lat)
+	if err != nil {
+		return
+	}
+	spend := s.snap.Spend.Expected()
+	if spend == 0 {
+		spend = s.cfg.Policy.InitialSpendSat
+	}
+	head := satMul(s.cfg.Policy.HeadroomPeriods, spend)
+	head = satAdd(head, satMul(floor, s.c.Settlement.ReconciliationToleranceBp)/10_000)
+	head = min(head, s.c.Settlement.PrepayCapSat)
+	want := satAdd(floor, head)
+	seq, best := s.payer.Best()
+	limit := li.Base + li.DepositSat - li.SettleFeeSat
+	if want > limit {
+		want = limit
+	}
+	if limit-min(want, limit) < s.cfg.Policy.RollMarginSat && s.snap.Legs[leg+1] == nil {
+		s.openLegLocked(ctx, "deposit near its end")
+	}
+	if want <= best || want <= li.Base {
+		return
+	}
+	if seq+1 > settle.MaxSeq {
+		return
+	}
+	sum, err := s.commitSummaryLocked(lat, seq+1)
+	if err != nil {
+		return
+	}
+	cm, err := s.payer.Commit(want, sum)
+	if err != nil {
+		s.logLocked("error", "commit: %v", err)
+		return
+	}
+	s.journal(op{K: opCommit, Cum: want, S: refOf(sum)})
+	s.recordSignedLocked(cm.Seq, want, period)
+	b, err := cm.Encode()
+	if err != nil {
+		return
+	}
+	s.snap.Pending = b
+	_ = s.sendLocked(channel.TypeCommitment, b)
+	s.logLocked("commitment", "signed seq %d leg %d cumulative %d (floor %d + headroom %d, period %d, %s)", cm.Seq, leg, want, floor, want-floor, period, why)
+}
+
+func (s *Station) recordSignedLocked(seq uint32, cum, period uint64) {
+	s.snap.Signed[seq] = cum
+	s.snap.SeqPeriod[seq] = period
+	if len(s.snap.Signed) > maxSigned {
+		ks := make([]uint32, 0, len(s.snap.Signed))
+		for k := range s.snap.Signed {
+			ks = append(ks, k)
+		}
+		sort.Slice(ks, func(i, j int) bool { return ks[i] < ks[j] })
+		for _, k := range ks[:len(ks)-maxSigned] {
+			delete(s.snap.Signed, k)
+			delete(s.snap.SeqPeriod, k)
+		}
+	}
+}
+
+// closeLocked sends CLOSE and the close commitment: cumulative at least the
+// best and the final floor, output 0 to the contract's operator output.
+func (s *Station) closeLocked(ctx context.Context, reason string) error {
+	if s.snap.Closed || s.snap.Status != StatusAccepted {
+		return fmt.Errorf("%w: channel is %s", ErrNotYet, s.snap.Status)
+	}
+	leg := s.payer.ActiveLeg()
+	li := s.snap.Legs[leg]
+	if li == nil || li.State != "funded" {
+		return fmt.Errorf("%w: no funded active leg", ErrNotYet)
+	}
+	lat, period := s.latestLocked()
+	floor, err := s.rateLocked(lat)
+	if err != nil {
+		return err
+	}
+	_, best := s.payer.Best()
+	cum := max(best, floor)
+	if cum <= li.Base {
+		return fmt.Errorf("%w: nothing owed on leg %d; its refund returns the deposit", ErrNotYet, leg)
+	}
+	if b, err := (&channel.Close{Reason: reason}).Encode(); err == nil {
+		_ = s.sendLocked(channel.TypeClose, b)
+	}
+	sum, err := s.commitSummaryLocked(lat, settle.SeqClose)
+	if err != nil {
+		return err
+	}
+	cm, err := s.payer.Close(cum, sum)
+	if err != nil {
+		return err
+	}
+	s.journal(op{K: opCloseCommit, Cum: cum, S: refOf(sum)})
+	s.recordSignedLocked(cm.Seq, cum, period)
+	b, err := cm.Encode()
+	if err != nil {
+		return err
+	}
+	s.snap.Pending = b
+	s.logLocked("close", "close commitment signed: cumulative %d over period %d (%s)", cum, period, reason)
+	return s.sendLocked(channel.TypeCommitment, b)
+}
+
+// resendPayerLocked re-sends what the payee may have missed on a new
+// connection.
+func (s *Station) resendPayerLocked(ctx context.Context) {
+	switch s.snap.Status {
+	case "":
+		s.proposeLocked()
+		return
+	case StatusProposed:
+		s.proposeLocked()
+		return
+	}
+	s.resendLocked()
+	for _, l := range s.sortedLegs() {
+		if l.State == "opened" && len(l.OpenBody) > 0 {
+			_ = s.sendLocked(channel.TypeOpen, l.OpenBody)
+		}
+	}
+	if len(s.snap.Pending) > 0 {
+		_ = s.sendLocked(channel.TypeCommitment, s.snap.Pending)
+	}
+}
+
+// stepPayerLocked is the payer's periodic work.
+func (s *Station) stepPayerLocked(ctx context.Context) {
+	if s.snap.Status == "" {
+		s.proposeLocked()
+		return
+	}
+	if s.snap.Status != StatusAccepted && s.snap.Status != StatusClosed {
+		return
+	}
+	h := s.heightLocked(ctx)
+	if !s.snap.Closed {
+		s.closePeriodsLocked(ctx)
+	}
+	for leg := range s.snap.PendingFunded {
+		s.fundLocked(ctx, leg)
+	}
+	// A CHANNEL_OPEN still unacked a step after it was sent is sent again:
+	// the payee answers a resend with its stored ack, or counter-signs now
+	// if it could not read the chain tip before (it never counter-signs
+	// blind).
+	for _, l := range s.sortedLegs() {
+		if l.State != "opened" || len(l.OpenBody) == 0 {
+			delete(s.openSeen, l.Index)
+			continue
+		}
+		if s.openSeen[l.Index] {
+			_ = s.sendLocked(channel.TypeOpen, l.OpenBody)
+		}
+		s.openSeen[l.Index] = true
+	}
+	if len(s.snap.PendingSettled) > 0 {
+		s.onLegSettledLocked(ctx, s.snap.PendingSettled)
+	}
+	// A leg whose refund has matured unsettled means the payee missed its
+	// refund-safety settlement (or vanished): take the deposit back.
+	for _, l := range s.sortedLegs() {
+		if (l.State == "funded" || l.State == "broadcast") && h >= l.RefundLockTime {
+			if _, err := s.refundLocked(ctx, l.Index); err != nil {
+				s.logLocked("refund_refused", "leg %d: %v", l.Index, err)
+				if l.State == "funded" {
+					l.State = "refund_failed"
+				}
+			}
+		}
+	}
+	// A COMMITMENT still unanswered a step later is sent again (the payee
+	// answers an exact resend once it holds it durably).
+	if len(s.snap.Pending) > 0 && s.pendingSeen && !s.snap.Closed {
+		_ = s.sendLocked(channel.TypeCommitment, s.snap.Pending)
+	}
+	s.pendingSeen = len(s.snap.Pending) > 0
+	s.commitLocked(ctx, "step")
+}
+
+func satAdd(a, b uint64) uint64 {
+	s, c := bits.Add64(a, b, 0)
+	if c != 0 {
+		return ^uint64(0)
+	}
+	return s
+}
+
+func satMul(a, b uint64) uint64 {
+	hi, lo := bits.Mul64(a, b)
+	if hi != 0 {
+		return ^uint64(0)
+	}
+	return lo
+}

@@ -1,0 +1,2 @@
+{"prices":{"egress.bytes":{"per":1000,"sat":1}},"rounding":"ceil","schema":"bflow-rates-v1"}
+3887a916450773bc36de4460ae822a69bc5076b0bd9d15d875df7da5c7e77b6b
