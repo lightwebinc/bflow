@@ -1,0 +1,313 @@
+# Examples
+
+Runnable walkthroughs, all on loopback and the synthetic lab chain. Every
+command here was run as written, from the repository root, with the output
+shown abridged. Run-specific values (channel ids, txids, times) differ on
+every run. Lab state goes under `state/`, which git ignores.
+
+Build first. The Makefile sets `GOWORK=off`, `GOPROXY=off` and
+`GOFLAGS=-mod=mod`, so nothing is fetched:
+
+```sh
+make build        # every command into bin/
+```
+
+## 1. The simulation
+
+```sh
+bin/bflow-sim
+```
+
+One process runs a lab chain with its HTTP API and faucet, a payee server, a
+payer station, a verify-only agent and the funded-state feed, then a second
+channel for the refund path and a sovereign link, on a virtual clock. It
+prints the channel, a per-period table and 30 invariants, and exits non-zero
+if any fails (about 10 seconds):
+
+```text
+main channel 8700d1d19a811722 (bound mode, usage-v1, prepay; payer 02540319a515c4f9, payee 0289957849c4fe6d)
+  paid 32780 sat in 5 on-chain settlements for a reconciled floor of 26498 sat; prepaid headroom left at close: 6282 sat ...
+
+main channel, per period (bytes are delivered egress; sat at the LABELLED EXAMPLE rate of 1 sat per 1,000 egress bytes)
+  n      payee      payer div bp flag    floor     best     owed gate@end   gate@after leg stl
+  1    2000000    1992000     40          1992     7987     2000 funded     funded       1   0
+  ...
+ 10    2000000    2006000      0         19998    20671    20000 throttled  throttled    4   3
+ 11     499980     499980      0         20498    20671    20500 throttled  throttled    4   3
+ 12    2000000    1999997      0         22498    28740    22500 funded     funded       4   3
+
+invariants
+  ok   contract propose/reject/accept     first proposal rejected with a counter pinning the payee's schedule; counter accepted
+  ok   refund counter-signed first        the payee's refund signature verified before the funding transaction was broadcast
+  ...
+  ok   sovereign link closed              both half-channels closed with a final settlement to each station's operator output
+
+RESULT: PASS (30 of 30 invariants held)
+```
+
+From period 8 the simulation's payer withholds commitments. Once its
+prepaid headroom is spent the gate throttles (period 10), period 11's
+delivery is cut to the feed's token bucket, and a top-up commitment restores
+`funded` at once (period 12).
+
+Variants:
+
+```sh
+bin/bflow-sim -v                                  # every station event as it happens
+mkdir -p state/sim
+bin/bflow-sim -periods 20 -state-dir state/sim    # more periods; keep the state files
+```
+
+## 2. Payee, payer and agent as separate processes
+
+The daemons run the same code as the simulation, one process each. This
+walkthrough uses a `flow5-v1` contract (`bflow-sim contract` makes it a
+sovereign-mode half-channel) because its synthetic meter needs no input
+file; both sides meter the same synthetic link with the same seed. Start
+each process in the background of one shell, or in its own terminal:
+
+```sh
+mkdir -p state
+
+# The lab chain and faucet, on 127.0.0.1:18332.
+bin/bflow-sim chain 2> state/chain.log &
+
+# The payee: lane on 127.0.0.1:9600, feed and tee on 127.0.0.1:9601.
+bin/bflow-payee -lab-key payee -state-dir state/payee -meter flow5:link-a-b:7 \
+    -feed-file state/funded.json -escalations state/escalations.jsonl 2> state/payee.log &
+
+# A proposal with 5-second periods, effective in 15 seconds; start the payer
+# within that time.
+bin/bflow-sim contract -schema flow5-v1 -subject link-a-b -interval 5 -in 15s > state/proposal.json
+bin/bflow-payer -lab-key payer -contract state/proposal.json -state state/payer.json \
+    -meter flow5:link-a-b:7 -close-after 45s 2> state/payer.log &
+
+# The verify-only agent: the channel id from the proposal, the payee's
+# identity key from its start line; its feed on 127.0.0.1:9602.
+CHANNEL=$(sed -n 's/.*"channel_id":"\([0-9a-f]*\)".*/\1/p' state/proposal.json)
+PAYEE_KEY=$(sed -n 's/.*identity \([0-9a-f]*\),.*/\1/p' state/payee.log)
+bin/bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" -chain 127.0.0.1:18332 \
+    -meter flow5:link-a-b:7 -feed-file state/agent-funded.json 2> state/agent.log &
+```
+
+The payer proposes, the payee accepts, the payer funds leg 1 once the payee
+has counter-signed its refund, and commitments and summaries flow every
+period. Settlements appear in the payee's log as legs roll, and after 45
+seconds the payer closes and exits `0`:
+
+```sh
+grep -E " settlement | close " state/payee.log
+```
+
+```text
+... payee 4e501267 settlement           leg 1 settled by seq 1 (leg_roll): 7500 sat to the payee key, txid 402c1182...
+... payee 4e501267 settlement           leg 2 settled by seq 5 (leg_roll): 10325 sat to the payee key, txid 070c86cf...
+... payee 4e501267 close                channel closed: seq 0xFFFFFFFF paid 2435 sat to the operator output, txid 1dfdc977...
+```
+
+```sh
+tail -4 state/payer.log
+```
+
+```text
+... payer 4e501267 close                close commitment signed: cumulative 20260 over period 5 (payer_close)
+... payer 4e501267 settlement_verified  leg 3 settled by seq 4294967295, txid 1dfdc977...: SPV verified to depth 1
+... payer 4e501267 close                channel closed on-chain
+bflow-payer: channel closed
+```
+
+The agent's log shows it installing each leg from the payee's signed
+descriptor and seeing each `LEG_SETTLED`, holding no private key. Stop the
+rest with an interrupt:
+
+```sh
+kill -INT %1 %2 %4     # chain, payee and agent (the payer has exited)
+```
+
+**A payer meter that reads low.** Give the payer `-meter
+flow5:link-a-b:7:9990` (0.1% low). Reconciliation measures each side's delta
+from the previous settled cumulative, so the gap accumulates: in a run with
+5-second periods the payer's periods were flagged beyond the 1% tolerance
+from period 10 and a dispute was raised every three flagged periods. The
+lower cumulative still settles every period.
+
+**Resume.** The payer and payee write their state files after every step;
+restart either with the same flags and it resumes the channel (the payer
+ignores `-contract` once `state/payer.json` exists).
+
+## 3. Reading the funded-state feed
+
+While the walkthrough above runs, the payee serves its gate on
+`127.0.0.1:9601` and the agent serves its own on `127.0.0.1:9602`:
+
+```sh
+curl -s http://127.0.0.1:9601/v1/funded
+```
+
+```json
+{"credit_window_ms":5000,"generated_at":"2026-09-29T16:47:08Z","payers":{"02540319...":{"channels":["4e501267..."],"gate":"funded","since":"2026-09-29T16:46:36Z","state":"funded"}},"publishers":{},"subjects":{"link-a-b":{"since":"2026-09-29T16:46:36Z","state":"funded"}},"throttle":{"bytes_per_second":8333,"packets_per_second":10},"v":1}
+```
+
+One payer, with the predicate's inputs per channel:
+
+```sh
+PAYER_KEY=$(sed -n 's/.*"payer":{"identity_key":"\([0-9a-f]*\)".*/\1/p' state/proposal.json)
+curl -s "http://127.0.0.1:9601/v1/funded?payer=$PAYER_KEY"
+```
+
+```json
+{"action":"funded","channels":[{"action":"funded","channel_id":"4e501267...","escalated":false,"inputs":{"best_sat":15543,"lookahead_sat":2722,"owed_sat":7304,"summaries":["a4df7b2a...","d621eeae..."]},"payer":"02540319...","reason":"funded","schema":"flow5-v1","since":"2026-09-29T16:46:36Z","stale":false,"state":"funded","subjects":["link-a-b"],"under_capped":false}],"credit_window_ms":5000,"gate":"funded","generated_at":"2026-09-29T16:47:08Z","payer":"02540319...","since":"2026-09-29T16:46:36Z","v":1}
+```
+
+One subject, from the agent (which reached the same state from public keys
+alone):
+
+```sh
+curl -s "http://127.0.0.1:9602/v1/funded?subject=link-a-b"
+```
+
+```json
+{"since":"2026-09-29T16:46:39Z","state":"funded","subject":"link-a-b"}
+```
+
+A key the strict gate refuses is `400`; an unknown payer or subject is
+`404`:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:9601/v1/funded?payer=00"          # 400
+curl -s -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:9601/v1/funded?subject=nobody"    # 404
+```
+
+The same document is written atomically every tick to the `-feed-file`
+paths; after the close it reads `"gate":"closed","state":"dropped"`:
+
+```sh
+cat state/funded.json state/agent-funded.json
+```
+
+The tee the agent follows is plain HTTP too; every record in it is signed by
+the payer or the payee:
+
+```sh
+curl -s "http://127.0.0.1:9601/v1/tee?channel=$CHANNEL&since=0" | head -c 400
+```
+
+## 4. A rate schedule of your own
+
+Both sides must hold the schedule the contract pins by hash. Write the
+schedule in canonical form without a trailing newline, so its SHA-256 is
+the ref, and pin it in the proposal:
+
+```sh
+printf '%s' '{"prices":{"egress.bytes":{"per":1000,"sat":2}},"rounding":"ceil","schema":"bflow-rates-v1"}' > state/rates.json
+REF=$(sha256sum state/rates.json | cut -d' ' -f1)
+bin/bflow-sim contract -schema flow5-v1 -subject link-a-b -interval 5 -in 15s \
+  | sed "s/\"rate_schedule_ref\":\"[0-9a-f]*\"/\"rate_schedule_ref\":\"$REF\"/" > state/proposal.json
+```
+
+Then run the chain, payee and payer as in section 2 with `-schedule
+state/rates.json` on both daemons (and a fresh `-state` path for the payer
+and `-state-dir` for the payee). At 2 satoshis per 1,000 egress bytes the
+reconciled floor per period doubles against the example schedule. A payee
+that does not hold the pinned schedule rejects the proposal with
+`rate_schedule_not_held`.
+
+## 5. The bgateway seam test
+
+`internal/seam` runs bgateway's own `bgw-router` and `bgw-pub` binaries
+against a payee server, a payer station and a verify-only agent on a bound
+`bgw-v1` channel: the router's usage tap feeds the payee and the agent, and
+the agent's feed gates the router. It is skipped unless `BGW_SEAM_BIN` names
+a directory holding both binaries. With the bgateway repository checked out
+beside this one:
+
+```sh
+mkdir -p state/bgw-bin
+(cd ../bgateway && GOWORK=off GOPROXY=off GOFLAGS=-mod=mod go build -o ../bflow/state/bgw-bin/ ./cmd/bgw-router ./cmd/bgw-pub)
+BGW_SEAM_BIN=$PWD/state/bgw-bin GOWORK=off GOPROXY=off GOFLAGS=-mod=mod \
+    go test -count=1 -v -run TestBgatewayRouterSeam ./internal/seam
+```
+
+```text
+=== RUN   TestBgatewayRouterSeam
+    bgateway_test.go:352: funded: payee owed 222 sat, best 533, reconciled 3; tap reads 56 records 3 refused 0
+    bgateway_test.go:385: throttled: gate lapsed, 101 refused unfunded_throttle so far
+    bgateway_test.go:418: dropped: delinquent, owed 542 over best 533 sat; re-admitted on residual credit 0 time(s) before the credit was spent
+    bgateway_test.go:442: resumed: full rate after 4s (0 samples not funded while the headroom estimate rebuilt)
+    bgateway_test.go:461: resumed: payee reconciled 11, best seq 6 cumulative 757 sat, 3 settlements, flagged [], disputes 0; agent reconciled 11 gate funded
+--- PASS: TestBgatewayRouterSeam (22.88s)
+```
+
+The publisher that withholds commitments is throttled at the router, then
+dropped, and forwarded again once it commits. The other two seam tests, the
+1BSV listener's record shape and bound-mode records through to a mined
+settlement, run in every `go test ./...`; the shape test also compares
+against a `shard-listener-1bsv` checkout beside this one, or the one
+`BFLOW_LISTENER_DIR` names, when present.
+
+## 6. The container
+
+```sh
+make docker-build     # vendors the modules offline, builds, tags bflow:<version> and bflow:dev
+make docker-smoke     # runs bflow-sim in bflow:dev, the image just built
+```
+
+```text
+invariants
+  ok   contract propose/reject/accept     first proposal rejected with a counter pinning the payee's schedule; counter accepted
+  ...
+RESULT: PASS (30 of 30 invariants held)
+docker-smoke: PASS (bflow:dev)
+```
+
+The image holds every command in `/usr/local/bin`, runs as `nonroot`, and
+its default command is the simulation; name any other command to run it:
+
+```sh
+docker run --rm bflow:dev                    # bflow-sim
+docker run --rm bflow:dev bflow-payee -h
+```
+
+**One network namespace, not a Docker network.** Every bflow listener and
+client refuses an address that is not a loopback IP literal, by design, so
+the daemons cannot talk across a user-defined Docker network:
+
+```sh
+docker run --rm bflow:dev bflow-sim chain -listen 0.0.0.0:18332
+# bflow-sim chain: labchain: address is not a loopback IP literal: "0.0.0.0:18332"
+```
+
+They can run in separate containers that share one network namespace, where
+loopback is common to all of them. The chain container owns the namespace
+and the others join it; a bind mount (written as your own user) carries the
+proposal, the state files and the feed files:
+
+```sh
+mkdir -p state/ctr
+RUN="docker run -d --network container:bflow-chain --user $(id -u):$(id -g) -v $PWD/state/ctr:/work -w /work"
+
+docker run -d --name bflow-chain bflow:dev bflow-sim chain
+$RUN --name bflow-payee bflow:dev bflow-payee -lab-key payee -state-dir payee -meter flow5:link-a-b:7 -feed-file funded.json
+docker run --rm bflow:dev bflow-sim contract -schema flow5-v1 -subject link-a-b -interval 5 -in 15s > state/ctr/proposal.json
+$RUN --name bflow-payer bflow:dev bflow-payer -lab-key payer -contract proposal.json -state payer.json -meter flow5:link-a-b:7 -close-after 45s
+
+CHANNEL=$(sed -n 's/.*"channel_id":"\([0-9a-f]*\)".*/\1/p' state/ctr/proposal.json)
+PAYEE_KEY=$(docker logs bflow-payee 2>&1 | sed -n 's/.*identity \([0-9a-f]*\),.*/\1/p')
+$RUN --name bflow-agent bflow:dev bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" -chain 127.0.0.1:18332 -meter flow5:link-a-b:7 -feed-file agent-funded.json
+
+cat state/ctr/agent-funded.json    # the agent's feed: "gate":"funded"
+docker wait bflow-payer            # 0 once the channel is closed on-chain
+docker logs bflow-payer 2>&1 | tail -3
+cat state/ctr/funded.json          # the payee's feed: "gate":"closed"
+docker stop bflow-agent bflow-payee bflow-chain
+docker rm bflow-agent bflow-payer bflow-payee bflow-chain
+```
+
+```text
+... payer b92da57b settlement_verified  leg 3 settled by seq 4294967295, txid c2c80472...: SPV verified to depth 1
+... payer b92da57b close                channel closed on-chain
+bflow-payer: channel closed
+```
+
+The image's stop signal is SIGINT, which the daemons handle, so `docker
+stop` shuts them down at once.

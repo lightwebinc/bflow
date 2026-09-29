@@ -1,0 +1,276 @@
+# Configuration
+
+Every setting is a flag; there are no environment variables and no config
+file beyond the contract, rate-schedule and key files below. The tables are
+taken from the code and from each command's `-h`.
+
+Three rules hold for every command:
+
+- **Loopback only.** Every listen and dial address is a `host:port` whose
+  host is a loopback IP literal (`127.0.0.1`, `[::1]`). Names, `localhost`
+  included, and any other address are refused at start
+  (`labchain: address is not a loopback IP literal`). A `bgw-tap` URL must
+  be plain `http` to a loopback IP.
+- **Labelled examples.** A value marked LABELLED EXAMPLE or LAB ONLY is a
+  lab value, never a commercial term (see [seams.md](seams.md)).
+- **Exit codes.** `2` for a flag or input the command refuses before it runs,
+  `1` for a failure while running (for `bflow-sim`, any failed invariant),
+  `0` on a normal finish. The daemons and `bflow-sim chain` also exit `0`
+  on SIGINT, the image's stop signal.
+
+## Shared flags of the daemons
+
+`bflow-payee`, `bflow-payer` and `bflow-agent` share these.
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `-key-file` | none | identity private key: one line of 64 lowercase hex characters (32 bytes), file at most 256 bytes. Not on `bflow-agent`, which holds no private key |
+| `-lab-key` | none | LAB ONLY: a deterministic lab identity from a label (`payer`, `payee`, ...). Give `-key-file` or `-lab-key`, never both, never neither |
+| `-chain` | `127.0.0.1:18332` | the lab chain API (`bflow-sim chain`); the payer also uses its faucet. Optional on the agent, where it is the header source for the refund window |
+| `-schedule` | the labelled example | a `bflow-rates-v1` rate-schedule file; repeatable. When given, only the listed schedules are held, so list every schedule the contract pins |
+| `-meter` | `none` | the meter adapter; see [Meter specs](#meter-specs) |
+| `-tick` | `1s` | the step (payee, payer) or follow (agent) interval; must be positive (zero or less panics at start) |
+| `-sig-backend` | native when compiled in, else `go` | `native` or `go`. Asking for `native` in a binary built without `-tags bdk` is an error, never a silent fallback |
+
+## bflow-payee
+
+The payee: payment lane listener, one station per channel, the funded-state
+feed and the tee. It holds the payee key (the claim and treasury stand-in).
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `-listen` | `127.0.0.1:9600` | the payment lane |
+| `-http` | `127.0.0.1:9601` | `GET /v1/funded` (the feed) and `GET /v1/tee` (for agents); empty disables both |
+| `-feed-file` | none | also write the feed atomically to this file every tick |
+| `-state-dir` | none (memory only) | one state file per channel, `<channel id>.json`, resumed on restart. A channel whose file does not restore is logged, kept on disk and retried, never deleted |
+| `-escalations` | none | append escalation records (the durable-path seam) to this file, one canonical JSON line each |
+| `-throttle-bps` | `8333` | LABELLED EXAMPLE: the feed's throttle, bytes per second (the packet rate is fixed at 10 per second) |
+| `-lab-mine` | `true` | LAB ONLY: mine `confirmation_depth` blocks after each broadcast |
+
+The payee accepts any valid contract that names it and pins a schedule it
+holds, within subject ownership and its admission bounds. It has no
+counter-proposal policy, so a proposal pinning a schedule it does not hold
+is rejected with `rate_schedule_not_held` and no counter.
+Its admission bounds (`station.Limits`) are fixed in code: 4,096 stations,
+64 unfunded contracts, 2 per payer, 4 accepted per connection, and a
+contract never funded expires after an hour.
+
+## bflow-payer
+
+The payer: proposes, funds legs from the lab faucet, meters, reconciles,
+commits, SPV-verifies every settlement, refunds, closes.
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `-payee` | `127.0.0.1:9600` | the payee's payment lane; redialled every tick while down |
+| `-contract` | none | the proposal, a canonical contract v3 file ([below](#contract-file)). A `channel_id` of 64 zeros draws a fresh one. Ignored when the state file exists |
+| `-state` | none, **required** | the payer's state file, written atomically after every step and message. With an existing file the payer resumes |
+| `-deposit` | `100000` | LABELLED EXAMPLE: satoshis per leg; `0` means the default (value shaping is a commercial seam) |
+| `-refund-blocks` | `144` | LABELLED EXAMPLE: refund lock time above the tip, in blocks; `0` means the default. The payee refuses fewer than the larger of 6 and `confirmation_depth` + 3 |
+| `-close-after` | `0` (never) | close the channel this long after start. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain |
+| `-accept-counter-schedule` | none | take a counter-proposal that only switches to this rate-schedule ref; repeatable. Without it the payer refuses any counter that changes pricing, segments or enforcement, and never takes one that changes the channel, the parties, `operator_output` or the arrangement |
+| `-lab-mine` | `true` | LAB ONLY: as on the payee |
+
+Fixed in code (labelled examples, `station.Policy`): settle fee 300,
+refund fee 200 and funding fee 100 satoshis, headroom of
+`lookahead_periods` + 2 periods of recent spend within `prepay_cap_sat`,
+and a period grace of 2 s.
+
+## bflow-agent
+
+The verify-only edge agent. It has no flag that loads a private key.
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `-payee-key` | none, **required** | the operator's payee identity key, 33-byte compressed hex, pinned and passed through the strict key gate |
+| `-channel` | none, **required** | the channel id, 64 hex |
+| `-tee` | `127.0.0.1:9601` | the payee's `-http` address |
+| `-http` | `127.0.0.1:9602` | the agent's own feed, `GET /v1/funded` |
+| `-feed-file` | none | also write the feed atomically every tick |
+| `-stale-after` | one contract period | tee silence before the gate holds; the hold lasts one credit window, then a funded payer is throttled, never dropped |
+| `-escalations` | none | as on the payee |
+| `-throttle-bps` | `8333` | LABELLED EXAMPLE: as on the payee |
+
+The agent builds its meter once the tee has shown it the contract. It keeps
+no state file: it rebuilds from the tee, whose ring holds 4,096 records per
+channel.
+
+## bflow-sim
+
+### The simulation
+
+`bflow-sim [flags]` runs a bound channel, a refund channel and a sovereign
+link in one process on a virtual clock and checks 30 invariants.
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `-periods` | `14` | metered periods on the main channel; values below 14 are raised to 14 |
+| `-state-dir` | a temporary directory, removed after | where the stations write their state files |
+| `-sig-backend` | native when compiled in, else `go` | as above |
+| `-v` | off | print every station event |
+
+### `bflow-sim chain`
+
+Serves the lab chain and its faucet ([architecture.md](architecture.md#the-lab-chain)).
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `-listen` | `127.0.0.1:18332` | loopback address for the API and the faucet |
+| `-seed` | `1` | lab chain seed |
+
+### `bflow-sim contract`
+
+Prints a canonical, LABELLED EXAMPLE contract proposal on stdout: lab keys
+by label, the example schedule pinned, a fresh channel id, a 30-day term.
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `-schema` | `usage-v1` | `usage-v1` (bound mode, egress and ingress metered), `flow5-v1` or `bgw-v1` (sovereign mode in the example, egress metered). Egress is billed |
+| `-subject` | `cu_lab000000001` | the metered subject: a consumer id, a link id, or for `bgw-v1` a publisher identity key (33-byte hex) |
+| `-interval` | `60` | the period, in seconds |
+| `-in` | the next whole minute | effective this long from now, truncated to whole seconds |
+| `-payer-lab-key` | `payer` | the payer's lab key label |
+| `-payee-lab-key` | `payee` | the payee's lab key label |
+
+### Stubs
+
+`bflow-lab`, `bflow-claim` and `bflow-audit` take no flags; each prints what
+replaces it and exits 2.
+
+## Meter specs
+
+`-meter` selects the adapter a daemon reads its own meter from. The adapter
+must match the contract's `leaf_schema`.
+
+| Spec | Schema | Source |
+| --- | --- | --- |
+| `none` | any | no meter (a payer that only pays) |
+| `usagerecord:<file>[:<edge_id>]` | `usage-v1` | recorded 1BSV listener records, one JSON object per line; `<edge_id>` stands in for records that carry none. Records whose `consumer_id` is not a contract subject are skipped |
+| `bgw-tap:<url>` | `bgw-v1` | the bgateway router's tap, for example `bgw-tap:http://127.0.0.1:18790`; any path in the URL is replaced by the tap's `/v1/bflow/usage` |
+| `flow5:<link>:<seed>[:<scale_bp>]` | `flow5-v1` | synthetic readings, one period per contract period: 8 flows, about 150,000 bytes per flow per period. Two meters with the same seed see the same true traffic; `<scale_bp>` reads it in basis points of the truth (`9990` reads 0.1% low; omitted or `0` reads exactly) |
+
+## Contract file
+
+The contract is canonical JSON, version 3: keys sorted by byte order at
+every level, no insignificant whitespace, integers only, lowercase hex,
+timestamps RFC 3339 UTC with `Z` and whole seconds. The parser refuses
+unknown keys and any input that is not already canonical; surrounding
+whitespace in the file is ignored, and the file is at most 32 KiB.
+`bflow-sim contract` writes one. Shown indented for reading (the golden
+`testdata/contract/contract-v3.json` is the same document in canonical form;
+its keys are lab keys):
+
+```json
+{
+  "arrangement": {
+    "billed_directions": ["egress"],
+    "discipline": "prepay",
+    "leaf_schema": "usage-v1",
+    "metered_directions": ["egress", "ingress"],
+    "mode": "bound",
+    "subjects": ["cu_lab000000001", "cu_lab000000002"]
+  },
+  "channel_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88",
+  "effective_from": "2026-09-28T00:00:00Z",
+  "enforcement": {"delinquency_action": "suspend", "dispute_window_sec": 3600, "lapse_action": "throttle"},
+  "expires_at": "2026-10-28T00:00:00Z",
+  "parties": {
+    "payee": {
+      "identity_key": "0289957849c4fe6daaa635c2dcec8ab082f9cd32faf2bce9b3cf5de6926dbe0e73",
+      "operator_output": "76a914000000000000000000000000000000000000000088ac",
+      "role": "operator"
+    },
+    "payer": {"identity_key": "02540319a515c4f9133cc39774f82cdf5f63d03e54a4bf4d679fbcd1008112dec8", "role": "consumer"}
+  },
+  "pricing": {
+    "minimum_settlement_sat": 546,
+    "rate_schedule_ref": "45564307fffd54afba99ccd5bb10cda3b79a4f44163a7e9b5afd633d2e1fe380",
+    "rate_schedule_summary": {"example": "lab example rates, not commercial terms"},
+    "rounding": "ceil"
+  },
+  "segments": [],
+  "settlement": {
+    "amount_threshold_sat": 0,
+    "confirmation_depth": 1,
+    "interval_jitter_pct": 20,
+    "interval_sec": 60,
+    "lookahead_periods": 1,
+    "max_unsettled_periods": 3,
+    "prepay_cap_sat": 10000,
+    "reconciliation_tolerance_bp": 100,
+    "units_threshold": 0
+  },
+  "version": 3
+}
+```
+
+| Field | Rule |
+| --- | --- |
+| `version` | `3` only |
+| `channel_id` | 64 lowercase hex; new per (payer, payee). 64 zeros in a `-contract` file draws a fresh one |
+| `arrangement.mode` | `bound` or `sovereign` |
+| `arrangement.discipline` | `prepay` only (net-settle is not built) |
+| `arrangement.metered_directions` | non-empty, strictly ascending subset of `egress`, `ingress` |
+| `arrangement.billed_directions` | non-empty, strictly ascending subset of the metered directions |
+| `arrangement.leaf_schema` | `usage-v1`, `flow5-v1` or `bgw-v1` |
+| `arrangement.subjects` | 1 to 64, strictly ascending, each 1 to 128 bytes of printable ASCII without spaces; for `bgw-v1`, publisher identity keys that pass the strict key gate |
+| `parties.payer.identity_key`, `parties.payee.identity_key` | 33-byte compressed keys, strict gate, and different |
+| `parties.*.role` | a token: 1 to 32 bytes of `[a-z0-9_-]`, starting with a letter |
+| `parties.payee.operator_output` | the close output's locking script, 1 to 1,024 bytes of lowercase hex; the payer carries none |
+| `pricing.rate_schedule_ref` | SHA-256 of the pinned schedule's canonical bytes, 64 lowercase hex |
+| `pricing.rate_schedule_summary` | optional; an informative object (the ref is normative), at most 8 KiB |
+| `pricing.rounding` | `ceil` only |
+| `pricing.minimum_settlement_sat` | at most the money supply (2.1e15) |
+| `settlement.interval_sec` | the period, 1 to 31,622,400 (366 days) |
+| `settlement.interval_jitter_pct` | 0 to 99 |
+| `settlement.lookahead_periods` | 0 to 10,000 |
+| `settlement.max_unsettled_periods` | 1 to 10,000 |
+| `settlement.confirmation_depth` | 1 to 1,000 |
+| `settlement.reconciliation_tolerance_bp` | 0 to 10,000 |
+| `settlement.prepay_cap_sat` | 1 to the money supply |
+| `settlement.amount_threshold_sat`, `settlement.units_threshold` | trigger thresholds; `0` disables |
+| `enforcement.lapse_action` | `throttle` or `drop` |
+| `enforcement.delinquency_action` | `notify`, `suspend` or `close` |
+| `enforcement.dispute_window_sec` | 0 to 31,622,400 |
+| `segments` | an array, at most 64: `{effective_from, rate_schedule_ref}`, each starting after the previous one and before `expires_at`, on a period boundary |
+| `effective_from`, `expires_at` | canonical timestamps; `expires_at` after `effective_from` |
+
+## Rate-schedule file
+
+`bflow-rates-v1` is the lab stand-in for the rating catalog's resolved plan.
+It is canonical JSON, at most 32 KiB; surrounding whitespace in the file is
+ignored. This is the labelled example schedule every daemon holds when no
+`-schedule` is given:
+
+```json
+{"prices":{"egress.bytes":{"per":1000,"sat":1}},"rounding":"ceil","schema":"bflow-rates-v1"}
+```
+
+| Field | Rule |
+| --- | --- |
+| `schema` | `bflow-rates-v1` |
+| `rounding` | `ceil` |
+| `prices` | an object of at most 256 dimensions, each `{"per": n, "sat": m}`: `m` satoshis per `n` units, `n` at least 1 |
+| dimension name | `<direction>.<field>` or `<direction>.<field>.<class>`: direction `egress` or `ingress`, field `bytes`, `packets`, `txs` or `batches`. Class `all` is the aggregate and is written without a class. A field may not be priced both in aggregate and per class |
+
+Against a contract, every priced direction must be metered, and a direction
+that is metered but not billed must be priced at zero. The rating is the segment's base plus
+`ceil((units - segment base units) * sat / per)` summed over the priced
+dimensions.
+
+The schedule's ref is SHA-256 of its canonical bytes, so a file written
+without a trailing newline hashes to the ref directly:
+
+```sh
+printf '%s' '{"prices":{"egress.bytes":{"per":1000,"sat":1}},"rounding":"ceil","schema":"bflow-rates-v1"}' > rates.json
+sha256sum rates.json
+# 3887a916450773bc36de4460ae822a69bc5076b0bd9d15d875df7da5c7e77b6b  rates.json
+```
+
+## Other files
+
+| File | Written by | Form |
+| --- | --- | --- |
+| payer `-state`, payee `-state-dir/<channel id>.json` | the stations | JSON, rewritten atomically after every step and message; the journal and snapshot a station replays on restart, bounded at 256 MiB. Never delete a payee's file: it holds the best commitment |
+| `-feed-file` | payee, agent | the funded-state feed document, canonical JSON `v: 1`, rewritten atomically every tick ([seams.md](seams.md#the-funded-state-feed-for-bgateway-routers-and-a-1bsv-listener)) |
+| `-escalations` | payee, agent | appended, one canonical JSON line per escalation: channel, payer, subjects, predicate inputs, last summary hashes, lapse and delinquency actions |

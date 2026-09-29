@@ -1,12 +1,50 @@
 # bflow
 
-bflow is a runnable proof of concept of pay-per-flow: bilateral payment
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+
+bflow is a runnable proof of concept of **pay-per-flow**: bilateral payment
 channels that settle what two independent meters agreed. A payer and a payee
 agree a canonical-JSON contract, open a half-channel (a bare 2-of-2 funded
 after the payee counter-signs a timelocked refund), meter the service on both
 sides, reconcile on cumulatives (the lower value settles), and the payer
 signs cumulative commitments that the payee gates service on and settles
 on-chain with a `PPF` OP_RETURN committing to a Merkle root of the usage.
+
+```text
+   bound mode: one channel, payer = consumer or publisher, payee = operator
+
+   bflow-payer ══ payment lane (signed envelopes, loopback) ══▶ bflow-payee
+     own meter ─▶ METER_SUMMARY ─────────────────────────────▶ own meter ─▶ reconcile (lower settles)
+     COMMITMENT (cumulative, signed) ────────────────────────▶ verify ─▶ gate ─▶ GET /v1/funded
+     SPV check ◀── LEG_SETTLED (txid) ◀──────────────────────── settle ─▶ lab chain (PPF OP_RETURN)
+                                                                  │
+                                            tee (GET /v1/tee): every record signed by payer or payee
+                                                                  ▼
+                                     bflow-agent: verify-only, no private key
+                                       own meter ─▶ own reconcile ─▶ own gate ─▶ GET /v1/funded
+
+   sovereign mode: two identical stations, each the payer of the carriage it
+   receives and the payee of the carriage it sends
+```
+
+## Status: proof of concept, local only
+
+Everything runs over loopback on a synthetic lab chain, in process or as
+separate daemons; nothing broadcasts to a real network, and every listener
+and client refuses an address that is not a loopback IP literal. bflow picks
+no prices: every rate, deposit, fee, cap and throttle in code, fixtures and
+the simulation is a labelled example.
+
+The proof of concept proves the mechanism end to end in both modes (bound
+and sovereign) and binds to the bgateway router and the 1BSV listener's usage
+record shape. It names, and does not build, the commercial seams: treasury
+custody, the consumer wallet, value shaping, rating and invoicing, pricing and
+terms acceptance, subject ownership, admission control, incentivisation,
+durable enforcement, the dispute workflow, operations, scale, BRC-103/104
+sessions, broadcast and receipts, net-settle discipline and cooperative
+re-anchor. Each is listed with its stand-in and interface in
+[docs/seams.md](docs/seams.md). Nine owner questions from the design note
+are open; see [Open owner questions](docs/architecture.md#open-owner-questions).
 
 ## Protocol of record
 
@@ -16,95 +54,70 @@ simplifies it or reads an ambiguous passage, [docs/protocol.md](docs/protocol.md
 and a code comment say so. The build contract is the private design note
 `1bsv-ops/docs/apps/bflow/design.md`.
 
-## Scope
+## Quick start
 
-**Proof of concept, local only.** Everything runs over loopback on a
-synthetic lab chain, in process or as separate daemons; nothing broadcasts to
-a real network. bflow picks no prices: every rate, deposit, fee, cap and
-throttle in code, fixtures and the simulation is a labelled example.
+```sh
+make build                  # every command into bin/ (pure Go, nothing fetched)
+bin/bflow-sim               # end to end; prints a report and RESULT: PASS, non-zero on any failed invariant
 
-The PoC proves the mechanism end to end in both modes (bound and sovereign)
-and binds to the bgateway router and the 1BSV listener's usage record shape.
-It names, and does not build, the commercial seams: treasury custody, the
-consumer wallet, value shaping, rating and invoicing, pricing and terms
-acceptance, subject ownership, admission control, incentivisation, durable
-enforcement, the dispute workflow, operations, scale, BRC-103/104 sessions,
-broadcast and receipts, net-settle discipline and cooperative re-anchor.
-Each is listed with its stand-in and interface in [docs/seams.md](docs/seams.md).
+make docker-build           # the image, built offline, tagged bflow:<version> and bflow:dev
+make docker-smoke           # bflow-sim in the container; fails unless RESULT: PASS
+```
 
-## What is built
+[docs/examples.md](docs/examples.md) walks through the simulation, the three
+daemons as separate processes, the funded-state feed, the bgateway seam test
+and the container.
 
-| Package | What |
+## Commands
+
+| Command | What it does |
 | --- | --- |
-| `core/canon` | canonical JSON: strict guarded parser, encoder, hashes |
-| `core/keys` | strict public-key gate, BRC-42/43 key ids, lane and descriptor signatures, lab keys |
-| `core/contract` | contract v3, validation, hash, segments, propose/accept/reject |
-| `internal/leaf`, `internal/summary` | usage leaves (usage-v1, flow5-v1, bgw-v1), Merkle trees and proofs, summaries, rating |
-| `internal/meter` | adapter contract; 1BSV usage records, bgateway usage tap, synthetic flow5 |
-| `internal/reconcile` | two-sided reconciliation on cumulatives, tolerance flags, disputes |
-| `internal/channel` | 2-of-2 legs, refunds, commitments, completion, close |
-| `internal/settle` | `PPF` payload, jittered triggers, SPV wrapper, net summary |
-| `internal/lane` | payment lane: framing, signed envelopes, replay window, descriptors |
-| `internal/enforce` | funded predicate, gate, escalator seam, funded-state feed |
-| `internal/station` | payer and payee stations, payee server, tee, verify-only agent, sovereign pairing, state files |
-| `internal/labchain` | synthetic chain: UTXOs, scripts, lock times, BUMPs, tracker, loopback API and faucet |
-| `internal/sigbackend` | native (`-tags bdk`, cgo) and pure-Go signature backends |
-| `internal/seam` | integration proofs against bgateway and the 1BSV listener record shape (tests only) |
-| `cmd/bflow-sim` | the end-to-end simulation; `chain` serves the lab chain, `contract` prints an example proposal |
-| `cmd/bflow-payer`, `cmd/bflow-payee`, `cmd/bflow-agent` | the daemons |
+| `bflow-sim` | the end-to-end simulation: a bound channel, a refund channel and a sovereign link in one process, 30 invariants checked |
+| `bflow-sim chain` | serves the synthetic lab chain and its faucet on loopback, for the daemons and other projects' tests |
+| `bflow-sim contract` | prints a labelled example contract proposal for `bflow-payer` |
+| `bflow-payee` | the payee: lane listener, one station per channel, the funded-state feed and the tee; holds the payee key (the claim and treasury stand-in) |
+| `bflow-payer` | the payer: proposes, funds legs, meters, reconciles, commits, verifies settlements, refunds, closes |
+| `bflow-agent` | the verify-only edge agent: follows the tee with public keys only and serves its own feed |
+| `bflow-lab`, `bflow-claim`, `bflow-audit` | not built: stubs that print what replaces them and exit 2 |
 
-The design note places the core under `core/`; this build keeps most of it
-under `internal/`. The empty `core/` and `adapters/`, `agent`, `payer` and
-`claim` placeholder packages were removed (nothing imported them).
+`bflow-sim` replaces `bflow-lab`; `bflow-payee` holds the payee key as the
+claim stand-in and `bflow-agent` verifies by reading its tee; the
+simulation's in-process audit replaces `bflow-audit`. Every flag is in
+[docs/configuration.md](docs/configuration.md).
 
-**Not built:** `cmd/bflow-lab`, `cmd/bflow-claim` and `cmd/bflow-audit` are
-stubs that print what replaces them and exit 2. `bflow-sim` replaces
-`bflow-lab`; `bflow-payee` holds the payee key as the claim stand-in and
-`bflow-agent` verifies by reading its tee; the simulation's in-process audit
-replaces `bflow-audit`.
-
-## Running it
+## Make targets
 
 Every target runs with `GOWORK=off`, `GOPROXY=off` and `GOFLAGS=-mod=mod`
-(set by the Makefile; nothing is fetched).
+(set by the Makefile; nothing is fetched). `make help` lists them.
 
-```sh
-go run ./cmd/bflow-sim        # end to end; prints a report, RESULT: PASS, non-zero on any failed invariant
-go run ./cmd/bflow-sim -v     # with every station event
-make vet test-race test-bdk test-nocgo
-make fuzz                     # every Fuzz target for FUZZTIME each
-make golden                   # rewrite goldens; a diff is a protocol change
-```
+| Target | What |
+| --- | --- |
+| `build` | every command into `bin/`, `CGO_ENABLED=0` |
+| `vet`, `test`, `test-race` | `go vet` and `go test`, with the race detector for `test-race` |
+| `test-bdk` | the native libsecp256k1 signature backend (build tag `bdk`, cgo) |
+| `test-nocgo` | build and test with `CGO_ENABLED=0` (the pure-Go backend) |
+| `fuzz` | every Fuzz target for `FUZZTIME` each (default 30s) |
+| `golden` | rewrite the goldens; a diff is a protocol change |
+| `docker-build`, `docker-smoke` | build the image offline; run the simulation in it |
 
-The bgateway seam test runs bgateway's `bgw-router` and `bgw-pub` binaries
-and is skipped unless `BGW_SEAM_BIN` names a directory holding them:
+## Documentation
 
-```sh
-BGW_SEAM_BIN=/path/to/bgateway-bins go test -race ./internal/seam
-```
+- [Architecture](docs/architecture.md): modes, stations, the lane, the channel lifecycle, metering and reconciliation, settlement, enforcement, the agent, the lab chain, the seams, the package map and the open owner questions
+- [Configuration](docs/configuration.md): every flag of every command, the contract and rate-schedule file formats
+- [Examples](docs/examples.md): runnable loopback walkthroughs, the bgateway seam test and the container
+- [Protocol](docs/protocol.md): DESIGN.md section by section, and every place the proof of concept simplifies or reads it
+- [Seams](docs/seams.md): the commercial seams (named, not built) and the integration seams (built)
+- [Golden files](testdata/README.md): the frozen fixtures
+
+## Dependencies
 
 bflow depends on go-sdk v1.5.2 exactly. Every externally supplied public key
-passes `keys.ParsePubKey` before go-sdk sees it.
-
-## Open owner questions
-
-From section 11 of the design note; none is ruled yet.
-
-1. `PPF` payload length: 104 bytes (the fields' sum) or 105 (DESIGN's figure).
-2. Usage-root arithmetic: DESIGN's duplicated-last tree with the leaf count
-   bound in (built), or RFC 6962. Frozen at the first on-chain anchor.
-3. The 1BSV aggregator tee is not read-only: raise it as a network question
-   now, or hold (recommended).
-4. Rolling legs (a settlement ends its leg) as a lab-only reading; outside
-   the lab, cooperative re-anchor or an hours-long elapsed bound.
-5. The listener admission input reading the funded-state feed: raise now,
-   or hold with question 3.
-6. Contract version 3: fold bflow's additions into DESIGN, or keep separate.
-7. Whether a stale funded-state feed should be bounded at the router.
-8. The bounded exhausted key window (throttle after one credit window).
-9. Readings R9 (settled floor plus prepaid headroom) and R10 (fixed
-   `operator_output` at close, or a derived per-channel close key).
+passes `keys.ParsePubKey` (a strict gate on decred's secp256k1) before go-sdk
+sees it. The native signature backend is GoBDK's libsecp256k1 through
+go-sdk's `transaction/bdk`, compiled in only with `-tags bdk` and cgo.
 
 ## License
 
-Apache License 2.0; see [LICENSE](LICENSE).
+Apache License 2.0; see [LICENSE](LICENSE). The container image carries it,
+and the licence texts of the modules its static binaries link, under
+`/usr/share/doc/bflow/`.
