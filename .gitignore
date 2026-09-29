@@ -19,3 +19,6 @@ coverage.*
 
 # Lab state written by local runs
 /state/
+
+# The vendored module tree `make docker-build` hands to the image build
+/.docker-vendor/

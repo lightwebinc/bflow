@@ -1,0 +1,10 @@
+# The build context is the source tree only. The module tree arrives as the
+# named context `modules` (make docker-build), never from here.
+.git
+.docker-vendor
+bin
+state
+vendor
+*.test
+*.out
+*.prof
