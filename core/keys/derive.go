@@ -8,6 +8,7 @@ import (
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bcommon/pushdrop"
 
 	"github.com/lightwebinc/bflow/core/canon"
 )
@@ -93,8 +94,10 @@ func Other(pub *ec.PublicKey) wallet.Counterparty {
 }
 
 // Anyone is the BRC-42 "anyone" counterparty (private key 1), which makes a
-// derived key computable from the owner's identity key alone.
-func Anyone() wallet.Counterparty { return wallet.Counterparty{Type: wallet.CounterpartyTypeAnyone} }
+// derived key computable from the owner's identity key alone: bcommon's
+// pushdrop.Anyone, the one explicit form (a zero-value Counterparty is
+// defaulted differently by go-sdk).
+func Anyone() wallet.Counterparty { return pushdrop.Anyone() }
 
 // Deriver is the seam where private keys live: a lab key in the PoC, a
 // treasury signer or a BRC-100 wallet in a commercial implementation (its
@@ -157,13 +160,16 @@ func (d *LocalDeriver) SignDigest(keyID string, counterparty wallet.Counterparty
 
 // AnyonePublicKey derives owner's key under keyID with counterparty anyone,
 // from owner's identity key alone: what a verifier holding no private key
-// computes (BRC-42 with the anyone private key 1).
+// computes (BRC-42 with the anyone private key 1). It is bcommon's
+// pushdrop.Derivation.ExpectedLockingKey under Protocol, the portfolio's
+// reader-side derivation, which equals what owner's own deriver produces
+// with counterparty anyone and forSelf. owner must already have passed
+// ParsePubKey (every caller's key comes from the wire through the gate).
 func AnyonePublicKey(owner *ec.PublicKey, keyID string) (*ec.PublicKey, error) {
 	if owner == nil {
 		return nil, errors.New("keys: nil owner key")
 	}
-	anyonePriv, _ := wallet.AnyoneKey()
-	return owner.DeriveChild(anyonePriv, Invoice(keyID))
+	return pushdrop.Derivation{Protocol: Protocol, KeyID: keyID}.ExpectedLockingKey(owner)
 }
 
 // LegKeys are one funding leg's four public keys (design 3.3 step 1).

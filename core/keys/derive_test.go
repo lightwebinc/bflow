@@ -12,6 +12,7 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/util"
 	"github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bcommon/pushdrop"
 )
 
 var update = flag.Bool("update", false, "rewrite golden files")
@@ -184,6 +185,11 @@ func TestKeyIDs(t *testing.T) {
 	} {
 		if got != want {
 			t.Errorf("got %q want %q", got, want)
+		}
+		// Within go-sdk's BRC-43 rules under the protocol (bcommon's
+		// pushdrop.Derivation.Validate applies them as the SDK does).
+		if err := (pushdrop.Derivation{Protocol: Protocol, KeyID: got}).Validate(); err != nil {
+			t.Errorf("%q: %v", got, err)
 		}
 	}
 	back, err := ParseChannelID(h)
