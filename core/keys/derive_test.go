@@ -82,6 +82,15 @@ func buildVectors(t *testing.T) derivationFile {
 		}
 		add(SettlementKeyID(c, seq), "payee", "settlement output 0", a, b)
 	}
+	a, err := PayeeCloseKeyByPayer(payer, payeeID, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := PayeeCloseKey(payee, payerID, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(CloseKeyID(c), "payee", "close output 0", a, b)
 	for _, who := range []struct {
 		name string
 		d    *LocalDeriver
@@ -171,6 +180,7 @@ func TestKeyIDs(t *testing.T) {
 		ChangeKeyID(c, 3):              h + " change 3",
 		RefundKeyID(c, 3):              h + " refund 3",
 		LaneKeyID(c):                   h + " lane",
+		CloseKeyID(c):                  h + " close",
 	} {
 		if got != want {
 			t.Errorf("got %q want %q", got, want)
@@ -222,5 +232,48 @@ func TestLegKeysDistinct(t *testing.T) {
 			t.Fatal("two leg keys coincide")
 		}
 		seen[s] = true
+	}
+}
+
+// TestCloseKeyDistinct (owner ruling F9): the close key id is never a
+// settlement key id (its last word is not a decimal seq, 0xFFFFFFFF
+// included), and the close key differs from every settlement key of the
+// first key windows, as the payer and the payee each derive them.
+func TestCloseKeyDistinct(t *testing.T) {
+	payer, payee := LabDeriver("payer"), LabDeriver("payee")
+	c := labChannel()
+	id := CloseKeyID(c)
+	for _, seq := range []uint32{0, 1, 2, 1024, 0xFFFFFFFE, 0xFFFFFFFF} {
+		if SettlementKeyID(c, seq) == id {
+			t.Fatalf("seq %d's key id is the close key id", seq)
+		}
+	}
+	closeByPayer, err := PayeeCloseKeyByPayer(payer, payee.IdentityKey(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeByPayee, err := PayeeCloseKey(payee, payer.IdentityKey(), c)
+	if err != nil || !closeByPayer.IsEqual(closeByPayee) {
+		t.Fatalf("the two sides disagree on the close key: %v", err)
+	}
+	for seq := uint32(1); seq <= 2048; seq++ {
+		k, err := PayeeSettlementKey(payee, payer.IdentityKey(), c, seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if k.IsEqual(closeByPayee) {
+			t.Fatalf("the close key is settlement key %d", seq)
+		}
+	}
+	// Per channel: another channel's close key differs.
+	other, _ := PayeeCloseKey(payee, payer.IdentityKey(), ChannelID(sha256.Sum256([]byte("another channel"))))
+	if other.IsEqual(closeByPayee) {
+		t.Fatal("two channels share a close key")
+	}
+	if _, err := PayeeCloseKey(payee, nil, c); err == nil {
+		t.Fatal("nil payer accepted")
+	}
+	if _, err := PayeeCloseKeyByPayer(payer, nil, c); err == nil {
+		t.Fatal("nil payee accepted")
 	}
 }

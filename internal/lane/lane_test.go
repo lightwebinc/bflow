@@ -395,7 +395,7 @@ func TestDescriptors(t *testing.T) {
 		t.Fatal(err)
 	}
 	sw, _ := SignDoc(payee, ch, w)
-	ks, err := v.VerifyWindow(sw)
+	ks, ck, err := v.VerifyWindow(sw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,11 +403,45 @@ func TestDescriptors(t *testing.T) {
 	if !ks[7].IsEqual(want) || len(ks) != 16 {
 		t.Fatal("window key 7 is not the key the payer derives")
 	}
+	// Every window carries the close key (owner ruling F9): the key the
+	// payer pays at close, and none of the window's settlement keys.
+	wantClose, _ := keys.PayeeCloseKeyByPayer(payer, payee.IdentityKey(), ch)
+	if ck == nil || !ck.IsEqual(wantClose) {
+		t.Fatal("the window's close key is not the key the payer derives")
+	}
+	for seq, k := range ks {
+		if k.IsEqual(ck) {
+			t.Fatalf("the close key is settlement key %d", seq)
+		}
+	}
 	// A window carrying a non-canonical key is refused by the gate.
 	w2, _ := NewKeyWindow(payee, payer.IdentityKey(), ch, 3, 17, 2)
 	w2.Keys[1] = "02" + strings.Repeat("ff", 32)
 	sw2, _ := SignDoc(payee, ch, w2)
-	if _, err := v.VerifyWindow(sw2); !errors.Is(err, ErrDescriptor) {
+	if _, _, err := v.VerifyWindow(sw2); !errors.Is(err, ErrDescriptor) {
 		t.Fatalf("x >= p key in a window: %v", err)
+	}
+	// Close key refusals, each signed by the pinned payee: missing, off the
+	// strict gate, equal to one of the window's settlement keys, and not the
+	// channel's (it differs from the first window's).
+	stranger, _ := keys.PayeeCloseKey(payee, keys.LabKey("stranger").PubKey(), ch)
+	for name, f := range map[string]func(w *KeyWindow){
+		"missing":       func(w *KeyWindow) { w.CloseKey = "" },
+		"x >= p":        func(w *KeyWindow) { w.CloseKey = "02" + strings.Repeat("ff", 32) },
+		"a window key":  func(w *KeyWindow) { w.CloseKey = w.Keys[0] },
+		"another close": func(w *KeyWindow) { w.CloseKey = keys.PubKeyHex(stranger) },
+	} {
+		wx, _ := NewKeyWindow(payee, payer.IdentityKey(), ch, 3, 17, 2)
+		f(wx)
+		sx, _ := SignDoc(payee, ch, wx)
+		if _, _, err := v.VerifyWindow(sx); !errors.Is(err, ErrDescriptor) {
+			t.Errorf("close key %s: %v", name, err)
+		}
+	}
+	// The next honest window is accepted with the same close key.
+	w3, _ := NewKeyWindow(payee, payer.IdentityKey(), ch, 3, 17, 2)
+	s3, _ := SignDoc(payee, ch, w3)
+	if _, ck3, err := v.VerifyWindow(s3); err != nil || !ck3.IsEqual(ck) {
+		t.Fatalf("next window: %v", err)
 	}
 }

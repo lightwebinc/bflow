@@ -75,6 +75,12 @@
       "pub": "03f48499c0ac96b98b52154b6d0e1673c6121c80a0ed2d32b72aed25604673ccde"
     },
     {
+      "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 close",
+      "owner": "payee",
+      "purpose": "close output 0",
+      "pub": "02bd65ce66935c2a80913b1f9238ae3f8ad80893a8290eb212dc2c42d8991dfda8"
+    },
+    {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 lane",
       "owner": "payer",
       "purpose": "lane and descriptor signatures, counterparty anyone",

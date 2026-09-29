@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
@@ -315,9 +316,9 @@ func (p *Payer) ReserveSeq() (uint32, error) {
 	return p.bestSeq, nil
 }
 
-// Close signs the close commitment (seq 0xFFFFFFFF, output 0 to the
-// contract's operator output, design 3.11) over the final summary. The payer
-// signs nothing after it.
+// Close signs the close commitment (seq 0xFFFFFFFF, design 3.11) over the
+// final summary, output 0 to the payee's derived "<channel_id> close" key
+// (owner ruling F9). The payer signs nothing after it.
 func (p *Payer) Close(cumulativeSat uint64, s Summary) (*Commitment, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -327,6 +328,16 @@ func (p *Payer) Close(cumulativeSat uint64, s Summary) (*Commitment, error) {
 	}
 	p.closed = true
 	return cm, nil
+}
+
+// payeeKey is the payee key a commitment of seq pays, as the payer derives
+// it: "<channel_id> <seq>", or "<channel_id> close" for the close (owner
+// ruling F9).
+func (p *Payer) payeeKey(seq uint32) (*ec.PublicKey, error) {
+	if seq == settle.SeqClose {
+		return keys.PayeeCloseKeyByPayer(p.d, p.t.Payee, p.t.Channel)
+	}
+	return keys.PayeeSettlementKeyByPayer(p.d, p.t.Payee, p.t.Channel, seq)
 }
 
 func (p *Payer) signLocked(seq uint32, cum uint64, s Summary) (*Commitment, error) {
@@ -346,12 +357,9 @@ func (p *Payer) signLocked(seq uint32, cum uint64, s Summary) (*Commitment, erro
 	if cum-s.FloorSat > p.t.PrepayCapSat {
 		return nil, fmt.Errorf("%w: %d above floor %d plus cap %d", ErrAboveCap, cum, s.FloorSat, p.t.PrepayCapSat)
 	}
-	var key = p.t.Payee // unused for a close
-	if seq != settle.SeqClose {
-		var err error
-		if key, err = keys.PayeeSettlementKeyByPayer(p.d, p.t.Payee, p.t.Channel, seq); err != nil {
-			return nil, err
-		}
+	key, err := p.payeeKey(seq)
+	if err != nil {
+		return nil, err
 	}
 	tx, err := BuildCommitmentTx(&p.t, &l.Leg, seq, cum, s, key)
 	if err != nil {
@@ -528,19 +536,15 @@ func (p *Payer) checkSettlement(ctx context.Context, l *payerLeg, m *LegSettled,
 	if pl.ContractHash != p.t.ContractHash || pl.Seq != m.Seq {
 		return 0, fmt.Errorf("%w: payload names another contract or seq", ErrSettlement)
 	}
-	want := p.t.OperatorOutput
-	if m.Seq != settle.SeqClose {
-		key, err := keys.PayeeSettlementKeyByPayer(p.d, p.t.Payee, p.t.Channel, m.Seq)
-		if err != nil {
-			return 0, err
-		}
-		lock, err := settle.P2PKH(key)
-		if err != nil {
-			return 0, err
-		}
-		want = *lock
+	key, err := p.payeeKey(m.Seq)
+	if err != nil {
+		return 0, err
 	}
-	if !bytes.Equal(*tx.Outputs[0].LockingScript, want) {
+	want, err := settle.P2PKH(key)
+	if err != nil {
+		return 0, err
+	}
+	if !bytes.Equal(*tx.Outputs[0].LockingScript, *want) {
 		return 0, fmt.Errorf("%w: output 0 does not pay seq %d's key", ErrSettlement, m.Seq)
 	}
 	out0 := tx.Outputs[0].Satoshis

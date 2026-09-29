@@ -2,6 +2,7 @@ package channel
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -682,8 +683,10 @@ func TestClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(*tx.Outputs[0].LockingScript, l.payee.Terms().OperatorOutput) || tx.Outputs[0].Satoshis != 9_500 {
-		t.Fatal("close does not pay the operator output")
+	closeKey, _ := keys.PayeeCloseKey(l.payeeD, keys.LabKey("payer").PubKey(), l.payee.Terms().Channel)
+	closeLock, _ := settle.P2PKH(closeKey)
+	if !bytes.Equal(*tx.Outputs[0].LockingScript, *closeLock) || tx.Outputs[0].Satoshis != 9_500 {
+		t.Fatal("close does not pay the payee's derived close key")
 	}
 	pl, _ := settle.DecodePayloadScript(*tx.Outputs[1].LockingScript)
 	if pl.Seq != settle.SeqClose {
@@ -763,15 +766,135 @@ func TestRefundAfterPayeeVanishes(t *testing.T) {
 	}
 }
 
-// windowKeys is a verify-only agent's settlement-key window: public keys
-// pushed by the key holder (signed descriptors are internal/lane's business).
+// windowKeys is a verify-only agent's key window: public keys pushed by the
+// key holder (signed descriptors are internal/lane's business). The close
+// key, which every pushed window carries, is held at settle.SeqClose.
 type windowKeys map[uint32]*ec.PublicKey
 
 func (w windowKeys) SettlementKey(seq uint32) (*ec.PublicKey, error) {
-	if k, ok := w[seq]; ok {
+	if k, ok := w[seq]; ok && seq != settle.SeqClose {
 		return k, nil
 	}
 	return nil, fmt.Errorf("seq %d outside the key window", seq)
+}
+
+func (w windowKeys) CloseKey() (*ec.PublicKey, error) {
+	if k, ok := w[settle.SeqClose]; ok {
+		return k, nil
+	}
+	return nil, fmt.Errorf("no close key pushed")
+}
+
+// TestCloseKey (owner ruling F9): the close pays the payee's freshly derived
+// "<channel_id> close" key, which differs from every settlement key; the key
+// holder and a verify-only payee holding only the pushed keys both accept
+// it; a close paying any other key or script (the contract's fixed
+// operator_output, a settlement key, another channel's close key) is refused
+// by the verifier, and a mined close paying another key is refused by the
+// payer's settlement check.
+func TestCloseKey(t *testing.T) {
+	l := newLab(t, 1)
+	l.open(50)
+	l.commit(5_000, emptySummary())
+	l.commit(9_000, summary(1, 4_000))
+	terms := l.payee.Terms()
+	payerID := keys.LabKey("payer").PubKey()
+	closeKey, err := keys.PayeeCloseKey(l.payeeD, payerID, terms.Channel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPayer, _ := keys.PayeeCloseKeyByPayer(l.payerD, terms.Payee, terms.Channel)
+	if !byPayer.IsEqual(closeKey) {
+		t.Fatal("payer and payee derive different close keys")
+	}
+	window := windowKeys{settle.SeqClose: closeKey}
+	for seq := uint32(1); seq <= 1024; seq++ {
+		k, _ := keys.PayeeSettlementKey(l.payeeD, payerID, terms.Channel, seq)
+		if k.IsEqual(closeKey) {
+			t.Fatalf("the close key is settlement key %d", seq)
+		}
+		window[seq] = k
+	}
+	lk, _ := keys.PayeeLegKeys(l.payeeD, payerID, terms.Channel, 1)
+	pl := l.payerLegCopy(1)
+	agent, err := NewPayee(l.c, window, nil, PayeePolicy{Now: l.now, Height: l.chain.Height})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.InstallLeg(Leg{Index: 1, Keys: lk, Outpoint: pl.Outpoint, DepositSat: exDeposit, SettleFeeSat: exSettleFee, RefundLockTime: pl.RefundLockTime}); err != nil {
+		t.Fatal(err)
+	}
+	final := Summary{Hash: h32("final summary"), UsageRoot: h32("final root"), FloorSat: 5_000}
+
+	// A close paying anything but the derived close key is refused by both
+	// verifiers, on the signature (the payee rebuilds the transaction with
+	// the close key), and closes nothing.
+	op, _ := hex.DecodeString(l.c.Parties.Payee.OperatorOutput)
+	next, _ := keys.PayeeSettlementKey(l.payeeD, payerID, terms.Channel, 3)
+	oldForm, _ := keys.PayeeSettlementKey(l.payeeD, payerID, terms.Channel, settle.SeqClose)
+	otherCh, _ := keys.PayeeCloseKey(l.payeeD, payerID, keys.ChannelID(h32("another channel")))
+	opLock := script.NewFromBytes(op)
+	var forgedCm *Commitment
+	var forgedTx *transaction.Transaction
+	for name, f := range map[string]struct {
+		key  *ec.PublicKey
+		lock *script.Script
+	}{
+		"operator_output":             {lock: opLock},
+		"settlement key 3":            {key: next},
+		"key id <channel> 4294967295": {key: oldForm},
+		"another channel's close":     {key: otherCh},
+	} {
+		cm, tx := l.forgeTo(pl, settle.SeqClose, 9_500, final, f.key, f.lock)
+		if name == "operator_output" {
+			forgedCm, forgedTx = cm, tx
+		}
+		for who, p := range map[string]*Payee{"key holder": l.payee, "verify-only": agent} {
+			if _, err := p.Accept(cm, final, nil); !errors.Is(err, ErrSignature) {
+				t.Errorf("%s accepted a close paying %s: %v", who, name, err)
+			}
+			if p.Closed() {
+				t.Fatalf("%s closed on a close paying %s", who, name)
+			}
+		}
+	}
+
+	// The honest close: accepted by both, completed, paying the close key.
+	cm, err := l.payer.Close(9_500, final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for who, p := range map[string]*Payee{"key holder": l.payee, "verify-only": agent} {
+		if _, err := p.Accept(cm, final, nil); err != nil {
+			t.Fatalf("%s refused the honest close: %v", who, err)
+		}
+		if !p.Closed() {
+			t.Fatalf("%s not closed", who)
+		}
+	}
+	tx, err := l.payee.CompleteBest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeLock, _ := settle.P2PKH(closeKey)
+	if !bytes.Equal(*tx.Outputs[0].LockingScript, *closeLock) {
+		t.Fatal("the completed close does not pay the close key")
+	}
+	// The payer refuses a mined close that pays the operator output instead
+	// (the forged transaction it was made to sign, completed with the
+	// payee's real signature and mined).
+	payeeSig, err := signFund(l.payeeD, terms.Payer, terms.Channel, 1, forgedTx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forgedTx.Inputs[0].UnlockingScript, err = multisigUnlock(forgedCm.PayerSig, payeeSig); err != nil {
+		t.Fatal(err)
+	}
+	l.mine(forgedTx)
+	beef, _ := l.chain.AtomicBEEF(*forgedTx.TxID())
+	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: settle.SeqClose, Txid: *forgedTx.TxID()}, beef, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
+		t.Fatalf("payer took a close paying the operator output: %v", err)
+	}
 }
 
 func TestVerifyOnlyPayee(t *testing.T) {

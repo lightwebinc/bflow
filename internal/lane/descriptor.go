@@ -68,10 +68,14 @@ type LegDescriptor struct {
 }
 
 // KeyWindow is a run of the payee's settlement keys "<channel_id> <seq>" for
-// seqs FirstSeq, FirstSeq+1, ...: what a verify-only agent needs to rebuild
-// a commitment's sighash without the payee's private key.
+// seqs FirstSeq, FirstSeq+1, ..., and its close key "<channel_id> close":
+// what a verify-only agent needs to rebuild a commitment's sighash, the
+// close's included (owner ruling F9), without the payee's private key.
+// Every window carries the close key, so an agent that has any window can
+// verify a close.
 type KeyWindow struct {
 	ChannelID string   `json:"channel_id"`
+	CloseKey  string   `json:"close_key"`
 	Counter   uint64   `json:"counter"`
 	FirstSeq  uint32   `json:"first_seq"`
 	Keys      []string `json:"keys"`
@@ -120,11 +124,12 @@ func SignDoc(d keys.Deriver, ch keys.ChannelID, doc any) (*SignedDoc, error) {
 // identity (configured, through the strict gate), with one monotonic push
 // counter across both document types. Safe for concurrent use.
 type DescVerifier struct {
-	mu      sync.Mutex
-	payee   *ec.PublicKey
-	lane    *ec.PublicKey
-	ch      keys.ChannelID
-	counter uint64
+	mu       sync.Mutex
+	payee    *ec.PublicKey
+	lane     *ec.PublicKey
+	ch       keys.ChannelID
+	counter  uint64
+	closeKey *ec.PublicKey // pinned by the first window accepted
 }
 
 // NewDescVerifier pins the payee identity for channel ch.
@@ -243,36 +248,58 @@ func (v *DescVerifier) VerifyLeg(sd *SignedDoc) (channel.Leg, error) {
 	}, nil
 }
 
-// VerifyWindow authenticates a KeyWindow and returns its keys by seq, every
-// key through the strict gate. The counter advances only on success.
-func (v *DescVerifier) VerifyWindow(sd *SignedDoc) (map[uint32]*ec.PublicKey, error) {
+// VerifyWindow authenticates a KeyWindow and returns its settlement keys by
+// seq and its close key, every key through the strict gate. It refuses a
+// window whose close key is one of its settlement keys, or differs from the
+// close key of a window accepted before (one close key per channel). The
+// counter advances only on success.
+func (v *DescVerifier) VerifyWindow(sd *SignedDoc) (map[uint32]*ec.PublicKey, *ec.PublicKey, error) {
 	var w KeyWindow
 	n, err := v.open(sd, TypeKeyWindow, &w)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if w.FirstSeq == 0 || len(w.Keys) == 0 || len(w.Keys) > MaxKeyWindow || uint64(w.FirstSeq)+uint64(len(w.Keys)) > 0xFFFFFFFF {
-		return nil, fmt.Errorf("%w: window of %d from seq %d", ErrDescriptor, len(w.Keys), w.FirstSeq)
+		return nil, nil, fmt.Errorf("%w: window of %d from seq %d", ErrDescriptor, len(w.Keys), w.FirstSeq)
+	}
+	closeKey, err := keys.ParsePubKeyHex(w.CloseKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: close key: %w", ErrDescriptor, err)
 	}
 	out := make(map[uint32]*ec.PublicKey, len(w.Keys))
 	for i, h := range w.Keys {
 		pub, err := keys.ParsePubKeyHex(h)
 		if err != nil {
-			return nil, fmt.Errorf("%w: key %d: %w", ErrDescriptor, i, err)
+			return nil, nil, fmt.Errorf("%w: key %d: %w", ErrDescriptor, i, err)
+		}
+		if h == w.CloseKey {
+			return nil, nil, fmt.Errorf("%w: key %d is the close key", ErrDescriptor, i)
 		}
 		out[w.FirstSeq+uint32(i)] = pub
 	}
-	v.commit(n)
-	return out, nil
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closeKey != nil && !v.closeKey.IsEqual(closeKey) {
+		return nil, nil, fmt.Errorf("%w: close key differs from the channel's", ErrDescriptor)
+	}
+	v.closeKey = closeKey
+	if n > v.counter {
+		v.counter = n
+	}
+	return out, closeKey, nil
 }
 
-// NewKeyWindow derives count settlement keys from first as the payee d
-// (the key holder: claim in bound mode).
+// NewKeyWindow derives count settlement keys from first, and the close key,
+// as the payee d (the key holder: claim in bound mode).
 func NewKeyWindow(d keys.Deriver, payer *ec.PublicKey, ch keys.ChannelID, counter uint64, first uint32, count int) (*KeyWindow, error) {
 	if first == 0 || count < 1 || count > MaxKeyWindow || uint64(first)+uint64(count) > 0xFFFFFFFF {
 		return nil, fmt.Errorf("%w: window of %d from %d", ErrDescriptor, count, first)
 	}
-	w := &KeyWindow{ChannelID: ch.String(), Counter: counter, FirstSeq: first, Type: TypeKeyWindow, Keys: make([]string, count)}
+	ck, err := keys.PayeeCloseKey(d, payer, ch)
+	if err != nil {
+		return nil, err
+	}
+	w := &KeyWindow{ChannelID: ch.String(), CloseKey: keys.PubKeyHex(ck), Counter: counter, FirstSeq: first, Type: TypeKeyWindow, Keys: make([]string, count)}
 	for i := range count {
 		k, err := keys.PayeeSettlementKey(d, payer, ch, first+uint32(i))
 		if err != nil {

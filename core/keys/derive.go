@@ -54,11 +54,18 @@ func (c ChannelID) String() string { return fmt.Sprintf("%x", c[:]) }
 // without leading zeros.
 
 // SettlementKeyID is "<channel_id> <seq>": the payee's key for settlement
-// output 0 (DESIGN). seq is 1 to 0xFFFFFFFE; close (0xFFFFFFFF) pays the
-// contract's operator_output and derives nothing (design 3.12 R10).
+// output 0 (DESIGN). seq is 1 to 0xFFFFFFFE; close (0xFFFFFFFF) pays
+// CloseKeyID's key.
 func SettlementKeyID(c ChannelID, seq uint32) string {
 	return c.String() + " " + strconv.FormatUint(uint64(seq), 10)
 }
+
+// CloseKeyID is "<channel_id> close": the payee's key for the close
+// commitment's output 0 (seq 0xFFFFFFFF). Owner ruling F9 (2026-09-29):
+// close pays a freshly derived key, never the contract's fixed
+// operator_output (design 3.12 R10), so no address is reused. It is never a
+// settlement key id, whose last word is a decimal seq.
+func CloseKeyID(c ChannelID) string { return c.String() + " close" }
 
 // FundKeyID is "<channel_id> fund <leg>": each party's 2-of-2 key, on its own
 // base key.
@@ -218,4 +225,21 @@ func PayeeSettlementKey(payee Deriver, payer *ec.PublicKey, c ChannelID, seq uin
 		return nil, errors.New("keys: nil payer key")
 	}
 	return payee.DerivePublicKey(SettlementKeyID(c, seq), Other(payer), true)
+}
+
+// PayeeCloseKeyByPayer is the payee's close key "<channel_id> close" as the
+// payer computes it.
+func PayeeCloseKeyByPayer(payer Deriver, payee *ec.PublicKey, c ChannelID) (*ec.PublicKey, error) {
+	if payee == nil {
+		return nil, errors.New("keys: nil payee key")
+	}
+	return payer.DerivePublicKey(CloseKeyID(c), Other(payee), false)
+}
+
+// PayeeCloseKey is the payee's own close key "<channel_id> close".
+func PayeeCloseKey(payee Deriver, payer *ec.PublicKey, c ChannelID) (*ec.PublicKey, error) {
+	if payer == nil {
+		return nil, errors.New("keys: nil payer key")
+	}
+	return payee.DerivePublicKey(CloseKeyID(c), Other(payer), true)
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/contract"
@@ -203,18 +204,36 @@ func (l *lab) forge(leg Leg, seq uint32, cum uint64, s Summary) *Commitment {
 	l.t.Helper()
 	t, _ := TermsOf(l.c)
 	var key *ec.PublicKey
-	if seq != settle.SeqClose {
+	if seq == settle.SeqClose {
+		key, _ = keys.PayeeCloseKeyByPayer(l.payerD, t.Payee, t.Channel)
+	} else {
 		key, _ = keys.PayeeSettlementKeyByPayer(l.payerD, t.Payee, t.Channel, seq)
+	}
+	cm, _ := l.forgeTo(leg, seq, cum, s, key, nil)
+	return cm
+}
+
+// forgeTo signs a commitment with the payer's real funding key whose output
+// 0 pays key, or the locking script lock when it is non-nil, and returns it
+// with the transaction the payer signed.
+func (l *lab) forgeTo(leg Leg, seq uint32, cum uint64, s Summary, key *ec.PublicKey, lock *script.Script) (*Commitment, *transaction.Transaction) {
+	l.t.Helper()
+	t, _ := TermsOf(l.c)
+	if key == nil {
+		key = keys.LabKey("placeholder").PubKey()
 	}
 	tx, err := BuildCommitmentTx(&t, &leg, seq, cum, s, key)
 	if err != nil {
 		l.t.Fatalf("forge: %v", err)
 	}
+	if lock != nil {
+		tx.Outputs[0].LockingScript = lock
+	}
 	sig, err := signFund(l.payerD, t.Payee, t.Channel, leg.Index, tx)
 	if err != nil {
 		l.t.Fatal(err)
 	}
-	return &Commitment{Channel: t.Channel, Leg: leg.Index, Seq: seq, CumulativeSat: cum, SummaryHash: s.Hash, PayerSig: sig}
+	return &Commitment{Channel: t.Channel, Leg: leg.Index, Seq: seq, CumulativeSat: cum, SummaryHash: s.Hash, PayerSig: sig}, tx
 }
 
 // payerLeg returns a copy of the payer's view of leg.

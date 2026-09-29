@@ -17,11 +17,17 @@ import (
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
-// KeySource yields the payee's settlement key for a seq. A payee holding its
-// key derives it (DeriverKeys); a verify-only agent reads it from the signed
-// key window claim pushes (design 3.8, 3.12 R2).
+// KeySource yields the payee's settlement key for a seq and its close key.
+// A payee holding its key derives them (DeriverKeys); a verify-only agent
+// reads them from the signed key windows claim pushes, each of which carries
+// the close key (design 3.8, 3.12 R2; owner ruling F9).
 type KeySource interface {
+	// SettlementKey is the payee's "<channel_id> <seq>" key, seq 1 to
+	// 0xFFFFFFFE.
 	SettlementKey(seq uint32) (*ec.PublicKey, error)
+	// CloseKey is the payee's "<channel_id> close" key, what the close
+	// commitment (seq 0xFFFFFFFF) pays.
+	CloseKey() (*ec.PublicKey, error)
 }
 
 // DeriverKeys derives settlement keys with the payee's deriver.
@@ -34,6 +40,11 @@ type DeriverKeys struct {
 // SettlementKey implements KeySource.
 func (k DeriverKeys) SettlementKey(seq uint32) (*ec.PublicKey, error) {
 	return keys.PayeeSettlementKey(k.Payee, k.Payer, k.Channel, seq)
+}
+
+// CloseKey implements KeySource.
+func (k DeriverKeys) CloseKey() (*ec.PublicKey, error) {
+	return keys.PayeeCloseKey(k.Payee, k.Payer, k.Channel)
 }
 
 // PayeePolicy holds the payee's PoC parameters (design section 7: policy,
@@ -515,12 +526,16 @@ func (p *Payee) checkLocked(cm *Commitment, s Summary) (*Accepted, error) {
 	if cm.CumulativeSat-s.FloorSat > p.t.PrepayCapSat {
 		return nil, fmt.Errorf("%w: %d above %d plus %d", ErrAboveCap, cm.CumulativeSat, s.FloorSat, p.t.PrepayCapSat)
 	}
-	// 8. the signature.
+	// 8. the signature, over the transaction paying the payee's key for the
+	// seq: "<channel_id> <seq>", or "<channel_id> close" for the close.
 	var key *ec.PublicKey
-	if cm.Seq != settle.SeqClose {
-		if key, err = p.ks.SettlementKey(cm.Seq); err != nil || key == nil {
-			return nil, fmt.Errorf("%w: seq %d: %v", ErrKeyUnknown, cm.Seq, err)
-		}
+	if cm.Seq == settle.SeqClose {
+		key, err = p.ks.CloseKey()
+	} else {
+		key, err = p.ks.SettlementKey(cm.Seq)
+	}
+	if err != nil || key == nil {
+		return nil, fmt.Errorf("%w: seq %d: %v", ErrKeyUnknown, cm.Seq, err)
 	}
 	a := &Accepted{Commitment: *cm, Summary: s, terms: p.t, leg: l.Leg, key: key}
 	a.Commitment.PayerSig = append([]byte(nil), cm.PayerSig...)

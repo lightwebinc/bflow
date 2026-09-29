@@ -193,6 +193,6 @@ func (s *sim) sovereignLink() error {
 		return err
 	}
 	closed := ab.payer.Info().Closed && ba.payer.Info().Closed
-	r.check(closed, "sovereign link closed", "both half-channels closed with a final settlement to each station's operator output")
+	r.check(closed, "sovereign link closed", "both half-channels closed with a final settlement to each station's derived close key")
 	return nil
 }

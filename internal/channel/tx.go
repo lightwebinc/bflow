@@ -9,7 +9,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
-	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/settle"
@@ -22,13 +21,12 @@ const RefundSequence uint32 = 0xFFFFFFFE
 // Terms are the contract terms the channel core reads, with every key
 // already through the strict gate.
 type Terms struct {
-	Channel        keys.ChannelID
-	ContractHash   [32]byte
-	Payer          *ec.PublicKey // identity
-	Payee          *ec.PublicKey // identity
-	OperatorOutput []byte        // the close output's locking script
-	PrepayCapSat   uint64
-	Depth          uint32 // settlement.confirmation_depth
+	Channel      keys.ChannelID
+	ContractHash [32]byte
+	Payer        *ec.PublicKey // identity
+	Payee        *ec.PublicKey // identity
+	PrepayCapSat uint64
+	Depth        uint32 // settlement.confirmation_depth
 }
 
 // TermsOf validates c and extracts its terms.
@@ -52,12 +50,10 @@ func TermsOf(c *contract.Contract) (Terms, error) {
 	if err != nil {
 		return Terms{}, err
 	}
-	op, err := canon.DecodeHex(c.Parties.Payee.OperatorOutput, -1)
-	if err != nil {
-		return Terms{}, err
-	}
+	// The contract's operator_output is validated with the contract and paid
+	// by nothing: close pays the derived "<channel_id> close" key (ruling F9).
 	return Terms{
-		Channel: id, ContractHash: h, Payer: payer, Payee: payee, OperatorOutput: op,
+		Channel: id, ContractHash: h, Payer: payer, Payee: payee,
 		PrepayCapSat: c.Settlement.PrepayCapSat, Depth: uint32(c.Settlement.ConfirmationDepth),
 	}, nil
 }
@@ -172,13 +168,14 @@ type Summary struct {
 // 3.4), on either side:
 //
 //	input 0 : leg funding outpoint, nSequence 0xFFFFFFFF, nLockTime 0
-//	out 0   : cumulative - settled_base -> P2PKH(settleKey), or the
-//	          contract's operator output when seq is settle.SeqClose
+//	out 0   : cumulative - settled_base -> P2PKH(payeeKey)
 //	out 1   : 0 sat, the PPF payload
 //	out 2   : deposit - out0 - settle_fee -> P2PKH(payer change), omitted when 0
 //
-// settleKey is ignored for a close.
-func BuildCommitmentTx(t *Terms, l *Leg, seq uint32, cumulative uint64, s Summary, settleKey *ec.PublicKey) (*transaction.Transaction, error) {
+// payeeKey is the payee's "<channel_id> <seq>" key, or its "<channel_id>
+// close" key when seq is settle.SeqClose (owner ruling F9: close pays a
+// freshly derived key, never a reused output).
+func BuildCommitmentTx(t *Terms, l *Leg, seq uint32, cumulative uint64, s Summary, payeeKey *ec.PublicKey) (*transaction.Transaction, error) {
 	if cumulative <= l.SettledBase {
 		return nil, fmt.Errorf("%w: cumulative %d, settled base %d", ErrOut0, cumulative, l.SettledBase)
 	}
@@ -186,14 +183,9 @@ func BuildCommitmentTx(t *Terms, l *Leg, seq uint32, cumulative uint64, s Summar
 	if l.SettleFeeSat > l.DepositSat || out0 > l.maxOut0() {
 		return nil, fmt.Errorf("%w: output 0 %d, at most %d", ErrAboveDeposit, out0, l.DepositSat-min(l.SettleFeeSat, l.DepositSat))
 	}
-	var lock0 *script.Script
-	if seq == settle.SeqClose {
-		lock0 = script.NewFromBytes(t.OperatorOutput)
-	} else {
-		var err error
-		if lock0, err = settle.P2PKH(settleKey); err != nil {
-			return nil, err
-		}
+	lock0, err := settle.P2PKH(payeeKey)
+	if err != nil {
+		return nil, err
 	}
 	in, err := l.spendInput(transaction.DefaultSequenceNumber)
 	if err != nil {

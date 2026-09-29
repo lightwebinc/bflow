@@ -1148,7 +1148,7 @@ func (s *Station) publishLocked(ctx context.Context, p pendingTx) {
 		li.State, li.SettledSeq, li.SettleTxid, li.BaseAfter = "settled", p.Seq, txid.String(), p.Cum
 	}
 	if p.Close {
-		s.logLocked("close", "channel closed: seq 0xFFFFFFFF paid %d sat to the operator output, txid %s", p.Out0, txid)
+		s.logLocked("close", "channel closed: seq 0xFFFFFFFF paid %d sat to the close key, txid %s", p.Out0, txid)
 	} else {
 		if next := s.snap.Legs[p.Leg+1]; next != nil {
 			next.Base = p.Cum

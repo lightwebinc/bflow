@@ -553,7 +553,8 @@ func (s *Station) recordSignedLocked(seq uint32, cum, period uint64) {
 }
 
 // closeLocked sends CLOSE and the close commitment: cumulative at least the
-// best and the final floor, output 0 to the contract's operator output.
+// best and the final floor, output 0 to the payee's derived "<channel_id>
+// close" key (owner ruling F9).
 func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	if s.snap.Closed || s.snap.Status != StatusAccepted {
 		return fmt.Errorf("%w: channel is %s", ErrNotYet, s.snap.Status)

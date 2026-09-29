@@ -133,6 +133,7 @@ type Agent struct {
 	desc      *lane.DescVerifier
 	keys      map[uint32]*ec.PublicKey
 	keysMax   uint32
+	closeKey  *ec.PublicKey // from the payee's signed key windows
 	payee     *channel.Payee
 	m         *meter.Meter
 	rec       *reconcile.Reconciler
@@ -462,9 +463,9 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 	return nil
 }
 
-// agentKeys is the verify-only payee's KeySource: the settlement keys the
-// payee pushed in signed windows. A seq past the last window is the
-// exhausted-window case of design 3.12 R11.
+// agentKeys is the verify-only payee's KeySource: the settlement keys and
+// the close key the payee pushed in signed windows. A seq past the last
+// window is the exhausted-window case of design 3.12 R11.
 type agentKeys struct{ a *Agent }
 
 func (k agentKeys) SettlementKey(seq uint32) (*ec.PublicKey, error) {
@@ -473,6 +474,14 @@ func (k agentKeys) SettlementKey(seq uint32) (*ec.PublicKey, error) {
 	}
 	k.a.keyGap = true
 	return nil, fmt.Errorf("no pushed key for seq %d (window through %d)", seq, k.a.keysMax)
+}
+
+func (k agentKeys) CloseKey() (*ec.PublicKey, error) {
+	if k.a.closeKey != nil {
+		return k.a.closeKey, nil
+	}
+	k.a.keyGap = true
+	return nil, fmt.Errorf("no pushed close key")
 }
 
 func (a *Agent) onDescLocked(data []byte) {
@@ -513,12 +522,13 @@ func (a *Agent) onDescLocked(data []byte) {
 		}
 		a.logLocked("leg", "leg %d installed from the payee's signed descriptor (deposit %d)", l.Index, l.DepositSat)
 	case lane.TypeKeyWindow:
-		ks, err := a.desc.VerifyWindow(&sd)
+		ks, ck, err := a.desc.VerifyWindow(&sd)
 		if err != nil {
 			a.refused["descriptor"]++
 			a.logLocked("refused", "key window: %v", err)
 			return
 		}
+		a.closeKey = ck
 		for seq, k := range ks {
 			a.keys[seq] = k
 			if seq > a.keysMax {

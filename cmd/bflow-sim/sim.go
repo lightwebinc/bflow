@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
-	"github.com/bsv-blockchain/go-sdk/script"
 
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
@@ -792,10 +791,34 @@ func (s *sim) closeMain(c *contract.Contract) error {
 	if err != nil {
 		return err
 	}
-	op, _ := hex.DecodeString(c.Parties.Payee.OperatorOutput)
-	paysOperator := proof.Tx.Outputs[0].LockingScript != nil && string(*proof.Tx.Outputs[0].LockingScript) == string(script.Script(op))
-	r.check(p.Seq == settle.SeqClose && paysOperator, "close settlement", "seq 0xFFFFFFFF, output 0 %d sat to the contract's operator output, txid %s, SPV verified",
-		closeTx.Out0Sat, short(closeTx.Txid))
+	// Owner ruling F9: close pays the payee's freshly derived "<channel_id>
+	// close" key (as the payer derives it), and no settlement's output 0
+	// reuses another's.
+	paysClose, distinct := false, true
+	if ch, err := c.Channel(); err == nil {
+		payeeID, _ := c.PayeeKey()
+		if ck, err := keys.PayeeCloseKeyByPayer(s.payerCfg.Deriver, payeeID, ch); err == nil {
+			lock, _ := settle.P2PKH(ck)
+			paysClose = lock != nil && proof.Tx.Outputs[0].LockingScript != nil && proof.Tx.Outputs[0].LockingScript.Equals(lock)
+		}
+	}
+	seen := map[string]bool{}
+	for _, x := range qi.Settlements {
+		id, _ := chainhash.NewHashFromHex(x.Txid)
+		b, err := s.client.AtomicBEEF(s.ctx, *id)
+		if err != nil {
+			return err
+		}
+		pr, err := settle.VerifyAtomicBEEF(s.ctx, b, id, s.client, 1)
+		if err != nil {
+			return err
+		}
+		k := pr.Tx.Outputs[0].LockingScript.String()
+		distinct = distinct && !seen[k]
+		seen[k] = true
+	}
+	r.check(p.Seq == settle.SeqClose && paysClose && distinct, "close settlement", "seq 0xFFFFFFFF, output 0 %d sat to the payee's derived close key, txid %s, SPV verified; %d settlements, no output 0 reused",
+		closeTx.Out0Sat, short(closeTx.Txid), len(seen))
 	var paid uint64
 	for _, x := range qi.Settlements {
 		paid += x.Out0Sat
@@ -803,7 +826,21 @@ func (s *sim) closeMain(c *contract.Contract) error {
 	r.check(paid == closeTx.Cumulative, "settlements conserve the cumulative", "sum of output 0 over %d settlements = %d = the close commitment's cumulative %d",
 		len(qi.Settlements), paid, closeTx.Cumulative)
 	act, gate, _ := s.feedAction(c.Parties.Payer.IdentityKey)
-	r.check(gate == enforce.StateClosed && act == enforce.ActionDropped, "gate closed", "feed: %s/%s", gate, act)
+	// The verify-only agent verifies the close itself, from the close key
+	// in the payee's signed key windows, and closes its own gate.
+	agentGate := "none"
+	if err := s.agent.ag.Follow(s.ctx); err == nil {
+		ai := s.agent.ag.Info()
+		refused := uint64(0)
+		for _, v := range ai.Refused {
+			refused += v
+		}
+		if ai.Gate != nil && ai.BestSeq == settle.SeqClose && refused == 0 {
+			agentGate = gateOf(ai.Gate)
+		}
+	}
+	r.check(gate == enforce.StateClosed && act == enforce.ActionDropped && agentGate == "closed/dropped", "gate closed",
+		"feed: %s/%s; the verify-only agent verified the close commitment and reads %s", gate, act, agentGate)
 	lastFloor := r.Rows[len(r.Rows)-1].Floor
 	r.line("  paid %d sat in %d on-chain settlements for a reconciled floor of %d sat; prepaid headroom left at close: %d sat (at most prepay_cap_sat %d; its return is a commercial accounting matter)",
 		paid, len(qi.Settlements), lastFloor, paid-min(paid, lastFloor), c.Settlement.PrepayCapSat)
