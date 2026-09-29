@@ -15,11 +15,13 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
 
+	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/lane"
+	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/settle"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -561,4 +563,112 @@ type brokeWallet struct{}
 
 func (brokeWallet) Inputs(context.Context, uint64) ([]settle.WalletInput, *script.Script, error) {
 	return nil, nil, errors.New("lab: wallet empty (injected)")
+}
+
+// TestExhaustedKeyWindowHoldsThenThrottles (design 3.12 R11, owner ruling
+// F8): an agent whose payee key window is exhausted (here the key holder
+// pushes no window after the first) cannot verify payment. It evaluates
+// nothing, not even its last verified best against its own growing meter,
+// so a drop contract is never dropped for it: the gate holds funded until
+// the control input reads stale, holds one credit window more, then
+// throttles, and stays throttled, never dropped.
+func TestExhaustedKeyWindowHoldsThenThrottles(t *testing.T) {
+	r := newRig(t, func(c *contract.Contract) { c.Enforcement.LapseAction = contract.LapseDrop })
+	r.qcfg.Policy.KeyWindow = 4
+	r.start()
+	q := r.payee()
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	period := time.Duration(r.c.Settlement.IntervalSec) * time.Second
+	staleAfter := 4 * period
+	credit := enforce.TermsOf(r.c).CreditWindow()
+	board := enforce.NewBoard(enforce.Throttle{}, r.clock.Now)
+	ag, err := NewAgent(AgentConfig{Payee: keys.LabKey("payee").PubKey(), Channel: q.Channel(), Schedules: map[string]*summary.Schedule{ref: ex},
+		Tee: &firstWindowTee{st: q}, Board: board, Now: r.clock.Now, StaleAfter: staleAfter})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lastSeen time.Time // the last follow that saw the control input whole
+	gapAt, wouldLapse := time.Time{}, false
+	for n := uint64(1); n <= 16; n++ {
+		r.period(n, 2_000_000, 10_000)
+		c := r.payer.Contract()
+		ps, pe, _ := summary.PeriodBounds(c, n)
+		w := &meter.UsageWire{
+			ConsumerID: subject, EdgeID: "lab-edge-1", Bytes: 2_000_000, BytesTotal: r.cum["payee"], Epoch: 1,
+			RecordID: fmt.Sprintf("payee-%d", n), PeriodStart: canon.FormatTime(ps), PeriodEnd: canon.FormatTime(pe),
+			Classes: map[string]meter.ClassVolume{"tx": {Bytes: 2_000_000}},
+		}
+		rd, _, err := meter.UsageRecordConfig{Contract: c, EdgeID: "lab-edge-1"}.Map(w, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ag.Ingest(rd); err != nil {
+			t.Fatal(err)
+		}
+		if err := ag.Follow(r.ctx); err != nil {
+			t.Fatal(err)
+		}
+		now := r.clock.Now()
+		ai, qi := ag.Info(), q.Info()
+		if ai.Gate == nil {
+			continue
+		}
+		if ai.BestSeq == qi.BestSeq {
+			lastSeen = now
+			continue
+		}
+		if gapAt.IsZero() {
+			gapAt = now
+		}
+		if qi.Gate != nil && ai.BestCum < qi.Gate.Inputs.OwedSat+qi.Gate.Inputs.LookaheadSat {
+			wouldLapse = true // the frozen best no longer covers the meter
+		}
+		st := ai.Gate
+		if st.Action == enforce.ActionDropped || st.State != enforce.StateFunded {
+			t.Fatalf("period %d: an exhausted key window moved the gate to %s/%s (%s)", n, st.State, st.Action, st.Reason)
+		}
+		switch age := now.Sub(lastSeen); {
+		case age <= staleAfter+credit:
+			if st.Action != enforce.ActionFunded {
+				t.Fatalf("period %d: %v after the last whole follow, within stale-after plus one credit window, the gate reads %s", n, age, st.Action)
+			}
+		default:
+			if st.Action != enforce.ActionThrottled || st.Reason != enforce.ReasonControlStale {
+				t.Fatalf("period %d: %v after the last whole follow the gate reads %s (%s), want throttled (control_stale)", n, age, st.Action, st.Reason)
+			}
+		}
+	}
+	if gapAt.IsZero() {
+		t.Fatal("the agent's key window never ran out")
+	}
+	if !wouldLapse {
+		t.Fatal("the frozen best always covered the meter; the test does not tell holding from evaluating")
+	}
+	if got := ag.Info().Gate; got.Action != enforce.ActionThrottled {
+		t.Fatalf("at the end the gate reads %s, want throttled", got.Action)
+	}
+}
+
+// firstWindowTee serves a station's tee without any settlement key window
+// after the first: a key holder that stopped pushing keys.
+type firstWindowTee struct {
+	st    *Station
+	first uint64
+}
+
+func (f *firstWindowTee) Tee(_ context.Context, _ string, since uint64) (*TeeResponse, error) {
+	resp := f.st.Tee(since, 0)
+	recs := make([]TeeRecord, 0, len(resp.Records))
+	for _, rec := range resp.Records {
+		if rec.Kind == teeDesc && strings.Contains(string(rec.Data), lane.TypeKeyWindow) {
+			if f.first != 0 && rec.I != f.first {
+				continue
+			}
+			f.first = rec.I
+		}
+		recs = append(recs, rec)
+	}
+	resp.Records = recs
+	return &resp, nil
 }
