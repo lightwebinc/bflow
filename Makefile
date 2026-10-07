@@ -1,8 +1,5 @@
 GO ?= go
 export GOWORK := off
-# The module cache is warm; nothing is fetched.
-export GOPROXY ?= off
-export GOFLAGS ?= -mod=mod
 
 # How long each Fuzz target runs under `make fuzz`.
 FUZZTIME ?= 30s
@@ -13,21 +10,16 @@ BIN_DIR ?= bin
 # The container image, tagged locally only; nothing here pushes it.
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 IMAGE   ?= bflow
-# The module tree the image is built from, vendored offline from the warm
-# module cache so the image build fetches nothing (git-ignored and
-# docker-ignored; handed to the build as the named context `modules`, and
-# removed once the image is built).
-DOCKER_VENDOR ?= .docker-vendor
 
-.PHONY: all build clean test test-race test-bdk test-nocgo vet fuzz golden docker-build docker-smoke help
+.PHONY: all build clean test test-race test-bdk test-nocgo vet fuzz golden licenses licenses-update docker-build docker-smoke help
 
 all: vet test
 
 build:                 ## build every command into BIN_DIR (pure Go, no cgo)
 	CGO_ENABLED=0 $(GO) build -trimpath -o $(BIN_DIR)/ ./cmd/...
 
-clean:                 ## remove built binaries and the image build's vendor tree
-	rm -rf $(BIN_DIR) $(DOCKER_VENDOR)
+clean:                 ## remove built binaries
+	rm -rf $(BIN_DIR)
 
 test:                  ## go test ./...
 	$(GO) test ./...
@@ -65,12 +57,15 @@ fuzz:                  ## run every Fuzz target for FUZZTIME each
 	  done; \
 	done
 
-docker-build:          ## build the image offline and tag it IMAGE:VERSION and IMAGE:dev
-	rm -rf $(DOCKER_VENDOR)
-	$(GO) mod vendor -o $(DOCKER_VENDOR)
-	docker build --build-context modules=$(DOCKER_VENDOR) \
-	  -t $(IMAGE):$(VERSION) -t $(IMAGE):dev .
-	rm -rf $(DOCKER_VENDOR)
+docker-build:          ## build the image and tag it IMAGE:VERSION and IMAGE:dev (never pushed)
+	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE):$(VERSION) -t $(IMAGE):dev .
+
+# LICENSE-THIRD-PARTY is generated from what the binaries link.
+licenses:              ## fail unless LICENSE-THIRD-PARTY matches what the binaries link
+	python3 scripts/gen-third-party-licenses.py . --check
+
+licenses-update:       ## regenerate LICENSE-THIRD-PARTY
+	python3 scripts/gen-third-party-licenses.py .
 
 # The daemons bind and dial loopback only, by design, so the smoke is one
 # container: the end-to-end simulation, which must print RESULT: PASS.
