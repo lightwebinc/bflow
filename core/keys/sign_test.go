@@ -79,11 +79,14 @@ func TestLaneSignatureMatrix(t *testing.T) {
 				Signature:            sig,
 				ForSelf:              util.BoolPtr(r.self),
 			}, "")
-			if err != nil {
+			// go-sdk v1.7 reports a bad signature as an error wrapping
+			// wallet.ErrInvalidSignature rather than Valid false.
+			valid := err == nil && res.Valid
+			if err != nil && !errors.Is(err, wallet.ErrInvalidSignature) {
 				t.Fatal(err)
 			}
-			if res.Valid != r.valid {
-				t.Fatalf("valid = %v, want %v", res.Valid, r.valid)
+			if valid != r.valid {
+				t.Fatalf("valid = %v, want %v", valid, r.valid)
 			}
 		})
 	}
