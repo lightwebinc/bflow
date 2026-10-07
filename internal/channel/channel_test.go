@@ -785,7 +785,7 @@ func (w windowKeys) CloseKey() (*ec.PublicKey, error) {
 	return nil, fmt.Errorf("no close key pushed")
 }
 
-// TestCloseKey (owner ruling F9): the close pays the payee's freshly derived
+// TestCloseKey (design decision F9): the close pays the payee's freshly derived
 // "<channel_id> close" key, which differs from every settlement key; the key
 // holder and a verify-only payee holding only the pushed keys both accept
 // it; a close paying any other key or script (the contract's fixed
@@ -830,7 +830,7 @@ func TestCloseKey(t *testing.T) {
 	// verifiers, on the signature (the payee rebuilds the transaction with
 	// the close key), and closes nothing.
 	// A fixed output, as DESIGN's operator_output was (contract v3 carries
-	// none since ruling F9).
+	// none since design decision F9).
 	op, _ := hex.DecodeString("76a914000000000000000000000000000000000000000088ac")
 	next, _ := keys.PayeeSettlementKey(l.payeeD, payerID, terms.Channel, 3)
 	oldForm, _ := keys.PayeeSettlementKey(l.payeeD, payerID, terms.Channel, settle.SeqClose)

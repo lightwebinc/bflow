@@ -173,7 +173,7 @@ const maxDigits = 20
 
 // number reads an integer and keeps its canonical text. A fraction or an
 // exponent is ErrFloat; a leading zero or a "+" is malformed JSON. "-0" is
-// kept as "0", so Canonicalize normalises it and Parse, which compares the
+// kept as "0", so Canonicalize normalizes it and Parse, which compares the
 // re-encoding with its input, refuses it.
 func (p *parser) number() (Value, error) {
 	start := p.pos

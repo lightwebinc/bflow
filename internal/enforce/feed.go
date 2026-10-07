@@ -19,7 +19,7 @@ const FeedVersion = 1
 
 // Throttle is the token bucket a throttled subject gets (design 5.1). Its
 // numbers are an operator or tier choice (design section 7); the PoC passes
-// labelled example values.
+// labeled example values.
 type Throttle struct {
 	BytesPerSecond   uint64 `json:"bytes_per_second"`
 	PacketsPerSecond uint64 `json:"packets_per_second"`

@@ -7,7 +7,7 @@
 // settlement.amount_threshold_sat, settlement.units_threshold,
 // settlement.prepay_cap_sat; design 3.2 and 3.12 R7), and a parser that
 // refuses unknown keys must not share a version number with one that does
-// not know them. Folding them into DESIGN is owner question 6.
+// not know them. Whether DESIGN adopts them is an open question.
 package contract
 
 import (
@@ -105,8 +105,8 @@ type Parties struct {
 }
 
 // Party is one side of the contract: its identity key and role. DESIGN's
-// payee operator_output (design 3.12 R10) is not a contract v3 key: owner
-// ruling F9 has close pay the payee's derived "<channel_id> close" key, so a
+// payee operator_output (design 3.12 R10) is not a contract v3 key: design
+// decision F9 has close pay the payee's derived "<channel_id> close" key, so a
 // v3 contract carrying operator_output on either party is refused as an
 // unknown key (retiredKey names it).
 type Party struct {
@@ -179,7 +179,7 @@ func Decode(b []byte) (*Contract, error) {
 // not, with why. They are refused like any unknown key (canon.ErrRoundTrip);
 // retiredKey only names them in the error.
 var retiredKeys = map[string]string{
-	"operator_output": "removed from contract v3 (owner ruling F9: close pays the payee's derived \"<channel_id> close\" key)",
+	"operator_output": "removed from contract v3 (design decision F9: close pays the payee's derived \"<channel_id> close\" key)",
 }
 
 // retiredKey adds to err, a refusal of doc, the path and reason of a

@@ -67,7 +67,7 @@ func Net(owedAToB, owedBToA uint64) NetSummary {
 
 // NetParams builds the net settlement transaction (DESIGN "Transaction
 // structure": inputs are the net payer's UTXOs). PoC reading: the net
-// transaction is labelled with the net payer's own half-channel (Channel,
+// transaction is labeled with the net payer's own half-channel (Channel,
 // Seq, ChangeLeg, and the Payload's contract hash are that half-channel's),
 // so the recipient's key is "<channel_id> <seq>" there and no new key id is
 // minted.

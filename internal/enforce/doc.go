@@ -34,7 +34,7 @@
 // source of the gate's commitment state, for a verify-only agent the payee
 // key holder's feed) never changes the state by itself: the gate keeps the
 // last known state for one credit window, then throttles a funded subject,
-// and never drops on an outage alone. A drop that the payer's own behaviour
+// and never drops on an outage alone. A drop that the payer's own behavior
 // caused before the outage is kept.
 //
 // The feed is served over loopback HTTP (GET /v1/funded, GET

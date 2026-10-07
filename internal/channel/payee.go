@@ -20,7 +20,7 @@ import (
 // KeySource yields the payee's settlement key for a seq and its close key.
 // A payee holding its key derives them (DeriverKeys); a verify-only agent
 // reads them from the signed key windows claim pushes, each of which carries
-// the close key (design 3.8, 3.12 R2; owner ruling F9).
+// the close key (design 3.8, 3.12 R2; design decision F9).
 type KeySource interface {
 	// SettlementKey is the payee's "<channel_id> <seq>" key, seq 1 to
 	// 0xFFFFFFFE.
@@ -441,7 +441,7 @@ func (p *Payee) Accept(cm *Commitment, s Summary, env EnvelopeCheck) (Attributio
 	// An exact retransmission of the leg's best (its COMMITMENT_RESULT was
 	// lost) is answered accepted again, without ECDSA and without counting:
 	// a fresh, validly signed envelope passes the lane replay window, so
-	// this is the only place it can be recognised.
+	// this is the only place it can be recognized.
 	if l := p.legs[cm.Leg]; l != nil && l.best != nil && sameCommitment(&l.best.Commitment, cm) {
 		return AttrNone, nil
 	}

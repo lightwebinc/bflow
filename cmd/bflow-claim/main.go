@@ -1,6 +1,6 @@
-// Command bflow-claim is not built. It was to be the bound-mode claim
+// Command bflow-claim is not built: a placeholder for the bound-mode claim
 // service, the treasury stand-in holding the payee key (bflow design 6).
-// Today bflow-payee holds the payee key itself as the labelled claim
+// bflow-payee holds the payee key itself as the labeled claim
 // stand-in, and bflow-agent verifies with public keys only by reading the
 // payee's tee. Treasury custody is a named commercial seam (docs/seams.md).
 package main

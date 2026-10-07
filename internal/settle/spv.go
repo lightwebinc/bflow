@@ -73,7 +73,7 @@ func VerifyAtomicBEEF(ctx context.Context, beef []byte, want *chainhash.Hash, tr
 // the transaction itself must carry a BUMP and tracker.CurrentHeight() -
 // height + 1 must reach depth.
 //
-// A nil tracker is refused: go-sdk v1.5.2's spv.Verify substitutes a
+// A nil tracker is refused: go-sdk v1.7.1's spv.Verify substitutes a
 // WhatsOnChain mainnet tracker for nil, which would reach the network.
 // verify.Check refuses a nil interface; the typed nil pointer it would pass
 // on is refused here first.

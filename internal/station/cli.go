@@ -76,7 +76,7 @@ func LoadDeriver(keyFile, labLabel string) (*keys.LocalDeriver, error) {
 
 // LoadSchedules reads canonical bflow-rates-v1 schedule files (the lab
 // stand-in for the rating catalog's snapshot). With none, it holds the
-// labelled example schedule.
+// labeled example schedule.
 func LoadSchedules(paths []string) (map[string]*summary.Schedule, error) {
 	out := map[string]*summary.Schedule{}
 	if len(paths) == 0 {

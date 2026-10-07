@@ -4,6 +4,30 @@ Every setting is a flag; there are no environment variables and no config
 file beyond the contract, rate-schedule and key files below. The tables are
 taken from the code and from each command's `-h`.
 
+## Install
+
+```sh
+go install github.com/lightwebinc/bflow/cmd/bflow-sim@latest
+go install github.com/lightwebinc/bflow/cmd/bflow-payee@latest
+go install github.com/lightwebinc/bflow/cmd/bflow-payer@latest
+go install github.com/lightwebinc/bflow/cmd/bflow-agent@latest
+```
+
+Release tarballs `bflow_<version>_<os>_<arch>.tar.gz` (linux and darwin,
+amd64 and arm64) on GitHub Releases hold every command plus `LICENSE`,
+`NOTICE`, `LICENSE-THIRD-PARTY` and `README.md`; check them against the
+release's `SHA256SUMS`. The image is described [below](#container-image).
+`bflow-lab`, `bflow-claim` and `bflow-audit` are placeholders
+([Stubs](#stubs)).
+
+## Networks
+
+The only supported network is bflow's synthetic lab chain, served by
+`bflow-sim chain` on loopback (or in process by `bflow-sim`). There is no
+mainnet or testnet support. Every coin on the lab chain is a lab coinbase
+from its faucet or from mining (coinbase: only on the synthetic lab chain,
+for development and tests).
+
 Three rules hold for every command:
 
 - **Loopback only.** Every listen and dial address is a `host:port` whose
@@ -11,7 +35,7 @@ Three rules hold for every command:
   included, and any other address are refused at start
   (`labchain: address is not a loopback IP literal`). A `bgw-tap` URL must
   be plain `http` to a loopback IP.
-- **Labelled examples.** A value marked LABELLED EXAMPLE or LAB ONLY is a
+- **Labeled examples.** A value marked LABELED EXAMPLE or LAB ONLY is a
   lab value, never a commercial term (see [seams.md](seams.md)).
 - **Exit codes.** `2` for a flag or input the command refuses before it runs,
   `1` for a failure while running (for `bflow-sim`, any failed invariant),
@@ -26,8 +50,8 @@ Three rules hold for every command:
 | --- | --- | --- |
 | `-key-file` | none | identity private key: one line of 64 lowercase hex characters (32 bytes), file at most 256 bytes. Not on `bflow-agent`, which holds no private key |
 | `-lab-key` | none | LAB ONLY: a deterministic lab identity from a label (`payer`, `payee`, ...). Give `-key-file` or `-lab-key`, never both, never neither |
-| `-chain` | `127.0.0.1:18332` | the lab chain API (`bflow-sim chain`); the payer also uses its faucet. Optional on the agent, where it is the header source for the refund window |
-| `-schedule` | the labelled example | a `bflow-rates-v1` rate-schedule file; repeatable. When given, only the listed schedules are held, so list every schedule the contract pins |
+| `-chain` | `127.0.0.1:18332`; none on the agent | the lab chain API (`bflow-sim chain`). The payer also takes every deposit from its faucet (coinbase: only on the synthetic lab chain, for development and tests). Optional on the agent, where it is the header source for the refund window |
+| `-schedule` | the labeled example | a `bflow-rates-v1` rate-schedule file; repeatable. When given, only the listed schedules are held, so list every schedule the contract pins |
 | `-meter` | `none` | the meter adapter; see [Meter specs](#meter-specs) |
 | `-tick` | `1s` | the step (payee, payer) or follow (agent) interval; must be positive (zero or less panics at start) |
 | `-sig-backend` | native when compiled in, else `go` | `native` or `go`. Asking for `native` in a binary built without `-tags bdk` is an error, never a silent fallback |
@@ -44,8 +68,8 @@ feed and the tee. It holds the payee key (the claim and treasury stand-in).
 | `-feed-file` | none | also write the feed atomically to this file every tick |
 | `-state-dir` | none (memory only) | one state file per channel, `<channel id>.json`, resumed on restart. A channel whose file does not restore is logged, kept on disk and retried, never deleted |
 | `-escalations` | none | append escalation records (the durable-path seam) to this file, one canonical JSON line each |
-| `-throttle-bps` | `8333` | LABELLED EXAMPLE: the feed's throttle, bytes per second (the packet rate is fixed at 10 per second) |
-| `-lab-mine` | `true` | LAB ONLY: mine `confirmation_depth` blocks after each broadcast |
+| `-throttle-bps` | `8333` | LABELED EXAMPLE: the feed's throttle, bytes per second (the packet rate is fixed at 10 per second) |
+| `-lab-mine` | `true` | LAB ONLY: mine `confirmation_depth` blocks after each broadcast (coinbase: only on the synthetic lab chain, for development and tests) |
 
 The payee accepts any valid contract that names it and pins a schedule it
 holds, within subject ownership and its admission bounds. It has no
@@ -57,21 +81,22 @@ contract never funded expires after an hour.
 
 ## bflow-payer
 
-The payer: proposes, funds legs from the lab faucet, meters, reconciles,
+The payer: proposes, funds legs from the lab faucet (coinbase: only on the
+synthetic lab chain, for development and tests), meters, reconciles,
 commits, SPV-verifies every settlement, refunds, closes.
 
 | Flag | Default | Notes |
 | --- | --- | --- |
-| `-payee` | `127.0.0.1:9600` | the payee's payment lane; redialled every tick while down |
+| `-payee` | `127.0.0.1:9600` | the payee's payment lane; redialed every tick while down |
 | `-contract` | none | the proposal, a canonical contract v3 file ([below](#contract-file)). A `channel_id` of 64 zeros draws a fresh one. Ignored when the state file exists |
 | `-state` | none, **required** | the payer's state file, written atomically after every step and message. With an existing file the payer resumes |
-| `-deposit` | `100000` | LABELLED EXAMPLE: satoshis per leg; `0` means the default (value shaping is a commercial seam) |
-| `-refund-blocks` | `144` | LABELLED EXAMPLE: refund lock time above the tip, in blocks; `0` means the default. The payee refuses fewer than the larger of 6 and `confirmation_depth` + 3 |
+| `-deposit` | `100000` | LABELED EXAMPLE: satoshis per leg; `0` means the default (value shaping is a commercial seam) |
+| `-refund-blocks` | `144` | LABELED EXAMPLE: refund lock time above the tip, in blocks; `0` means the default. The payee refuses fewer than the larger of 6 and `confirmation_depth` + 3 |
 | `-close-after` | `0` (never) | close the channel this long after start. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain |
 | `-accept-counter-schedule` | none | take a counter-proposal that only switches to this rate-schedule ref; repeatable. Without it the payer refuses any counter that changes pricing, segments or enforcement, and never takes one that changes the channel, the parties or the arrangement |
 | `-lab-mine` | `true` | LAB ONLY: as on the payee |
 
-Fixed in code (labelled examples, `station.Policy`): settle fee 300,
+Fixed in code (labeled examples, `station.Policy`): settle fee 300,
 refund fee 200 and funding fee 100 satoshis, headroom of
 `lookahead_periods` + 2 periods of recent spend within `prepay_cap_sat`,
 and a period grace of 2 s.
@@ -89,7 +114,7 @@ The verify-only edge agent. It has no flag that loads a private key.
 | `-feed-file` | none | also write the feed atomically every tick |
 | `-stale-after` | one contract period | tee silence before the gate holds; the hold lasts one credit window, then a funded payer is throttled, never dropped |
 | `-escalations` | none | as on the payee |
-| `-throttle-bps` | `8333` | LABELLED EXAMPLE: as on the payee |
+| `-throttle-bps` | `8333` | LABELED EXAMPLE: as on the payee |
 
 The agent builds its meter once the tee has shown it the contract. It keeps
 no state file: it rebuilds from the tee, whose ring holds 4,096 records per
@@ -112,6 +137,8 @@ link in one process on a virtual clock and checks 30 invariants.
 ### `bflow-sim chain`
 
 Serves the lab chain and its faucet ([architecture.md](architecture.md#the-lab-chain)).
+The faucet and `POST /v1/mine` mint lab coinbases (coinbase: only on the
+synthetic lab chain, for development and tests).
 
 | Flag | Default | Notes |
 | --- | --- | --- |
@@ -120,7 +147,7 @@ Serves the lab chain and its faucet ([architecture.md](architecture.md#the-lab-c
 
 ### `bflow-sim contract`
 
-Prints a canonical, LABELLED EXAMPLE contract proposal on stdout: lab keys
+Prints a canonical, LABELED EXAMPLE contract proposal on stdout: lab keys
 by label, the example schedule pinned, a fresh channel id, a 30-day term.
 
 | Flag | Default | Notes |
@@ -155,8 +182,8 @@ The contract is canonical JSON, version 3: keys sorted by byte order at
 every level, no insignificant whitespace, integers only, lowercase hex,
 timestamps RFC 3339 UTC with `Z` and whole seconds. The parser refuses
 unknown keys and any input that is not already canonical; surrounding
-whitespace in the file is ignored, and the file is at most 32 KiB. DESIGN's
-`operator_output` is not a version 3 key (owner ruling F9: close pays the
+whitespace in the file is ignored, and the file is at most 32 KiB. The protocol's
+`operator_output` is not a version 3 key (design decision F9: close pays the
 payee's derived `"<channel_id> close"` key); a party carrying it is refused
 as an unknown key, and the message names it.
 `bflow-sim contract` writes one. Shown indented for reading (the golden
@@ -240,7 +267,7 @@ its keys are lab keys):
 
 `bflow-rates-v1` is the lab stand-in for the rating catalog's resolved plan.
 It is canonical JSON, at most 32 KiB; surrounding whitespace in the file is
-ignored. This is the labelled example schedule every daemon holds when no
+ignored. This is the labeled example schedule every daemon holds when no
 `-schedule` is given:
 
 ```json
@@ -275,3 +302,24 @@ sha256sum rates.json
 | payer `-state`, payee `-state-dir/<channel id>.json` | the stations | JSON, rewritten atomically after every step and message; the journal and snapshot a station replays on restart, bounded at 256 MiB. Never delete a payee's file: it holds the best commitment |
 | `-feed-file` | payee, agent | the funded-state feed document, canonical JSON `v: 1`, rewritten atomically every tick ([seams.md](seams.md#the-funded-state-feed-for-bgateway-routers-and-a-1bsv-listener)) |
 | `-escalations` | payee, agent | appended, one canonical JSON line per escalation: channel, payer, subjects, predicate inputs, last summary hashes, lapse and delinquency actions |
+
+## Container image
+
+`ghcr.io/lightwebinc/bflow:<version>` is published per release (linux,
+amd64 and arm64); `make docker-build` builds the same image locally as
+`bflow:<version>` and `bflow:dev`.
+
+| Property | Value |
+| --- | --- |
+| Commands | every command, in `/usr/local/bin` |
+| Default command | `bflow-sim` (the simulation; prints `RESULT: PASS`) |
+| User | `nonroot`, working directory `/tmp` |
+| Stop signal | `SIGINT`, which the daemons handle |
+| Signature backend | pure Go only (`CGO_ENABLED=0`); `-sig-backend native` is refused |
+| Ports | none exposed: every listener is loopback only, so daemons share one network namespace (`--network container:<name>`) |
+| Licenses | `/usr/share/doc/bflow/`: `LICENSE`, `NOTICE`, `LICENSE-THIRD-PARTY` |
+
+Name any command to run it, for example
+`docker run --rm ghcr.io/lightwebinc/bflow:<version> bflow-payee -h`.
+[examples.md](examples.md#6-the-container) runs the daemons in separate
+containers.

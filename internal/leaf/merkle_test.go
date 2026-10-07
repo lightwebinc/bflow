@@ -174,9 +174,9 @@ func TestNoDuplicatedLastMutation(t *testing.T) {
 
 // TestProofProvesMembership: the index and count shape the path and are not
 // bound into the root (RFC 6962; the summary's leaf_count, under
-// summary_hash, is what commits to the count). A proof relabelled with
+// summary_hash, is what commits to the count). A proof relabeled with
 // another index and count that give the same path shape still proves only
-// what it proved, that the same leaf is in the tree; any relabelling that
+// what it proved, that the same leaf is in the tree; any relabeling that
 // changes the shape is refused.
 func TestProofProvesMembership(t *testing.T) {
 	tr, _ := Build(DirEgress, egressLeaves(5))

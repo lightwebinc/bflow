@@ -62,7 +62,7 @@ func SettlementKeyID(c ChannelID, seq uint32) string {
 }
 
 // CloseKeyID is "<channel_id> close": the payee's key for the close
-// commitment's output 0 (seq 0xFFFFFFFF). Owner ruling F9 (2026-09-29):
+// commitment's output 0 (seq 0xFFFFFFFF). Design decision F9:
 // close pays a freshly derived key, never a fixed output (DESIGN's
 // operator_output, design 3.12 R10, which contract v3 no longer carries), so
 // no address is reused. It is never a settlement key id, whose last word is
@@ -162,7 +162,7 @@ func (d *LocalDeriver) SignDigest(keyID string, counterparty wallet.Counterparty
 // AnyonePublicKey derives owner's key under keyID with counterparty anyone,
 // from owner's identity key alone: what a verifier holding no private key
 // computes (BRC-42 with the anyone private key 1). It is bcommon's
-// pushdrop.Derivation.ExpectedLockingKey under Protocol, the portfolio's
+// pushdrop.Derivation.ExpectedLockingKey under Protocol, bcommon's
 // reader-side derivation, which equals what owner's own deriver produces
 // with counterparty anyone and forSelf. owner must already have passed
 // ParsePubKey (every caller's key comes from the wire through the gate).

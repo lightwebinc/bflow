@@ -2,10 +2,13 @@
 
 One settlement core, two modes, and everything between them configuration.
 The contract's `arrangement.mode`, `leaf_schema` and `subjects` select the
-behaviour; the packages are the same in both modes. This page is the map.
-[protocol.md](protocol.md) walks DESIGN.md section by section and records
-every place the proof of concept simplifies or reads the protocol;
+behavior; the packages are the same in both modes. This page is the map.
+[protocol.md](protocol.md) walks the pay-per-flow protocol section by section
+and records every place the proof of concept simplifies or reads it;
 [seams.md](seams.md) lists what a commercial implementation adds.
+
+Everything runs on bflow's synthetic lab chain over loopback; no other
+network is supported ([The lab chain](#the-lab-chain)).
 
 ```text
    payer station                      payee station (payee server: one per channel)
@@ -36,7 +39,7 @@ usage tap, subjects are publisher identity keys).
 directions of a link. Each station is the payer of the half-channel for the
 carriage it receives and the payee of the other (`station.Sovereign`), and
 each funds its own deposits. Leaf schema `flow5-v1`, subjects are link ids;
-the meter is synthetic (`meter.Flow5Synth`). DESIGN's net-settle discipline
+the meter is synthetic (`meter.Flow5Synth`). The protocol's net-settle discipline
 is not built: the link runs as two prepay half-channels, and the net
 SettlementSummary is computed and cross-checked every period
 (`Sovereign.Net`); the net transaction builder exists (`settle.BuildNetTx`,
@@ -55,7 +58,7 @@ for concurrent use with one lock per channel.
 | `Sovereign` | in `bflow-sim` | both halves of one station | pairs a payer half and a payee half and computes the net summary |
 
 A payee server bounds what an unfunded proposal can cost it
-(`station.Limits`, labelled values): 4,096 stations, 64 unfunded contracts,
+(`station.Limits`, labeled values): 4,096 stations, 64 unfunded contracts,
 2 per payer and 4 accepted per connection, and an accepted contract whose
 first leg is not funded within an hour is expired with its state file.
 
@@ -114,12 +117,12 @@ that seam.
    commitment and sends `LEG_SETTLED`, which the payer checks by SPV. Service
    does not blink: leg k keeps counting until k+1 is confirmed. The payer
    also opens k+1 early when leg k nears its deposit. Rolling legs are a
-   lab-only reading (owner ruling F4): outside the lab the design continues
+   lab-only reading (design decision F4): outside the lab the design continues
    a channel across settlements with a cooperative re-anchor, which bflow
    names and does not build ([seams.md](seams.md)).
 5. **Close.** The payer sends `CLOSE {reason}` and a close commitment with
    seq `0xFFFFFFFF` paying the payee's freshly derived BRC-42 key
-   `"<channel_id> close"` (owner ruling F9: addresses are never reused, so
+   `"<channel_id> close"` (design decision F9: addresses are never reused, so
    the contract carries no fixed close output); the payee completes and
    broadcasts it, closes the gate and sends `LEG_SETTLED`.
 6. **Refund.** A leg whose refund has matured while unsettled (the payee
@@ -160,12 +163,12 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   <seq>"` (`"<channel_id> close"` for the close), output 1 is the `PPF`
   OP_RETURN, output 2 is change to the payer's derived change key (omitted
   when zero). Miner fees come out of the deposit.
-- **`PPF` payload** (104 bytes, owner ruling F1): `"PPF"`, version `0x02`,
+- **`PPF` payload** (104 bytes, design decision F1): `"PPF"`, version `0x02`,
   the contract hash (32), seq (4, big-endian), the usage root (32), the
   summary hash (32).
 - **Usage root:** each metered direction's leaf hashes, sorted by leaf-key
-  hash, in an RFC 6962 tree built by bcommon's `commit` package (owner
-  ruling F2); the usage root is SHA-256(`0x02` || the tree roots, egress
+  hash, in an RFC 6962 tree built by bcommon's `commit` package (design
+  decision F2); the usage root is SHA-256(`0x02` || the tree roots, egress
   before ingress). A single leaf's proof verifies against the on-chain usage
   root alone; the simulation plays that auditor.
 - **Receipts:** every settlement is SPV-verified by the payer; a settlement
@@ -189,11 +192,11 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   (the agent's tee, or a payee that cannot save its state) holds the last
   state for one credit window (`lookahead_periods` periods, at least one),
   then throttles a funded payer, and never drops or escalates on an outage
-  alone (owner ruling F7; a tolerance of N credit windows as a contract term
+  alone (design decision F7; a tolerance of N credit windows as a contract term
   is a possible later upgrade, not built). An agent whose payee key window
   is exhausted cannot verify payment, so it treats that the same way and
   evaluates nothing meanwhile, not even its last verified commitment against
-  its growing meter (owner ruling F8).
+  its growing meter (design decision F8).
 - **Funded-state feed:** each payee and agent publishes its gate on a
   `Board`: `GET /v1/funded`, `?payer=<key>`, `?subject=<id>`, and an atomic
   file (`-feed-file`). Subjects of a `bgw-v1` channel appear under
@@ -214,7 +217,7 @@ The ring holds 4,096 records per channel; an agent that falls behind it
 reports `ErrTeeWrapped` and holds its gate (resyncing it is an operations
 seam).
 
-**Reading.** DESIGN puts the agent on the payment lane, signing the payee's
+**Reading.** The protocol puts the agent on the payment lane, signing the payee's
 messages through a claim sign API. claim is a later build step, so here the
 lane terminates at the key holder and the agent follows it through the tee;
 only the transport of the agent's input differs.
@@ -234,21 +237,23 @@ and rebuilds from the tee.
 
 `internal/labchain` is a synthetic chain: a UTXO set, script checks,
 lock-time finality, blocks, BUMPs and a header tracker, with mining on
-demand. `bflow-sim chain` serves it on loopback with a faucet:
+demand. `bflow-sim chain` serves it on loopback with a faucet. Every coin on
+it is a lab coinbase, minted by the faucet or by mining (coinbase: only on
+the synthetic lab chain, for development and tests):
 
 | Route | What |
 | --- | --- |
 | `POST /v1/tx` | submit a raw transaction; `422` with the reason when refused |
-| `POST /v1/mine?n=<1..100>` | mine empty blocks |
+| `POST /v1/mine?n=<1..100>` | mine empty blocks (coinbase: lab chain only) |
 | `GET /v1/height` | the tip height |
 | `GET /v1/root?height=<h>` | a block's merkle root, for SPV |
 | `GET /v1/tx/{txid}/beef` | the transaction's Atomic BEEF |
 | `GET /v1/tx/{txid}/status` | its status |
-| `POST /v1/faucet` | `{"pubkey":<33-byte hex>,"sats":n}` returns `{"tx":<raw hex>}`, a mined coin to the key's P2PKH |
+| `POST /v1/faucet` | `{"pubkey":<33-byte hex>,"sats":n}` returns `{"tx":<raw hex>}`, a mined lab coinbase to the key's P2PKH (coinbase: lab chain only) |
 
 `station.LabChainHandler` mounts the same in process. There is no real
-broadcast path; `station.Chain` is the seam for ARC or a fabric-native
-ingress lane.
+broadcast path and no mainnet or testnet support; `station.Chain` is the
+seam for ARC or a fabric-native ingress lane.
 
 ## Seams
 
@@ -259,19 +264,19 @@ read with `-meter bgw-tap:<url>`, and the agent's funded-state feed gates
 the router's `funded` policy rule (`bgw-router -funded-feed`). A publisher
 that withholds commitments is throttled, then dropped, and forwarded again
 once it commits. `internal/seam` proves it against bgateway's own binaries
-([examples.md](examples.md#the-bgateway-seam-test)).
+([examples.md](examples.md#5-the-bgateway-seam-test)).
 
 **1BSV bound mode (built to the record shape).** `meter.UsageRecordConfig`
 maps the listener's metering record (egress per class, the aggregate as class
 `all`, ingress at rate zero), and `internal/seam` carries a field-for-field
-mirror of it, checked against the listener's source when that checkout is
-present. A live read needs a read-only aggregator tee, and the listener's
-admission input reading the feed lives in a network repository: both are
-network questions (owner questions 3 and 5), not bflow work.
+mirror of it, checked against the listener's source when a checkout is
+named. A live read needs a read-only aggregator tee, and the listener's
+admission input reading the feed belongs to the network: both are open
+questions on the network side ([below](#open-questions)), not bflow work.
 
 **Commercial seams (named, not built).** Custody, the consumer wallet, value
 shaping, rating and invoicing, pricing, subject ownership, admission,
-incentivisation, durable enforcement, disputes, operations, scale,
+incentivization, durable enforcement, disputes, operations, scale,
 BRC-103/104, broadcast, net-settle and cooperative re-anchor. Each stand-in
 and interface is in [seams.md](seams.md).
 
@@ -297,29 +302,42 @@ and interface is in [seams.md](seams.md).
 | `cmd/bflow-payer`, `cmd/bflow-payee`, `cmd/bflow-agent` | the daemons |
 | `cmd/bflow-lab`, `cmd/bflow-claim`, `cmd/bflow-audit` | not built: stubs that print what replaces them and exit 2 |
 
-The design note places the core under `core/`; this build keeps most of it
-under `internal/`. The empty `core/` and `adapters/`, `agent`, `payer` and
-`claim` placeholder packages were removed (nothing imported them).
+Only `core/canon`, `core/keys` and `core/contract` are importable; the
+rest of the settlement core lives under `internal/`.
 
-## Owner rulings
+## Design decisions
 
-Owner rulings of 2026-09-29 that bear on bflow. F1 to F9 answer the
-design note's section 11 questions of the same number; P2 is a portfolio
-ruling.
+These rules shape bflow. The F-numbers are stable anchors cited in code
+comments.
 
-| Ruling | What it says | In bflow |
+| Id | Decision | In bflow |
 | --- | --- | --- |
-| F1 | the `PPF` payload is 104 bytes | built; `settle.PayloadLen`, and a test refuses 105 |
-| F2 | usage-root trees are RFC 6962 before any on-chain anchor | built on bcommon v0.1.0's `commit`; the leaf-count binding is removed ([protocol.md](protocol.md#usage-summary-and-merkle-tree)) |
+| F1 | the `PPF` payload is 104 bytes (the protocol's field list sums to 104) | `settle.PayloadLen`; a test refuses 105 |
+| F2 | usage-root trees are RFC 6962 before any on-chain anchor | built on bcommon's `commit`; no leaf-count binding in the root ([protocol.md](protocol.md#usage-summary-and-merkle-tree)) |
 | F4 | rolling funding legs are a lab-only reading | built as the lab reading; the cooperative re-anchor used outside the lab is a seam, not built |
-| F7 | a stale funded-state feed holds one credit window, then throttles, never drops for staleness alone | built (the gate here, the router's `funded` rule in bgateway); an N-credit-window contract term is a possible later upgrade |
-| F8 | an exhausted payee key window throttles after one credit window | built: the agent reads it as a stale control input and evaluates nothing meanwhile |
-| F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | built: `floor <= cumulative <= floor + prepay_cap_sat`, and close pays `"<channel_id> close"`, carried in every key window; `operator_output` is dropped from contract v3 |
-| P2 | re-base onto bcommon v0.1.0 where bflow duplicates it | built: `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `verify` (the SPV verdict) |
+| F7 | a stale funded-state feed holds one credit window, then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; an N-credit-window contract term is a possible later upgrade |
+| F8 | an exhausted payee key window throttles after one credit window | the agent reads it as a stale control input and evaluates nothing meanwhile |
+| F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; close pays `"<channel_id> close"`, carried in every key window; contract v3 has no `operator_output` |
+| | shared routines come from bcommon rather than being duplicated | `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `verify` (the SPV verdict) |
 
-Questions 3 and 5 (the aggregator tee and the listener admission input,
-both network questions) and 6 (contract version 3) are outside this change
-set; bflow keeps `version: 3`. Since F9 retired its only purpose, contract
-v3 has no `operator_output`: a contract carrying it on either party is
-refused as an unknown key, and the refusal names it
+Contract v3 has no `operator_output`: a contract carrying it on either party
+is refused as an unknown key, and the refusal names it
 ([configuration.md](configuration.md#contract-file)).
+
+## Open questions
+
+- **Aggregator tee.** A live read of the 1BSV listener's usage records needs
+  a read-only tee on the operator's usage aggregator; today the adapter
+  reads recorded files.
+- **Listener admission input.** A per-consumer admission input reading the
+  funded-state feed belongs to the network side, not to bflow.
+- **Contract version.** bflow's contract is version 3 because it adds keys
+  the protocol's version 2 lacks; whether the protocol adopts them is open.
+- **Delinquency latch.** While a delinquent publisher is dropped, its
+  expected spend decays, so residual prepaid credit can restore `funded`
+  without a new commitment ([seams.md](seams.md#usage-taps-into-bflow)).
+  Whether delinquency should latch until a new commitment is open.
+- **Reconciliation of a meter that reads low.** Each side's delta is
+  measured from the previous settled (lower) cumulative, so a payer meter
+  that reads persistently low is flagged every period until the cumulatives
+  realign ([protocol.md](protocol.md#metering)).

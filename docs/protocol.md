@@ -1,19 +1,25 @@
 # bflow and the pay-per-flow protocol
 
 bflow is a runnable proof of concept of the pay-per-flow protocol. The
-protocol of record is `pay-per-flow/DESIGN.md` and its `docs/`
-(arrangements, metering, enforcement, accounting, treasury, bsva-stack).
-This document walks DESIGN.md section by section and says, for each, what
-bflow builds, where, and every place the proof of concept simplifies or
-reads the protocol. The build contract behind it is the private design note
-`1bsv-ops/docs/apps/bflow/design.md`; its readings R1 to R12 are cited as
-"design 3.12 Rn".
+protocol of record is the pay-per-flow protocol design (not yet published),
+with its companion documents on arrangements, metering, enforcement,
+accounting and treasury. This document stands on its own: it walks that
+design section by section and states, for each, the rule bflow builds,
+where, and every place the proof of concept simplifies or reads it.
+
+Citations: **DESIGN** is the pay-per-flow protocol design, and its section
+names are quoted ("Usage summary & Merkle tree"). **design N.N** cites a
+section of bflow's build design, which accompanies it (also not yet
+published), and **design 3.12 Rn** one of its twelve readings of the
+protocol. Every rule cited that way is stated here in full. **F1** to
+**F9** are bflow's design decisions
+([architecture.md](architecture.md#design-decisions)).
 
 Proof of concept means: the mechanism is proved end to end on a synthetic lab
 chain over loopback, and the places where a commercial implementation adds
 value are named, not built ([seams.md](seams.md)). bflow picks no prices and
 no commercial terms. Every rate, deposit, fee, cap and throttle in code,
-fixtures and the simulation is a labelled example.
+fixtures and the simulation is a labeled example.
 
 ## How to see it work
 
@@ -52,17 +58,14 @@ The daemons run the same code as separate processes on loopback:
 | `cmd/bflow-payer`, `cmd/bflow-payee`, `cmd/bflow-agent` | the daemons | Configuration sketch |
 | `cmd/bflow-sim` | the end-to-end simulation, the lab chain server, example contracts | |
 
-The core packages live under `internal/` for this build step; the design
-note places them under `core/` (DESIGN's extraction candidate). Only
-`core/canon`, `core/keys` and `core/contract` are there today; the empty
-`core/` and `adapters/` placeholders were removed, and the packages above
-are where that code lives.
+`core/canon`, `core/keys` and `core/contract` are importable; the rest of
+the settlement core lives under `internal/`.
 
 ## Overview and the two modes
 
 DESIGN: one settlement core, two modes, everything between them
 configuration. bflow: one set of packages; the contract's
-`arrangement.mode`, `leaf_schema` and `subjects` select the behaviour.
+`arrangement.mode`, `leaf_schema` and `subjects` select the behavior.
 `internal/station.Station` is one side of one channel in either mode.
 
 ## Design principles
@@ -74,7 +77,7 @@ configuration. bflow: one set of packages; the contract's
 | 3. The settlement layer is unit-blind | `COMMITMENT` carries cumulative satoshis and a summary hash only; units live in leaves and dims, rates in the pinned schedule. |
 | 4. One admission authority | In bound mode the gate is exported state (the feed). The broker suspend path is the named `enforce.Escalator` seam; the listener admission input is a network question (seams.md). |
 | 5. Edges hold no value | `bflow-agent` verifies with public keys only: the payer's identity from the contract, the pinned payee identity, and leg and settlement keys from payee-signed descriptors. A test asserts no agent field can hold a key and its channel core cannot counter-sign. |
-| 6. Adopt, don't reinvent | go-sdk v1.5.2 for transactions, scripts, BRC-42, BEEF, SPV; the native libsecp256k1 backend through go-sdk's `transaction/bdk`; the portfolio library bcommon v0.1.0 for RFC 6962 roots (`commit`), the anyone-counterparty derivation (`pushdrop`) and the SPV verdict (`verify`), owner ruling P2 ([seams.md](seams.md#bcommon)). Every externally supplied key passes the strict decred gate first (go-sdk v1.5.2 accepts x >= p). go-wallet-toolbox and ARC are seams, not used. |
+| 6. Adopt, don't reinvent | go-sdk v1.7.1 for transactions, scripts, BRC-42, BEEF, SPV; the native libsecp256k1 backend through go-sdk's `transaction/bdk`; bcommon v0.12.1 for RFC 6962 roots (`commit`), the anyone-counterparty derivation (`pushdrop`) and the SPV verdict (`verify`) ([seams.md](seams.md#bcommon)). Every externally supplied key passes the strict decred gate first (go-sdk v1.7.1 accepts a compressed key with x >= p). go-wallet-toolbox and ARC are seams, not used. |
 
 ## Terminology
 
@@ -117,8 +120,8 @@ funds its deposits.
 
 **PoC simplification S1 (net settlement).** DESIGN's A4 discipline is
 net-settle: one net transaction per period from the net payer. The contract
-v3 schema has only `discipline: prepay`, and the design note records
-net-settle as protocol still to build (DESIGN phase 6, design lever 8.2).
+v3 schema has only `discipline: prepay`, and net-settle is protocol still
+to build (DESIGN phase 6, design lever 8.2).
 bflow runs the link as two prepay half-channels, each settling its own legs,
 and computes DESIGN's SettlementSummary every period (`Sovereign.Net`: owed
 each way, net payer, net amount) from the two half-channels' reconciled
@@ -171,22 +174,22 @@ bflow's lane (`internal/lane`):
   connection (`station.Limits`); an accepted contract whose first leg is
   not funded within `UnfundedTTL` is expired with its state file. The
   pre-contract replay window evicts its oldest entry when full. These are
-  PoC bounds with labelled values; admission control proper is a seam.
+  PoC bounds with labeled values; admission control proper is a seam.
 
 **PoC simplification S2 (session).** No BRC-103/104 at the wire (design 3.15:
-bound mode needs none, and go-sdk v1.5.2's auth message parses identity keys
+bound mode needs none, and go-sdk v1.7.1's auth message parses identity keys
 without the strict gate). `lane.Session` is the seam; with BRC-103 the
 envelope body becomes the general-message payload and BRC-103's nonces
 replace the nonce window.
 
 **PoC addition S3.** The `ts` member and its freshness window are not in
-design 3.15 (the task asked for replay protection by seq, nonce and
-freshness). Lane framing, `ts` and message names are not frozen; the
+design 3.15; bflow adds them so replay protection covers seq, nonce and
+freshness. Lane framing, `ts` and message names are not frozen; the
 signature triple is.
 
 **Message set.** DESIGN's `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT`,
 `CONTRACT_REJECT`, `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `COMMITMENT` and
-`METER_SUMMARY`, plus the design note's `CHANNEL_FUNDED`,
+`METER_SUMMARY`, plus bflow's `CHANNEL_FUNDED`,
 `COMMITMENT_RESULT`, `SETTLE_INTENT`, `LEG_SETTLED` and `CLOSE` (DESIGN's
 signed "close requests", named in design 3.11 and 3.15).
 `LEG_SETTLED` carries the txid; the payer fetches the Atomic BEEF from its
@@ -195,7 +198,7 @@ channel package's and carries no BEEF).
 
 ## Contract
 
-DESIGN's canonical JSON contract with the design note's additions, so
+DESIGN's canonical JSON contract with bflow's additions, so
 `version: 3` (design 3.2): `arrangement.subjects`,
 `settlement.reconciliation_tolerance_bp`, `amount_threshold_sat`,
 `units_threshold`, `prepay_cap_sat`. Exchange: `CONTRACT_PROPOSE {contract}`
@@ -207,12 +210,12 @@ counter-proposal when it holds the counter's schedule (policy), and proposes
 it. The simulation exercises reject, counter and accept.
 
 **Contract v3 has no `operator_output`.** DESIGN's payee `operator_output`
-existed only as the close output; owner ruling F9 has close pay the payee's
+existed only as the close output; design decision F9 has close pay the payee's
 derived `"<channel_id> close"` key, and the contract format is frozen at
 first publish, so v3 drops the field. A v3 contract carrying
 `parties.payee.operator_output` or `parties.payer.operator_output`, in a
 contract file, a `CONTRACT_PROPOSE` or a reject's counter, is refused like
-any unknown key, with a message naming the key and the ruling.
+any unknown key, with a message naming the key and decision F9.
 
 **PoC simplification S4.** Only the payer proposes. Segment appends
 (renegotiation) are implemented in `core/contract` and `internal/reconcile`
@@ -249,7 +252,7 @@ its best, completes and broadcasts it, and sends `LEG_SETTLED`; the payer
 verifies it with SPV and moves to k+1 from the settled cumulative. Service
 does not blink: leg k keeps counting until k+1 is confirmed. The payer also
 opens k+1 early when leg k nears its deposit. Rolling legs are a lab-only
-reading (owner ruling F4, 2026-09-29): outside the lab the design continues
+reading (design decision F4): outside the lab the design continues
 a channel across settlements with a cooperative re-anchor (lever 8.1), which
 bflow names as a seam and does not build.
 
@@ -268,7 +271,7 @@ commitment hashes is one of the payee's last reconciled summaries re-issued
 under the commitment's seq (or the empty opening summary), found by hash
 comparison.
 
-**Reading (design 3.12 R9, confirmed by owner ruling F9).** DESIGN's
+**Reading (design 3.12 R9, design decision F9).** DESIGN's
 `cumulative_sat == rate(summary)` becomes a floor: `rate(summary) <=
 cumulative_sat <= rate(summary) + prepay_cap_sat`, checked by the payer
 before it signs and by the payee before it counts (`TestFloorAndCap`). The
@@ -303,7 +306,7 @@ journal's served mark (design 5.2, a network question). The simulation feeds
 synthetic listener-shaped records to both sides; the payer's is its own
 receive count in the same shape.
 
-**Observed behaviour worth a ruling (not a change here).** `internal/reconcile`
+**Open question: a meter that reads low.** `internal/reconcile`
 measures each side's delta from the previous settled (lower) cumulative, so a
 payer meter that reads persistently low accumulates a gap that is flagged in
 every later period, and a dispute follows every three periods, until the
@@ -325,9 +328,8 @@ once (`SettleLeg`); any other trigger asks for the next leg with
 
 ### Usage summary and Merkle tree
 
-Owner ruling F2 (2026-09-29): the usage-root trees are RFC 6962 before any
-on-chain anchor, built by the portfolio's routine, the `commit` package of
-bcommon v0.1.0. Each metered direction's leaves are sorted by SHA-256 of the
+Design decision F2: the usage-root trees are RFC 6962 before any on-chain
+anchor, built by the `commit` package of bcommon. Each metered direction's leaves are sorted by SHA-256 of the
 leaf key, and their leaf hashes (SHA-256 of each leaf's canonical bytes) are
 the tree's 32-byte members:
 
@@ -339,11 +341,10 @@ usage_root     = SHA-256(0x02 || tree roots in direction order, "egress" before 
 ```
 
 The summary's `leaf_root` is the direction's tree root. DESIGN's
-duplicated-last tree, which the proof of concept built until the ruling,
-needed the leaf count bound into a direction root, because `[a, b, c]` and
-`[a, b, c, c]` shared a tree root. RFC 6962 never duplicates a node and
-keeps leaves apart from interior nodes by prefix, so that binding closed
-nothing any more and is removed: nothing else depended on it. The summary
+duplicated-last tree would need the leaf count bound into a direction root,
+because `[a, b, c]` and `[a, b, c, c]` share a tree root under it. RFC 6962
+never duplicates a node and keeps leaves apart from interior nodes by
+prefix, so bflow binds no count into the root. The summary
 keeps `leaf_count` as a field under `usage_summary_hash`, which the `PPF`
 payload carries, and a meter summary whose declared count or root does not
 match its leaves is still refused for proofs.
@@ -382,8 +383,8 @@ are refused (tested).
 
 DESIGN's outputs: out 0 to the derived payee key, out 1 the PPF OP_RETURN,
 out 2 change to the payer's derived change key (omitted when zero). The
-payload is 104 bytes, DESIGN's field list (design 3.12 R4, owner ruling F1:
-DESIGN's text said 105); a 105-byte payload is refused (tested).
+payload is 104 bytes, DESIGN's field list (design 3.12 R4, design decision
+F1: DESIGN's text says 105); a 105-byte payload is refused (tested).
 
 ### Broadcast and proofs
 
@@ -398,7 +399,7 @@ broadcast fails is kept and retried every step, never dropped (tested).
 The payer sends `CLOSE {reason}` and a close commitment with seq
 `0xFFFFFFFF` (design 3.11) whose output 0 pays the payee's freshly derived
 BRC-42 key, key id `"<channel_id> close"` under `[2, "pay per flow"]`, the
-protocol id of the settlement keys (owner ruling F9, replacing design 3.12
+protocol id of the settlement keys (design decision F9, replacing design 3.12
 R10's reused `operator_output`: addresses are never reused). The payee
 accepts it with the same checks, rebuilding the transaction with that key,
 so a close paying any other key or script fails on the signature; it
@@ -464,15 +465,15 @@ stand-in for the listener's admission input: a throttled payer's next period
 is delivered at the feed's token-bucket rate. The listener admission input
 and the broker's suspend primitive are seams.
 
-**Reading S10 (stale control).** design 3.14 and `docs/enforcement.md` say a
+**Reading S10 (stale control).** design 3.14 and the protocol's enforcement document say a
 silent control plane means "state unchanged". The gate keeps the last known
 state for one credit window after its control input goes stale, then
-throttles, and never drops or escalates for staleness alone: the design
-note's R11 treatment generalised from an exhausted key window to any stale
-control input. Owner ruling F7 (2026-09-29) confirms it for a stale
+throttles, and never drops or escalates for staleness alone: design 3.12
+R11's treatment generalized from an exhausted key window to any stale
+control input. Design decision F7 applies it to a stale
 funded-state feed (bgateway's router applies the same rule to the feed it
 reads); a tolerance of N credit windows as a contract term is recorded as a
-possible later upgrade and is not built. Owner ruling F8 confirms the
+possible later upgrade and is not built. Design decision F8 bounds the
 bounded exhausted key window: an agent that lacks the payee key for a
 commitment's seq cannot verify payment, so it reads the condition as a stale
 control input and evaluates nothing until keys arrive, not even its last

@@ -565,7 +565,7 @@ func (brokeWallet) Inputs(context.Context, uint64) ([]settle.WalletInput, *scrip
 	return nil, nil, errors.New("lab: wallet empty (injected)")
 }
 
-// TestExhaustedKeyWindowHoldsThenThrottles (design 3.12 R11, owner ruling
+// TestExhaustedKeyWindowHoldsThenThrottles (design 3.12 R11, design decision
 // F8): an agent whose payee key window is exhausted (here the key holder
 // pushes no window after the first) cannot verify payment. It evaluates
 // nothing, not even its last verified best against its own growing meter,

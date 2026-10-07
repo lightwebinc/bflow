@@ -249,8 +249,8 @@ func (a *Agent) Follow(ctx context.Context) error {
 		a.closePeriodsLocked()
 		if a.wrapped || a.keyGap {
 			// It cannot verify commitments (the ring passed it, or the
-			// payee's key window is exhausted: design 3.12 R11, owner
-			// ruling F8), so it evaluates nothing, not even its last
+			// payee's key window is exhausted: design 3.12 R11, design
+			// decision F8), so it evaluates nothing, not even its last
 			// verified best against its growing meter: the timers alone run
 			// (stale, hold one credit window, then throttle; never drop).
 			a.gate.Tick(now)
@@ -468,7 +468,7 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 
 // agentKeys is the verify-only payee's KeySource: the settlement keys and
 // the close key the payee pushed in signed windows. A seq past the last
-// window is the exhausted-window case of design 3.12 R11 (owner ruling F8).
+// window is the exhausted-window case of design 3.12 R11 (design decision F8).
 type agentKeys struct{ a *Agent }
 
 func (k agentKeys) SettlementKey(seq uint32) (*ec.PublicKey, error) {

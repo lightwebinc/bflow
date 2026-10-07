@@ -24,7 +24,7 @@ import (
 // catalog's resolved plan snapshot (DESIGN's rate_schedule_ref in bound
 // mode); it is not frozen. Rating and invoicing integration is a commercial
 // seam (design section 7). bflow picks no prices: every schedule in tests
-// and fixtures is a labelled example.
+// and fixtures is a labeled example.
 
 // SchemaRates is the lab schedule's schema id.
 const SchemaRates = "bflow-rates-v1"
@@ -259,7 +259,7 @@ func ceilMulDiv(a, b, d uint64) (uint64, error) {
 	return q, nil
 }
 
-// ExampleSchedule is a LABELLED EXAMPLE for tests and lab fixtures, not a
+// ExampleSchedule is a LABELED EXAMPLE for tests and lab fixtures, not a
 // commercial term: one satoshi per 1,000 egress bytes and nothing else.
 func ExampleSchedule() *Schedule {
 	return &Schedule{

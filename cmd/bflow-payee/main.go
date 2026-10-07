@@ -5,7 +5,7 @@
 // verify-only agent follows.
 //
 // In bound mode this is the operator's channel service and key holder: the
-// claim and treasury stand-in, labelled as such. In sovereign mode it is a
+// claim and treasury stand-in, labeled as such. In sovereign mode it is a
 // station's payee half. State is one JSON file per channel under -state-dir,
 // written atomically after every step and message and resumed on restart.
 //
@@ -46,11 +46,11 @@ func run(args []string) int {
 	stateDir := fs.String("state-dir", "", "one state file per channel; resumed on restart (empty: memory only)")
 	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
 	var schedules station.Strings
-	fs.Var(&schedules, "schedule", "rate schedule file (canonical bflow-rates-v1; repeatable; default: the labelled example)")
+	fs.Var(&schedules, "schedule", "rate schedule file (canonical bflow-rates-v1; repeatable; default: the labeled example)")
 	tick := fs.Duration("tick", time.Second, "step interval")
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
-	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast")
-	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELLED EXAMPLE: the feed's throttle bytes per second")
+	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast; coinbase: only on the synthetic lab chain (development and tests)")
+	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELED EXAMPLE: the feed's throttle bytes per second")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
 	_ = fs.Parse(args)
 

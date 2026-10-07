@@ -5,11 +5,12 @@
 //
 //	bflow-sim [-periods 12] [-state-dir DIR] [-sig-backend native|go] [-v]
 //	bflow-sim chain -listen 127.0.0.1:18332   serve a lab chain and faucet for the daemons
-//	bflow-sim contract [flags]                 print a LABELLED EXAMPLE contract proposal for bflow-payer
+//	                                           (coinbase: only on the synthetic lab chain, development and tests)
+//	bflow-sim contract [flags]                 print a LABELED EXAMPLE contract proposal for bflow-payer
 //
 // Nothing leaves the host: the payment lane, the lab chain API, the faucet,
 // the funded-state feed and the payee tee are all loopback, and the chain is
-// synthetic. Every rate, deposit, fee and cap below is a LABELLED EXAMPLE,
+// synthetic. Every rate, deposit, fee and cap below is a LABELED EXAMPLE,
 // never a commercial term.
 package main
 
@@ -94,10 +95,12 @@ func installBackend(name string) error {
 }
 
 // serveChain runs a lab chain with its faucet on a loopback address, for the
-// bflow-payer, bflow-payee and bflow-agent daemons. Lab only.
+// bflow-payer, bflow-payee and bflow-agent daemons. The faucet and
+// POST /v1/mine mint lab coinbases. Coinbase: only on the synthetic lab
+// chain (development and tests).
 func serveChain(args []string) int {
 	fs := flag.NewFlagSet("bflow-sim chain", flag.ExitOnError)
-	listen := fs.String("listen", "127.0.0.1:18332", "loopback address for the lab chain API and faucet")
+	listen := fs.String("listen", "127.0.0.1:18332", "loopback address for the lab chain API and faucet; coinbase: only on the synthetic lab chain (development and tests)")
 	seed := fs.Uint64("seed", 1, "lab chain seed")
 	_ = fs.Parse(args)
 	chain, err := labchain.New(labchain.Options{Seed: *seed})
@@ -125,7 +128,7 @@ func serveChain(args []string) int {
 	return 0
 }
 
-// exampleContract prints a canonical, LABELLED EXAMPLE contract proposal for
+// exampleContract prints a canonical, LABELED EXAMPLE contract proposal for
 // the bflow-payer daemon: lab keys by label, the example schedule, a fresh
 // channel id, effective from the next whole minute and expiring 30 days
 // later.

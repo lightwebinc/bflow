@@ -61,7 +61,7 @@ func invalid(format string, a ...any) error {
 // rate(summary) a function of the summary alone, and segment_base makes it
 // forward-only across segments. leaf_root is the direction's RFC 6962 tree
 // root (leaf.EmptyRoot with no leaves); leaf_count is a field under
-// summary_hash, not bound into the root (ruling F2). Cumulatives are
+// summary_hash, not bound into the root (design decision F2). Cumulatives are
 // channel-local.
 type Summary struct {
 	ChannelID       string               `json:"channel_id"`

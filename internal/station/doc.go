@@ -27,7 +27,7 @@
 // packages and snapshots its own state in one JSON file, rewritten atomically
 // after every step and message; Restore replays it (state.go).
 //
-// Proof of concept: policy numbers are labelled lab values; custody, value
+// Proof of concept: policy numbers are labeled lab values; custody, value
 // shaping, pricing, rating, HA and BRC-103 sessions are named seams
 // (docs/seams.md). Everything binds to loopback; the only chain is the lab
 // chain.

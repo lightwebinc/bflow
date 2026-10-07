@@ -241,7 +241,7 @@ func TestLegKeysDistinct(t *testing.T) {
 	}
 }
 
-// TestCloseKeyDistinct (owner ruling F9): the close key id is never a
+// TestCloseKeyDistinct (design decision F9): the close key id is never a
 // settlement key id (its last word is not a decimal seq, 0xFFFFFFFF
 // included), and the close key differs from every settlement key of the
 // first key windows, as the payer and the payee each derive them.

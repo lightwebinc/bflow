@@ -26,7 +26,7 @@ func TestMain(m *testing.M) {
 	m.Run()
 }
 
-// Every number below is a labelled lab example, not a commercial term.
+// Every number below is a labeled lab example, not a commercial term.
 const (
 	exDeposit   = 100_000
 	exSettleFee = 300

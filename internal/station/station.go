@@ -48,7 +48,7 @@ const (
 // Policy holds a station's PoC parameters. None is a commercial term: the
 // deposit, fees, headroom and roll margin are where a commercial
 // implementation's treasury, value shaping and pricing plug in (design
-// section 7); the defaults are labelled lab values.
+// section 7); the defaults are labeled lab values.
 type Policy struct {
 	// Payer: one leg's numbers (the DepositPolicy seam).
 	DepositSat, SettleFeeSat, RefundFeeSat, FundingFeeSat uint64

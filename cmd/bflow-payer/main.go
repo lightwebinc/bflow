@@ -11,8 +11,10 @@
 //
 // The state file is written atomically after every step and message; with
 // an existing state file the payer resumes (the -contract flag is then
-// ignored). The wallet is the lab faucet; every deposit and fee default is a
-// LABELLED EXAMPLE. Loopback only; nothing broadcasts to a real network.
+// ignored). The wallet is the lab faucet, which mints each deposit as a lab
+// coinbase. Coinbase: only on the synthetic lab chain (development and
+// tests). Every deposit and fee default is a LABELED EXAMPLE. Loopback
+// only; nothing broadcasts to a real network.
 package main
 
 import (
@@ -39,17 +41,17 @@ func run(args []string) int {
 	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
 	contractFile := fs.String("contract", "", "the proposal: a canonical contract v3 file (channel_id of 64 zeros draws a fresh one)")
 	payeeAddr := fs.String("payee", "127.0.0.1:9600", "the payee's payment lane (loopback)")
-	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API and faucet (loopback)")
+	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API and faucet (loopback); the faucet mints each deposit; coinbase: only on the synthetic lab chain (development and tests)")
 	statePath := fs.String("state", "", "state file (required: the payer's deposits depend on it)")
 	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
 	var schedules station.Strings
-	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labelled example)")
+	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labeled example)")
 	tick := fs.Duration("tick", time.Second, "step interval")
-	deposit := fs.Uint64("deposit", 100_000, "LABELLED EXAMPLE: deposit per leg (value shaping is a commercial seam)")
-	refundBlocks := fs.Uint("refund-blocks", 144, "LABELLED EXAMPLE: refund lock time above the tip, in blocks")
+	deposit := fs.Uint64("deposit", 100_000, "LABELED EXAMPLE: deposit per leg (value shaping is a commercial seam)")
+	refundBlocks := fs.Uint("refund-blocks", 144, "LABELED EXAMPLE: refund lock time above the tip, in blocks")
 	closeAfter := fs.Duration("close-after", 0, "close the channel after this long (0: run until interrupted)")
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
-	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast")
+	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast; coinbase: only on the synthetic lab chain (development and tests)")
 	var counterRefs station.Strings
 	fs.Var(&counterRefs, "accept-counter-schedule", "take a counter-proposal that only switches to this rate schedule ref (repeatable; default: refuse counters that change pricing, segments or enforcement)")
 	_ = fs.Parse(args)

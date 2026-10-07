@@ -1,6 +1,6 @@
-// Command bflow-audit is not built. It was to be the offline audit: a
+// Command bflow-audit is not built: a placeholder for the offline audit: a
 // settlement BEEF, a leaf and its proof, verified against the on-chain usage
-// root alone (bflow design 6). Today the simulation's in-process audit
+// root alone (bflow design 6). The simulation's in-process audit
 // (bflow-sim) does this: it SPV-verifies a mined settlement and proves one
 // leaf against the usage root in its PPF payload from the proof bytes alone.
 package main

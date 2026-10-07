@@ -11,10 +11,10 @@ import (
 )
 
 // The Merkle construction (pay-per-flow DESIGN "Usage summary & Merkle
-// tree", bflow design 3.5, as ruled 2026-09-29, F2): leaves are sorted by
+// tree", bflow design 3.5, design decision F2): leaves are sorted by
 // SHA-256 of the leaf key, and each direction's leaf hashes (SHA-256 of a
-// leaf's canonical bytes) are committed with the portfolio's RFC 6962
-// routine, the commit package of github.com/lightwebinc/bcommon:
+// leaf's canonical bytes) are committed with the RFC 6962 routine of bcommon's commit package
+// (github.com/lightwebinc/bcommon/commit):
 //
 //	leaf node      = SHA-256(0x00 || leaf hash)                     33-byte input
 //	interior node  = SHA-256(0x01 || left || right)                 65-byte input

@@ -11,7 +11,7 @@ import (
 )
 
 // Regression tests for the adversarial review of the channel and settle
-// packages. Every number is a labelled lab example.
+// packages. Every number is a labeled lab example.
 
 // settledMsg mines tx to the contract's depth and returns LEG_SETTLED with
 // its Atomic BEEF.

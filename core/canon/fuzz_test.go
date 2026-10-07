@@ -18,9 +18,9 @@ func addSeeds(f *testing.F) {
 	}
 }
 
-// FuzzCanonicalize proves parse-then-canonicalise is idempotent: whatever
+// FuzzCanonicalize proves parse-then-canonicalize is idempotent: whatever
 // Canonicalize accepts, its output parses strictly, re-encodes to itself, and
-// canonicalises to itself.
+// canonicalizes to itself.
 func FuzzCanonicalize(f *testing.F) {
 	addSeeds(f)
 	f.Fuzz(func(t *testing.T, in []byte) {

@@ -21,7 +21,7 @@ import (
 // OpenParams are the payer's numbers for one funding leg. Choosing them
 // (deposit sizing through the treasury's value-shaping sampler, the fee
 // policy, which wallet UTXOs to spend) is commercial (design section 7); the
-// PoC passes labelled lab values.
+// PoC passes labeled lab values.
 type OpenParams struct {
 	DepositSat uint64
 	// SettleFeeSat is the miner fee every commitment on the leg leaves
@@ -303,7 +303,7 @@ func (p *Payer) Commit(cumulativeSat uint64, s Summary) (*Commitment, error) {
 }
 
 // ReserveSeq consumes the next seq without signing a commitment, for a
-// sovereign net settlement labelled with this half-channel (settle.NetParams):
+// sovereign net settlement labeled with this half-channel (settle.NetParams):
 // the recipient's "<channel_id> <seq>" key is then never reused by a later
 // commitment.
 func (p *Payer) ReserveSeq() (uint32, error) {
@@ -318,7 +318,7 @@ func (p *Payer) ReserveSeq() (uint32, error) {
 
 // Close signs the close commitment (seq 0xFFFFFFFF, design 3.11) over the
 // final summary, output 0 to the payee's derived "<channel_id> close" key
-// (owner ruling F9). The payer signs nothing after it.
+// (design decision F9). The payer signs nothing after it.
 func (p *Payer) Close(cumulativeSat uint64, s Summary) (*Commitment, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -331,8 +331,8 @@ func (p *Payer) Close(cumulativeSat uint64, s Summary) (*Commitment, error) {
 }
 
 // payeeKey is the payee key a commitment of seq pays, as the payer derives
-// it: "<channel_id> <seq>", or "<channel_id> close" for the close (owner
-// ruling F9).
+// it: "<channel_id> <seq>", or "<channel_id> close" for the close (design
+// decision F9).
 func (p *Payer) payeeKey(seq uint32) (*ec.PublicKey, error) {
 	if seq == settle.SeqClose {
 		return keys.PayeeCloseKeyByPayer(p.d, p.t.Payee, p.t.Channel)

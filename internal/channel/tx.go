@@ -50,7 +50,7 @@ func TermsOf(c *contract.Contract) (Terms, error) {
 	if err != nil {
 		return Terms{}, err
 	}
-	// Close pays the payee's derived "<channel_id> close" key (ruling F9);
+	// Close pays the payee's derived "<channel_id> close" key (design decision F9);
 	// the contract carries no close output.
 	return Terms{
 		Channel: id, ContractHash: h, Payer: payer, Payee: payee,
@@ -173,7 +173,7 @@ type Summary struct {
 //	out 2   : deposit - out0 - settle_fee -> P2PKH(payer change), omitted when 0
 //
 // payeeKey is the payee's "<channel_id> <seq>" key, or its "<channel_id>
-// close" key when seq is settle.SeqClose (owner ruling F9: close pays a
+// close" key when seq is settle.SeqClose (design decision F9: close pays a
 // freshly derived key, never a reused output).
 func BuildCommitmentTx(t *Terms, l *Leg, seq uint32, cumulative uint64, s Summary, payeeKey *ec.PublicKey) (*transaction.Transaction, error) {
 	if cumulative <= l.SettledBase {

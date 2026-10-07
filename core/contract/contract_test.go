@@ -32,7 +32,7 @@ func exampleScheduleRef(example string) string {
 }
 
 // exampleContract is a bound-mode usage-v1 contract between the lab payer and
-// the lab payee. Every number in it is a labelled example, not a term.
+// the lab payee. Every number in it is a labeled example, not a term.
 func exampleContract() *Contract {
 	c := sha256.Sum256([]byte("bflow lab channel 1"))
 	return &Contract{
@@ -402,8 +402,8 @@ func FuzzDecodeBodies(f *testing.F) {
 	})
 }
 
-// TestOperatorOutputRetired: operator_output is not a contract v3 key (owner
-// ruling F9: close pays the payee's derived "<channel_id> close" key). A v3
+// TestOperatorOutputRetired: operator_output is not a contract v3 key (design
+// decision F9: close pays the payee's derived "<channel_id> close" key). A v3
 // contract carrying it on either party is refused as an unknown key, in a
 // contract file, a proposal and a reject's counter, and the refusal names
 // the key and why.

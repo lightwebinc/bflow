@@ -29,9 +29,9 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// listenerUsageWire mirrors, field for field and tag for tag, usageWire in
-// shard-listener-1bsv metering/shipper.go (v0.27.0, commit 8d925a1): the
-// record its Shipper POSTs to /v1/ingest/usage and the site aggregator
+// listenerUsageWire mirrors, field for field and tag for tag, the 1BSV
+// listener's usage record (usageWire in its metering/shipper.go): the record
+// its shipper POSTs to /v1/ingest/usage and the operator's usage aggregator
 // journals. TestListenerShapeUnchanged checks this copy against the
 // listener's source when that checkout is present.
 type listenerUsageWire struct {
@@ -57,7 +57,7 @@ type listenerUsageWire struct {
 	Classes             map[string]listenerClassVolume `json:"classes,omitempty"`
 }
 
-// listenerClassVolume mirrors ClassVolume in shard-listener-1bsv
+// listenerClassVolume mirrors ClassVolume in the listener's
 // metering/usage.go.
 type listenerClassVolume struct {
 	Bytes   uint64 `json:"bytes"`
@@ -73,8 +73,8 @@ func listenerRecordID(edge, consumer string, periodEnd time.Time) string {
 
 func listenerRFC3339(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
-// listenerDir is the shard-listener-1bsv checkout, beside this repository
-// unless BFLOW_LISTENER_DIR says otherwise.
+// listenerDir is the 1BSV listener's source checkout, beside this
+// repository unless BFLOW_LISTENER_DIR says otherwise.
 func listenerDir() string {
 	if d := os.Getenv("BFLOW_LISTENER_DIR"); d != "" {
 		return d
@@ -144,7 +144,7 @@ func TestListenerShapeUnchanged(t *testing.T) {
 	dir := listenerDir()
 	shipper := filepath.Join(dir, "metering", "shipper.go")
 	if _, err := os.Stat(shipper); err != nil {
-		t.Skipf("no shard-listener-1bsv checkout at %s (set BFLOW_LISTENER_DIR): %v", dir, err)
+		t.Skipf("no 1BSV listener checkout at %s (set BFLOW_LISTENER_DIR): %v", dir, err)
 	}
 	got := structTags(t, shipper, "usageWire")
 	// The listener's Classes is map[string]ClassVolume: compare names and
@@ -162,7 +162,7 @@ func TestListenerShapeUnchanged(t *testing.T) {
 // UsageRecord meter adapter on both sides of a usage-v1 channel through
 // reconciled periods, the payee settles a commitment on the lab chain, and an
 // auditor holding only the chain and one proof verifies a listener leaf
-// against the on-chain usage root. Nothing in shard-listener-1bsv changes.
+// against the on-chain usage root. Nothing in the listener changes.
 func TestBoundModeListenerRecords(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

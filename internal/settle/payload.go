@@ -14,7 +14,7 @@ import (
 const (
 	// PayloadLen is the payload's length. DESIGN's text says 105 bytes but
 	// its field list sums to 104; the field list is normative (design 3.12
-	// R4, owner ruling F1 of 2026-09-29).
+	// R4, design decision F1).
 	PayloadLen = 104
 	// PayloadVersion is DESIGN's version byte.
 	PayloadVersion = 0x02

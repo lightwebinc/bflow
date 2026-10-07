@@ -47,11 +47,11 @@ func run(args []string) int {
 	feedFile := fs.String("feed-file", "", "also write the funded-state feed atomically to this file every tick")
 	meterSpec := fs.String("meter", "none", "meter adapter: usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
 	var schedules station.Strings
-	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labelled example)")
+	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labeled example)")
 	tick := fs.Duration("tick", time.Second, "follow interval")
 	staleAfter := fs.Duration("stale-after", 0, "tee silence before the gate holds (default: one period)")
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
-	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELLED EXAMPLE: the feed's throttle bytes per second")
+	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELED EXAMPLE: the feed's throttle bytes per second")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
 	_ = fs.Parse(args)
 

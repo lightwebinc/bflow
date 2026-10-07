@@ -35,7 +35,7 @@ import (
 // sovereign mode it is the station's payee half.
 type Server struct {
 	mu       sync.Mutex
-	propMu   sync.Mutex // serialises CONTRACT_PROPOSE handling (the admission bounds)
+	propMu   sync.Mutex // serializes CONTRACT_PROPOSE handling (the admission bounds)
 	cfg      Config
 	lim      Limits
 	stateDir string
@@ -53,7 +53,7 @@ type Server struct {
 }
 
 // Limits bound what unauthenticated proposers can make a payee server hold
-// (PoC bounds, labelled; admission control proper, such as identity
+// (PoC bounds, labeled; admission control proper, such as identity
 // certificates, a proof of funds before acceptance or the broker's subject
 // records, is the operations seam, docs/seams.md).
 type Limits struct {

@@ -70,7 +70,7 @@ type LegDescriptor struct {
 // KeyWindow is a run of the payee's settlement keys "<channel_id> <seq>" for
 // seqs FirstSeq, FirstSeq+1, ..., and its close key "<channel_id> close":
 // what a verify-only agent needs to rebuild a commitment's sighash, the
-// close's included (owner ruling F9), without the payee's private key.
+// close's included (design decision F9), without the payee's private key.
 // Every window carries the close key, so an agent that has any window can
 // verify a close.
 type KeyWindow struct {

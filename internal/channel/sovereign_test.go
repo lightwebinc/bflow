@@ -12,7 +12,7 @@ import (
 )
 
 // sovereignContract is one direction of a sovereign link: from pays to.
-// Every number is a labelled example.
+// Every number is a labeled example.
 func sovereignContract(label string, from, to *keys.LocalDeriver) *contract.Contract {
 	c := exampleContract(label, 1)
 	c.Arrangement.Mode = contract.ModeSovereign
@@ -26,7 +26,7 @@ func sovereignContract(label string, from, to *keys.LocalDeriver) *contract.Cont
 // TestSovereignNet runs the two half-channels of a sovereign link, then nets
 // one period (DESIGN "Net settlement"): both stations compute the same
 // summary from the reconciled amounts, and the net payer builds the net
-// transaction from its own UTXOs, labelled with its own half-channel.
+// transaction from its own UTXOs, labeled with its own half-channel.
 func TestSovereignNet(t *testing.T) {
 	chain, err := labchain.New(labchain.Options{Seed: 11})
 	if err != nil {

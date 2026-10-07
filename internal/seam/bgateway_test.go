@@ -31,7 +31,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// Labelled examples for the router run (not commercial terms).
+// Labeled examples for the router run (not commercial terms).
 const (
 	bgwTopic       = "tm_bgw_lab"
 	bgwIdentity    = "bflow seam publisher"

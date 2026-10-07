@@ -6,6 +6,10 @@
 // separate processes. It mines on demand. Nothing here touches a network
 // beyond loopback, and nothing here is a real chain: no reorgs, no fees
 // policy, no coinbase maturity, no difficulty rules.
+//
+// Every coin on it is minted by a lab coinbase (Mine, MineEmpty, Fund,
+// FundKey, POST /v1/mine). Coinbase: only on the synthetic lab chain
+// (development and tests).
 package labchain
 
 import (
@@ -276,7 +280,8 @@ func (c *Chain) addOutputs(txid chainhash.Hash, tx *transaction.Transaction) {
 }
 
 // Mine mines the pending transactions into the next block, after a lab
-// coinbase.
+// coinbase. Coinbase: only on the synthetic lab chain (development and
+// tests).
 func (c *Chain) Mine() (Block, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -284,7 +289,8 @@ func (c *Chain) Mine() (Block, error) {
 }
 
 // MineEmpty mines n blocks holding only their coinbase (after any pending
-// transactions, which go into the first).
+// transactions, which go into the first). Coinbase: only on the synthetic
+// lab chain (development and tests).
 func (c *Chain) MineEmpty(n int) error {
 	for i := 0; i < n; i++ {
 		if _, err := c.Mine(); err != nil {
@@ -304,6 +310,7 @@ func (c *Chain) SubmitAndMine(tx *transaction.Transaction) (Block, error) {
 
 // labCoinbase builds a lab coinbase: a null-outpoint input whose script
 // carries the height, a counter and the chain seed, so every one is unique.
+// Coinbase: only on the synthetic lab chain (development and tests).
 func (c *Chain) labCoinbase(height uint32, tag string, outs ...*transaction.TransactionOutput) *transaction.Transaction {
 	c.mints++
 	var b [20]byte
@@ -367,7 +374,8 @@ func (c *Chain) mineLocked(extra []chainhash.Hash) (Block, error) {
 
 // Fund mints a transaction paying sats to lock and mines it in its own block
 // (after that block's coinbase), so it is a proven parent: the returned copy
-// carries its BUMP.
+// carries its BUMP. The coin is a lab coinbase. Coinbase: only on the
+// synthetic lab chain (development and tests).
 func (c *Chain) Fund(lock *script.Script, sats uint64) (*transaction.Transaction, error) {
 	if lock == nil {
 		return nil, errors.New("labchain: nil locking script")
@@ -385,7 +393,8 @@ func (c *Chain) Fund(lock *script.Script, sats uint64) (*transaction.Transaction
 	return c.Transaction(txid)
 }
 
-// FundKey is Fund to pub's P2PKH.
+// FundKey is Fund to pub's P2PKH. Coinbase: only on the synthetic lab chain
+// (development and tests).
 func (c *Chain) FundKey(pub *ec.PublicKey, sats uint64) (*transaction.Transaction, error) {
 	lock, err := P2PKH(pub)
 	if err != nil {

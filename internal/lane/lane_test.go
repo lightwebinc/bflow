@@ -143,7 +143,7 @@ func TestTamperAndKeyGate(t *testing.T) {
 	if _, err := v.Verify(e); !errors.Is(err, ErrSig) {
 		t.Fatalf("tampered body: %v", err)
 	}
-	// A sender key with x >= p (non-canonical, go-sdk v1.5.2 would accept
+	// A sender key with x >= p (non-canonical, go-sdk v1.7.1 would accept
 	// it) is refused by the strict gate before anything else.
 	e = seal(t, 1, t0, `{"a":1}`)
 	e.Sender = "02" + strings.Repeat("ff", 32)
@@ -403,7 +403,7 @@ func TestDescriptors(t *testing.T) {
 	if !ks[7].IsEqual(want) || len(ks) != 16 {
 		t.Fatal("window key 7 is not the key the payer derives")
 	}
-	// Every window carries the close key (owner ruling F9): the key the
+	// Every window carries the close key (design decision F9): the key the
 	// payer pays at close, and none of the window's settlement keys.
 	wantClose, _ := keys.PayeeCloseKeyByPayer(payer, payee.IdentityKey(), ch)
 	if ck == nil || !ck.IsEqual(wantClose) {

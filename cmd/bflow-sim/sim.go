@@ -106,7 +106,7 @@ func (r *Report) Print(w io.Writer) {
 	}
 	if len(r.Rows) > 0 {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, "main channel, per period (bytes are delivered egress; sat at the LABELLED EXAMPLE rate of 1 sat per 1,000 egress bytes)")
+		fmt.Fprintln(w, "main channel, per period (bytes are delivered egress; sat at the LABELED EXAMPLE rate of 1 sat per 1,000 egress bytes)")
 		fmt.Fprintf(w, "%3s %10s %10s %6s %4s %8s %8s %8s %-10s %-10s %3s %3s\n", "n", "payee", "payer", "div bp", "flag", "floor", "best", "owed", "gate@end", "gate@after", "leg", "stl")
 		for _, x := range r.Rows {
 			flag := ""
@@ -303,7 +303,7 @@ func (s *sim) setup() error {
 	s.payerCfg.Policy.AcceptCounter = station.AcceptScheduleCounter(s.exRef)
 	s.payerCfg.StatePath = filepath.Join(s.opt.Dir, "payer-main.json")
 	s.rep.line("bflow-sim: pay-per-flow proof of concept, end to end over loopback on a synthetic lab chain")
-	s.rep.line("  signature backend %s; state in %s; every rate, deposit, fee, cap and throttle is a LABELLED EXAMPLE", sigbackend.Name(), s.opt.Dir)
+	s.rep.line("  signature backend %s; state in %s; every rate, deposit, fee, cap and throttle is a LABELED EXAMPLE", sigbackend.Name(), s.opt.Dir)
 	return nil
 }
 
@@ -495,7 +495,7 @@ func (s *sim) mainChannel() error {
 		if err != nil {
 			return err
 		}
-		// The datapath honours the gate: a throttled subject gets the feed's
+		// The datapath honors the gate: a throttled subject gets the feed's
 		// token bucket (the listener admission input is a network seam; the
 		// simulation stands in for it).
 		b := map[string]uint64{"tx": exTxBytes, "block": exBlockBytes, "subtree": exSubtreeBytes}
@@ -791,7 +791,7 @@ func (s *sim) closeMain(c *contract.Contract) error {
 	if err != nil {
 		return err
 	}
-	// Owner ruling F9: close pays the payee's freshly derived "<channel_id>
+	// Design decision F9: close pays the payee's freshly derived "<channel_id>
 	// close" key (as the payer derives it), and no settlement's output 0
 	// reuses another's.
 	paysClose, distinct := false, true

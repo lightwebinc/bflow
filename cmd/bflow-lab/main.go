@@ -1,6 +1,6 @@
-// Command bflow-lab is not built. It was to be one process running the lab
+// Command bflow-lab is not built: a placeholder for one process running the lab
 // chain, payer, agent and claim over loopback with the scenarios and the F1
-// done-check (bflow design 6). Today bflow-sim does that job: it runs the
+// done-check (bflow design 6). bflow-sim does that job: it runs the
 // whole channel end to end in one process on the synthetic lab chain, and
 // `bflow-sim chain` serves the lab chain to the daemons.
 package main

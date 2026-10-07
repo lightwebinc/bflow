@@ -21,7 +21,7 @@ import (
 // listener and every client refuses a non-loopback address.
 //
 //	POST /v1/tx                 body: raw transaction bytes -> {"txid"}
-//	POST /v1/mine?n=<1..100>    -> {"height"}
+//	POST /v1/mine?n=<1..100>    -> {"height"}   coinbase: lab chain only (development and tests)
 //	GET  /v1/height             -> {"height"}
 //	GET  /v1/root?height=<h>    -> {"height","root"} (root in display hex)
 //	GET  /v1/tx/<txid>/beef     -> Atomic BEEF bytes
@@ -241,7 +241,8 @@ func (cl *Client) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error
 	return *h, nil
 }
 
-// Mine mines n blocks and returns the new height.
+// Mine mines n blocks and returns the new height. Coinbase: only on the
+// synthetic lab chain (development and tests).
 func (cl *Client) Mine(ctx context.Context, n int) (uint32, error) {
 	var r struct {
 		Height uint32 `json:"height"`

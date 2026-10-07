@@ -1,16 +1,21 @@
 # Examples
 
-Runnable walkthroughs, all on loopback and the synthetic lab chain. Every
-command here was run as written, from the repository root, with the output
-shown abridged. Run-specific values (channel ids, txids, times) differ on
-every run. Lab state goes under `state/`, which git ignores.
+Runnable walkthroughs, all on loopback and bflow's synthetic lab chain,
+the only network bflow supports. Every coin in them is a lab coinbase from
+the lab chain's faucet (coinbase: only on the synthetic lab chain, for
+development and tests); no real coin is involved. Every command here was
+run as written, from the repository root, with the output shown abridged.
+Run-specific values (channel ids, txids, times) differ on every run. Lab
+state goes under `state/`, which git ignores.
 
-Build first. The Makefile sets `GOWORK=off`, `GOPROXY=off` and
-`GOFLAGS=-mod=mod`, so nothing is fetched:
+Build first (modules come from the public Go module proxy):
 
 ```sh
 make build        # every command into bin/
 ```
+
+With commands installed by `go install` or from a release tarball, drop
+the `bin/` prefix.
 
 ## 1. The simulation
 
@@ -28,7 +33,7 @@ if any fails (about 10 seconds):
 main channel 8700d1d19a811722 (bound mode, usage-v1, prepay; payer 02540319a515c4f9, payee 0289957849c4fe6d)
   paid 32780 sat in 5 on-chain settlements for a reconciled floor of 26498 sat; prepaid headroom left at close: 6282 sat ...
 
-main channel, per period (bytes are delivered egress; sat at the LABELLED EXAMPLE rate of 1 sat per 1,000 egress bytes)
+main channel, per period (bytes are delivered egress; sat at the LABELED EXAMPLE rate of 1 sat per 1,000 egress bytes)
   n      payee      payer div bp flag    floor     best     owed gate@end   gate@after leg stl
   1    2000000    1992000     40          1992     7987     2000 funded     funded       1   0
   ...
@@ -73,7 +78,9 @@ each process in the background of one shell, or in its own terminal:
 ```sh
 mkdir -p state
 
-# The lab chain and faucet, on 127.0.0.1:18332.
+# The lab chain and faucet, on 127.0.0.1:18332. The payer's deposits are
+# faucet coins (coinbase: only on the synthetic lab chain, for development
+# and tests).
 bin/bflow-sim chain 2> state/chain.log &
 
 # The payee: lane on 127.0.0.1:9600, feed and tee on 127.0.0.1:9601.
@@ -232,9 +239,8 @@ beside this one:
 
 ```sh
 mkdir -p state/bgw-bin
-(cd ../bgateway && GOWORK=off GOPROXY=off GOFLAGS=-mod=mod go build -o ../bflow/state/bgw-bin/ ./cmd/bgw-router ./cmd/bgw-pub)
-BGW_SEAM_BIN=$PWD/state/bgw-bin GOWORK=off GOPROXY=off GOFLAGS=-mod=mod \
-    go test -count=1 -v -run TestBgatewayRouterSeam ./internal/seam
+(cd ../bgateway && go build -o ../bflow/state/bgw-bin/ ./cmd/bgw-router ./cmd/bgw-pub)
+BGW_SEAM_BIN=$PWD/state/bgw-bin go test -count=1 -v -run TestBgatewayRouterSeam ./internal/seam
 ```
 
 ```text
@@ -248,16 +254,28 @@ BGW_SEAM_BIN=$PWD/state/bgw-bin GOWORK=off GOPROXY=off GOFLAGS=-mod=mod \
 ```
 
 The publisher that withholds commitments is throttled at the router, then
-dropped, and forwarded again once it commits. The other two seam tests, the
-1BSV listener's record shape and bound-mode records through to a mined
-settlement, run in every `go test ./...`; the shape test also compares
-against a `shard-listener-1bsv` checkout beside this one, or the one
-`BFLOW_LISTENER_DIR` names, when present.
+dropped, and forwarded again once it commits. The other two seam tests run
+in every `go test ./...` with no other checkout: `TestBoundModeListenerRecords`
+feeds records in the 1BSV listener's usage record shape through reconciled
+periods to a mined settlement, and `TestListenerShapeUnchanged` checks
+bflow's field-for-field mirror of that record against `meter.UsageWire`.
+The second test also compares the mirror with the listener's own source
+when `BFLOW_LISTENER_DIR` names a checkout of it, and skips that comparison
+otherwise.
+
+The recorded fixtures the tests read are in the repository: the golden
+contract, key derivations and canonical-JSON vectors under `testdata/`
+([testdata/README.md](../testdata/README.md)), and per-package goldens
+under `internal/*/testdata/`: the funded-state feed
+(`internal/enforce/testdata/feed-v1.json`), one leaf per schema and a proof
+(`internal/leaf/testdata/`), and recorded meter input
+(`internal/meter/testdata/usage-records.jsonl` in the listener's record
+shape, `bgw-tap.jsonl` from the bgateway tap).
 
 ## 6. The container
 
 ```sh
-make docker-build     # vendors the modules offline, builds, tags bflow:<version> and bflow:dev
+make docker-build     # docker build, tagged bflow:<version> and bflow:dev
 make docker-smoke     # runs bflow-sim in bflow:dev, the image just built
 ```
 
@@ -269,8 +287,10 @@ RESULT: PASS (30 of 30 invariants held)
 docker-smoke: PASS (bflow:dev)
 ```
 
-The image holds every command in `/usr/local/bin`, runs as `nonroot`, and
-its default command is the simulation; name any other command to run it:
+The published image is `ghcr.io/lightwebinc/bflow:<version>`; use it in
+place of `bflow:dev` below to skip the build. The image holds every command
+in `/usr/local/bin`, runs as `nonroot`, and its default command is the
+simulation; name any other command to run it:
 
 ```sh
 docker run --rm bflow:dev                    # bflow-sim

@@ -38,18 +38,21 @@ type Chain interface {
 	chaintracker.ChainTracker
 	Submit(ctx context.Context, raw []byte) (chainhash.Hash, error)
 	AtomicBEEF(ctx context.Context, txid chainhash.Hash) ([]byte, error)
+	// Mine mines n blocks. Coinbase: only on the synthetic lab chain
+	// (development and tests).
 	Mine(ctx context.Context, n int) (uint32, error)
 }
 
 var _ Chain = (*labchain.Client)(nil)
 
 // Funder mints a lab UTXO to a key: the lab stand-in for a wallet that holds
-// coins. Lab only.
+// coins. Coinbase: only on the synthetic lab chain (development and tests).
 type Funder interface {
 	FundKey(ctx context.Context, pub *ec.PublicKey, sats uint64) (*transaction.Transaction, error)
 }
 
-// ChainFunder funds from an in-process lab chain.
+// ChainFunder funds from an in-process lab chain. Coinbase: only on the
+// synthetic lab chain (development and tests).
 type ChainFunder struct{ Chain *labchain.Chain }
 
 // FundKey implements Funder.
@@ -74,8 +77,9 @@ type faucetResp struct {
 
 // LabChainHandler serves a lab chain's loopback API (labchain.Chain.Handler)
 // plus a faucet, POST /v1/faucet {"pubkey":<33-byte hex>,"sats":n} returning
-// {"tx":<raw hex>}: a mined lab coin to the key's P2PKH. Lab only; bind it to
-// loopback (labchain.Listen).
+// {"tx":<raw hex>}: a mined lab coin to the key's P2PKH. The faucet mints a
+// lab coinbase. Coinbase: only on the synthetic lab chain (development and
+// tests); bind it to loopback (labchain.Listen).
 func LabChainHandler(c *labchain.Chain) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", c.Handler())
@@ -112,6 +116,7 @@ func LabChainHandler(c *labchain.Chain) http.Handler {
 }
 
 // FaucetClient funds keys from a lab chain server's faucet over loopback.
+// Coinbase: only on the synthetic lab chain (development and tests).
 type FaucetClient struct {
 	base string
 	hc   *http.Client
@@ -171,7 +176,8 @@ type Wallet interface {
 
 // LabWallet mints one lab coin per request to a fresh key of the payer's own
 // derivation (key id "bflow lab wallet <random>", counterparty anyone), and
-// sends funding change to another. Lab only.
+// sends funding change to another. Its coins come from a Funder.
+// Coinbase: only on the synthetic lab chain (development and tests).
 type LabWallet struct {
 	D keys.Deriver
 	F Funder

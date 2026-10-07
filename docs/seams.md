@@ -1,13 +1,13 @@
 # bflow seams
 
-bflow is a proof of concept (owner ruling 2026-09-28): it proves the
-pay-per-flow mechanism end to end and leaves room for commercial
-implementation creativity and incentivisation. This page lists the two kinds
+bflow is a proof of concept: it proves the pay-per-flow mechanism end to
+end on its synthetic lab chain over loopback, and leaves room for
+commercial implementation creativity and incentivization. This page lists the two kinds
 of seam: the commercial ones bflow names and does not build, and the
 integration seams through which other projects use it, which are built.
 
 Every value in the PoC that a commercial implementation would choose (rates,
-deposits, fees, caps, throttle rates, windows) is a labelled example.
+deposits, fees, caps, throttle rates, windows) is a labeled example.
 
 ## Commercial seams (named, not built)
 
@@ -19,8 +19,8 @@ deposits, fees, caps, throttle rates, windows) is a labelled example.
 | Rating and invoicing | a local `bflow-rates-v1` schedule file pinned by hash | `summary.Schedule`, the contract's `rate_schedule_ref`, `station.Settlement` records (leg, seq, txid, cumulative, output 0, period, summary hash) | the catalog's resolved plan as the pinned snapshot, settlement posting against invoice periods, prepaid deposits as unearned revenue, the return of prepaid headroom at close, drift monitors between rated and committed volume |
 | Pricing and terms acceptance | example rates, deposit, fees, `prepay_cap_sat`, throttle rates; a payee accepts any valid contract pinning a schedule it holds unless its policy says otherwise; a payer takes a counter-proposal only when its pricing, segments and enforcement equal its own proposal (never one that changes the channel, the parties or the arrangement) unless its operator lists the schedules it agrees to (`AcceptScheduleCounter`, `bflow-payer -accept-counter-schedule`) | contract fields; `station.Policy` (`AcceptContract`, `AcceptCounter`); `enforce.Throttle` | per-tier rates and credit windows, whether `unattributed` volume is priced, minimums, `min_deposit`, `max_channels`, fee policy, which proposals to accept or counter, and which counters a payer takes |
 | Subject ownership | first come, first held: a payee refuses a proposal naming a subject another payer's open channel holds; a bgw-v1 subject must be the payer's own key; across payers the feed merges a subject most restrictive | `station.Policy.SubjectAllowed` | the broker's record of which identity may pay for which consumer id, publisher key or link, including a network paying on a publisher's behalf (bgateway design 1.2, forwarding-service row) |
-| Admission control | per-server bounds on stations and unfunded contracts (per server, per payer, per connection) and expiry of contracts never funded (`station.Limits`, labelled values); an unfunded contract never reaches the feed or the durable path | `station.Limits`, `station.Policy.AcceptContract` | identity certificates or a proof of funds before a contract is accepted, rate limits by network origin, reputation |
-| Incentivisation | none | the headroom and deposit policies (`Policy.HeadroomPeriods`, `DepositSat`), contract segments | discounts for prepayment depth, loyalty or volume segments, promotional free-egress states (an empty billed set), whatever the business designs |
+| Admission control | per-server bounds on stations and unfunded contracts (per server, per payer, per connection) and expiry of contracts never funded (`station.Limits`, labeled values); an unfunded contract never reaches the feed or the durable path | `station.Limits`, `station.Policy.AcceptContract` | identity certificates or a proof of funds before a contract is accepted, rate limits by network origin, reputation |
+| Incentivization | none | the headroom and deposit policies (`Policy.HeadroomPeriods`, `DepositSat`), contract segments | discounts for prepayment depth, loyalty or volume segments, promotional free-egress states (an empty billed set), whatever the business designs |
 | Durable enforcement | `enforce.RecordEscalator` writes an evidence record and maps `delinquency_action` to an action | `enforce.Escalator` | notify through the operator notifier, suspend through the broker's reversible suspend primitive, close and revoke |
 | Dispute workflow | `reconcile.Dispute` records (both signed summaries, both usage roots, Merkle proofs of the most divergent leaves) kept by each station | `Station.Disputes()` | operator review, credit segments, escalation to close |
 | Operations | one process per role, a JSON state file rewritten atomically (an accepted commitment is answered only once written; a failing save holds the gate), the journal replayed on restart against the chain answers recorded with it; a channel that does not restore is kept on disk, held on its snapshot and retried (`Server.Failed`, `Server.Sweep`) | `station.Config.StatePath`; the station's journal and snapshot | HA and replicated channel state, journal compaction (the file is rewritten whole per step, so a busy channel costs O(n^2) writes toward its 256 MiB bound), metrics and alerts (gate states, time in lapse, refusals by reason, under-capped channels, failed restores, failing saves), DR drills, and resyncing a verify-only agent from a checkpoint after the tee ring passed it (`ErrTeeWrapped`) |
@@ -28,7 +28,7 @@ deposits, fees, caps, throttle rates, windows) is a labelled example.
 | BRC-103/104 sessions | the loopback lane with signed envelopes, replay window and freshness | `lane.Session` | a BRC-103 transport that gates identity keys strictly, with BRC-103 nonces replacing the lane nonce window; certificates for inter-domain peers |
 | Broadcast and receipts | the lab chain's loopback API, mining on demand, BUMPs minted by the lab chain | `station.Chain` (`Submit`, `AtomicBEEF`, header source), `settle.Broadcaster` | ARC with mined-status callbacks and BUMP receipts, or the operator's fabric-native transaction ingress lane; the BRC-135 header lane as the SPV header source |
 | Net-settle discipline | two prepay half-channels; the net SettlementSummary computed and cross-checked every period | `station.Sovereign.Net`, `settle.BuildNetTx`, `settle.CheckNetTx` | one net transaction per period from the net payer's UTXOs (DESIGN phase 6), with a contract discipline that expresses it |
-| Cooperative re-anchor | a settlement ends its leg and the next leg is funded first (design 3.12 R1), a lab-only reading (owner ruling F4) | the leg roll in `station` and `channel` | continuing a channel across settlements without a new funding transaction per settlement (design lever 8.1): the design's route outside the lab, required at DESIGN's example cadence |
+| Cooperative re-anchor | a settlement ends its leg and the next leg is funded first (design 3.12 R1), a lab-only reading (design decision F4) | the leg roll in `station` and `channel` | continuing a channel across settlements without a new funding transaction per settlement (design lever 8.1): the design's route outside the lab, required at DESIGN's example cadence |
 
 ## Integration seams (built)
 
@@ -54,12 +54,12 @@ The document is canonical JSON, `v: 1`:
  "throttle":{"bytes_per_second":8333,"packets_per_second":10},"v":1}
 ```
 
-(values above are labelled examples). The golden is
+(values above are labeled examples). The golden is
 `internal/enforce/testdata/feed-v1.json`; a consumer decodes it with the
 same bounds and key gate as `enforce.DecodeFeed`.
 
-- **bgateway router (R1.4, bgateway design 3.2 step 6).** Built, in
-  bgateway (its `docs/bflow-seam.md`), against this golden with no Go import
+- **bgateway router.** Built, in bgateway (its
+  [docs/bflow-seam.md](https://github.com/lightwebinc/bgateway/blob/main/docs/bflow-seam.md)), against this golden with no Go import
   across the two repositories. `bgw-router -funded-feed <url or file>`
   polls the feed into the policy's `funded` rule, which reads `publishers`.
   `funded` passes. `throttled` applies the feed's token bucket per
@@ -72,8 +72,8 @@ same bounds and key gate as `enforce.DecodeFeed`.
   longer ago than the window is not applied, so a file whose writer died
   goes stale too.
 - **1BSV consumer edge.** `subjects` is keyed by consumer id, the shape a
-  per-consumer fan-out admission input would read. That input lives in a
-  network repository; it is a numbered network question, not bflow work.
+  per-consumer fan-out admission input would read. That input belongs to
+  the network side; it is an open question, not bflow work.
 
 ### Usage taps (into bflow)
 
@@ -136,7 +136,9 @@ reports `ErrTeeWrapped` until it is resynced (an operations seam).
 
 `bflow-sim chain -listen 127.0.0.1:<port>` serves a synthetic chain (UTXO
 set, script checks, lock-time finality, blocks, BUMPs, a header tracker) and
-a faucet (`POST /v1/faucet`) on loopback, for other projects' tests.
+a faucet (`POST /v1/faucet`) on loopback, for other projects' tests. The
+faucet and `POST /v1/mine` mint lab coinbases (coinbase: only on the
+synthetic lab chain, for development and tests).
 `station.LabChainHandler` mounts the same in process.
 
 ### Escalation records
@@ -146,9 +148,9 @@ a faucet (`POST /v1/faucet`) on loopback, for other projects' tests.
 delinquency actions): the input a notifier or the broker's suspend path would
 consume.
 
-## Seams to other blueprints (named only)
+## Seams to other applications (named only)
 
-| Blueprint | Shape | Why |
+| Application | Shape | Why |
 | --- | --- | --- |
 | bstore provider egress to a heavy reader | channel-shaped | continuous, metered on both sides; a future leaf schema over read bytes per root |
 | bgateway forwarding | channel-shaped | the feed and the tap above |
@@ -156,9 +158,8 @@ consume.
 
 ## bcommon
 
-bflow requires bcommon v0.1.0 from the module proxy (owner ruling P2) and
-uses it where it would otherwise duplicate it, keeping every bflow wire
-format as it was:
+bflow requires bcommon v0.12.1 and uses it where it would otherwise
+duplicate it; bflow's wire formats are its own:
 
 | bcommon package | bflow uses it for |
 | --- | --- |
@@ -167,7 +168,7 @@ format as it was:
 | `verify` | the SPV verdict inside `settle.VerifyTx`; bflow keeps its own typed-nil tracker refusal, Atomic BEEF subject and size checks, and the depth check |
 
 Not used, because bflow has no such input or its formats differ: `guard`
-(bflow never parses a standalone BUMP; BEEF goes through go-sdk v1.5.2's
+(bflow never parses a standalone BUMP; BEEF goes through go-sdk v1.7.1's
 bounded parser under `settle.MaxBEEFBytes`), `cbor` (bflow's wire formats
 are canonical JSON), `headers` (the SPV header source is the lab chain; a
 real one is the `station.Chain` seam), `goldentest` (bflow's goldens use its
@@ -179,6 +180,6 @@ Still candidates for bcommon, each in its own change set, never copied: the
 strict public-key gate (every key from the wire still passes bflow's
 `keys.ParsePubKey` before go-sdk or bcommon sees it), the native signature
 backend installer, the synthetic lab chain, canonical JSON (if a second
-application needs it), a compact Merkle proof serialisation, and the atomic
+application needs it), a compact Merkle proof serialization, and the atomic
 file writer. The `PPF` payload, the schemas and the key-id triples are
 bflow's protocol and stay here.

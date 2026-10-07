@@ -18,13 +18,11 @@ import (
 	"github.com/lightwebinc/bflow/internal/leaf"
 )
 
-// UsageWire is the 1BSV listener's metering record on the wire, field
-// compatible with usageWire in shard-listener-1bsv metering/shipper.go at
-// v0.27.0 (commit 8d925a1): the cost UsageRecord shape the shipper POSTs and
-// the site aggregator journals. bflow does not import the listener (a network
-// repository); this is a field-compatible copy. Seq is the one field the
-// aggregator adds to each journaled record (1bsv-ops
-// services/site-aggregator main.go, journal records carry "seq").
+// UsageWire is the 1BSV listener's metering record on the wire: the usage
+// record shape the listener's shipper sends and the operator's usage
+// aggregator journals. bflow does not import the listener; this is a
+// field-compatible copy. Seq is the one field the aggregator adds to each
+// journaled record.
 type UsageWire struct {
 	ConsumerID          string                 `json:"consumer_id"`
 	CustomerID          string                 `json:"customer_id,omitempty"`
@@ -57,8 +55,8 @@ type ClassVolume struct {
 	Txs     uint64 `json:"txs"`
 }
 
-// PullResponse is the site aggregator's GET /v1/usage response shape
-// ({usage, cursor, generation}; 1bsv-ops services/site-aggregator). bflow
+// PullResponse is the usage aggregator's GET /v1/usage response shape
+// ({usage, cursor, generation}). bflow
 // reads it only from recorded files: a live read moves the journal's served
 // mark (design 5.2).
 type PullResponse struct {

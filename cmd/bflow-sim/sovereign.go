@@ -13,7 +13,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// Sovereign link example values (labelled examples, not terms).
+// Sovereign link example values (labeled examples, not terms).
 const (
 	sovPeriods      = 5
 	sovFlows        = 8
