@@ -1,0 +1,55 @@
+bflow
+Copyright 2026 Lightweb Inc. (https://lightweb.net)
+
+=========================================================================
+
+This software is a proof of concept of pay-per-flow: bilateral payment
+channels between a payer and a payee that each meter a service, reconcile
+their cumulative usage, and settle the agreed amount with signed
+commitments and an on-chain settlement whose OP_RETURN commits to an
+RFC 6962 Merkle root of the usage.
+
+This product includes software developed at Lightweb Inc. and licensed
+under the Apache License, Version 2.0 (see LICENSE).
+
+=========================================================================
+Third-Party Standards
+
+This software reads and writes objects conforming to published standards
+maintained by BSV Blockchain:
+
+  BRC-42:  BSV Key Derivation Scheme (BKDS)
+  BRC-43:  Security Levels, Protocol IDs, Key IDs and Counterparties
+  BSV Blockchain Standards Repository
+  https://github.com/bsv-blockchain/BRCs/
+
+=========================================================================
+Third-Party Software
+
+This product includes third-party software, distributed under the terms
+of their respective licenses. Each dependency retains its own copyright;
+this notice does not modify those licenses.
+
+The list below names the significant ones. It is NOT the complete set:
+a statically linked binary contains every module it imports, directly or
+not, and LICENSE-THIRD-PARTY reproduces every one of their licenses
+verbatim. That file is generated from what the binaries actually link
+rather than maintained by hand (scripts/gen-third-party-licenses.py), and
+it ships inside the release archives and the container image.
+
+  github.com/lightwebinc/bcommon                 Apache License 2.0
+  github.com/bsv-blockchain/go-sdk               Open BSV License Version 5
+  github.com/decred/dcrd/dcrec/secp256k1/v4      ISC License
+
+© BSV Association,
+
+The attribution line above is reproduced verbatim as the Open BSV License
+Version 5 requires it, for github.com/bsv-blockchain/go-sdk. Two terms of
+that license are worth stating in plain words, because they do not match
+the permissive licenses beside it in the table: the grant is made on a
+revocable basis, and the software it covers, together with anything
+derived from it, must only be used on the BSV Blockchains. Those terms
+bind this product's use of that dependency. They do not extend to
+Lightweb Inc.'s own source, which is Apache-2.0 as stated above.
+
+=========================================================================
