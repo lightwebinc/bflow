@@ -137,7 +137,7 @@ Modules come from the public Go module proxy. `make help` lists the targets.
 
 bflow requires Go 1.27.1, [go-sdk](https://github.com/bsv-blockchain/go-sdk)
 v1.7.1 exactly, and [bcommon](https://github.com/lightwebinc/bcommon)
-v0.14.1 for the RFC 6962 roots (`commit`), the anyone-counterparty
+v0.15.0 for the RFC 6962 roots (`commit`), the anyone-counterparty
 derivation (`pushdrop`) and the SPV verdict (`verify`). Every externally
 supplied public key passes `keys.ParsePubKey` (a strict gate on decred's
 secp256k1) before go-sdk or bcommon sees it. The native signature backend
