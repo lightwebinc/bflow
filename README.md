@@ -9,6 +9,9 @@
 > [!WARNING]
 > **Experimental software: proof of concept.** bflow builds on [bstack](https://github.com/lightwebinc/bstack) and [BSV Layered Multicast](https://github.com/lightwebinc/bsv-multicast). It is published to be built on and improved. Interfaces, formats and behavior may change rapidly between releases; pin an exact version.
 
+> [!NOTE]
+> **Deferred.** This proof of concept is not under active development. Dependencies are kept current and CI runs; no features are planned until the commercial seams in [docs/seams.md](docs/seams.md) are taken up.
+
 bflow is a runnable proof of concept of **pay-per-flow**: bilateral payment
 channels that settle what two independent meters agreed. A payer and a payee
 agree a canonical-JSON contract, open a half-channel (a bare 2-of-2 funded
@@ -137,7 +140,7 @@ Modules come from the public Go module proxy. `make help` lists the targets.
 
 bflow requires Go 1.27.2, [go-sdk](https://github.com/bsv-blockchain/go-sdk)
 v1.7.1 exactly, and [bcommon](https://github.com/lightwebinc/bcommon)
-v0.22.0 for the RFC 6962 roots (`commit`), the anyone-counterparty
+v0.32.1 for the RFC 6962 roots (`commit`), the anyone-counterparty
 derivation (`pushdrop`) and the SPV verdict (`verify`). Every externally
 supplied public key passes `keys.ParsePubKey` (a strict gate on decred's
 secp256k1) before go-sdk or bcommon sees it. The native signature backend
