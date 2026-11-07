@@ -158,7 +158,7 @@ consume.
 
 ## bcommon
 
-bflow requires bcommon v0.33.10 and uses it where it would otherwise
+bflow requires bcommon v0.33.13 and uses it where it would otherwise
 duplicate it; bflow's wire formats are its own:
 
 | bcommon package | bflow uses it for |
