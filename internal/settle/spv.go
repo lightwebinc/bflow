@@ -9,9 +9,9 @@ import (
 	"reflect"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/spv"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
-	"github.com/lightwebinc/bcommon/verify"
 )
 
 // MaxBEEFBytes bounds settlement or funding evidence, checked before it is
@@ -67,16 +67,22 @@ func VerifyAtomicBEEF(ctx context.Context, beef []byte, want *chainhash.Hash, tr
 	return VerifyTx(ctx, tx, tracker, depth)
 }
 
-// VerifyTx runs go-sdk's spv.Verify through bcommon's verify.Check (Merkle
-// roots against the tracker, scripts of every unproven ancestor), then
+// VerifyTx runs go-sdk's spv.Verify (Merkle roots against the tracker,
+// scripts of every unproven ancestor, and a node's rules for a payment:
+// finality, coinbase maturity, no unmined transaction without inputs), then
 // checks depth, which go-sdk does not (design 1.8 fact 5): with depth >= 1
 // the transaction itself must carry a BUMP and tracker.CurrentHeight() -
 // height + 1 must reach depth.
 //
-// A nil tracker is refused: go-sdk v1.7.1's spv.Verify substitutes a
-// WhatsOnChain mainnet tracker for nil, which would reach the network.
-// verify.Check refuses a nil interface; the typed nil pointer it would pass
-// on is refused here first.
+// Funding and settlement are payments, so this is spv.Verify itself and not
+// bcommon's verify.Check, which from bcommon v0.35.0 is the overlay plane's
+// SPV with no finality rule (a carrier is not final by design). A
+// settlement accepted unmined at depth 0 must be final, or it could be
+// replaced before it is mined.
+//
+// A nil tracker is refused: go-sdk's spv.Verify substitutes a WhatsOnChain
+// mainnet tracker for nil, which would reach the network, and would
+// dereference a typed nil pointer.
 func VerifyTx(ctx context.Context, tx *transaction.Transaction, tracker chaintracker.ChainTracker, depth uint32) (*Proof, error) {
 	if isNil(tracker) {
 		return nil, ErrNilTracker
@@ -84,10 +90,9 @@ func VerifyTx(ctx context.Context, tx *transaction.Transaction, tracker chaintra
 	if tx == nil {
 		return nil, ErrNilTx
 	}
-	// bcommon's verify.Check runs go-sdk's spv.Verify and names the verdict;
-	// every verdict but Passed (a refused proof or script, missing ancestry,
+	// Every refusal (a proof or script, missing ancestry, finality, maturity,
 	// or a tracker that could not answer) is ErrSPV here, as before.
-	if v, err := verify.Check(ctx, tx, tracker); v != verify.Passed {
+	if ok, err := spv.Verify(ctx, tx, tracker, nil); err != nil || !ok {
 		return nil, fmt.Errorf("%w: %v", ErrSPV, err)
 	}
 	p := &Proof{Tx: tx, Txid: *tx.TxID()}

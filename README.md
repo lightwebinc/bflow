@@ -139,9 +139,11 @@ Modules come from the public Go module proxy. `make help` lists the targets.
 ## Dependencies
 
 bflow requires Go 1.27.2, [go-sdk](https://github.com/bsv-blockchain/go-sdk)
-v1.7.1 exactly, and [bcommon](https://github.com/lightwebinc/bcommon)
-v0.32.1 for the RFC 6962 roots (`commit`), the anyone-counterparty
-derivation (`pushdrop`) and the SPV verdict (`verify`). Every externally
+v1.7.5 exactly, and [bcommon](https://github.com/lightwebinc/bcommon)
+v0.35.1 for the RFC 6962 roots (`commit`) and the anyone-counterparty
+derivation (`pushdrop`). Funding and settlement evidence is a payment, so it
+goes through go-sdk's `spv.Verify` itself, with its finality and coinbase
+maturity rules. Every externally
 supplied public key passes `keys.ParsePubKey` (a strict gate on decred's
 secp256k1) before go-sdk or bcommon sees it. The native signature backend
 is libsecp256k1 through go-sdk's `transaction/bdk`, compiled in only with
