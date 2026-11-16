@@ -495,3 +495,36 @@ func TestClientBroadcaster(t *testing.T) {
 		t.Fatal("nil chain accepted")
 	}
 }
+
+// A settlement or funding transaction is a payment: accepted unmined at
+// depth 0 it must be final, or it could be replaced before it is mined.
+// bcommon's verify.Check (the carrier SPV) has no finality rule; VerifyTx
+// must not inherit that.
+func TestSPVRefusesNonFinalPayment(t *testing.T) {
+	ctx := context.Background()
+	c := newChain(t, 2)
+	alice := keys.LabDeriver("alice")
+	in := walletInput(t, c, alice, "lab wallet 1", 10_000)
+	lock, _ := P2PKH(keys.LabKey("bob").PubKey())
+
+	tx := transaction.NewTransaction()
+	_, pubs, err := AddWalletInputs(tx, alice, []WalletInput{in})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 9_000, LockingScript: lock})
+	tx.LockTime = c.Height() + 10
+	tx.Inputs[0].SequenceNumber = 0
+	if err := SignWalletInputs(tx, alice, []WalletInput{in}, pubs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyTx(ctx, tx, c.Tracker(), 0); !errors.Is(err, ErrSPV) || Retryable(err) {
+		t.Fatalf("non-final unmined payment: %v, want ErrSPV", err)
+	}
+
+	// The same spend, final, passes: the refusal is finality, nothing else.
+	final := spend(t, alice, in, lock, 9_000)
+	if _, err := VerifyTx(ctx, final, c.Tracker(), 0); err != nil {
+		t.Fatalf("final payment: %v", err)
+	}
+}

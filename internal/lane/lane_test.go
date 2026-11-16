@@ -143,7 +143,7 @@ func TestTamperAndKeyGate(t *testing.T) {
 	if _, err := v.Verify(e); !errors.Is(err, ErrSig) {
 		t.Fatalf("tampered body: %v", err)
 	}
-	// A sender key with x >= p (non-canonical, go-sdk v1.7.1 would accept
+	// A sender key with x >= p (non-canonical, go-sdk v1.7.5 would accept
 	// it) is refused by the strict gate before anything else.
 	e = seal(t, 1, t0, `{"a":1}`)
 	e.Sender = "02" + strings.Repeat("ff", 32)

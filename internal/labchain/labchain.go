@@ -7,9 +7,10 @@
 // beyond loopback, and nothing here is a real chain: no reorgs, no fees
 // policy, no coinbase maturity, no difficulty rules.
 //
-// Every coin on it is minted by a lab coinbase (Mine, MineEmpty, Fund,
-// FundKey, POST /v1/mine). Coinbase: only on the synthetic lab chain
-// (development and tests).
+// Every coin on it is minted by the lab chain itself: a lab coinbase (Mine,
+// MineEmpty, POST /v1/mine) or a lab faucet transaction (Fund, FundKey).
+// Coinbase and faucet: only on the synthetic lab chain (development and
+// tests).
 package labchain
 
 import (
@@ -338,6 +339,25 @@ func (c *Chain) labCoinbase(height uint32, tag string, outs ...*transaction.Tran
 	return tx
 }
 
+// faucetSource is the outpoint every lab faucet transaction names as its
+// input. No transaction has this id; the faucet's coin exists because the
+// lab chain mines it, as a coinbase's does.
+var faucetSource = chainhash.Hash(sha256.Sum256([]byte("bflow lab faucet")))
+
+// labFaucet is a lab coinbase that is not a coinbase: the same unlocking
+// data, spending faucetSource instead of the null outpoint. Fund mines it in
+// its own block, so it is a proven parent whose coin is spendable at once.
+// go-sdk's spv.Verify (from v1.7.2) refuses a coinbase spent before it is
+// 100 blocks deep, as a node does; the lab chain has no maturity rule, and
+// a faucet coin keeps every height a test or the simulator counts on.
+// Faucet: only on the synthetic lab chain (development and tests).
+func (c *Chain) labFaucet(height uint32, outs ...*transaction.TransactionOutput) *transaction.Transaction {
+	tx := c.labCoinbase(height, "fund", outs...)
+	tx.Inputs[0].SourceTXID = &faucetSource
+	tx.Inputs[0].SourceTxOutIndex = 0
+	return tx
+}
+
 // mineLocked mines pending transactions plus extra (already registered)
 // into the next block.
 func (c *Chain) mineLocked(extra []chainhash.Hash) (Block, error) {
@@ -374,14 +394,14 @@ func (c *Chain) mineLocked(extra []chainhash.Hash) (Block, error) {
 
 // Fund mints a transaction paying sats to lock and mines it in its own block
 // (after that block's coinbase), so it is a proven parent: the returned copy
-// carries its BUMP. The coin is a lab coinbase. Coinbase: only on the
-// synthetic lab chain (development and tests).
+// carries its BUMP. The coin is a lab faucet's (labFaucet). Faucet: only on
+// the synthetic lab chain (development and tests).
 func (c *Chain) Fund(lock *script.Script, sats uint64) (*transaction.Transaction, error) {
 	if lock == nil {
 		return nil, errors.New("labchain: nil locking script")
 	}
 	c.mu.Lock()
-	tx := c.labCoinbase(c.height+1, "fund", &transaction.TransactionOutput{Satoshis: sats, LockingScript: lock})
+	tx := c.labFaucet(c.height+1, &transaction.TransactionOutput{Satoshis: sats, LockingScript: lock})
 	txid := *tx.TxID()
 	c.txs[txid] = &txEntry{raw: tx.Bytes()}
 	c.addOutputs(txid, tx)
