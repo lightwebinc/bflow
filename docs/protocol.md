@@ -198,8 +198,8 @@ channel package's and carries no BEEF).
 
 ## Contract
 
-DESIGN's canonical JSON contract with bflow's additions, so
-`version: 3` (design 3.2): `arrangement.subjects`,
+DESIGN's canonical JSON contract, `version: 3` (design 3.2): version 2's
+document plus `arrangement.subjects`,
 `settlement.reconciliation_tolerance_bp`, `amount_threshold_sat`,
 `units_threshold`, `prepay_cap_sat`. Exchange: `CONTRACT_PROPOSE {contract}`
 signed by the payer; the payee checks it names this payee, that the channel
@@ -271,8 +271,8 @@ commitment hashes is one of the payee's last reconciled summaries re-issued
 under the commitment's seq (or the empty opening summary), found by hash
 comparison.
 
-**Reading (design 3.12 R9, design decision F9).** DESIGN's
-`cumulative_sat == rate(summary)` becomes a floor: `rate(summary) <=
+**Floor and headroom (design 3.12 R9, design decision F9).** As in DESIGN,
+the amount is a floor plus prepaid headroom: `rate(summary) <=
 cumulative_sat <= rate(summary) + prepay_cap_sat`, checked by the payer
 before it signs and by the payee before it counts (`TestFloorAndCap`). The
 payer's headroom policy (`Policy.HeadroomPeriods`, default
@@ -340,7 +340,7 @@ empty tree     = SHA-256 of the empty string
 usage_root     = SHA-256(0x02 || tree roots in direction order, "egress" before "ingress")
 ```
 
-The summary's `leaf_root` is the direction's tree root. DESIGN's
+The summary's `leaf_root` is the direction's tree root. A
 duplicated-last tree would need the leaf count bound into a direction root,
 because `[a, b, c]` and `[a, b, c, c]` share a tree root under it. RFC 6962
 never duplicates a node and keeps leaves apart from interior nodes by
@@ -384,7 +384,7 @@ are refused (tested).
 DESIGN's outputs: out 0 to the derived payee key, out 1 the PPF OP_RETURN,
 out 2 change to the payer's derived change key (omitted when zero). The
 payload is 104 bytes, DESIGN's field list (design 3.12 R4, design decision
-F1: DESIGN's text says 105); a 105-byte payload is refused (tested).
+F1); a 105-byte payload is refused (tested).
 
 ### Broadcast and proofs
 
@@ -465,10 +465,11 @@ stand-in for the listener's admission input: a throttled payer's next period
 is delivered at the feed's token-bucket rate. The listener admission input
 and the broker's suspend primitive are seams.
 
-**Reading S10 (stale control).** design 3.14 and the protocol's enforcement document say a
+**Reading S10 (stale control).** design 3.14 says a
 silent control plane means "state unchanged". The gate keeps the last known
 state for one credit window after its control input goes stale, then
-throttles, and never drops or escalates for staleness alone: design 3.12
+throttles, and never drops or escalates for staleness alone, the rule the
+protocol's enforcement document states: design 3.12
 R11's treatment generalized from an exhausted key window to any stale
 control input. Design decision F7 applies it to a stale
 funded-state feed (bgateway's router applies the same rule to the feed it

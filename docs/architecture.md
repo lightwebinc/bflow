@@ -334,8 +334,6 @@ is refused as an unknown key, and the refusal names it
   reads recorded files.
 - **Listener admission input.** A per-consumer admission input reading the
   funded-state feed belongs to the network side, not to bflow.
-- **Contract version.** bflow's contract is version 3 because it adds keys
-  the protocol's version 2 lacks; whether the protocol adopts them is open.
 - **Delinquency latch.** While a delinquent publisher is dropped, its
   expected spend decays, so residual prepaid credit can restore `funded`
   without a new commitment ([seams.md](seams.md#usage-taps-into-bflow)).
