@@ -78,8 +78,9 @@ type faucetResp struct {
 // LabChainHandler serves a lab chain's loopback API (labchain.Chain.Handler)
 // plus a faucet, POST /v1/faucet {"pubkey":<33-byte hex>,"sats":n} returning
 // {"tx":<raw hex>}: a mined lab coin to the key's P2PKH. The faucet mints a
-// lab coinbase. Coinbase: only on the synthetic lab chain (development and
-// tests); bind it to loopback (labchain.Listen).
+// lab faucet transaction (labchain.Chain.Fund). Faucet: only on the
+// synthetic lab chain (development and tests); bind it to loopback
+// (labchain.Listen).
 func LabChainHandler(c *labchain.Chain) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", c.Handler())

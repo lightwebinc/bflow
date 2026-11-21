@@ -2,12 +2,12 @@
 // bflow design 3.2): its canonical JSON, validation, hash, segments and the
 // propose, accept and reject bodies.
 //
-// bflow's contract is version 3, not DESIGN's 2. The PoC adds keys DESIGN
-// does not carry (arrangement.subjects, settlement.reconciliation_tolerance_bp,
-// settlement.amount_threshold_sat, settlement.units_threshold,
-// settlement.prepay_cap_sat; design 3.2 and 3.12 R7), and a parser that
-// refuses unknown keys must not share a version number with one that does
-// not know them. Whether DESIGN adopts them is an open question.
+// The contract is version 3, as in DESIGN: version 2's document plus
+// arrangement.subjects, settlement.reconciliation_tolerance_bp,
+// settlement.amount_threshold_sat, settlement.units_threshold and
+// settlement.prepay_cap_sat (design 3.2 and 3.12 R7). A parser that refuses
+// unknown keys must not share a version number with one that does not know
+// them, so version 2 is not accepted.
 package contract
 
 import (
@@ -175,8 +175,8 @@ func Decode(b []byte) (*Contract, error) {
 	return &c, nil
 }
 
-// retiredKeys are keys DESIGN's contract has and bflow's contract v3 does
-// not, with why. They are refused like any unknown key (canon.ErrRoundTrip);
+// retiredKeys are keys contract version 2 had and version 3 does not, with
+// why. They are refused like any unknown key (canon.ErrRoundTrip);
 // retiredKey only names them in the error.
 var retiredKeys = map[string]string{
 	"operator_output": "removed from contract v3 (design decision F9: close pays the payee's derived \"<channel_id> close\" key)",

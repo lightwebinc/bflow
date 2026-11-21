@@ -11,9 +11,9 @@
 //
 // The state file is written atomically after every step and message; with
 // an existing state file the payer resumes (the -contract flag is then
-// ignored). The wallet is the lab faucet, which mints each deposit as a lab
-// coinbase. Coinbase: only on the synthetic lab chain (development and
-// tests). Every deposit and fee default is a LABELED EXAMPLE. Loopback
+// ignored). The wallet is the lab faucet, which mints each deposit in a lab
+// faucet transaction. Faucet: only on the synthetic lab chain (development
+// and tests). Every deposit and fee default is a LABELED EXAMPLE. Loopback
 // only; nothing broadcasts to a real network.
 package main
 

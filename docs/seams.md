@@ -137,8 +137,9 @@ reports `ErrTeeWrapped` until it is resynced (an operations seam).
 `bflow-sim chain -listen 127.0.0.1:<port>` serves a synthetic chain (UTXO
 set, script checks, lock-time finality, blocks, BUMPs, a header tracker) and
 a faucet (`POST /v1/faucet`) on loopback, for other projects' tests. The
-faucet and `POST /v1/mine` mint lab coinbases (coinbase: only on the
-synthetic lab chain, for development and tests).
+faucet mints lab faucet transactions and `POST /v1/mine` mines lab
+coinbases (faucet and coinbase: only on the synthetic lab chain, for
+development and tests).
 `station.LabChainHandler` mounts the same in process.
 
 ### Escalation records

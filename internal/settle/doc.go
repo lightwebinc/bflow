@@ -8,7 +8,7 @@
 // Proof of concept. Where the PoC reads or simplifies DESIGN it says so at
 // the point of use:
 //
-//   - the payload is 104 bytes, not DESIGN's 105 (design 3.12 R4);
+//   - the payload is 104 bytes, DESIGN's field list (design 3.12 R4);
 //   - the triggers draw jitter from an injected source (Rand) so tests are
 //     deterministic; production draws from crypto/rand (CryptoRand), fresh
 //     per leg; Benford value shaping of amounts and timing is a commercial

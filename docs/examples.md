@@ -1,8 +1,8 @@
 # Examples
 
 Runnable walkthroughs, all on loopback and bflow's synthetic lab chain,
-the only network bflow supports. Every coin in them is a lab coinbase from
-the lab chain's faucet (coinbase: only on the synthetic lab chain, for
+the only network bflow supports. Every coin in them is minted by the lab
+chain's faucet (faucet and coinbase: only on the synthetic lab chain, for
 development and tests); no real coin is involved. Every command here was
 run as written, from the repository root, with the output shown abridged.
 Run-specific values (channel ids, txids, times) differ on every run. Lab
