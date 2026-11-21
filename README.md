@@ -44,8 +44,9 @@ bflow runs **only on its own synthetic lab chain, over loopback**. There is
 no mainnet or testnet support: no real broadcast path, no real header
 source, no wallet that holds real coin. Every listener and client refuses an
 address that is not a loopback IP literal (`127.0.0.1`, `[::1]`). Coins on
-the lab chain come from its faucet, which mints lab coinbases (coinbase:
-only on the synthetic lab chain, for development and tests). Connecting a
+the lab chain come from its faucet, which mints each in a lab faucet
+transaction (faucet and coinbase: only on the synthetic lab chain, for
+development and tests). Connecting a
 real network is a named seam (`station.Chain`, see
 [docs/seams.md](docs/seams.md)), not built.
 

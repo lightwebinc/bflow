@@ -3,7 +3,7 @@
 // (bflow design 9, F1.7). It prints a report and exits non-zero on any
 // failed invariant.
 //
-//	bflow-sim [-periods 12] [-state-dir DIR] [-sig-backend native|go] [-v]
+//	bflow-sim [-periods 14] [-state-dir DIR] [-sig-backend native|go] [-v]
 //	bflow-sim chain -listen 127.0.0.1:18332   serve a lab chain and faucet for the daemons
 //	                                           (coinbase: only on the synthetic lab chain, development and tests)
 //	bflow-sim contract [flags]                 print a LABELED EXAMPLE contract proposal for bflow-payer
@@ -95,9 +95,9 @@ func installBackend(name string) error {
 }
 
 // serveChain runs a lab chain with its faucet on a loopback address, for the
-// bflow-payer, bflow-payee and bflow-agent daemons. The faucet and
-// POST /v1/mine mint lab coinbases. Coinbase: only on the synthetic lab
-// chain (development and tests).
+// bflow-payer, bflow-payee and bflow-agent daemons. The faucet mints lab
+// faucet transactions and POST /v1/mine mines lab coinbases. Coinbase and
+// faucet: only on the synthetic lab chain (development and tests).
 func serveChain(args []string) int {
 	fs := flag.NewFlagSet("bflow-sim chain", flag.ExitOnError)
 	listen := fs.String("listen", "127.0.0.1:18332", "loopback address for the lab chain API and faucet; coinbase: only on the synthetic lab chain (development and tests)")

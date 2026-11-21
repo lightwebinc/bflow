@@ -238,8 +238,11 @@ and rebuilds from the tee.
 `internal/labchain` is a synthetic chain: a UTXO set, script checks,
 lock-time finality, blocks, BUMPs and a header tracker, with mining on
 demand. `bflow-sim chain` serves it on loopback with a faucet. Every coin on
-it is a lab coinbase, minted by the faucet or by mining (coinbase: only on
-the synthetic lab chain, for development and tests):
+it is minted by the faucet in a lab faucet transaction, mined at once. That
+transaction is not a coinbase, so its coin is spendable at once under
+go-sdk's `spv.Verify`, which refuses a coinbase spent less than 100 blocks
+deep (faucet and coinbase: only on the synthetic lab chain, for development
+and tests):
 
 | Route | What |
 | --- | --- |
@@ -249,7 +252,7 @@ the synthetic lab chain, for development and tests):
 | `GET /v1/root?height=<h>` | a block's merkle root, for SPV |
 | `GET /v1/tx/{txid}/beef` | the transaction's Atomic BEEF |
 | `GET /v1/tx/{txid}/status` | its status |
-| `POST /v1/faucet` | `{"pubkey":<33-byte hex>,"sats":n}` returns `{"tx":<raw hex>}`, a mined lab coinbase to the key's P2PKH (coinbase: lab chain only) |
+| `POST /v1/faucet` | `{"pubkey":<33-byte hex>,"sats":n}` returns `{"tx":<raw hex>}`, a mined lab faucet transaction paying the key's P2PKH (faucet: lab chain only) |
 
 `station.LabChainHandler` mounts the same in process. There is no real
 broadcast path and no mainnet or testnet support; `station.Chain` is the
@@ -318,7 +321,7 @@ comments.
 | F7 | a stale funded-state feed holds one credit window, then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; an N-credit-window contract term is a possible later upgrade |
 | F8 | an exhausted payee key window throttles after one credit window | the agent reads it as a stale control input and evaluates nothing meanwhile |
 | F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; close pays `"<channel_id> close"`, carried in every key window; contract v3 has no `operator_output` |
-| | shared routines come from bcommon rather than being duplicated | `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `verify` (the SPV verdict) |
+| | shared routines come from bcommon rather than being duplicated | `commit` (roots), `pushdrop` (the anyone-counterparty derivation); not `verify`, the carrier SPV with no finality rule: funding and settlement are payments and go through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)) |
 
 Contract v3 has no `operator_output`: a contract carrying it on either party
 is refused as an unknown key, and the refusal names it

@@ -24,9 +24,9 @@ release's `SHA256SUMS`. The image is described [below](#container-image).
 
 The only supported network is bflow's synthetic lab chain, served by
 `bflow-sim chain` on loopback (or in process by `bflow-sim`). There is no
-mainnet or testnet support. Every coin on the lab chain is a lab coinbase
-from its faucet or from mining (coinbase: only on the synthetic lab chain,
-for development and tests).
+mainnet or testnet support. Every coin on the lab chain is minted by its
+faucet (faucet and coinbase: only on the synthetic lab chain, for
+development and tests).
 
 Three rules hold for every command:
 
@@ -49,7 +49,7 @@ Three rules hold for every command:
 | Flag | Default | Notes |
 | --- | --- | --- |
 | `-key-file` | none | identity private key: one line of 64 lowercase hex characters (32 bytes), file at most 256 bytes. Not on `bflow-agent`, which holds no private key |
-| `-lab-key` | none | LAB ONLY: a deterministic lab identity from a label (`payer`, `payee`, ...). Give `-key-file` or `-lab-key`, never both, never neither |
+| `-lab-key` | none | LAB ONLY: a deterministic lab identity from a label (`payer`, `payee`, ...). Give `-key-file` or `-lab-key`, never both, never neither. Not on `bflow-agent` |
 | `-chain` | `127.0.0.1:18332`; none on the agent | the lab chain API (`bflow-sim chain`). The payer also takes every deposit from its faucet (coinbase: only on the synthetic lab chain, for development and tests). Optional on the agent, where it is the header source for the refund window |
 | `-schedule` | the labeled example | a `bflow-rates-v1` rate-schedule file; repeatable. When given, only the listed schedules are held, so list every schedule the contract pins |
 | `-meter` | `none` | the meter adapter; see [Meter specs](#meter-specs) |
@@ -137,8 +137,9 @@ link in one process on a virtual clock and checks 30 invariants.
 ### `bflow-sim chain`
 
 Serves the lab chain and its faucet ([architecture.md](architecture.md#the-lab-chain)).
-The faucet and `POST /v1/mine` mint lab coinbases (coinbase: only on the
-synthetic lab chain, for development and tests).
+The faucet mints lab faucet transactions and `POST /v1/mine` mines lab
+coinbases (faucet and coinbase: only on the synthetic lab chain, for
+development and tests).
 
 | Flag | Default | Notes |
 | --- | --- | --- |
@@ -305,9 +306,10 @@ sha256sum rates.json
 
 ## Container image
 
-`ghcr.io/lightwebinc/bflow:<version>` is published per release (linux,
-amd64 and arm64); `make docker-build` builds the same image locally as
-`bflow:<version>` and `bflow:dev`.
+`ghcr.io/lightwebinc/bflow:<version>` is published by a manual workflow
+for a released version (linux/amd64), so not every release has an image;
+`make docker-build` builds the same image locally as `bflow:<version>` and
+`bflow:dev`.
 
 | Property | Value |
 | --- | --- |
