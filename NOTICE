@@ -41,10 +41,10 @@ it ships inside the release archives and the container image.
   github.com/lightwebinc/bcommon                 Apache License 2.0
   github.com/decred/dcrd/dcrec/secp256k1/v4      ISC License
 
-go-sdk is under the Apache License 2.0 from v1.7.5, the version bflow
-builds on. Earlier versions were under the Open BSV License Version 5,
+go-sdk is under the Apache License 2.0 from v1.7.5; bflow builds on
+v1.7.8. Versions before v1.7.5 were under the Open BSV License Version 5,
 whose grant was revocable and limited to the BSV Blockchains; those terms
-do not apply to v1.7.5.
+do not apply from v1.7.5.
 
 Section 4(d) of the Apache License asks for more than its text: where a
 module ships a NOTICE file, its attribution notices travel too. Three of

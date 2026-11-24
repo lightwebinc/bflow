@@ -77,7 +77,7 @@ configuration. bflow: one set of packages; the contract's
 | 3. The settlement layer is unit-blind | `COMMITMENT` carries cumulative satoshis and a summary hash only; units live in leaves and dims, rates in the pinned schedule. |
 | 4. One admission authority | In bound mode the gate is exported state (the feed). The broker suspend path is the named `enforce.Escalator` seam; the listener admission input is a network question (seams.md). |
 | 5. Edges hold no value | `bflow-agent` verifies with public keys only: the payer's identity from the contract, the pinned payee identity, and leg and settlement keys from payee-signed descriptors. A test asserts no agent field can hold a key and its channel core cannot counter-sign. |
-| 6. Adopt, don't reinvent | go-sdk v1.7.5 for transactions, scripts, BRC-42, BEEF, SPV; the native libsecp256k1 backend through go-sdk's `transaction/bdk`; bcommon v0.35.1 for RFC 6962 roots (`commit`) and the anyone-counterparty derivation (`pushdrop`); payments verify through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)). Every externally supplied key passes the strict decred gate first (go-sdk v1.7.5 accepts a compressed key with x >= p). go-wallet-toolbox and ARC are seams, not used. |
+| 6. Adopt, don't reinvent | go-sdk v1.7.8 for transactions, scripts, BRC-42, BEEF, SPV; the native libsecp256k1 backend through go-sdk's `transaction/bdk`; bcommon v0.40.0 for RFC 6962 roots (`commit`) and the anyone-counterparty derivation (`pushdrop`); payments verify through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)). Every externally supplied key passes the strict decred gate first (go-sdk v1.7.5 accepts a compressed key with x >= p). go-wallet-toolbox and ARC are seams, not used. |
 
 ## Terminology
 
@@ -177,7 +177,7 @@ bflow's lane (`internal/lane`):
   PoC bounds with labeled values; admission control proper is a seam.
 
 **PoC simplification S2 (session).** No BRC-103/104 at the wire (design 3.15:
-bound mode needs none, and go-sdk v1.7.5's auth message parses identity keys
+bound mode needs none, and go-sdk's auth message parses identity keys
 without the strict gate). `lane.Session` is the seam; with BRC-103 the
 envelope body becomes the general-message payload and BRC-103's nonces
 replace the nonce window.

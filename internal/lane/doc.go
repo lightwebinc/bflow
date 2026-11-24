@@ -28,9 +28,10 @@
 // DESIGN adopts BRC-103/104 mutual authentication for sovereign sessions.
 // This PoC lane does not use it at the wire (design 3.15): bound mode needs
 // no handshake (the consumer's tunnel is the session and every message is
-// signed regardless), and go-sdk v1.7.5's auth message parses identity keys
-// with a parser that accepts non-canonical keys, so a BRC-103 wire needs a
-// transport that gates the raw key through keys.ParsePubKey first. Session is
+// signed regardless), and go-sdk's auth message parses identity keys
+// without the strict gate (through v1.7.6 its parser accepted non-canonical
+// keys), so a BRC-103 wire needs a transport that gates the raw key through
+// keys.ParsePubKey first. Session is
 // the seam: a BRC-103 transport implements it, the envelope body becomes the
 // general-message payload, lane_seq stays inside it, and BRC-103's nonces
 // replace the lane nonce window. The framing, the ts member and the message

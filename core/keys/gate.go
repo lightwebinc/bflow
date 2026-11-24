@@ -32,7 +32,8 @@ var (
 //  1. it is exactly 33 bytes;
 //  2. its prefix is 0x02 or 0x03;
 //  3. decred's secp256k1.ParsePubKey accepts it (refusing x >= p and points
-//     off the curve; go-sdk v1.7.5's ec.ParsePubKey accepts x >= p);
+//     off the curve; go-sdk's ec.ParsePubKey accepted x >= p through
+//     v1.7.6, and the gate does not rest on the go-sdk pin);
 //  4. decred's SerializeCompressed of the parsed key equals the input.
 //
 // Rules 1 and 2 refuse the uncompressed (0x04) and hybrid (0x06, 0x07)

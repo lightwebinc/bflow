@@ -159,7 +159,7 @@ consume.
 
 ## bcommon
 
-bflow requires bcommon v0.35.1 and uses it where it would otherwise
+bflow requires bcommon v0.40.0 and uses it where it would otherwise
 duplicate it; bflow's wire formats are its own:
 
 | bcommon package | bflow uses it for |
@@ -172,7 +172,7 @@ Not used, because bflow has no such input or its formats differ: `verify`
 settlement are payments, so `settle.VerifyTx` calls go-sdk's `spv.Verify`
 and keeps its own typed-nil tracker refusal, Atomic BEEF subject and size
 checks, and the depth check), `guard`
-(bflow never parses a standalone BUMP; BEEF goes through go-sdk v1.7.5's
+(bflow never parses a standalone BUMP; BEEF goes through go-sdk v1.7.8's
 bounded parser under `settle.MaxBEEFBytes`), `cbor` (bflow's wire formats
 are canonical JSON), `headers` (the SPV header source is the lab chain; a
 real one is the `station.Chain` seam), `goldentest` (bflow's goldens use its
