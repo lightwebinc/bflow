@@ -42,7 +42,7 @@ it ships inside the release archives and the container image.
   github.com/decred/dcrd/dcrec/secp256k1/v4      ISC License
 
 go-sdk is under the Apache License 2.0 from v1.7.5; bflow builds on
-v1.7.8. Versions before v1.7.5 were under the Open BSV License Version 5,
+v1.7.11. Versions before v1.7.5 were under the Open BSV License Version 5,
 whose grant was revocable and limited to the BSV Blockchains; those terms
 do not apply from v1.7.5.
 
