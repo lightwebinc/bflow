@@ -140,7 +140,7 @@ Modules come from the public Go module proxy. `make help` lists the targets.
 ## Dependencies
 
 bflow requires Go 1.27.2, [go-sdk](https://github.com/bsv-blockchain/go-sdk)
-v1.7.8 exactly, and [bcommon](https://github.com/lightwebinc/bcommon)
+v1.7.11 exactly, and [bcommon](https://github.com/lightwebinc/bcommon)
 v0.40.0 for the RFC 6962 roots (`commit`) and the anyone-counterparty
 derivation (`pushdrop`). Funding and settlement evidence is a payment, so it
 goes through go-sdk's `spv.Verify` itself, with its finality and coinbase
