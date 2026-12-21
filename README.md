@@ -10,7 +10,7 @@
 > **Experimental software: proof of concept.** bflow builds on [bstack](https://github.com/lightwebinc/bstack) and [BSV Layered Multicast](https://github.com/lightwebinc/bsv-multicast). It is published to be built on and improved. Interfaces, formats and behavior may change rapidly between releases; pin an exact version.
 
 > [!NOTE]
-> **Deferred.** This proof of concept is not under active development. Dependencies are kept current and CI runs; no features are planned until the commercial seams in [docs/seams.md](docs/seams.md) are taken up.
+> **Restarted 2026-12-21.** After a deferral from 2026-10-10 this proof of concept is under active work again, as the channel of the BEEF over IP program. What it does not do yet is listed under Status. The seams it does not build are in [docs/seams.md](docs/seams.md).
 
 bflow is a runnable proof of concept of **pay-per-flow**: bilateral payment
 channels that settle what two independent meters agreed. A payer and a payee
@@ -141,7 +141,7 @@ Modules come from the public Go module proxy. `make help` lists the targets.
 
 bflow requires Go 1.27.2, [go-sdk](https://github.com/bsv-blockchain/go-sdk)
 v1.7.11 exactly, and [bcommon](https://github.com/lightwebinc/bcommon)
-v0.40.0 for the RFC 6962 roots (`commit`) and the anyone-counterparty
+v0.51.0 for the RFC 6962 roots (`commit`) and the anyone-counterparty
 derivation (`pushdrop`). Funding and settlement evidence is a payment, so it
 goes through go-sdk's `spv.Verify` itself, with its finality and coinbase
 maturity rules. Every externally

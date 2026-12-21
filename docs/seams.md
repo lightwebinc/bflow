@@ -26,7 +26,7 @@ deposits, fees, caps, throttle rates, windows) is a labeled example.
 | Operations | one process per role, a JSON state file rewritten atomically (an accepted commitment is answered only once written; a failing save holds the gate), the journal replayed on restart against the chain answers recorded with it; a channel that does not restore is kept on disk, held on its snapshot and retried (`Server.Failed`, `Server.Sweep`) | `station.Config.StatePath`; the station's journal and snapshot | HA and replicated channel state, journal compaction (the file is rewritten whole per step, so a busy channel costs O(n^2) writes toward its 256 MiB bound), metrics and alerts (gate states, time in lapse, refusals by reason, under-capped channels, failed restores, failing saves), DR drills, and resyncing a verify-only agent from a checkpoint after the tee ring passed it (`ErrTeeWrapped`) |
 | Scale | one agent per channel, one station per channel | the funded-state feed, the tee, leg descriptors and key windows | operator-wide funded evaluation across edges, claim batching, channels sharded by id |
 | BRC-103/104 sessions | the loopback lane with signed envelopes, replay window and freshness | `lane.Session` | a BRC-103 transport that gates identity keys strictly, with BRC-103 nonces replacing the lane nonce window; certificates for inter-domain peers |
-| Broadcast and receipts | the lab chain's loopback API, mining on demand, BUMPs minted by the lab chain | `station.Chain` (`Submit`, `AtomicBEEF`, header source), `settle.Broadcaster` | ARC with mined-status callbacks and BUMP receipts, or the operator's fabric-native transaction ingress lane; the BRC-135 header lane as the SPV header source |
+| Broadcast and receipts | the lab chain's loopback API, mining on demand, BUMPs minted by the lab chain | `station.Chain` (`Submit`, `AtomicBEEF`, header source), `settle.Broadcaster` | a broadcaster with the ARC interface (BSV Broadcaster, formerly Arcade) with mined-status callbacks and BUMP receipts, or the operator's fabric-native transaction ingress lane; the header daemon (`bheaderd`) or the BRC-135 header lane as the SPV header source |
 | Net-settle discipline | two prepay half-channels; the net SettlementSummary computed and cross-checked every period | `station.Sovereign.Net`, `settle.BuildNetTx`, `settle.CheckNetTx` | one net transaction per period from the net payer's UTXOs (DESIGN phase 6), with a contract discipline that expresses it |
 | Cooperative re-anchor | a settlement ends its leg and the next leg is funded first (design 3.12 R1), a lab-only reading (design decision F4) | the leg roll in `station` and `channel` | continuing a channel across settlements without a new funding transaction per settlement (design lever 8.1): the design's route outside the lab, required at DESIGN's example cadence |
 
@@ -159,7 +159,7 @@ consume.
 
 ## bcommon
 
-bflow requires bcommon v0.50.0 and uses it where it would otherwise
+bflow requires bcommon v0.51.0 and uses it where it would otherwise
 duplicate it; bflow's wire formats are its own:
 
 | bcommon package | bflow uses it for |
