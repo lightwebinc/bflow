@@ -133,7 +133,7 @@ func (t *Tree) Find(key []byte) (int, bool) {
 
 // Path returns leaf i's RFC 6962 inclusion path (commit.Prove), leaf level
 // first, as sibling hashes only: which side each sibling sits on follows
-// from i and the leaf count (pathShape), as in RFC 6962's own verification.
+// from i and the leaf count (bcommon commit.RootAt), as in RFC 6962's own verification.
 func (t *Tree) Path(i int) ([][32]byte, error) {
 	p, err := commit.Prove(t.hashes, i)
 	if err != nil {
@@ -164,34 +164,8 @@ func UsageRoot(roots map[string][32]byte) ([32]byte, error) {
 	return sha256.Sum256(b), nil
 }
 
-// pathShape is the side of each sibling on the inclusion path of leaf index
-// in an RFC 6962 tree of count leaves, leaf level first: true where the
-// sibling sits to the left (commit.Step.Left). Its length is the path
-// length. The caller checks index < count.
-func pathShape(index, count uint64) []bool {
-	var top []bool // root level first
-	for count > 1 {
-		k := uint64(1)
-		for k*2 < count {
-			k *= 2
-		}
-		if index < k {
-			top = append(top, false)
-			count = k
-		} else {
-			top = append(top, true)
-			index, count = index-k, count-k
-		}
-	}
-	shape := make([]bool, len(top))
-	for i, left := range top {
-		shape[len(top)-1-i] = left
-	}
-	return shape
-}
-
 // RootFromPath recomputes a tree root from a leaf hash, its index, the leaf
-// count and its sibling path, with commit's leaf and node hashes. It
+// count and its sibling path, through bcommon commit.RootAt. It
 // refuses an index at or above the count and a path whose length is not the
 // one RFC 6962 gives that index in a tree of that count. The index and count
 // shape the path; they are not bound into the root, so a proof proves that
@@ -200,20 +174,14 @@ func RootFromPath(leafHash [32]byte, index, count uint64, path [][32]byte) ([32]
 	if count == 0 || count > MaxTreeLeaves {
 		return [32]byte{}, fmt.Errorf("%w: count %d", ErrProof, count)
 	}
-	if index >= count {
+	root, err := commit.RootAt(commit.LeafHash(leafHash), index, count, path)
+	switch {
+	case errors.Is(err, commit.ErrIndex):
 		return [32]byte{}, fmt.Errorf("%w: index %d at or above count %d", ErrProof, index, count)
+	case errors.Is(err, commit.ErrPathLength):
+		return [32]byte{}, fmt.Errorf("%w: path length %d does not fit index %d of %d", ErrProof, len(path), index, count)
+	case err != nil:
+		return [32]byte{}, fmt.Errorf("%w: %v", ErrProof, err)
 	}
-	shape := pathShape(index, count)
-	if len(path) != len(shape) {
-		return [32]byte{}, fmt.Errorf("%w: path length %d, index %d of %d needs %d", ErrProof, len(path), index, count, len(shape))
-	}
-	cur := commit.LeafHash(leafHash)
-	for i, sib := range path {
-		if shape[i] {
-			cur = commit.NodeHash(sib, cur)
-		} else {
-			cur = commit.NodeHash(cur, sib)
-		}
-	}
-	return cur, nil
+	return root, nil
 }

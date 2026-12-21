@@ -74,10 +74,10 @@ func TestTreeShapes(t *testing.T) {
 	}
 }
 
-// TestPathShapeIsCommits: the side of every sibling, derived from the index
+// TestPathMatchesCommitProve: the side of every sibling, derived from the index
 // and the count, is the side bcommon's commit.Prove reports, and the path
 // verifies with commit.Verify, for every leaf of every tree up to 70 leaves.
-func TestPathShapeIsCommits(t *testing.T) {
+func TestPathMatchesCommitProve(t *testing.T) {
 	for n := 1; n <= 70; n++ {
 		tr, err := Build(DirEgress, egressLeaves(n))
 		if err != nil {
@@ -88,19 +88,18 @@ func TestPathShapeIsCommits(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			shape := pathShape(uint64(i), uint64(n))
-			if len(shape) != len(want) {
-				t.Fatalf("n=%d i=%d: shape of %d, commit path of %d", n, i, len(shape), len(want))
+			path, _ := tr.Path(i)
+			if len(path) != len(want) {
+				t.Fatalf("n=%d i=%d: path of %d, commit path of %d", n, i, len(path), len(want))
 			}
 			for j := range want {
-				if shape[j] != want[j].Left {
-					t.Fatalf("n=%d i=%d step %d: side differs from commit.Prove", n, i, j)
+				if path[j] != want[j].Hash {
+					t.Fatalf("n=%d i=%d step %d: sibling differs from commit.Prove", n, i, j)
 				}
 			}
 			if !commit.Verify(tr.hashes[i], want, tr.Root()) {
 				t.Fatalf("n=%d i=%d: commit.Verify refused the tree's own path", n, i)
 			}
-			path, _ := tr.Path(i)
 			got, err := RootFromPath(tr.hashes[i], uint64(i), uint64(n), path)
 			if err != nil || got != tr.Root() {
 				t.Fatalf("n=%d i=%d: RootFromPath: %v", n, i, err)
