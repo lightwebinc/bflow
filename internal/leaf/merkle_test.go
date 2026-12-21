@@ -74,10 +74,10 @@ func TestTreeShapes(t *testing.T) {
 	}
 }
 
-// TestPathShapeIsCommits: the side of every sibling, derived from the index
+// TestPathMatchesCommitProve: the side of every sibling, derived from the index
 // and the count, is the side bcommon's commit.Prove reports, and the path
 // verifies with commit.Verify, for every leaf of every tree up to 70 leaves.
-func TestPathShapeIsCommits(t *testing.T) {
+func TestPathMatchesCommitProve(t *testing.T) {
 	for n := 1; n <= 70; n++ {
 		tr, err := Build(DirEgress, egressLeaves(n))
 		if err != nil {
