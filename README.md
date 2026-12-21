@@ -145,8 +145,8 @@ v0.62.0 for the RFC 6962 roots (`commit`) and the anyone-counterparty
 derivation (`pushdrop`). Funding and settlement evidence is a payment, so it
 goes through go-sdk's `spv.Verify` itself, with its finality and coinbase
 maturity rules. Every externally
-supplied public key passes `keys.ParsePubKey` (a strict gate on decred's
-secp256k1) before go-sdk or bcommon sees it. The native signature backend
+supplied public key passes `keys.ParsePubKey` (length and prefix checks in
+front of bcommon's strict `guard.ParsePubKey`) before go-sdk sees it. The native signature backend
 is libsecp256k1 through go-sdk's `transaction/bdk`, compiled in only with
 `-tags bdk` and cgo. The `core/canon`, `core/keys` and `core/contract`
 packages are importable; everything under `internal/` is not.

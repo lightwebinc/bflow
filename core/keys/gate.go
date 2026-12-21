@@ -6,12 +6,11 @@
 package keys
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
-	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	"github.com/lightwebinc/bcommon/guard"
 
 	"github.com/lightwebinc/bflow/core/canon"
 )
@@ -21,25 +20,25 @@ const PubKeyLen = 33
 
 // Gate refusals, testable with errors.Is.
 var (
-	ErrKeyLength       = errors.New("keys: public key is not 33 bytes")
-	ErrKeyPrefix       = errors.New("keys: public key prefix is not 0x02 or 0x03")
-	ErrKeyInvalid      = errors.New("keys: public key is not a valid secp256k1 point")
-	ErrKeyNonCanonical = errors.New("keys: public key is not its own canonical encoding")
+	ErrKeyLength  = errors.New("keys: public key is not 33 bytes")
+	ErrKeyPrefix  = errors.New("keys: public key prefix is not 0x02 or 0x03")
+	ErrKeyInvalid = errors.New("keys: public key is not a valid secp256k1 point in its one encoding")
 )
 
 // ParsePubKey is the strict gate (design 3.13). A key is accepted only if
 //
 //  1. it is exactly 33 bytes;
 //  2. its prefix is 0x02 or 0x03;
-//  3. decred's secp256k1.ParsePubKey accepts it (refusing x >= p and points
-//     off the curve; go-sdk's ec.ParsePubKey accepted x >= p through
-//     v1.7.6, and the gate does not rest on the go-sdk pin);
-//  4. decred's SerializeCompressed of the parsed key equals the input.
+//  3. bcommon guard.ParsePubKey accepts it: x below the field prime, a
+//     point on the curve, and the parsed key writes back as the bytes it was
+//     read from. The check does not rest on the go-sdk pin (go-sdk accepted
+//     x >= p through v1.7.6).
 //
 // Rules 1 and 2 refuse the uncompressed (0x04) and hybrid (0x06, 0x07)
-// encodings decred accepts, and rule 4 pins one encoding per point, so
-// anything keyed on key bytes cannot be confused. Only then is the key handed
-// to go-sdk.
+// encodings, and rule 3 pins one encoding per point, so anything keyed on
+// key bytes cannot be confused. The gate is the portfolio's one strict
+// parser; bflow keeps only its own refusals in front of it, so a caller can
+// tell a wrong length or prefix from a bad point.
 func ParsePubKey(b []byte) (*ec.PublicKey, error) {
 	if len(b) != PubKeyLen {
 		return nil, fmt.Errorf("%w: %d", ErrKeyLength, len(b))
@@ -47,14 +46,7 @@ func ParsePubKey(b []byte) (*ec.PublicKey, error) {
 	if b[0] != 0x02 && b[0] != 0x03 {
 		return nil, fmt.Errorf("%w: 0x%02x", ErrKeyPrefix, b[0])
 	}
-	k, err := secp256k1.ParsePubKey(b)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrKeyInvalid, err)
-	}
-	if !bytes.Equal(k.SerializeCompressed(), b) {
-		return nil, ErrKeyNonCanonical
-	}
-	pub, err := ec.ParsePubKey(b)
+	pub, err := guard.ParsePubKey(b)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrKeyInvalid, err)
 	}
