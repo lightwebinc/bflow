@@ -180,9 +180,9 @@ own lab keys and chain), and the carrier, minting, funding, publishing,
 wallet, lookup and resolution packages (bflow builds 2-of-2 legs and
 commitments, not committed records, and broadcasts only to the lab chain).
 
-Still candidates for bcommon, each in its own change set, never copied: the
-strict public-key gate (every key from the wire still passes bflow's
-`keys.ParsePubKey` before go-sdk or bcommon sees it), the native signature
+The strict public-key gate is bcommon's: `keys.ParsePubKey` checks length
+and prefix, then calls `guard.ParsePubKey`. Still candidates for bcommon,
+each in its own change set, never copied: the native signature
 backend installer, the synthetic lab chain, canonical JSON (if a second
 application needs it), a compact Merkle proof serialization, and the atomic
 file writer. The `PPF` payload, the schemas and the key-id triples are

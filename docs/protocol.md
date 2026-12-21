@@ -512,7 +512,7 @@ reconciled period it covers, summary hash) as the input such posting needs.
 | Payee disappearance | Counter-signed refund; the payer refunds a matured unsettled leg. |
 | Payer disappearance | The payee's refund-safety trigger settles before the refund matures. |
 | Parser attacks | Every wire and file input is bounded before allocation: frames, envelopes, bodies, descriptors, tee responses, faucet traffic, state files, key and schedule files. |
-| Non-canonical keys | Every external key passes the strict decred gate before go-sdk: envelope senders, contract identities, descriptor keys, feed queries, the agent's pinned key. |
+| Non-canonical keys | Every external key passes the strict gate (bcommon `guard.ParsePubKey` behind `keys.ParsePubKey`) before go-sdk: envelope senders, contract identities, descriptor keys, feed queries, the agent's pinned key. |
 
 ## Persistence
 
