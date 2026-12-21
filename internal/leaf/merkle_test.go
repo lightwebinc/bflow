@@ -88,19 +88,18 @@ func TestPathShapeIsCommits(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			shape := pathShape(uint64(i), uint64(n))
-			if len(shape) != len(want) {
-				t.Fatalf("n=%d i=%d: shape of %d, commit path of %d", n, i, len(shape), len(want))
+			path, _ := tr.Path(i)
+			if len(path) != len(want) {
+				t.Fatalf("n=%d i=%d: path of %d, commit path of %d", n, i, len(path), len(want))
 			}
 			for j := range want {
-				if shape[j] != want[j].Left {
-					t.Fatalf("n=%d i=%d step %d: side differs from commit.Prove", n, i, j)
+				if path[j] != want[j].Hash {
+					t.Fatalf("n=%d i=%d step %d: sibling differs from commit.Prove", n, i, j)
 				}
 			}
 			if !commit.Verify(tr.hashes[i], want, tr.Root()) {
 				t.Fatalf("n=%d i=%d: commit.Verify refused the tree's own path", n, i)
 			}
-			path, _ := tr.Path(i)
 			got, err := RootFromPath(tr.hashes[i], uint64(i), uint64(n), path)
 			if err != nil || got != tr.Root() {
 				t.Fatalf("n=%d i=%d: RootFromPath: %v", n, i, err)
