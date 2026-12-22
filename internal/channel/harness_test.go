@@ -16,13 +16,13 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/settle"
-	"github.com/lightwebinc/bflow/internal/sigbackend"
+	"github.com/lightwebinc/bcommon/sigbackend"
 )
 
 func TestMain(m *testing.M) {
 	// Commitments are verified at volume on the payee side: the native
 	// backend where it is compiled in (-tags bdk), the pure-Go path otherwise.
-	sigbackend.InstallDefault()
+	sigbackend.InstallBest()
 	m.Run()
 }
 

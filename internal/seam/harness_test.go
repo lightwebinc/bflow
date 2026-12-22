@@ -15,7 +15,7 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
-	"github.com/lightwebinc/bflow/internal/sigbackend"
+	"github.com/lightwebinc/bcommon/sigbackend"
 	"github.com/lightwebinc/bflow/internal/station"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -31,7 +31,7 @@ const (
 	exInitialSpend = 2_000
 )
 
-func init() { sigbackend.InstallDefault() }
+func init() { sigbackend.InstallBest() }
 
 // vclock is a settable clock (the 1BSV proof runs on virtual time).
 type vclock struct {

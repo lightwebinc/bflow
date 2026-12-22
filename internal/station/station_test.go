@@ -25,12 +25,12 @@ import (
 	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/lane"
 	"github.com/lightwebinc/bflow/internal/meter"
-	"github.com/lightwebinc/bflow/internal/sigbackend"
+	"github.com/lightwebinc/bcommon/sigbackend"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
 func TestMain(m *testing.M) {
-	sigbackend.InstallDefault()
+	sigbackend.InstallBest()
 	os.Exit(m.Run())
 }
 

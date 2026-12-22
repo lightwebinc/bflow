@@ -26,12 +26,12 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 
+	"github.com/lightwebinc/bcommon/sigbackend"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/meter"
-	"github.com/lightwebinc/bflow/internal/sigbackend"
 	"github.com/lightwebinc/bflow/internal/station"
 )
 
@@ -147,7 +147,7 @@ func agentContract(ag *station.Agent) *contract.Contract { return ag.Contract() 
 
 func install(name string) error {
 	if name == "" {
-		sigbackend.InstallDefault()
+		sigbackend.InstallBest()
 		return nil
 	}
 	b, err := sigbackend.Parse(name)

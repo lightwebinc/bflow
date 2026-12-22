@@ -26,10 +26,10 @@ import (
 	"os/signal"
 	"time"
 
+	"github.com/lightwebinc/bcommon/sigbackend"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/meter"
-	"github.com/lightwebinc/bflow/internal/sigbackend"
 	"github.com/lightwebinc/bflow/internal/station"
 )
 
@@ -191,7 +191,7 @@ func isDone(l *station.Link) bool {
 
 func install(name string) error {
 	if name == "" {
-		sigbackend.InstallDefault()
+		sigbackend.InstallBest()
 		return nil
 	}
 	b, err := sigbackend.Parse(name)

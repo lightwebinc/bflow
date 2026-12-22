@@ -29,6 +29,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"github.com/bsv-blockchain/go-sdk/transaction/template/p2pkh"
+	"github.com/lightwebinc/bcommon/headerwork"
 )
 
 // Submission refusals, testable with errors.Is.
@@ -378,7 +379,7 @@ func (c *Chain) mineLocked(extra []chainhash.Hash) (Block, error) {
 		Timestamp:  c.time + c.opts.BlockInterval,
 		Bits:       0x207fffff, // regtest's minimum difficulty; the lab does not check it
 	}
-	if err := grind(h, c.opts.GrindBits); err != nil {
+	if _, err := headerwork.Grind(h, c.opts.GrindBits); err != nil {
 		return Block{}, err
 	}
 	for i, id := range txids {
@@ -583,45 +584,6 @@ func blockPaths(height uint32, txids []chainhash.Hash) ([]*transaction.MerklePat
 		paths[idx] = mp
 	}
 	return paths, root, nil
-}
-
-// leadingZeroBits counts the leading zero bits of a block hash read as the
-// proof-of-work number (display order).
-func leadingZeroBits(h chainhash.Hash) int {
-	n := 0
-	for i := len(h) - 1; i >= 0; i-- {
-		b := h[i]
-		if b == 0 {
-			n += 8
-			continue
-		}
-		for mask := byte(0x80); mask != 0 && b&mask == 0; mask >>= 1 {
-			n++
-		}
-		return n
-	}
-	return n
-}
-
-// grind increments the nonce (and the timestamp when it wraps) until the
-// header's double SHA-256 has at least bits leading zero bits.
-func grind(h *block.Header, bits int) error {
-	if bits < 0 || bits > MaxGrindBits {
-		return fmt.Errorf("labchain: grind bits %d outside [0, %d]", bits, MaxGrindBits)
-	}
-	buf := h.Bytes()
-	for {
-		binary.LittleEndian.PutUint32(buf[68:], h.Timestamp)
-		binary.LittleEndian.PutUint32(buf[76:], h.Nonce)
-		first := sha256.Sum256(buf)
-		if leadingZeroBits(chainhash.Hash(sha256.Sum256(first[:]))) >= bits {
-			return nil
-		}
-		h.Nonce++
-		if h.Nonce == 0 {
-			h.Timestamp++
-		}
-	}
 }
 
 // HeaderStore maps heights to headers and their Merkle roots. It implements

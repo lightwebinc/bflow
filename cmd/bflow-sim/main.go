@@ -24,11 +24,11 @@ import (
 	"os/signal"
 	"time"
 
+	"github.com/lightwebinc/bcommon/sigbackend"
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/labchain"
-	"github.com/lightwebinc/bflow/internal/sigbackend"
 	"github.com/lightwebinc/bflow/internal/station"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -84,7 +84,7 @@ func runMain(args []string) int {
 
 func installBackend(name string) error {
 	if name == "" {
-		sigbackend.InstallDefault()
+		sigbackend.InstallBest()
 		return nil
 	}
 	b, err := sigbackend.Parse(name)

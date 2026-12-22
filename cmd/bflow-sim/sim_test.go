@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lightwebinc/bflow/internal/sigbackend"
+	"github.com/lightwebinc/bcommon/sigbackend"
 )
 
 // TestSimulation runs the whole end-to-end scenario and requires every
@@ -16,7 +16,7 @@ func TestSimulation(t *testing.T) {
 	if testing.Short() {
 		t.Skip("the end-to-end run takes seconds")
 	}
-	sigbackend.InstallDefault()
+	sigbackend.InstallBest()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 	rep, err := Run(ctx, Options{Periods: 14, Dir: t.TempDir()})
