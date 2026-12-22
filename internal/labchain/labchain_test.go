@@ -14,6 +14,7 @@ import (
 	sighash "github.com/bsv-blockchain/go-sdk/transaction/sighash"
 	"github.com/bsv-blockchain/go-sdk/transaction/template/p2pkh"
 
+	"github.com/lightwebinc/bcommon/headerwork"
 	"github.com/lightwebinc/bflow/core/keys"
 )
 
@@ -351,7 +352,7 @@ func TestHeadersAndTracker(t *testing.T) {
 		if !ok {
 			t.Fatalf("no header at %d", h)
 		}
-		if leadingZeroBits(hdr.Hash()) < 10 {
+		if headerwork.LeadingZeroBits(hdr.Hash()) < 10 {
 			t.Fatal("header not ground")
 		}
 		if h > start+1 && hdr.PrevHash != prev {

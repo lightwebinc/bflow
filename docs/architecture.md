@@ -299,7 +299,7 @@ and interface is in [seams.md](seams.md).
 | `internal/enforce` | funded predicate, gate, escalator seam, funded-state feed |
 | `internal/station` | payer and payee stations, payee server, tee, verify-only agent, sovereign pairing, state files |
 | `internal/labchain` | synthetic chain: UTXOs, scripts, lock times, BUMPs, tracker, loopback API and faucet |
-| `internal/sigbackend` | native (`-tags bdk`, cgo) and pure-Go signature backends |
+| bcommon `sigbackend` | native (`-tags bdk`, cgo) and pure-Go signature backends, shared with other applications |
 | `internal/seam` | integration proofs against bgateway and the 1BSV listener record shape (tests only) |
 | `cmd/bflow-sim` | the end-to-end simulation; `chain` serves the lab chain, `contract` prints an example proposal |
 | `cmd/bflow-payer`, `cmd/bflow-payee`, `cmd/bflow-agent` | the daemons |

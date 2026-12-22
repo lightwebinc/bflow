@@ -15,6 +15,7 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 
+	"github.com/lightwebinc/bcommon/sigbackend"
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
@@ -23,7 +24,6 @@ import (
 	"github.com/lightwebinc/bflow/internal/leaf"
 	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/settle"
-	"github.com/lightwebinc/bflow/internal/sigbackend"
 	"github.com/lightwebinc/bflow/internal/station"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
