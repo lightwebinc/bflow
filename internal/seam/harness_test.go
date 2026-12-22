@@ -11,11 +11,11 @@ import (
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 
+	"github.com/lightwebinc/bcommon/sigbackend"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
-	"github.com/lightwebinc/bcommon/sigbackend"
 	"github.com/lightwebinc/bflow/internal/station"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
