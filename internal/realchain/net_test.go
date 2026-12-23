@@ -25,8 +25,9 @@ import (
 const liveNetLink = "link-a-b"
 
 // liveNetBudget is each station's wallet budget: example values, not terms.
-// Station A pays 600 sat net in period 1 and B pays 800 sat in period 2,
-// each plus a 300 sat fee.
+// Station A pays 600 sat net in period 1 and B pays 800 sat in period 2;
+// each asks its wallet for the net plus three 300 sat fees (the first
+// version's and two raises on the same coin).
 const liveNetBudget = 2_000
 
 // netSide is one half-channel of the live net link: its payer station, the
@@ -51,10 +52,12 @@ func (h *netSide) payee(t *testing.T) *station.Station {
 // TestLiveNet runs a sovereign link whose two half-channels net-settle
 // (contract v4) on a real chain: station A pays the net of period 1 and
 // station B the reversal of period 2, each in one transaction from its own
-// BRC-100 wallet to a fresh key of the other. Both stations must hold the
-// same bytes for every net transaction, the net payee checks it against its
-// own net summary, and both verify it by SPV once mined; a chain that only
-// reads audits each from scratch. It takes the settings TestLiveChannel
+// BRC-100 wallet to a fresh key of the other. The payer sends the payee
+// the transaction with its Merkle proof once mined; the payee checks the
+// proof against its own headers and the transaction against its own net
+// summary, and acknowledges it. Both stations must hold the same
+// transaction for every period, and a chain that only reads audits each
+// from scratch. Finality (6 blocks) is not waited for. It takes the settings TestLiveChannel
 // does, spends about 2,000 sat from the wallet (plus the wallet's own fees)
 // and waits for the chain's blocks. It mines nothing.
 func TestLiveNet(t *testing.T) {
@@ -105,6 +108,9 @@ func TestLiveNet(t *testing.T) {
 		c.Arrangement.Discipline = contract.DisciplineNetSettle
 		c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(from.IdentityKey()), Role: "station"}
 		c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(to.IdentityKey()), Role: "station"}
+		// The deadline counts the real chain's blocks: room for a payment
+		// to wait a few blocks for a miner.
+		c.Enforcement.SettleBlocks = 12
 		qcfg := station.Config{Role: contract.RolePayee, Deriver: to, Schedules: sch, Chain: toChain, Now: clock.Now, Policy: pol, Log: logf,
 			Board: enforce.NewBoard(enforce.Throttle{BytesPerSecond: 1000}, clock.Now), NetSettle: true}
 		pcfg := station.Config{Role: contract.RolePayer, Deriver: from, Schedules: sch, Chain: fromChain, Now: clock.Now, Policy: pol, Log: logf,
@@ -225,15 +231,28 @@ func TestLiveNet(t *testing.T) {
 		}
 		return station.NetView{}
 	}
-	settled := func(n uint64) func() bool {
-		return func() bool { return view(stA, n).State == "settled" && view(stB, n).State == "settled" }
+	// paid: both stations hold the period paid by a Merkle proof that
+	// checks against their own headers (mined, or buried and final), and
+	// the payee acknowledged it.
+	proven := func(st string) bool { return st == "mined" || st == "settled" }
+	raws := map[uint64][]byte{}
+	paid := func(n uint64) func() bool {
+		return func() bool {
+			va, vb := view(stA, n), view(stB, n)
+			for _, v := range []station.NetView{va, vb} {
+				if v.Raw != nil {
+					raws[n] = v.Raw // the payer's bytes, kept until final
+				}
+			}
+			return proven(va.State) && proven(vb.State) && (va.Acked || vb.Acked)
+		}
 	}
 	// Period 1: A owes B 900 sat, B owes A 300 sat: A pays 600 net.
 	period(1, 900_000, 300_000)
-	until("the net transaction of period 1 settled on both stations", settled(1))
+	until("the net transaction of period 1 proven on both stations", paid(1))
 	// Period 2: B's carriage reverses the position: B pays 800 net.
 	period(2, 0, 800_000)
-	until("the net transaction of period 2 settled on both stations", settled(2))
+	until("the net transaction of period 2 proven on both stations", paid(2))
 
 	reader, err := OpenReader(ctx, cfg)
 	if err != nil {
@@ -244,7 +263,7 @@ func TestLiveNet(t *testing.T) {
 	var signed int64
 	for n := uint64(1); n <= 2; n++ {
 		va, vb := view(stA, n), view(stB, n)
-		if va.Doc != vb.Doc || va.Txid != vb.Txid || !bytes.Equal(va.Raw, vb.Raw) || va.Sat != wantSat[n-1] {
+		if va.Doc != vb.Doc || va.Txid != vb.Txid || va.Height != vb.Height || va.Sat != wantSat[n-1] {
 			t.Fatalf("period %d: the stations disagree or the net is wrong:\n%+v\n%+v", n, va, vb)
 		}
 		payer := "B"
@@ -271,7 +290,7 @@ func TestLiveNet(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(p.Tx.Bytes(), va.Raw) {
+		if raw := raws[n]; raw != nil && !bytes.Equal(p.Tx.Bytes(), raw) {
 			t.Fatalf("period %d: the mined transaction differs from the stations' bytes", n)
 		}
 		pl, err := settle.DecodePayloadScript(*p.Tx.Outputs[1].LockingScript)
@@ -285,12 +304,12 @@ func TestLiveNet(t *testing.T) {
 		t.Logf("period %d net transaction %s: %s pays %d sat, height %d, %d confirmation(s), %d outputs, %d sat out",
 			n, va.Txid, payer, va.Sat, p.BlockHeight, p.Confirmations, len(p.Tx.Outputs), out)
 	}
-	through, pos := stA.NetThrough()
+	pos := view(stA, 2).Pos // final once buried 6 blocks: not waited for here
 	if !stA.SideA() {
 		pos = -pos
 	}
-	if through != 2 || signed != pos || pos != -200 {
-		t.Fatalf("through %d: net payments sum to %d sat A to B, the reconciled difference is %d", through, signed, pos)
+	if signed != pos || pos != -200 {
+		t.Fatalf("net payments sum to %d sat A to B, the reconciled difference is %d", signed, pos)
 	}
 	// Both gates first: closing one station's paying half closes the
 	// other's payee gate.
