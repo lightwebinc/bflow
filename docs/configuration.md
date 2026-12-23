@@ -116,10 +116,9 @@ refund fee 200 and funding fee 100 satoshis, headroom of
 `lookahead_periods` + 2 periods of recent spend within `prepay_cap_sat`,
 and a period grace of 2 s. Under `net-settle` the net payer pays the settle
 fee on each net transaction and asks its wallet for three fees more than the
-net (room for two replacements on the same coin, each with a higher fee),
-and the net payee refuses a net transaction paying less than 50 satoshis per
-1000 bytes (`Policy.NetMinFeePerKB`; the contract has no fee rate term, so
-this is the station's own floor).
+net (room for two replacements on the same coin, each with a higher fee).
+The net payee sets no fee floor: a net transaction counts once it is mined
+and proven.
 
 ## bflow-agent
 
@@ -357,7 +356,8 @@ must match the contract's `leaf_schema`.
 ## Contract file
 
 The contract is canonical JSON, version 3 or 4 (version 4 is version 3
-plus `enforcement.stale_windows`, and the `net-settle` discipline): keys sorted by byte order at
+plus `enforcement.stale_windows`, the optional `enforcement.settle_blocks`
+and the `net-settle` discipline): keys sorted by byte order at
 every level, no insignificant whitespace, integers only, lowercase hex,
 timestamps RFC 3339 UTC with `Z` and whole seconds. The parser refuses
 unknown keys and any input that is not already canonical; surrounding
@@ -439,7 +439,8 @@ its keys are lab keys):
 | `enforcement.lapse_action` | `throttle` or `drop` |
 | `enforcement.delinquency_action` | `notify`, `suspend` or `close` |
 | `enforcement.dispute_window_sec` | 0 to 31,622,400 |
-| `enforcement.stale_windows` | version 4 only, required: 1 to 4, the credit windows a gate holds a stale control input before it throttles a funded payer (version 3 holds one). Under `net-settle` it is also the hold before an owed period (no accepted net transaction past its due time) lapses the gate with `lapse_action`; an accepted, unmined net transaction only throttles after it. It also sets the resend bound: a net transaction not acknowledged `stale_windows` plus one credit windows after the contract's last period is no longer sent |
+| `enforcement.stale_windows` | version 4 only, required: 1 to 4, the credit windows a gate holds a stale control input before it throttles a funded payer (version 3 holds one). Under `net-settle` it also counts in blocks: a period not proven `settle_blocks` blocks after its end throttles the payee's gate, and one not proven `settle_blocks` times (1 + `stale_windows`) blocks after its end lapses it with `lapse_action`. It also sets the payer's resend bound: past the end of the final period (or two credit windows after the close, if later) plus the stale hold and one credit window, a net transaction is no longer sent, and one still unmined is marked unsettled |
+| `enforcement.settle_blocks` | version 4 only: 1 to 144, default 6 when absent. Under `net-settle`, the blocks the payee's own headers move past a period's end before an unproven period throttles the gate (see `stale_windows`). Both halves of a sovereign link must carry the same value; the funded-state feed carries it |
 | `segments` | an array, at most 64: `{effective_from, rate_schedule_ref}`, each starting after the previous one and before `expires_at`, on a period boundary |
 | `effective_from`, `expires_at` | canonical timestamps; `expires_at` after `effective_from` |
 

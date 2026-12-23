@@ -46,14 +46,15 @@ the meter is synthetic (`meter.Flow5Synth`). A link settles by `prepay`
 v4 `net-settle` discipline, by one net transaction per period from the net
 payer's wallet, checked by the net payee against its own net summary
 (`Sovereign.Step`; [protocol.md](protocol.md#net-settlement-sovereign)).
-Net-settle half-channels hold no deposit. A period counts as paid once one
-of its net transactions is on chain to the confirmation depth: each station
-keeps every transaction of a period it built or checked and verifies each
-every step, and the lane messages are hints. The payer's replacements spend
-the coin of its first transaction, so at most one mines. An unpaid period
-lapses the payee half's gate after the stale hold (one held and not yet
-mined only throttles), and close notices settle one final period on both
-stations; both pay every period through it before the halves close.
+Net-settle half-channels hold no deposit. A period counts as paid only once
+the payee holds its net transaction with a Merkle proof that checks against
+the payee's own headers; the lane messages are hints. The payer's
+replacements spend the coin of its first transaction, so at most one mines.
+Deadlines count blocks on the payee's own headers: an unproven period
+throttles the payee half's gate `settle_blocks` blocks after its end and
+lapses it `settle_blocks * stale_windows` blocks later; a stalled tip
+lapses nothing. Close notices settle one final period on both stations;
+both pay every period through it before the halves close.
 `Sovereign.Step` runs in `bflow-sim` and the tests only: a station refuses a
 net-settle contract unless its configuration says the process runs that
 step (`station.Config.NetSettle`), so `bflow-payer` and `bflow-payee`
@@ -246,8 +247,8 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   `lookahead_periods` periods, at least one; `stale_windows` is a contract
   version 4 term, 1 to 4, and 1 for a version 3 contract), then throttles a
   funded payer, and never drops or escalates on an outage alone (design
-  decision F7, ruling O42). A net-settle payee half's unpaid period is not
-  an outage: past the same hold its gate lapses with `lapse_action`. An agent whose payee key window
+  decision F7, ruling O42). A net-settle payee half's unproven period is not
+  an outage: past its block deadline its gate lapses with `lapse_action`. An agent whose payee key window
   is exhausted cannot verify payment, so it treats that the same way and
   evaluates nothing meanwhile, not even its last verified commitment against
   its growing meter (design decision F8).
