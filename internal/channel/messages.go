@@ -18,6 +18,12 @@ const (
 	TypeSettleIntent     = "SETTLE_INTENT"
 	TypeLegSettled       = "LEG_SETTLED"
 	TypeClose            = "CLOSE"
+	// TypeNetSettlement and TypeNetAck carry a sovereign net settlement
+	// (contract v4 discipline net-settle): the net payer sends its signed
+	// net transaction on its own half-channel's lane, and the net payee
+	// acknowledges the transaction once it has checked it.
+	TypeNetSettlement = "NET_SETTLEMENT"
+	TypeNetAck        = "NET_ACK"
 )
 
 // Open is CHANNEL_OPEN (DESIGN, plus leg and settle_fee_sat, design 3.3
@@ -86,6 +92,20 @@ type LegSettled struct {
 	Leg  uint32
 	Seq  uint32
 	Txid chainhash.Hash
+}
+
+// NetSettlement is NET_SETTLEMENT {period, tx}: period's net transaction,
+// signed by the net payer, in raw bytes.
+type NetSettlement struct {
+	Period uint64
+	Tx     []byte
+}
+
+// NetAck is NET_ACK {period, txid}: the net payee checked period's net
+// transaction txid.
+type NetAck struct {
+	Period uint64
+	Txid   chainhash.Hash
 }
 
 // Close is CLOSE {reason} (design 3.11).

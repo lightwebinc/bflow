@@ -127,6 +127,7 @@ func TestDecodeRefusals(t *testing.T) {
 		"uppercase channel id":  func(c *Contract) { c.ChannelID = strings.ToUpper(c.ChannelID) },
 		"short channel id":      func(c *Contract) { c.ChannelID = c.ChannelID[:62] },
 		"net-settle discipline": func(c *Contract) { c.Arrangement.Discipline = "net-settle" },
+		"postpaid discipline":   func(c *Contract) { c.Arrangement.Discipline = "postpaid" },
 		"unknown mode":          func(c *Contract) { c.Arrangement.Mode = "hybrid" },
 		"unsorted metered":      func(c *Contract) { c.Arrangement.MeteredDirections = []string{DirIngress, DirEgress} },
 		"billed not metered":    func(c *Contract) { c.Arrangement.MeteredDirections = []string{DirIngress} },
@@ -484,5 +485,32 @@ func TestVersion4StaleWindows(t *testing.T) {
 		if _, err := Decode(mutate(t, f)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// Net-settle is a version 4 discipline of sovereign contracts only.
+func TestNetSettleDiscipline(t *testing.T) {
+	sov := func(c *Contract) {
+		c.Version, c.Enforcement.StaleWindows = Version4, 1
+		c.Arrangement.Mode, c.Arrangement.Discipline = ModeSovereign, DisciplineNetSettle
+	}
+	c, err := Decode(mutate(t, sov))
+	if err != nil || !c.NetSettle() {
+		t.Fatalf("v4 sovereign net-settle: %v", err)
+	}
+	for name, f := range map[string]func(c *Contract){
+		"bound": func(c *Contract) { sov(c); c.Arrangement.Mode = ModeBound },
+		"v3": func(c *Contract) {
+			sov(c)
+			c.Version, c.Enforcement.StaleWindows = Version3, 0
+		},
+	} {
+		if _, err := Decode(mutate(t, f)); err == nil {
+			t.Errorf("%s net-settle accepted", name)
+		}
+	}
+	// Version 4 prepay, bound or sovereign, decodes.
+	if _, err := Decode(mutate(t, func(c *Contract) { c.Version, c.Enforcement.StaleWindows = Version4, 4 })); err != nil {
+		t.Fatal(err)
 	}
 }

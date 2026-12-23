@@ -336,20 +336,6 @@ func (p *Payer) Commit(cumulativeSat uint64, s Summary) (*Commitment, error) {
 	return p.signLocked(p.bestSeq+1, cumulativeSat, s)
 }
 
-// ReserveSeq consumes the next seq without signing a commitment, for a
-// sovereign net settlement labeled with this half-channel (settle.NetParams):
-// the recipient's "<channel_id> <seq>" key is then never reused by a later
-// commitment.
-func (p *Payer) ReserveSeq() (uint32, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || p.bestSeq >= settle.MaxSeq {
-		return 0, fmt.Errorf("%w: no seq to reserve", ErrState)
-	}
-	p.bestSeq++
-	return p.bestSeq, nil
-}
-
 // Close signs the close commitment (seq 0xFFFFFFFF, design 3.11) over the
 // final summary, output 0 to the payee's derived "<channel_id> close" key
 // (design decision F9). The payer signs nothing after it.

@@ -42,9 +42,11 @@ const (
 	ModeBound     = "bound"
 	ModeSovereign = "sovereign"
 
-	// DisciplinePrepay is the only discipline the PoC runs. DESIGN's
-	// net-settle (A4 proper) is protocol still to build (design 1.2, 8.2).
-	DisciplinePrepay = "prepay"
+	// DisciplinePrepay is the prepay discipline (every version).
+	// DisciplineNetSettle is DESIGN's net-settle (arrangement A4, phase 6):
+	// contract version 4, sovereign mode only.
+	DisciplinePrepay    = "prepay"
+	DisciplineNetSettle = "net-settle"
 
 	DirEgress  = "egress"
 	DirIngress = "ingress"
@@ -307,6 +309,12 @@ func (c *Contract) ActiveSegment(t time.Time) (ref string, from time.Time, index
 	return ref, from, index
 }
 
+// NetSettle reports whether c settles by net settlement (version 4,
+// discipline net-settle) rather than on its own channel.
+func (c *Contract) NetSettle() bool {
+	return c != nil && c.Arrangement.Discipline == DisciplineNetSettle
+}
+
 // StaleWindowsOf is the credit windows a gate holds a stale control input
 // before it throttles: enforcement.stale_windows in version 4, one in
 // version 3 (and for a reader that does not know the term).
@@ -333,6 +341,17 @@ func (c *Contract) Validate() error {
 	}
 	if err := c.Arrangement.validate(); err != nil {
 		return err
+	}
+	if c.Arrangement.Discipline == DisciplineNetSettle {
+		// Net settlement nets two half-channels between two sovereign
+		// stations (DESIGN "Net settlement (sovereign)"); a bound channel
+		// has one paying side and nothing to net.
+		switch {
+		case c.Version < Version4:
+			return invalid("arrangement.discipline %q needs contract version %d", DisciplineNetSettle, Version4)
+		case c.Arrangement.Mode != ModeSovereign:
+			return invalid("arrangement.discipline %q needs mode %q", DisciplineNetSettle, ModeSovereign)
+		}
 	}
 	if err := c.Parties.validate(); err != nil {
 		return err
@@ -414,8 +433,8 @@ func (a *Arrangement) validate() error {
 	default:
 		return invalid("arrangement.mode %q", a.Mode)
 	}
-	if a.Discipline != DisciplinePrepay {
-		return invalid("arrangement.discipline %q (the PoC runs %q only)", a.Discipline, DisciplinePrepay)
+	if a.Discipline != DisciplinePrepay && a.Discipline != DisciplineNetSettle {
+		return invalid("arrangement.discipline %q (%q or %q)", a.Discipline, DisciplinePrepay, DisciplineNetSettle)
 	}
 	dirs := map[string]bool{DirEgress: true, DirIngress: true}
 	if err := ascendingSubset("arrangement.metered_directions", a.MeteredDirections, dirs); err != nil {

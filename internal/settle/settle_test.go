@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -419,9 +420,10 @@ func TestNetSettlementTx(t *testing.T) {
 	}
 	payload := Payload{ContractHash: h32("contract a to b"), Seq: 4, UsageRoot: h32("root"), SummaryHash: h32("summary")}
 	in := walletInput(t, c, a, "station wallet 1", 20_000)
+	change, _ := P2PKH(a.IdentityKey())
 	params := NetParams{
-		Payer: a, Recipient: b.IdentityKey(), Channel: ch, Seq: 4, ChangeLeg: 1, Payload: payload,
-		NetSat: sum.NetSat, FeeSat: 200, Inputs: []WalletInput{in},
+		Payer: a, Recipient: b.IdentityKey(), Channel: ch, Period: 4, Payload: payload,
+		NetSat: sum.NetSat, FeeSat: 200, Inputs: []WalletInput{in}, ChangeLock: change,
 	}
 	tx, err := BuildNetTx(params)
 	if err != nil {
@@ -430,8 +432,8 @@ func TestNetSettlementTx(t *testing.T) {
 	if len(tx.Outputs) != 3 || tx.Outputs[0].Satoshis != 7_500 || tx.Outputs[2].Satoshis != 20_000-7_500-200 {
 		t.Fatalf("outputs %d", len(tx.Outputs))
 	}
-	// B checks with its own derivation of its "<channel_id> <seq>" key.
-	bKey, _ := keys.PayeeSettlementKey(b, a.IdentityKey(), ch, 4)
+	// B checks with its own derivation of its "<channel_id> net <period>" key.
+	bKey, _ := keys.PayeeNetKey(b, a.IdentityKey(), ch, 4)
 	if err := CheckNetTx(tx, bKey, sum.NetSat, payload); err != nil {
 		t.Fatal(err)
 	}
@@ -440,12 +442,25 @@ func TestNetSettlementTx(t *testing.T) {
 	if err := CheckNetTx(tx, bKey, sum.NetSat, wrong); !errors.Is(err, ErrNet) {
 		t.Fatalf("wrong payload: %v", err)
 	}
+	wrong = payload
+	wrong.SummaryHash = h32("another summary")
+	if err := CheckNetTx(tx, bKey, sum.NetSat, wrong); !errors.Is(err, ErrNet) {
+		t.Fatalf("mismatched summary: %v", err)
+	}
 	if err := CheckNetTx(tx, bKey, sum.NetSat+1, payload); !errors.Is(err, ErrNet) {
 		t.Fatalf("short payment: %v", err)
 	}
-	otherKey, _ := keys.PayeeSettlementKey(b, a.IdentityKey(), ch, 5)
+	if err := CheckNetTx(tx, bKey, sum.NetSat-1, payload); !errors.Is(err, ErrNet) {
+		t.Fatalf("overpayment: %v", err)
+	}
+	otherKey, _ := keys.PayeeNetKey(b, a.IdentityKey(), ch, 5)
 	if err := CheckNetTx(tx, otherKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
 		t.Fatalf("wrong key: %v", err)
+	}
+	// A channel settlement key with the same number is another key.
+	setKey, _ := keys.PayeeSettlementKey(b, a.IdentityKey(), ch, 4)
+	if err := CheckNetTx(tx, setKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
+		t.Fatalf("settlement key: %v", err)
 	}
 	if _, err := (ChainBroadcaster{Chain: c}).Broadcast(ctx, tx); err != nil {
 		t.Fatal(err)
@@ -460,13 +475,15 @@ func TestNetSettlementTx(t *testing.T) {
 
 	// Refusals.
 	for name, f := range map[string]func(p *NetParams){
-		"seq 0":         func(p *NetParams) { p.Seq = 0; p.Payload.Seq = 0 },
-		"payload seq":   func(p *NetParams) { p.Payload.Seq = 9 },
-		"zero net":      func(p *NetParams) { p.NetSat = 0 },
-		"short inputs":  func(p *NetParams) { p.NetSat = 19_900 },
-		"no inputs":     func(p *NetParams) { p.Inputs = nil },
-		"foreign input": func(p *NetParams) { p.Inputs = []WalletInput{walletInput(t, c, b, "station wallet 1", 20_000)} },
-		"nil payer":     func(p *NetParams) { p.Payer = nil },
+		"period 0":       func(p *NetParams) { p.Period = 0; p.Payload.Seq = 0 },
+		"period big":     func(p *NetParams) { p.Period = 1 << 32; p.Payload.Seq = 0 },
+		"payload seq":    func(p *NetParams) { p.Payload.Seq = 9 },
+		"zero net":       func(p *NetParams) { p.NetSat = 0 },
+		"short inputs":   func(p *NetParams) { p.NetSat = 19_900 },
+		"no inputs":      func(p *NetParams) { p.Inputs = nil },
+		"no change lock": func(p *NetParams) { p.ChangeLock = nil },
+		"foreign input":  func(p *NetParams) { p.Inputs = []WalletInput{walletInput(t, c, b, "station wallet 1", 20_000)} },
+		"nil payer":      func(p *NetParams) { p.Payer = nil },
 	} {
 		p := params
 		p.Inputs = []WalletInput{walletInput(t, c, a, "station wallet 2", 20_000)}
@@ -474,6 +491,32 @@ func TestNetSettlementTx(t *testing.T) {
 		if _, err := BuildNetTx(p); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+func TestNetPeriod(t *testing.T) {
+	for _, c := range []struct {
+		prev, pos int64
+		side      Side
+		sat       uint64
+	}{{0, 500, SideA, 500}, {500, 200, SideB, 300}, {200, 200, SideNone, 0}, {-100, 50, SideA, 150}} {
+		if s, n := NetDue(c.prev, c.pos); s != c.side || n != c.sat {
+			t.Errorf("NetDue(%d, %d) = %d %d", c.prev, c.pos, s, n)
+		}
+	}
+	doc := NetPeriod{A: "02aa", B: "03bb", Period: 3, Payer: "a", NetSat: 7, Schema: NetPeriodSchema,
+		AToB: NetHalf{ChannelID: "ab", OwedSat: 10}, BToA: NetHalf{ChannelID: "ba", OwedSat: 3}}
+	b, err := doc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(b), `{"a":"02aa","a_to_b":{"channel_id":"ab","owed_sat":10,`) {
+		t.Fatalf("not canonical: %s", b)
+	}
+	h1, _ := doc.Hash()
+	doc.NetSat = 8
+	if h2, _ := doc.Hash(); h1 == h2 {
+		t.Fatal("hash ignores the amount")
 	}
 }
 

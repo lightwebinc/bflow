@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"encoding/hex"
 	"fmt"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -340,4 +341,68 @@ func DecodeClose(b []byte) (*Close, error) {
 		return nil, wireErr("reason is not a token")
 	}
 	return &Close{Reason: w.Reason}, nil
+}
+
+// MaxNetTxBytes bounds a NET_SETTLEMENT's transaction (64 wallet inputs fit
+// well within it).
+const MaxNetTxBytes = 32 << 10
+
+var netLimits = canon.Limits{MaxBytes: 2*MaxNetTxBytes + 256, MaxDepth: 2, MaxMembers: 8}
+
+type netSettlementWire struct {
+	Period uint64 `json:"period"`
+	Tx     string `json:"tx"`
+}
+
+// Encode writes NET_SETTLEMENT's canonical body.
+func (n *NetSettlement) Encode() ([]byte, error) {
+	if n.Period < 1 || len(n.Tx) == 0 || len(n.Tx) > MaxNetTxBytes {
+		return nil, wireErr("net settlement period %d, %d bytes", n.Period, len(n.Tx))
+	}
+	return canon.Marshal(netSettlementWire{Period: n.Period, Tx: hex.EncodeToString(n.Tx)})
+}
+
+// DecodeNetSettlement reads a canonical NET_SETTLEMENT body.
+func DecodeNetSettlement(b []byte) (*NetSettlement, error) {
+	var w netSettlementWire
+	if err := canon.Unmarshal(b, netLimits, &w); err != nil {
+		return nil, wireErr("net settlement: %v", err)
+	}
+	if w.Period < 1 {
+		return nil, wireErr("net settlement period 0")
+	}
+	tx, err := hexField("tx", w.Tx, -1, MaxNetTxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if len(tx) == 0 {
+		return nil, wireErr("net settlement without a transaction")
+	}
+	return &NetSettlement{Period: w.Period, Tx: tx}, nil
+}
+
+type netAckWire struct {
+	Period uint64 `json:"period"`
+	Txid   string `json:"txid"`
+}
+
+// Encode writes NET_ACK's canonical body.
+func (n *NetAck) Encode() ([]byte, error) {
+	return canon.Marshal(netAckWire{Period: n.Period, Txid: n.Txid.String()})
+}
+
+// DecodeNetAck reads a canonical NET_ACK body.
+func DecodeNetAck(b []byte) (*NetAck, error) {
+	var w netAckWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("net ack: %v", err)
+	}
+	txid, err := txidField("txid", w.Txid)
+	if err != nil {
+		return nil, err
+	}
+	if w.Period < 1 {
+		return nil, wireErr("net ack period 0")
+	}
+	return &NetAck{Period: w.Period, Txid: txid}, nil
 }

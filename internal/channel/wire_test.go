@@ -36,6 +36,7 @@ func TestWireRoundTrips(t *testing.T) {
 		decode func([]byte) (any, error)
 	}
 	o, a, f, cm := sampleOpen(), &OpenAck{Leg: 3, PayeeRefundSig: []byte{0x30, 0x06}}, &Funded{Leg: 1, AtomicBEEF: []byte{1, 1, 1, 1, 9}}, sampleCommitment()
+	ns, na := &NetSettlement{Period: 7, Tx: []byte{1, 0, 0, 0}}, &NetAck{Period: 7, Txid: chainhash.Hash(h32("net"))}
 	r, si, ls, cl := &CommitmentResult{Seq: 17, Reason: ResultAccepted}, &SettleIntent{Leg: 4}, &LegSettled{Leg: 4, Seq: 99, Txid: chainhash.Hash(h32("tx"))}, &Close{Reason: "contract_end"}
 	for name, c := range map[string]codec{
 		"open":       {o, o.Encode, func(b []byte) (any, error) { return DecodeOpen(b) }},
@@ -46,6 +47,8 @@ func TestWireRoundTrips(t *testing.T) {
 		"intent":     {si, si.Encode, func(b []byte) (any, error) { return DecodeSettleIntent(b) }},
 		"settled":    {ls, ls.Encode, func(b []byte) (any, error) { return DecodeLegSettled(b) }},
 		"close":      {cl, cl.Encode, func(b []byte) (any, error) { return DecodeClose(b) }},
+		"net":        {ns, ns.Encode, func(b []byte) (any, error) { return DecodeNetSettlement(b) }},
+		"net ack":    {na, na.Encode, func(b []byte) (any, error) { return DecodeNetAck(b) }},
 	} {
 		b, err := c.encode()
 		if err != nil {
@@ -104,6 +107,19 @@ func TestWireRefusals(t *testing.T) {
 	bad, _ := (&LegSettled{Leg: 1, Seq: 3}).Encode()
 	if _, err := DecodeLegSettled(bad); !errors.Is(err, ErrWire) {
 		t.Fatalf("seq without txid: %v", err)
+	}
+	for name, n := range map[string]*NetSettlement{
+		"period 0": {Period: 0, Tx: []byte{1}}, "no tx": {Period: 1}, "oversized": {Period: 1, Tx: make([]byte, MaxNetTxBytes+1)},
+	} {
+		if _, err := n.Encode(); !errors.Is(err, ErrWire) {
+			t.Errorf("net settlement %s encoded: %v", name, err)
+		}
+	}
+	if _, err := DecodeNetSettlement([]byte(`{"period":0,"tx":"01"}`)); !errors.Is(err, ErrWire) {
+		t.Fatalf("net settlement period 0: %v", err)
+	}
+	if _, err := DecodeNetAck([]byte(`{"period":0,"txid":"` + strings.Repeat("00", 32) + `"}`)); !errors.Is(err, ErrWire) {
+		t.Fatalf("net ack period 0: %v", err)
 	}
 	if _, err := (&Close{Reason: "Bad Reason"}).Encode(); !errors.Is(err, ErrWire) {
 		t.Fatalf("close reason: %v", err)

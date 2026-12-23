@@ -85,6 +85,16 @@ func RefundKeyID(c ChannelID, leg uint32) string {
 	return c.String() + " refund " + strconv.FormatUint(uint64(leg), 10)
 }
 
+// NetKeyID is "<channel_id> net <period>": the net payee's key for a net
+// settlement's output 0 (sovereign net-settle, DESIGN "Net settlement"), the
+// channel id being the net payer's own half-channel. Its own word "net"
+// keeps it apart from every settlement key id (whose last word is a decimal
+// seq) and from the close, fund, change and refund key ids, and the period
+// makes it new every period: no address is reused.
+func NetKeyID(c ChannelID, period uint64) string {
+	return c.String() + " net " + strconv.FormatUint(period, 10)
+}
+
 // LaneKeyID is "<channel_id> lane": the sender's lane and descriptor signing
 // key, counterparty anyone.
 func LaneKeyID(c ChannelID) string { return c.String() + " lane" }
@@ -241,6 +251,23 @@ func PayeeSettlementKey(payee Deriver, payer *ec.PublicKey, c ChannelID, seq uin
 		return nil, errors.New("keys: nil payer key")
 	}
 	return payee.DerivePublicKey(SettlementKeyID(c, seq), Other(payer), true)
+}
+
+// PayeeNetKeyByPayer is the net payee's key "<channel_id> net <period>" as
+// the net payer computes it.
+func PayeeNetKeyByPayer(payer Deriver, payee *ec.PublicKey, c ChannelID, period uint64) (*ec.PublicKey, error) {
+	if payee == nil {
+		return nil, errors.New("keys: nil payee key")
+	}
+	return payer.DerivePublicKey(NetKeyID(c, period), Other(payee), false)
+}
+
+// PayeeNetKey is the net payee's own key "<channel_id> net <period>".
+func PayeeNetKey(payee Deriver, payer *ec.PublicKey, c ChannelID, period uint64) (*ec.PublicKey, error) {
+	if payer == nil {
+		return nil, errors.New("keys: nil payer key")
+	}
+	return payee.DerivePublicKey(NetKeyID(c, period), Other(payer), true)
 }
 
 // PayeeCloseKeyByPayer is the payee's close key "<channel_id> close" as the
