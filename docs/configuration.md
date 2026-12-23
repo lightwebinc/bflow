@@ -114,7 +114,12 @@ refunds, closes.
 Fixed in code (labeled examples, `station.Policy`): settle fee 300,
 refund fee 200 and funding fee 100 satoshis, headroom of
 `lookahead_periods` + 2 periods of recent spend within `prepay_cap_sat`,
-and a period grace of 2 s.
+and a period grace of 2 s. Under `net-settle` the net payer pays the settle
+fee on each net transaction and asks its wallet for three fees more than the
+net (room for two replacements on the same coin, each with a higher fee),
+and the net payee refuses a net transaction paying less than 50 satoshis per
+1000 bytes (`Policy.NetMinFeePerKB`; the contract has no fee rate term, so
+this is the station's own floor).
 
 ## bflow-agent
 

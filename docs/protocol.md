@@ -252,10 +252,10 @@ half-channel a `CLOSE` with `final_period` is a close notice, under
 [Net settlement](#net-settlement-sovereign)), and the three
 messages of a cooperative re-anchor, `REANCHOR_PROPOSE`, `REANCHOR_SIGNED`
 and `REANCHOR_COMPLETE` (fields under
-[Cooperative re-anchor](#cooperative-re-anchor)), and the two messages of net
-settlement, `NET_SETTLEMENT` and `NET_ACK` (under
+[Cooperative re-anchor](#cooperative-re-anchor)), and the three messages of
+net settlement, `NET_SETTLEMENT`, `NET_ACK` and `NET_REFUSED` (under
 [Net settlement](#net-settlement-sovereign); a net transaction is at most
-32 KiB).
+32 KiB, a refusal's reason at most 256 bytes).
 `LEG_SETTLED` carries the txid; the payer fetches the Atomic BEEF from its
 own chain source and SPV-verifies it (PoC choice: the body format is the
 channel package's and carries no BEEF).
@@ -684,80 +684,131 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
    `"<channel_id> net <period>"` on the net payer's half-channel, output 1
    is the PPF payload (the paying half's contract hash, seq = the period,
    its reconciled usage root, and the net summary hash), output 2 is change.
-   It is on file before it leaves, so a restart sends it again and never
-   builds a second one. The payer broadcasts it until its chain takes it and
-   sends `NET_SETTLEMENT {period, tx}` on its half-channel's lane at every
-   step until a `NET_ACK {period, txid}` naming that very transaction comes
-   back, even after its own copy is on chain and after its half has closed.
-   An ack naming another transaction is logged and ignored. The payer
-   submits its own transaction again at every step until it settles; if
-   its chain refuses it for good (its coin spent elsewhere, or its funding
-   never mined), the payer gives it up, takes a fresh wallet coin and builds
-   a replacement for the same period (the same amount to the same key id,
-   a new txid), on file before it leaves, and sends that one.
-6. Resend bound: a transaction not acknowledged once the contract's last
-   period (or the close's final period, if earlier) ended `stale_windows`
-   plus one credit windows ago is recorded final but unacknowledged (event
-   `net_unacked`) and no longer sent; once on chain to depth it no longer
-   holds the ledger back.
-7. The net payee keeps a `NET_SETTLEMENT` only for a period up to its
+   Every input is final (sequence `0xffffffff`). The wallet's coin is kept
+   on file with the period, with its key id, before anything spends it, and
+   every later version of the period's transaction spends that same coin.
+   Each version is on file before it leaves (signing is deterministic, so a
+   restart sends that very transaction again and never builds another), and
+   nothing is built or sent while the state file cannot be saved. The payer
+   broadcasts the current version until its chain takes it and sends
+   `NET_SETTLEMENT {period, tx}` on its half-channel's lane at every step
+   until a `NET_ACK {period, txid}` naming that very transaction comes back,
+   even after its own copy is on chain and after its half has closed. An ack
+   naming another transaction is ignored.
+6. Replacement (at most one payment mines). The payer submits its current
+   version again at every step until one of the period's versions settles.
+   When its chain refuses it for good:
+   - a refusal that is no conflict (the network refuses it, or its coin is
+     unknown): the payer builds a replacement on the same coin with the fee
+     raised by the settle fee, at most twice. It conflicts with every
+     earlier version, so at most one of them can mine.
+   - a conflict (an input already spent by another transaction): when the
+     chain holds another version of the period, that one becomes current.
+     Only when the chain says that every version conflicts, so the coin is
+     spent by a transaction that is none of them, does the payer build a
+     replacement from a fresh wallet coin. Otherwise it replaces nothing.
+   The payer never replaces on its own view of the chain alone: a fresh
+   coin needs that definite verdict on every version. A chain view that
+   wrongly says every version conflicts can make the payer pay twice; that
+   is the one exposure the rule keeps.
+7. Resend bound: the contract's last period (or the close's final period,
+   if earlier) ended `stale_windows` plus one credit windows ago. A
+   transaction not acknowledged by then is recorded final but
+   unacknowledged (event `net_unacked`) and no longer sent; once on chain to
+   depth it no longer holds the ledger back. A period not settled by then is
+   recorded final but unsettled on both stations (event `net_unsettled`),
+   and neither puts anything of it to the chain or sends anything for it
+   again.
+8. The net payee keeps a `NET_SETTLEMENT` only for a period up to its
    ledger's next period plus `lookahead_periods` plus two; it refuses one
    further ahead. It checks the transaction with `CheckNetTx` against its
    own net document (canonical transaction bytes, exactly the net amount to
    its own derived key, the payload at zero value committing to its own
-   period, usage root and summary hash, at most one change output), and
-   puts it to its own chain. Only when its chain holds it (taken now, or
-   already known in the mempool or mined) does the payee record the period
-   as seen, save that to its state file, and then answer `NET_ACK`. A
-   transaction that does not check, or that its chain refuses, is logged
-   and never acknowledged; the period keeps waiting for one that checks.
-   One its chain gives no verdict on (the broadcaster cannot be reached) is
-   kept and put to the chain again at the next step on the payee's own. A
-   `NET_SETTLEMENT` for a period already seen or settled with the same
-   transaction is acknowledged again (the first ack was lost); one with
-   another transaction is refused.
-8. The net payee keeps the seen transaction, submits it again and
-   SPV-verifies it to the contract's `confirmation_depth` at every step
-   until it settles; only then is the period paid. Only a definite verdict
-   of its chain against the transaction (a conflict, a permanent refusal)
-   returns the period to awaiting payment, and then the payee takes a
-   replacement for it. A header source, chain view or transport error, an
-   SPV failure included, changes nothing and is tried again.
-9. The net payee's gate takes the net transactions as its control input. A
-   period not yet paid keeps the control input no fresher than the
-   period's end plus the grace, so it goes stale one credit window later.
-   Staleness alone holds `stale_windows` credit windows, then throttles,
-   and never drops or escalates: a period not reconciled, a peer that
-   cannot be reached, and a period whose transaction the payee's chain
-   accepted but has not mined to depth (mining is not a payment deadline).
-   Non-payment is not an outage: a period is owed when no transaction its
-   chain accepted exists for it at its end plus the grace plus one credit
-   window (nothing received, or received and refused). Once a period has
-   been owed for the `stale_windows` hold, the gate is evaluated with the
-   owed amount and lapses with the contract's `lapse_action` (throttle or
-   drop), and a lapse that lasts escalates as any lapse does. The payment,
-   once verified, restores `funded`.
-10. The net periods are the whole periods of the contract: the last is the
+   period, usage root and summary hash, at most one change output, every
+   input final, and a fee of at least `Policy.NetMinFeePerKB` satoshis per
+   1000 bytes, read from each input's parent as its chain serves it; a
+   parent it cannot fetch now leaves the message for the next step). A
+   transaction that does not check is answered `NET_REFUSED`. One that
+   checks is kept with the period for good (the payee never discards a
+   transaction it checked: it may still mine) and put to its own chain.
+   Only when its chain holds it (taken now, or already known in the mempool
+   or mined) does the payee record the period as seen, save that to its
+   state file, and then answer `NET_ACK`. One its chain refuses is answered
+   `NET_REFUSED` and put to the chain again at every step; one its chain
+   gives no verdict on is put to the chain again too. While one transaction
+   of a period is held, another one for it is kept but not put to the
+   chain (if the payer's coins differ that would pay twice) and is answered
+   `NET_REFUSED`. A `NET_SETTLEMENT` for a period settled with the same
+   transaction, or seen with that transaction held, is acknowledged again
+   (the first ack was lost); one with another transaction for a settled
+   period is refused.
+9. `NET_REFUSED {period, txid, reason}` is the payee's word that it does
+   not hold that transaction. The payer, for its current transaction,
+   clears the acknowledgment, puts it to its own chain again and sends it
+   again; if its own chain refuses it too, it replaces it as in step 6.
+   The chain decides what is paid; the messages are hints.
+10. Every step each station SPV-verifies to the contract's
+    `confirmation_depth` every transaction it keeps for a period not yet
+    final, and the first that verifies settles the period (for the payer,
+    that one becomes current and is sent until acknowledged). Otherwise the
+    payee puts its transactions to its chain again, the current one first:
+    one held makes the period seen and is acknowledged. When none is held
+    any more (a definite verdict against each), a seen period goes back to
+    awaiting payment, owed one credit window from that moment (or from its
+    own due time, if later), and the payee answers `NET_REFUSED`. A header
+    source, chain view or transport error, an SPV failure included, changes
+    nothing and is tried again.
+11. The net payee's gate takes the net transactions as its control input. A
+    period not yet paid keeps the control input no fresher than the
+    period's end plus the grace, so it goes stale one credit window later.
+    Staleness alone holds `stale_windows` credit windows, then throttles,
+    and never drops or escalates: a period not reconciled, a peer that
+    cannot be reached, and a period one of whose transactions the payee's
+    chain holds but has not mined to depth (mining is not a payment
+    deadline). Non-payment is not an outage: a period is owed when its chain
+    holds no transaction for it at its due time, the period's end plus the
+    grace plus one credit window, or for a period that went back to
+    awaiting, the moment it did plus one credit window (nothing received,
+    or received and refused). Once a period has been owed for the
+    `stale_windows` hold, the gate is evaluated with the owed amount and
+    lapses with the contract's `lapse_action` (throttle or drop), and a
+    lapse that lasts escalates as any lapse does. The payment, once
+    verified, restores `funded`.
+12. The net periods are the whole periods of the contract: the last is the
     last period whose end is at or before `expires_at`. A partial period
     after it is never a net period.
-11. Close (`Sovereign.Close`): the final period is the one holding the
-    close time, at most the contract's last period. The closing station
-    sends a close notice, `CLOSE {reason, final_period}` on its paying
-    half's lane, at every step until that half closes (a plain `CLOSE`
-    without `final_period` is the close itself, as before). The peer adopts
-    the notice's final period when it is within the contract and no later
-    period is recorded there (the last recorded period may be it only if
-    it carried nothing), so both stations make the same period final and
-    compute the same document for every period through it; when both close
-    at once each takes the later of the two final periods while its own is
-    not recorded yet. A paying half closes only once every period through
-    the final one is reconciled on both halves, recorded and paid (built
-    and sent), the final one paying any change still carried; until then
-    both halves stay open and each step carries the close on
-    (`Sovereign.Closing`). A closed half still sends and acknowledges net
-    transactions. A net-settle half cannot be closed except this way. A
-    peer that runs a version without close notices refuses the notice body
-    (strict canonical decoding).
+13. Close (`Sovereign.Close`). A close notice the peer has sent already is
+    adopted first; otherwise the final period is the one holding the close
+    time (or the next period not recorded, if later), at most the
+    contract's last period. The closing station sends a close notice,
+    `CLOSE {reason, final_period}` on its paying half's lane, at every step
+    (a plain `CLOSE` without `final_period` is the close itself). Both
+    stations must make the same period final, and a period's document
+    changes by being final only when it carries a change below the
+    minimum. The rule:
+    - the final period is recorded only once the peer's notice names it
+      too, so neither records it as final alone;
+    - the earlier of two final periods wins while it fits on both: a
+      station adopts a notice earlier than its own final period if that
+      period is not recorded yet, or is the last one recorded and carried
+      nothing;
+    - a station that cannot honor the peer's earlier period (it recorded
+      that period with a carry) keeps, or names, a later one: the next
+      period it has not recorded. The peer gives way to the later one a
+      credit window after its own notice went out, if its own final period
+      would not change by not being final;
+    - a peer's notice past the contract's last period is refused.
+    A paying half closes once every period through the final one is
+    reconciled on both halves, recorded and paid (built and sent), the final
+    one paying any change still carried; until then both halves stay open
+    and each step carries the close on (`Sovereign.Closing`). Either message
+    may be lost: a closed paying half sends its notice and its `CLOSE` at
+    every step until the peer's `CLOSE` arrives, and after that answers
+    each notice the peer sends again with its `CLOSE`, up to the resend
+    bound. A closed half still sends and acknowledges net transactions and
+    takes close notices. A net-settle half cannot be closed except this
+    way. A peer that runs a version without close notices refuses the
+    notice body (strict canonical decoding).
 
 ### Payment addresses
 

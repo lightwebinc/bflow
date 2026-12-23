@@ -46,12 +46,14 @@ the meter is synthetic (`meter.Flow5Synth`). A link settles by `prepay`
 v4 `net-settle` discipline, by one net transaction per period from the net
 payer's wallet, checked by the net payee against its own net summary
 (`Sovereign.Step`; [protocol.md](protocol.md#net-settlement-sovereign)).
-Net-settle half-channels hold no deposit. A period counts as paid once its
-net transaction is on chain to the confirmation depth; an unpaid period
-lapses the payee half's gate after the stale hold (one accepted and not
-yet mined only throttles), and a close notice names the final period, the
-one holding the close time, which the peer adopts; both pay every period
-through it before the halves close.
+Net-settle half-channels hold no deposit. A period counts as paid once one
+of its net transactions is on chain to the confirmation depth: each station
+keeps every transaction of a period it built or checked and verifies each
+every step, and the lane messages are hints. The payer's replacements spend
+the coin of its first transaction, so at most one mines. An unpaid period
+lapses the payee half's gate after the stale hold (one held and not yet
+mined only throttles), and close notices settle one final period on both
+stations; both pay every period through it before the halves close.
 `Sovereign.Step` runs in `bflow-sim` and the tests only: a station refuses a
 net-settle contract unless its configuration says the process runs that
 step (`station.Config.NetSettle`), so `bflow-payer` and `bflow-payee`
@@ -104,7 +106,7 @@ payee over TCP on loopback.
 **Messages:** `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT`, `CONTRACT_REJECT`,
 `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `CHANNEL_FUNDED`, `COMMITMENT`,
 `COMMITMENT_RESULT`, `METER_SUMMARY`, `SETTLE_INTENT`, `LEG_SETTLED`,
-`CLOSE`, the re-anchor messages, and `NET_SETTLEMENT` and `NET_ACK`. On BRC-103 they ride as general messages; certificate policy for
+`CLOSE`, the re-anchor messages, and `NET_SETTLEMENT`, `NET_ACK` and `NET_REFUSED`. On BRC-103 they ride as general messages; certificate policy for
 inter-domain peers is a seam.
 
 ## Channel lifecycle
