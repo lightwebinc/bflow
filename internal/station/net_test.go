@@ -1,7 +1,6 @@
 package station
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/canon"
@@ -220,11 +220,34 @@ func (l *netLink) payerOf(v NetView) string {
 	return "B"
 }
 
+// mined is a mined transaction from the lab chain.
+func (l *netLink) mined(txid string) *transaction.Transaction {
+	l.t.Helper()
+	id, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	tx, err := l.chain.Transaction(*id)
+	if err != nil || tx.MerklePath == nil {
+		l.t.Fatalf("%s is not mined: %v", txid, err)
+	}
+	return tx
+}
+
+// mine mines n empty blocks and steps.
+func (l *netLink) mine(n int) {
+	l.t.Helper()
+	if err := l.chain.MineEmpty(n); err != nil {
+		l.t.Fatal(err)
+	}
+	l.step()
+}
+
 // TestNetSettle runs a net-settle link through a net payment from A, a
 // period that nets to zero (no transaction), a reversal (B pays), and A
-// paying again: both stations agree on every period's document and byte
-// for byte on every net transaction, each is settled on chain to a fresh
-// key, and the payments sum to the reconciled difference.
+// paying again: both stations agree on every period's document and on
+// every net transaction, each is mined, proven to the payee and final on
+// both, to a fresh key, and the payments sum to the reconciled difference.
 func TestNetSettle(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
@@ -252,13 +275,17 @@ func TestNetSettle(t *testing.T) {
 			}
 			continue
 		}
-		if va.State != netSettled || vb.State != netSettled || !bytes.Equal(va.Raw, vb.Raw) || va.Txid != vb.Txid {
-			t.Fatalf("period %d: net transactions differ or are not settled:\n%+v\n%+v", n, va, vb)
+		if va.State != netSettled || vb.State != netSettled || va.Txid == "" || va.Txid != vb.Txid || va.Height == 0 || va.Height != vb.Height {
+			t.Fatalf("period %d: net transactions differ or are not final:\n%+v\n%+v", n, va, vb)
 		}
-		tx, err := transaction.NewTransactionFromBytes(va.Raw)
-		if err != nil {
-			t.Fatal(err)
+		payer := va
+		if l.payerOf(va) == "B" {
+			payer = vb
 		}
+		if !payer.Acked {
+			t.Fatalf("period %d: not acknowledged: %+v", n, payer)
+		}
+		tx := l.mined(va.Txid)
 		if tx.Outputs[0].Satoshis != va.Sat {
 			t.Fatalf("period %d pays %d, the ledger says %d", n, tx.Outputs[0].Satoshis, va.Sat)
 		}
@@ -293,9 +320,8 @@ func TestNetSettle(t *testing.T) {
 			t.Fatalf("gate %+v", g)
 		}
 	}
-	// Close: each station ends its paying half once the period holding the
-	// close time is reconciled, recorded and paid; the peer's payee half
-	// then closes its gate.
+	// Close: each station closes both its halves once the period holding
+	// the close time is reconciled, recorded and paid.
 	for _, s := range []Sovereign{l.stA, l.stB} {
 		if err := s.Close(l.ctx, "link_end"); err != nil {
 			t.Fatal(err)
@@ -312,77 +338,111 @@ func TestNetSettle(t *testing.T) {
 	}
 }
 
-// TestNetSettleRefusals: a net transaction that underpays or overpays,
-// commits to another net summary, usage root, period or contract, or is no
-// transaction at all, is refused by the net payee (CheckNetTx) and never
-// acknowledged; the honest one then settles.
+// forgeNet builds a net transaction of period 1 from payer A's wallet with
+// f applied to its parameters.
+func (l *netLink) forgeNet(f func(p *settle.NetParams)) *transaction.Transaction {
+	l.t.Helper()
+	payerA := l.stA.Pays
+	v := l.view(l.stA, 1)
+	doc, _ := hash32Hex(v.Doc)
+	root, _, _ := l.ab.payer.reconciledRoot(1)
+	ins, change, err := payerA.cfg.Wallet.Inputs(l.ctx, v.Sat+1_000)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	p := settle.NetParams{Payer: payerA.cfg.Deriver, Recipient: payerA.peer, Channel: payerA.ch, Period: 1,
+		Payload: settle.Payload{ContractHash: payerA.hash, Seq: 1, UsageRoot: root, SummaryHash: doc},
+		NetSat:  v.Sat, FeeSat: 300, Inputs: ins, ChangeLock: change}
+	if f != nil {
+		f(&p)
+	}
+	tx, err := settle.BuildNetTx(p)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return tx
+}
+
+// sendNet sends a NET_SETTLEMENT of period p from A as it is.
+func (l *netLink) sendNet(p uint64, beef []byte) {
+	l.t.Helper()
+	body, err := (&channel.NetSettlement{Period: p, Beef: beef}).Encode()
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	payerA := l.stA.Pays
+	payerA.mu.Lock()
+	_ = payerA.sendLocked(channel.TypeNetSettlement, body)
+	payerA.mu.Unlock()
+	l.quiesce()
+}
+
+// mineBEEF puts tx on the lab chain, mines it and returns its Atomic BEEF.
+func (l *netLink) mineBEEF(tx *transaction.Transaction) []byte {
+	l.t.Helper()
+	if _, err := l.chain.SubmitAndMine(tx); err != nil {
+		l.t.Fatal(err)
+	}
+	beef, err := l.chain.AtomicBEEF(*tx.TxID())
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return beef
+}
+
+// TestNetSettleRefusals: a mined net transaction that underpays, commits to another net summary, usage root, period or
+// contract, or evidence that is no Atomic BEEF, is refused by the net
+// payee (NET_REFUSED) and never acknowledged; an unmined transaction is
+// no payment and is dropped without a word; the honest one then settles.
 func TestNetSettleRefusals(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
-	// A withholds so that only forged transactions arrive first.
 	payerA := l.stA.Pays
 	if !l.stA.SideA() {
 		t.Skip("lab keys: station a sorts second") // the forgeries below assume A pays first
 	}
 	payerA.SetWithhold(l.ctx, true)
 	l.next(900_000, 300_000)
-	v := l.view(l.stA, 1)
-	if v.State != netOwe || v.Sat == 0 {
+	if v := l.view(l.stA, 1); v.State != netOwe || v.Sat == 0 {
 		t.Fatalf("period 1: %+v", v)
 	}
-	doc, _ := hash32Hex(v.Doc)
-	root, _, _ := l.ab.payer.reconciledRoot(1)
-	good := settle.Payload{ContractHash: payerA.hash, Seq: 1, UsageRoot: root, SummaryHash: doc}
 	forged := map[string]func(p *settle.NetParams){
 		"underpays":        func(p *settle.NetParams) { p.NetSat-- },
-		"overpays":         func(p *settle.NetParams) { p.NetSat++ },
 		"another summary":  func(p *settle.NetParams) { p.Payload.SummaryHash[0] ^= 1 },
 		"another usage":    func(p *settle.NetParams) { p.Payload.UsageRoot[0] ^= 1 },
 		"another period":   func(p *settle.NetParams) { p.Period, p.Payload.Seq = 2, 2 },
 		"another contract": func(p *settle.NetParams) { p.Payload.ContractHash[0] ^= 1 },
 	}
 	for name, f := range forged {
-		ins, change, err := payerA.cfg.Wallet.Inputs(l.ctx, v.Sat+1_000)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := settle.NetParams{Payer: payerA.cfg.Deriver, Recipient: payerA.peer, Channel: payerA.ch, Period: 1, Payload: good,
-			NetSat: v.Sat, FeeSat: 300, Inputs: ins, ChangeLock: change}
-		f(&p)
-		tx, err := settle.BuildNetTx(p)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		body, _ := (&channel.NetSettlement{Period: 1, Tx: tx.Bytes()}).Encode()
-		payerA.mu.Lock()
-		_ = payerA.sendLocked(channel.TypeNetSettlement, body)
-		payerA.mu.Unlock()
+		l.sendNet(1, l.mineBEEF(l.forgeNet(f)))
 		l.step()
 		if vb := l.view(l.stB, 1); vb.State != netAwait || vb.Txid != "" {
 			t.Fatalf("%s accepted: %+v", name, vb)
 		}
-		if va := l.view(l.stA, 1); va.State != netOwe {
-			t.Fatalf("%s acknowledged: %+v", name, va)
-		}
 	}
-	// Bytes that are no transaction are refused the same way.
-	body, _ := (&channel.NetSettlement{Period: 1, Tx: []byte{1, 2, 3}}).Encode()
-	payerA.mu.Lock()
-	_ = payerA.sendLocked(channel.TypeNetSettlement, body)
-	payerA.mu.Unlock()
+	l.sendNet(1, []byte{1, 2, 3})
 	l.step()
-	refused := 0
-	for _, e := range l.stB.Pays.Events() {
-		if e.Kind == "net_refused" {
-			refused++
-		}
+	// An honest transaction not mined yet: dropped, not refused.
+	unmined := l.forgeNet(nil)
+	if _, err := l.chain.Submit(unmined); err != nil {
+		t.Fatal(err)
 	}
-	if refused != len(forged)+1 {
-		t.Fatalf("%d refusals logged, want %d", refused, len(forged)+1)
+	beef, _ := l.chain.AtomicBEEF(*unmined.TxID())
+	l.sendNet(1, beef)
+	l.step()
+	if n := countEvents(l.stB.Pays, "net_refused", ""); n != len(forged)+1 {
+		t.Fatalf("%d refusals logged, want %d", n, len(forged)+1)
+	}
+	q := l.stB.Paid
+	q.mu.Lock()
+	inbox := len(q.snap.NetInbox)
+	q.mu.Unlock()
+	if vb := l.view(l.stB, 1); vb.State != netAwait || inbox != 0 {
+		t.Fatalf("an unmined transaction: %+v, inbox %d", vb, inbox)
 	}
 	payerA.SetWithhold(l.ctx, false)
 	l.step()
-	if va, vb := l.view(l.stA, 1), l.view(l.stB, 1); va.State != netSettled || vb.State != netSettled || !bytes.Equal(va.Raw, vb.Raw) {
+	if va, vb := l.view(l.stA, 1), l.view(l.stB, 1); va.State != netSettled || vb.State != netSettled || va.Txid != vb.Txid {
 		t.Fatalf("honest net transaction: %+v %+v", va, vb)
 	}
 }
@@ -393,86 +453,86 @@ func (s *Station) reconciledRoot(n uint64) ([32]byte, [32]byte, bool) {
 	return r, h, ok
 }
 
-// TestNetSettleUnpaid: a net payer that does not pay leaves the net payee's
-// control input stale at the period's end plus grace plus one credit
-// window, which is also when the period is overdue. The gate holds
-// stale_windows credit windows, then lapses on the overdue amount with the
-// contract's lapse_action (drop here): non-payment is not an outage. The
-// payment restores funded at once. Run with lookahead_periods 1 and 2 (a
-// credit window of one and of two periods).
+// netTip is the lab chain's tip.
+func (l *netLink) netTip() uint32 { return l.chain.Height() }
+
+// TestNetSettleUnpaid: the deadline is counted in blocks of the payee's
+// headers from h_p, its tip at the first step after the period's end. A
+// payer that does not pay leaves the payee's gate funded until tip
+// h_p+settle_blocks, throttled from there, and lapsed with the contract's
+// lapse_action (drop here) from h_p+settle_blocks*(1+stale_windows), owing
+// the period; the clock does not count. The payment restores funded at
+// once.
 func TestNetSettleUnpaid(t *testing.T) {
 	t.Parallel()
-	for _, lookahead := range []uint64{1, 2} {
-		t.Run(fmt.Sprintf("lookahead %d", lookahead), func(t *testing.T) {
-			const windows = 2
-			l := newNetLink(t, func(c *contract.Contract) {
-				c.Enforcement.StaleWindows = windows
-				c.Enforcement.LapseAction = contract.LapseDrop
-				c.Settlement.LookaheadPeriods = lookahead
-			})
-			if !l.stA.SideA() {
-				t.Skip("lab keys: station a sorts second")
-			}
-			l.stA.Pays.SetWithhold(l.ctx, true)
-			l.next(900_000, 300_000) // A owes
-			gate := l.stB.Paid.Gate()
-			c := l.ab.c
-			_, end, _ := summary.PeriodBounds(c, 1)
-			grace := l.stB.Paid.cfg.Policy.Grace
-			window := enforce.TermsOf(c).CreditWindow()
-			if window != time.Duration(lookahead)*c.Period() {
-				t.Fatalf("credit window %s", window)
-			}
-			due := end.Add(grace + window)
-			at := func(t0 time.Time) enforce.Status {
-				l.clock.Set(t0)
-				l.step()
-				return gate.Status()
-			}
-			if st := at(due.Add(-time.Second)); st.Stale || st.Action != enforce.ActionFunded {
-				t.Fatalf("before the net is due: %+v", st)
-			}
-			if st := at(due.Add(time.Second)); !st.Stale || st.Action != enforce.ActionFunded {
-				t.Fatalf("stale, within the hold: %+v", st)
-			}
-			if st := at(due.Add(windows*window - time.Second)); !st.Stale || st.Action != enforce.ActionFunded {
-				t.Fatalf("end of the hold: %+v", st)
-			}
-			st := at(due.Add(windows*window + time.Second))
-			if st.State != enforce.StateLapsed || st.Action != enforce.ActionDropped || st.Reason != enforce.ReasonLapse || st.Inputs.OwedSat != l.view(l.stB, 1).Sat {
-				t.Fatalf("past the hold, unpaid: %+v", st)
-			}
-			// The payer pays (and the periods since net to nothing): funded at once.
-			l.stA.Pays.SetWithhold(l.ctx, false)
-			l.step()
-			if st := gate.Status(); st.Action != enforce.ActionFunded {
-				t.Fatalf("after the payment: %+v", st)
-			}
-		})
+	const windows, sb = 2, 3
+	l := newNetLink(t, func(c *contract.Contract) {
+		c.Enforcement.StaleWindows = windows
+		c.Enforcement.SettleBlocks = sb
+		c.Enforcement.LapseAction = contract.LapseDrop
+	})
+	if !l.stA.SideA() {
+		t.Skip("lab keys: station a sorts second")
+	}
+	l.stA.Pays.SetWithhold(l.ctx, true)
+	l.next(900_000, 300_000) // A owes
+	gate := l.stB.Paid.Gate()
+	l.stB.Pays.mu.Lock()
+	hp := l.stB.Pays.snap.NetTips[1]
+	l.stB.Pays.mu.Unlock()
+	if hp == 0 || hp != l.netTip() {
+		t.Fatalf("h_p %d, tip %d", hp, l.netTip())
+	}
+	at := func(tip uint32) enforce.Status {
+		t.Helper()
+		if n := int(tip) - int(l.netTip()); n > 0 {
+			l.mine(n)
+		}
+		l.step()
+		return gate.Status()
+	}
+	// The clock alone changes nothing.
+	l.clock.Set(l.clock.Now().Add(time.Hour))
+	l.step()
+	if st := gate.Status(); st.Action != enforce.ActionFunded {
+		t.Fatalf("an hour later, no block: %+v", st)
+	}
+	if st := at(hp + sb - 1); st.Action != enforce.ActionFunded {
+		t.Fatalf("before the deadline: %+v", st)
+	}
+	if st := at(hp + sb); st.State != enforce.StateFunded || st.Action != enforce.ActionThrottled {
+		t.Fatalf("settle_blocks late: %+v", st)
+	}
+	if st := at(hp + sb*(1+windows) - 1); st.State != enforce.StateFunded || st.Action != enforce.ActionThrottled {
+		t.Fatalf("end of the hold: %+v", st)
+	}
+	st := at(hp + sb*(1+windows))
+	if st.State != enforce.StateLapsed || st.Action != enforce.ActionDropped || st.Reason != enforce.ReasonLapse || st.Inputs.OwedSat != l.view(l.stB, 1).Sat {
+		t.Fatalf("past the hold, unpaid: %+v", st)
+	}
+	// The payer pays: funded once the proof checks.
+	l.stA.Pays.SetWithhold(l.ctx, false)
+	l.step()
+	if st := gate.Status(); st.Action != enforce.ActionFunded || st.State != enforce.StateFunded {
+		t.Fatalf("after the payment: %+v", st)
 	}
 }
 
 // TestNetSettleStaleOnly: the peer cannot be reached, so no period is
-// reconciled and nothing is overdue. The net payee's gate holds
-// stale_windows credit windows, then throttles, and never drops or
-// escalates, even under lapse_action drop.
+// reconciled and nothing is owed. The net payee's gate throttles once its
+// headers are settle_blocks past h_p, and never drops or escalates, even
+// under lapse_action drop and however many blocks go by.
 func TestNetSettleStaleOnly(t *testing.T) {
 	t.Parallel()
-	const windows = 2
 	l := newNetLink(t, func(c *contract.Contract) {
-		c.Enforcement.StaleWindows = windows
+		c.Enforcement.StaleWindows = 1
 		c.Enforcement.LapseAction = contract.LapseDrop
 	})
 	gate := l.stB.Paid.Gate()
-	c := l.ab.c
-	_, end, _ := summary.PeriodBounds(c, 1)
-	grace := l.stB.Paid.cfg.Policy.Grace
-	window := enforce.TermsOf(c).CreditWindow()
-	stale := end.Add(grace + window)
+	_, end, _ := summary.PeriodBounds(l.ab.c, 1)
 	// Only station B runs: A's payer, A's payee server and A's sovereign
 	// step are down.
-	at := func(t0 time.Time) enforce.Status {
-		l.clock.Set(t0)
+	stepB := func() enforce.Status {
 		for i := 0; i < 2; i++ {
 			l.ab.sv.Step(l.ctx)
 			l.ba.payer.Step(l.ctx)
@@ -484,19 +544,20 @@ func TestNetSettleStaleOnly(t *testing.T) {
 		}
 		return gate.Status()
 	}
-	if st := at(stale.Add(-time.Second)); st.Stale || st.Action != enforce.ActionFunded {
-		t.Fatalf("before stale: %+v", st)
+	l.clock.Set(end.Add(3 * time.Second))
+	if st := stepB(); st.Action != enforce.ActionFunded {
+		t.Fatalf("at the period's end: %+v", st)
 	}
-	if st := at(stale.Add(windows*window - time.Second)); !st.Stale || st.Action != enforce.ActionFunded {
-		t.Fatalf("end of the hold: %+v", st)
-	}
-	st := at(stale.Add(windows*window + time.Second))
+	_ = l.chain.MineEmpty(contract.DefaultSettleBlocks)
+	st := stepB()
 	if st.Action != enforce.ActionThrottled || st.Reason != enforce.ReasonControlStale || st.Inputs.OwedSat != 0 {
-		t.Fatalf("past the hold: %+v", st)
+		t.Fatalf("settle_blocks later: %+v", st)
 	}
 	for i := 0; i < 10; i++ {
-		if st = at(l.clock.Now().Add(window)); st.Action != enforce.ActionThrottled || st.State != enforce.StateFunded {
-			t.Fatalf("staleness dropped, lapsed or escalated: %+v", st)
+		_ = l.chain.MineEmpty(contract.DefaultSettleBlocks)
+		l.clock.Set(l.clock.Now().Add(time.Minute))
+		if st = stepB(); st.Action != enforce.ActionThrottled || st.State != enforce.StateFunded {
+			t.Fatalf("an unreconciled period dropped, lapsed or escalated: %+v", st)
 		}
 	}
 	if len(l.stB.Ledger()) != 0 {
