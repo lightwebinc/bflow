@@ -575,10 +575,17 @@ type snapshot struct {
 	NetOwn   map[uint64]uint64 `json:"net_own,omitempty"`
 	NetMeter *netMeter         `json:"net_meter,omitempty"`
 	NetShort *enforce.Inputs   `json:"net_short,omitempty"`
-	// NetEnd: a net-settle payer half, the final period and this station's
-	// header tip at the first step at or after its end: a period not mined
-	// settle_blocks*(1+stale_windows)+netBury blocks above it is final
-	// unsettled.
+	// NetShortAt: the header tip when the current shortfall was first seen
+	// (stale settle_blocks above it, NetShort from
+	// settle_blocks*(1+stale_windows) above it). NetUnrated: periods whose
+	// own meter could not be rated (stale until a later period rates).
+	NetShortAt *uint32         `json:"net_short_at,omitempty"`
+	NetUnrated map[uint64]bool `json:"net_unrated,omitempty"`
+	// NetEnd: a net-settle payer half, the final period, the highest header
+	// tip read since its end and how many steps found the tip higher (Seen).
+	// A period not mined, and not held by its chain, once Seen is
+	// settle_blocks*(1+stale_windows)+netBury above its own start (netRec
+	// GiveFrom) is final unsettled.
 	NetEnd *netEnd `json:"net_end,omitempty"`
 }
 

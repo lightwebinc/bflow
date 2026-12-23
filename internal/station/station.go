@@ -302,15 +302,21 @@ type Station struct {
 	// netBackoff (net-settle payer half): each period's NET_SETTLEMENT
 	// resend backoff.
 	netBackoff map[uint64]*netBack
+	// netRefusedAt (net-settle payer half): when a NET_REFUSED last made a
+	// period's proof go again; netRefusedIgnored counts those ignored
+	// inside the interval.
+	netRefusedAt      map[uint64]time.Time
+	netRefusedIgnored uint64
 	// saveFail, when set and true, fails the next save (tests).
 	saveFail func() bool
 	// netReconciled, when set, stands in for the reconciled periods of a
 	// net-settle half (tests: a model link without METER_SUMMARY).
 	netReconciled func(n uint64) (floor uint64, hash, root [32]byte, ok bool)
-	// netPeerLateHook and netMeterHook, when set, stand in for
-	// netPeerLateLocked and the NetMeter on file (tests: the model link).
-	netPeerLateHook func() uint64
-	netMeterHook    func() *netMeter
+	// netClosedHook and netMeterHook, when set, stand in for the period
+	// the meter is closed through and the NetMeter on file (tests: the
+	// model link).
+	netClosedHook func() uint64
+	netMeterHook  func() *netMeter
 	// saveErr is the last failed save (nil once a save succeeds): while it
 	// is set the station's promises are not durable (Info.SaveFailing).
 	saveErr error
@@ -1098,7 +1104,11 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		}
 		ms, err := summary.BuildMeterSummary(s.c, n, leaves)
 		if err != nil {
-			s.logLocked("error", "meter summary %d: %v", n, err)
+			// The period is closed on the meter and has no summary: it is
+			// never reconciled (a net-settle link lapses on it at its
+			// deadline, fail closed). Said once, naming the cause.
+			s.logOnceLocked(fmt.Sprintf("meter summary %d", n), "summary_failed",
+				"period %d: this side's METER_SUMMARY cannot be built (%v): the period is never reconciled", n, err)
 			return
 		}
 		body, err := ms.Encode()
