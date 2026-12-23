@@ -47,7 +47,7 @@ GET /v1/funded?subject=<id>      one subject's entry
 The document is canonical JSON, `v: 1`:
 
 ```json
-{"channels":{"<channel id>":{"gate":"funded","payer":"<key>","schema":"bgw-v1","since":"...","state":"funded","subjects":["<id>"]}},
+{"channels":{"<channel id>":{"gate":"funded","payer":"<key>","schema":"bgw-v1","since":"...","stale_windows":1,"state":"funded","subjects":["<id>"]}},
  "credit_window_ms":60000,"generated_at":"2026-09-28T00:00:00Z",
  "payers":{"<key>":{"channels":["<channel id>"],"gate":"funded","since":"...","state":"funded"}},
  "publishers":{"<publisher key>":{"since":"...","state":"throttled"}},
@@ -56,7 +56,9 @@ The document is canonical JSON, `v: 1`:
 ```
 
 (values above are labeled examples). `channels` carries each channel's
-own state, payer, leaf schema and subjects: a consumer that admits a payer
+own state, payer, leaf schema, subjects and `stale_windows` (the contract's
+term, 1 for a version 3 contract; an additive member a reader may ignore,
+and then holds one window): a consumer that admits a payer
 on one named channel (a door taking the channel id as its proof) reads it,
 never the payer's aggregate in `payers`, which an open second channel lifts,
 and checks the schema is the one it meters (a router: `bgw-v1`). A closed
@@ -86,7 +88,9 @@ same bounds and key gate as `enforce.DecodeFeed`.
   A publisher the feed does not list takes the rule's `unknown` state
   (`dropped` by default). A stale or unreachable feed keeps the last
   applied state for the credit window (the rule's, else the feed's
-  `credit_window_ms`), then throttles every publisher. A document generated
+  `credit_window_ms`), then throttles every publisher. bgateway reads one
+  window today; a channel entry's `stale_windows` is there for its router
+  to hold that many windows for a registered channel. A document generated
   longer ago than the window is not applied, so a file whose writer died
   goes stale too.
 - **1BSV consumer edge.** `subjects` is keyed by consumer id, the shape a

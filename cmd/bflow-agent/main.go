@@ -11,7 +11,8 @@
 //	    -http 127.0.0.1:9602 -meter usagerecord:records.jsonl
 //
 // Fail functional: a tee it cannot read changes nothing at once; the gate
-// holds its last state for one credit window, then throttles a funded payer,
+// holds its last state for the contract's stale_windows credit windows (one
+// for contract v3), then throttles a funded payer,
 // and never drops on an outage alone. Its listener and the tee are loopback
 // only. With -header-source the header source for the refund window is a
 // real chain's (a header daemon, or a service whose headers are checked for

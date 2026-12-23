@@ -36,7 +36,7 @@ func exampleScheduleRef(example string) string {
 func exampleContract() *Contract {
 	c := sha256.Sum256([]byte("bflow lab channel 1"))
 	return &Contract{
-		Version:   Version,
+		Version:   Version3,
 		ChannelID: fmt.Sprintf("%x", c[:]),
 		Arrangement: Arrangement{
 			Mode:              ModeBound,
@@ -456,5 +456,33 @@ func TestOperatorOutputRetired(t *testing.T) {
 	other := bytes.Replace(good, []byte(`"role":"operator"`), []byte(`"role":"operator","zz":1`), 1)
 	if err := func() error { _, err := Decode(other); return err }(); !errors.Is(err, canon.ErrRoundTrip) || strings.Contains(err.Error(), "operator_output") {
 		t.Fatalf("another unknown key: %v", err)
+	}
+}
+
+// Version 4 adds enforcement.stale_windows (1 to 4, required); version 3
+// documents keep decoding unchanged and refuse the version 4 key.
+func TestVersion4StaleWindows(t *testing.T) {
+	v4 := func(c *Contract) { c.Version, c.Enforcement.StaleWindows = Version4, 2 }
+	b := mutate(t, v4)
+	c, err := Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"stale_windows":2`) || StaleWindowsOf(c) != 2 {
+		t.Fatalf("v4 stale windows: %s", b)
+	}
+	v3, err := Decode(mutate(t, func(*Contract) {}))
+	if err != nil || StaleWindowsOf(v3) != 1 {
+		t.Fatalf("v3: %v", err)
+	}
+	for name, f := range map[string]func(c *Contract){
+		"v4 without stale_windows": func(c *Contract) { c.Version = Version4 },
+		"v4 stale_windows 5":       func(c *Contract) { c.Version, c.Enforcement.StaleWindows = Version4, 5 },
+		"v3 with stale_windows":    func(c *Contract) { c.Enforcement.StaleWindows = 1 },
+		"version 5":                func(c *Contract) { c.Version, c.Enforcement.StaleWindows = 5, 1 },
+	} {
+		if _, err := Decode(mutate(t, f)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

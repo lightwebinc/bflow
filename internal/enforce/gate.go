@@ -61,8 +61,9 @@ type GateConfig struct {
 	// action (as "notify").
 	Escalator Escalator
 	// StaleAfter is how long the control input may be silent before the
-	// gate holds its state (default one period). The hold lasts one credit
-	// window; then a funded subject is throttled.
+	// gate holds its state (default one period). The hold lasts
+	// stale_windows credit windows (Terms.StaleHold); then a funded subject
+	// is throttled.
 	StaleAfter time.Duration
 	// Now is the clock; default time.Now.
 	Now func() time.Time
@@ -218,9 +219,10 @@ func (g *Gate) applyLocked(now time.Time, fresh bool) (Status, bool, func(Status
 	g.stale = age > g.staleAfter()
 	switch {
 	case g.stale:
-		// Hold the last known state for one credit window; past it a funded
-		// subject is throttled. Nothing is ever dropped for an outage.
-		if age > g.staleAfter()+g.cfg.Terms.CreditWindow() && g.action == ActionFunded {
+		// Hold the last known state for stale_windows credit windows; past
+		// them a funded subject is throttled. Nothing is ever dropped for an
+		// outage.
+		if age > g.staleAfter()+g.cfg.Terms.StaleHold() && g.action == ActionFunded {
 			g.action, g.reason = ActionThrottled, ReasonControlStale
 		}
 	case fresh || g.reason == ReasonControlStale:

@@ -230,10 +230,11 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   writes an evidence record (`-escalations`).
 - **Fail functional:** a silent meter freezes owed; a stale control input
   (the agent's tee, or a payee that cannot save its state) holds the last
-  state for one credit window (`lookahead_periods` periods, at least one),
-  then throttles a funded payer, and never drops or escalates on an outage
-  alone (design decision F7; a tolerance of N credit windows as a contract term
-  is a possible later upgrade, not built). An agent whose payee key window
+  state for `stale_windows` credit windows (a credit window is
+  `lookahead_periods` periods, at least one; `stale_windows` is a contract
+  version 4 term, 1 to 4, and 1 for a version 3 contract), then throttles a
+  funded payer, and never drops or escalates on an outage alone (design
+  decision F7, ruling O42). An agent whose payee key window
   is exhausted cannot verify payment, so it treats that the same way and
   evaluates nothing meanwhile, not even its last verified commitment against
   its growing meter (design decision F8).
@@ -451,8 +452,8 @@ comments.
 | F1 | the `PPF` payload is 104 bytes (the protocol's field list sums to 104) | `settle.PayloadLen`; a test refuses 105 |
 | F2 | usage-root trees are RFC 6962 before any on-chain anchor | built on bcommon's `commit`; no leaf-count binding in the root ([protocol.md](protocol.md#usage-summary-and-merkle-tree)) |
 | F4 | rolling funding legs are a lab-only reading | built, and the default; the cooperative re-anchor used outside the lab is built behind the payer's `-reanchor`, with the rolling leg as its fallback |
-| F7 | a stale funded-state feed holds one credit window, then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; an N-credit-window contract term is a possible later upgrade |
-| F8 | an exhausted payee key window throttles after one credit window | the agent reads it as a stale control input and evaluates nothing meanwhile |
+| F7 | a stale funded-state feed holds `stale_windows` credit windows (one for contract v3), then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; the feed's `channels` entry carries the contract's `stale_windows` for a router to apply (bgateway reads one window today) |
+| F8 | an exhausted payee key window throttles after the stale hold (`stale_windows` credit windows) | the agent reads it as a stale control input and evaluates nothing meanwhile |
 | F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; close pays `"<channel_id> close"`, carried in every key window; contract v3 has no `operator_output` |
 | | shared routines come from bcommon rather than being duplicated | `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `headers`, `publish`, `nodeapi`, `producer`, `walletfund`, `jsonwallet` and `guard` (a real chain); not `verify`, the carrier SPV with no finality rule: funding and settlement are payments and go through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)) |
 

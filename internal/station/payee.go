@@ -1062,7 +1062,7 @@ func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 	if s.saveErr != nil {
 		// Not durable: the gate does not move on state a crash would lose.
 		// The station is its own control plane, so this is a stale control
-		// input: held, then throttled after a credit window, never dropped.
+		// input: held stale_windows credit windows, then throttled, never dropped.
 		s.gate.Tick(now)
 		return
 	}

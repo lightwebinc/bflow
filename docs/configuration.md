@@ -127,7 +127,7 @@ The verify-only edge agent. It has no flag that loads a private key.
 | `-tee` | `127.0.0.1:9601` | the payee's `-http` address |
 | `-http` | `127.0.0.1:9602` | the agent's own feed, `GET /v1/funded` |
 | `-feed-file` | none | also write the feed atomically every tick |
-| `-stale-after` | one contract period | tee silence before the gate holds; the hold lasts one credit window, then a funded payer is throttled, never dropped |
+| `-stale-after` | one contract period | tee silence before the gate holds; the hold lasts the contract's `stale_windows` credit windows (one for contract v3), then a funded payer is throttled, never dropped |
 | `-escalations` | none | as on the payee |
 | `-throttle-bps` | `8333` | LABELED EXAMPLE: as on the payee |
 
@@ -351,7 +351,8 @@ must match the contract's `leaf_schema`.
 
 ## Contract file
 
-The contract is canonical JSON, version 3: keys sorted by byte order at
+The contract is canonical JSON, version 3 or 4 (version 4 is version 3
+plus `enforcement.stale_windows`, and the `net-settle` discipline): keys sorted by byte order at
 every level, no insignificant whitespace, integers only, lowercase hex,
 timestamps RFC 3339 UTC with `Z` and whole seconds. The parser refuses
 unknown keys and any input that is not already canonical; surrounding
@@ -408,7 +409,7 @@ its keys are lab keys):
 
 | Field | Rule |
 | --- | --- |
-| `version` | `3` only |
+| `version` | `3` or `4`; a version 3 document that carries a version 4 key is refused |
 | `channel_id` | 64 lowercase hex; new per (payer, payee). 64 zeros in a `-contract` file draws a fresh one |
 | `arrangement.mode` | `bound` or `sovereign` |
 | `arrangement.discipline` | `prepay` only (net-settle is not built) |
@@ -433,6 +434,7 @@ its keys are lab keys):
 | `enforcement.lapse_action` | `throttle` or `drop` |
 | `enforcement.delinquency_action` | `notify`, `suspend` or `close` |
 | `enforcement.dispute_window_sec` | 0 to 31,622,400 |
+| `enforcement.stale_windows` | version 4 only, required: 1 to 4, the credit windows a gate holds a stale control input before it throttles a funded payer (version 3 holds one) |
 | `segments` | an array, at most 64: `{effective_from, rate_schedule_ref}`, each starting after the previous one and before `expires_at`, on a period boundary |
 | `effective_from`, `expires_at` | canonical timestamps; `expires_at` after `effective_from` |
 

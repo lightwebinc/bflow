@@ -5,9 +5,11 @@
 // The contract is version 3, as in DESIGN: version 2's document plus
 // arrangement.subjects, settlement.reconciliation_tolerance_bp,
 // settlement.amount_threshold_sat, settlement.units_threshold and
-// settlement.prepay_cap_sat (design 3.2 and 3.12 R7). A parser that refuses
-// unknown keys must not share a version number with one that does not know
-// them, so version 2 is not accepted.
+// settlement.prepay_cap_sat (design 3.2 and 3.12 R7), or version 4: version
+// 3's document plus enforcement.stale_windows (ruling O42). A parser that
+// refuses unknown keys must not share a version number with one that does
+// not know them, so version 2 is not accepted, and a version 3 document that
+// carries a version 4 key is refused.
 package contract
 
 import (
@@ -22,8 +24,13 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 )
 
-// Version is the only contract version bflow accepts.
-const Version = 3
+// The contract versions bflow accepts. Version is the newest; version 3
+// documents keep working unchanged.
+const (
+	Version3 = 3
+	Version4 = 4
+	Version  = Version4
+)
 
 // Limits bounds a contract document (and a body carrying one) before it is
 // parsed.
@@ -51,17 +58,21 @@ const (
 	LapseThrottle = "throttle"
 	LapseDrop     = "drop"
 
-	MaxSubjects        = 64
-	MaxSubjectLen      = 128
-	MaxSegments        = 64
-	MaxIntervalSec     = 366 * 24 * 3600
-	MaxJitterPct       = 99
-	MaxPeriods         = 10_000 // lookahead and max_unsettled bounds
-	MaxConfirmation    = 1_000
-	MaxToleranceBp     = 10_000
-	MaxMoneySat        = 21_000_000 * 100_000_000
-	MaxDisputeWindow   = 366 * 24 * 3600
-	MaxRoleLen         = 32
+	MaxSubjects      = 64
+	MaxSubjectLen    = 128
+	MaxSegments      = 64
+	MaxIntervalSec   = 366 * 24 * 3600
+	MaxJitterPct     = 99
+	MaxPeriods       = 10_000 // lookahead and max_unsettled bounds
+	MaxConfirmation  = 1_000
+	MaxToleranceBp   = 10_000
+	MaxMoneySat      = 21_000_000 * 100_000_000
+	MaxDisputeWindow = 366 * 24 * 3600
+	MaxRoleLen       = 32
+	// MaxStaleWindows bounds enforcement.stale_windows (ruling O42): the
+	// credit windows a gate holds the last known state once its control
+	// input is stale, before it throttles.
+	MaxStaleWindows    = 4
 	MaxReasonLen       = 64
 	maxSummaryMembers  = 256
 	delinquencyNotify  = "notify"
@@ -138,11 +149,14 @@ type Settlement struct {
 	UnitsThreshold            uint64 `json:"units_threshold"`
 }
 
-// Enforcement holds the lapse and delinquency terms.
+// Enforcement holds the lapse and delinquency terms. StaleWindows is a
+// version 4 key, required there (1 to MaxStaleWindows) and absent from a
+// version 3 document, which holds for one window (StaleWindowsOf).
 type Enforcement struct {
 	DelinquencyAction string `json:"delinquency_action"`
 	DisputeWindowSec  uint64 `json:"dispute_window_sec"`
 	LapseAction       string `json:"lapse_action"`
+	StaleWindows      uint64 `json:"stale_windows,omitempty"`
 }
 
 // Segment is a forward-only price change: from EffectiveFrom, usage rates
@@ -293,10 +307,26 @@ func (c *Contract) ActiveSegment(t time.Time) (ref string, from time.Time, index
 	return ref, from, index
 }
 
+// StaleWindowsOf is the credit windows a gate holds a stale control input
+// before it throttles: enforcement.stale_windows in version 4, one in
+// version 3 (and for a reader that does not know the term).
+func StaleWindowsOf(c *Contract) uint64 {
+	if c == nil || c.Enforcement.StaleWindows == 0 {
+		return 1
+	}
+	return c.Enforcement.StaleWindows
+}
+
 // Validate checks every term against design 3.2 and the rules above.
 func (c *Contract) Validate() error {
-	if c.Version != Version {
-		return fmt.Errorf("%w: %d (bflow accepts only %d)", ErrVersion, c.Version, Version)
+	if c.Version != Version3 && c.Version != Version4 {
+		return fmt.Errorf("%w: %d (bflow accepts %d and %d)", ErrVersion, c.Version, Version3, Version4)
+	}
+	switch {
+	case c.Version == Version3 && c.Enforcement.StaleWindows != 0:
+		return invalid("enforcement.stale_windows is not a version 3 key")
+	case c.Version == Version4 && (c.Enforcement.StaleWindows < 1 || c.Enforcement.StaleWindows > MaxStaleWindows):
+		return invalid("enforcement.stale_windows %d outside [1, %d] (required in version 4)", c.Enforcement.StaleWindows, MaxStaleWindows)
 	}
 	if _, err := keys.ParseChannelID(c.ChannelID); err != nil {
 		return invalid("channel_id: %v", err)

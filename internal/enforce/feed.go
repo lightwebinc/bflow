@@ -49,13 +49,20 @@ type PayerEntry struct {
 // named channel (a door that takes the channel id as its proof) reads this,
 // never the payer's aggregate, which a second open channel would lift, and
 // checks the schema is the one it meters (a bgw-v1 channel for a router).
+//
+// StaleWindows is the contract's enforcement.stale_windows (1 for a
+// version 3 contract): how many credit windows a consumer of this entry
+// holds it once the feed goes stale, before it throttles a funded payer.
+// It is an additive member, always written by this feed; a reader that
+// ignores it, or reads a feed without it, holds one window.
 type ChannelEntry struct {
-	Gate     State    `json:"gate"`
-	Payer    string   `json:"payer"`
-	Schema   string   `json:"schema"`
-	Since    string   `json:"since"`
-	State    Action   `json:"state"`
-	Subjects []string `json:"subjects"`
+	Gate         State    `json:"gate"`
+	Payer        string   `json:"payer"`
+	Schema       string   `json:"schema"`
+	Since        string   `json:"since"`
+	StaleWindows uint64   `json:"stale_windows,omitempty"`
+	State        Action   `json:"state"`
+	Subjects     []string `json:"subjects"`
 }
 
 // validState and validAction: the feed's vocabularies.
@@ -143,6 +150,9 @@ func DecodeFeed(b []byte) (*Feed, error) {
 		}
 		if !validState(e.Gate) || !validAction(e.State) {
 			return nil, fmt.Errorf("enforce: feed channel %.70s: gate %.20q state %.20q", id, e.Gate, e.State)
+		}
+		if e.StaleWindows > contract.MaxStaleWindows {
+			return nil, fmt.Errorf("enforce: feed channel %.70s: stale_windows %d", id, e.StaleWindows)
 		}
 	}
 	return &f, nil
@@ -245,13 +255,20 @@ func (b *Board) statuses() ([]Status, []Terms) {
 		gs = append(gs, g)
 	}
 	b.mu.Unlock()
-	out := make([]Status, 0, len(gs))
-	terms := make([]Terms, 0, len(gs))
-	for _, g := range gs {
-		out = append(out, g.Status())
-		terms = append(terms, g.Config().Terms)
+	type pair struct {
+		st Status
+		t  Terms
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Channel < out[j].Channel })
+	ps := make([]pair, 0, len(gs))
+	for _, g := range gs {
+		ps = append(ps, pair{g.Status(), g.Config().Terms})
+	}
+	sort.Slice(ps, func(i, j int) bool { return ps[i].st.Channel < ps[j].st.Channel })
+	out := make([]Status, len(ps))
+	terms := make([]Terms, len(ps))
+	for i, p := range ps {
+		out[i], terms[i] = p.st, p.t
+	}
 	return out, terms
 }
 
@@ -312,7 +329,7 @@ func (b *Board) Feed() *Feed {
 			}
 		}
 	}
-	for _, st := range sts {
+	for i, st := range sts {
 		pe, ok := f.Payers[st.Payer]
 		if counts(st) && (!ok || pe.State == "" || st.Action.rank() > pe.State.rank()) {
 			pe.State, pe.Gate, pe.Since = st.Action, st.State, st.Since
@@ -321,7 +338,7 @@ func (b *Board) Feed() *Feed {
 			pe.Channels = append(pe.Channels, st.Channel)
 			subjects := append([]string{}, st.Subjects...)
 			f.Channels[st.Channel] = ChannelEntry{Gate: st.State, Payer: st.Payer, Schema: st.Schema, Since: st.Since,
-				State: st.Action, Subjects: subjects}
+				StaleWindows: max(terms[i].StaleWindows, 1), State: st.Action, Subjects: subjects}
 		}
 		if pe.Channels == nil {
 			pe.Channels = []string{}

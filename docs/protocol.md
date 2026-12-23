@@ -780,9 +780,9 @@ Limits:
   decides from `delinquency_action` (PoC: `notify` keeps the lapse action,
   `suspend` and `close` drop) and writes an evidence record.
 - Fail functional: a silent meter freezes owed; a stale control input (for
-  the agent, the tee) holds the last state for one credit window after it
-  goes stale, then throttles a funded payer, and never drops or escalates on
-  an outage alone.
+  the agent, the tee) holds the last state for `stale_windows` credit
+  windows after it goes stale (one for contract v3), then throttles a funded
+  payer, and never drops or escalates on an outage alone.
 - The funded-state feed: `GET /v1/funded`, `GET /v1/funded?payer=<key>`
   (strict gate on the key), `GET /v1/funded?subject=<id>`, and an atomic JSON
   file. Per-subject states use design 5.1's vocabulary
@@ -809,14 +809,21 @@ and the broker's suspend primitive are seams.
 
 **Reading S10 (stale control).** design 3.14 says a
 silent control plane means "state unchanged". The gate keeps the last known
-state for one credit window after its control input goes stale, then
+state for `stale_windows` credit windows (one for contract v3) after its
+control input goes stale, then
 throttles, and never drops or escalates for staleness alone, the rule the
 protocol's enforcement document states: design 3.12
 R11's treatment generalized from an exhausted key window to any stale
 control input. Design decision F7 applies it to a stale
 funded-state feed (bgateway's router applies the same rule to the feed it
-reads); a tolerance of N credit windows as a contract term is recorded as a
-possible later upgrade and is not built. Design decision F8 bounds the
+reads). **Contract v4 `enforcement.stale_windows`** (ruling O42) sets the
+hold: an integer 1 to 4, required in version 4 and refused outside that
+range; a version 3 contract has no such key and holds one window. The
+payee's gate, the verify-only agent's gate and the feed's per-channel entry
+all carry it: the feed writes `stale_windows` in each `channels` entry (an
+additive member), so a router can hold a stale feed that many windows
+before it throttles that channel's payer; a reader that ignores it holds
+one. Design decision F8 bounds the
 bounded exhausted key window: an agent that lacks the payee key for a
 commitment's seq cannot verify payment, so it reads the condition as a stale
 control input and evaluates nothing until keys arrive, not even its last
