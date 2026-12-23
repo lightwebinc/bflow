@@ -729,6 +729,10 @@ func (s *Station) handlePayeeLocked(ctx context.Context, e *lane.Envelope, raw [
 		cl, err := channel.DecodeClose(e.Body)
 		if err == nil {
 			s.teeLocked(teeEnv, raw)
+			if cl.FinalPeriod != 0 {
+				s.onCloseNoticeLocked(cl)
+				break
+			}
 			s.logLocked("close_requested", "payer requested close: %s", cl.Reason)
 			if s.netSettleLocked() && !s.snap.Closed {
 				// Nothing to settle on the channel: the net transactions did.

@@ -548,6 +548,9 @@ type snapshot struct {
 	NetDone []*netRec          `json:"net_done,omitempty"` // the recent final periods, for reports
 	// NetClose: the sovereign close under way (net.go).
 	NetClose *netClose `json:"net_close,omitempty"`
+	// NetCloseNotice: a net-settle payee half, the peer's close notice (a
+	// CLOSE naming its final period), for the sovereign step to adopt.
+	NetCloseNotice *netClose `json:"net_close_notice,omitempty"`
 	// NetNext: both halves of a net-settle link, the ledger's next period
 	// to record (set by the sovereign step). Reconciled results from it on
 	// are never pruned, and a NET_SETTLEMENT far past it is refused.

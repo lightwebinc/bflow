@@ -23,6 +23,7 @@ import (
 // period stays awaiting: it falls overdue and, past the stale hold, the
 // gate lapses on it.
 func TestNetUnmineableNotAcked(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.Enforcement.StaleWindows = 1 })
 	if !l.stA.SideA() {
 		t.Skip("lab keys")
@@ -91,6 +92,7 @@ func TestNetUnmineableNotAcked(t *testing.T) {
 // sent more than meter.DefaultMaxAhead+4 periods ahead of the peer's
 // reconciliation are refused and only sent again on a new connection.)
 func TestNetLagRecovers(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, nil)
 	const lag = 36
 	for i := 0; i < lag; i++ {
@@ -143,6 +145,7 @@ func TestNetLagRecovers(t *testing.T) {
 // sending it until the payee acknowledges that transaction, so the payee
 // settles the period and its gate stays funded.
 func TestNetLostMessageResent(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
 		t.Skip("lab keys")
@@ -187,6 +190,7 @@ func TestNetLostMessageResent(t *testing.T) {
 // refused; once the file saves, the payee acknowledges and the file holds
 // the period with that transaction.
 func TestNetAckAfterSave(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
 		t.Skip("lab keys")
@@ -245,6 +249,7 @@ func TestNetAckAfterSave(t *testing.T) {
 // canonical serialization (a varint not in its shortest form) is refused
 // and never acknowledged.
 func TestNetNonCanonicalRefused(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
 		t.Skip("lab keys")
@@ -295,16 +300,21 @@ func (badBEEFChain) AtomicBEEF(context.Context, chainhash.Hash) ([]byte, error) 
 	return make([]byte, 40), nil
 }
 
-// TestNetSPVFailureReverts: a seen net transaction that then fails SPV
-// returns its period to awaiting.
-func TestNetSPVFailureReverts(t *testing.T) {
+// TestNetSPVFailureKeepsSeen: a seen net transaction whose SPV check fails
+// (here the chain view serves Atomic BEEF that does not parse) is no
+// verdict on the transaction: the period stays seen with its transaction,
+// is tried again every step, and settles once the chain view serves good
+// evidence.
+func TestNetSPVFailureKeepsSeen(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
 		t.Skip("lab keys")
 	}
 	b := l.stB.Pays
 	b.mu.Lock()
-	b.cfg.Chain = badBEEFChain{b.cfg.Chain}
+	good := b.cfg.Chain
+	b.cfg.Chain = badBEEFChain{good}
 	b.mu.Unlock()
 	l.next(900_000, 300_000)
 	vb := l.view(l.stB, 1)
@@ -312,14 +322,22 @@ func TestNetSPVFailureReverts(t *testing.T) {
 	for _, e := range b.Events() {
 		failed = failed || (e.Kind == "error" && strings.Contains(e.Detail, "does not verify"))
 	}
-	if vb.State != netAwait || vb.Txid != "" || !failed {
+	if vb.State != netSeen || vb.Txid == "" || len(vb.Raw) == 0 || !failed {
 		t.Fatalf("after an SPV failure: %+v (logged %v)", vb, failed)
+	}
+	b.mu.Lock()
+	b.cfg.Chain = good
+	b.mu.Unlock()
+	l.step()
+	if vb2 := l.view(l.stB, 1); vb2.State != netSettled || vb2.Txid != vb.Txid {
+		t.Fatalf("after the chain view recovers: %+v", vb2)
 	}
 }
 
 // TestNetInboxBound: a NET_SETTLEMENT for a period far past the ledger's
 // next period is refused; one within lookahead_periods plus two is kept.
 func TestNetInboxBound(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, nil)
 	l.step() // the sovereign steps set the ledger's next period
 	q := l.stB.Paid
@@ -348,6 +366,7 @@ func TestNetInboxBound(t *testing.T) {
 // minimum_settlement_sat pays nothing and carries the change; a later
 // period pays it once the change carried reaches the minimum.
 func TestNetMinimumCarry(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, nil)
 	if minSat := l.ab.c.Pricing.MinimumSettlementSat; minSat != 546 {
 		t.Fatalf("minimum %d", minSat)
@@ -381,6 +400,7 @@ func TestNetMinimumCarry(t *testing.T) {
 // then closes the halves. A closed paying half still sends its net
 // transaction until the peer acknowledges it.
 func TestNetClosePaysPending(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
 		t.Skip("lab keys")
@@ -449,6 +469,7 @@ func TestNetClosePaysPending(t *testing.T) {
 // TestSovereignCheckTerms: Check refuses two halves that do not share the
 // period terms.
 func TestSovereignCheckTerms(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, nil)
 	for name, f := range map[string]func(c *contract.Contract){
 		"interval":   func(c *contract.Contract) { c.Settlement.IntervalSec = 120 },
@@ -483,6 +504,7 @@ func TestSovereignCheckTerms(t *testing.T) {
 // TestNetSettleNeedsSovereign: a station not declared to run the sovereign
 // net step refuses a net-settle contract, payer and payee alike.
 func TestNetSettleNeedsSovereign(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, nil)
 	for _, st := range []*Station{l.ab.payer, l.ab.payee(t)} {
 		cfg := st.cfg
@@ -493,13 +515,19 @@ func TestNetSettleNeedsSovereign(t *testing.T) {
 	}
 }
 
-// TestNetSeenUnminedOverdue: a net transaction the payee checked and its
-// chain holds, but that is not mined, counts as unpaid: one credit window
-// after it was seen it is overdue, and past the stale hold the gate lapses
-// on it. Once it is mined to depth the period settles and the gate is
-// funded again.
-func TestNetSeenUnminedOverdue(t *testing.T) {
-	l := newNetLink(t, nil)
+// TestNetSeenUnminedStale: a net transaction the payee checked and its
+// chain holds, but that is not mined, is a stale control input and never
+// owed (mining is not a payment deadline): the gate holds stale_windows
+// credit windows, then throttles, and never lapses, drops or escalates on
+// it, even under lapse_action drop. Once it is mined to depth the period
+// settles and the gate is funded again.
+func TestNetSeenUnminedStale(t *testing.T) {
+	t.Parallel()
+	const windows = 2
+	l := newNetLink(t, func(c *contract.Contract) {
+		c.Enforcement.StaleWindows = windows
+		c.Enforcement.LapseAction = contract.LapseDrop
+	})
 	if !l.stA.SideA() {
 		t.Skip("lab keys")
 	}
@@ -515,17 +543,23 @@ func TestNetSeenUnminedOverdue(t *testing.T) {
 	}
 	gate := l.stB.Paid.Gate()
 	terms := enforce.TermsOf(l.ab.c)
-	seen := l.clock.Now()
-	lapse := seen.Add(terms.CreditWindow() + terms.StaleHold())
-	l.clock.Set(lapse.Add(-time.Second))
+	_, end, _ := summary.PeriodBounds(l.ab.c, 1)
+	stale := end.Add(l.stB.Paid.cfg.Policy.Grace + terms.CreditWindow())
+	l.clock.Set(stale.Add(terms.StaleHold() - time.Second))
 	l.step()
-	if st := gate.Status(); st.State != enforce.StateFunded {
-		t.Fatalf("before the hold ends: %+v", st)
+	if st := gate.Status(); st.Action != enforce.ActionFunded || !st.Stale {
+		t.Fatalf("within the hold: %+v", st)
 	}
-	l.clock.Set(lapse.Add(time.Second))
-	l.step()
-	if st := gate.Status(); st.State != enforce.StateLapsed || st.Inputs.OwedSat != vb.Sat || l.view(l.stB, 1).State != netSeen {
-		t.Fatalf("seen, unmined, past the hold: %+v", st)
+	for i := 0; i < 4; i++ {
+		l.clock.Set(stale.Add(terms.StaleHold() + time.Duration(i)*terms.CreditWindow() + time.Second))
+		l.step()
+		st := gate.Status()
+		if st.State != enforce.StateFunded || st.Action != enforce.ActionThrottled || st.Reason != enforce.ReasonControlStale || st.Inputs.OwedSat != 0 || st.Escalated {
+			t.Fatalf("seen, unmined, %d windows past the hold: %+v", i, st)
+		}
+		if v := l.view(l.stB, 1); v.State != netSeen || v.Txid != vb.Txid {
+			t.Fatalf("the seen period changed: %+v", v)
+		}
 	}
 	if _, err := l.chain.Mine(); err != nil {
 		t.Fatal(err)
