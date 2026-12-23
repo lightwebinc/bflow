@@ -22,59 +22,79 @@ package station
 // (submit, BEEF); wrong definite verdicts from a view while the truth
 // holds the transaction (a policy refusal; a conflict, the station's own
 // transactions included), and a view that says it holds a transaction it
-// never passed on; header views that are down, lag a few blocks, or stall
-// at a height for any length of time; the truth reorganizing up to 3
+// never passed on; header views that are down, lag up to 12 blocks
+// (catching up a block a step at the end), or stall at a height for any
+// length of time, and a blip: one station's view holds another block at
+// the top two heights for a step or a few; the truth reorganizing up to 3
 // blocks, a transaction it un-mines evicted and, when there is one, a
 // same-coin version of it put in its place, mined later; mining held
 // back; lane messages dropped, duplicated, delayed and reordered, and the
 // lane down; a station restarted from its state files (Restore) before
 // its step, or crashed in the middle of it: at a broadcast (what it saved
-// by then survives, the broadcast and everything after it do not) or as
-// it sends an acknowledgment; state saves failing; Close called by either
-// station or both at random times. Traffic both ways, zero periods,
-// reversals, changes below the minimum; expires_at on and off a period
-// boundary; lookahead 1..3, stale_windows 1..4, settle_blocks 1..6.
+// by then survives, the broadcast and everything after it do not), as it
+// sends an acknowledgment, or as it sends NET_REFUSED (after the save);
+// state saves failing; Close called by either station or both at any time.
+// Traffic both ways, zero periods, reversals, changes below the minimum;
+// expires_at on and off a period boundary; lookahead 1..3, stale_windows
+// 1..4, settle_blocks 1..6.
 //
 // A third of the seeds make one station hostile, with a random set of:
 // withholding its payments; sending a close notice and then nothing at
 // all; never acknowledging; sending NET_REFUSED for the honest station's
 // transactions at random; sending its own valid proofs for the wrong
-// periods. Liveness is then not checked; safety is, on the honest station.
+// periods; reporting its use low or as zero (the documents bill the lower
+// meter); withholding its METER_SUMMARY on one half from some period on,
+// for minutes or for good. Liveness is then not checked; safety is, on
+// the honest station.
 //
 // Invariants, at every step:
 //   - No period is paid by two transactions on the truth.
 //   - The documents of every period both stations recorded agree, and a
 //     mined honest payment pays its document's amount.
 //   - The payee holds a period paid only with a transaction the truth
-//     mined, and a period final only with one the truth holds mined now.
-//   - A payee's gate is not funded while a period it is owed is past its
-//     stale deadline (h_p+settle_blocks on its own header tip) and no
-//     transaction of it was ever mined on the truth.
-//   - A payee's gate is not funded once its final period has ended.
+//     mined that pays that period's key of the payee at least the
+//     document's amount, and a period final only with one the truth holds
+//     mined now.
+//   - Deadlines are counted from the truth's tip when the payee first held
+//     a period's deadline base (again when a reorg returned it to
+//     awaiting), never from the bases it keeps. A payee's gate is not
+//     funded while a period it is owed, recorded or not, is unproven past
+//     that base plus settle_blocks on the payee's own tip, nor while what
+//     the documents bill falls short of its own meter beyond tolerance
+//     past the lapse distance; nor once its final period has ended.
 //   - An honest payer is never lapsed for a period whose proof the payee
-//     holds on file, still mined on the truth in a block its headers have
-//     (whatever the payee's header stalls before).
+//     holds on file, still mined on the truth in a block its own headers
+//     hold (whatever the payee's header stalls before), and an honest peer
+//     is never held short of the payee's meter.
 //   - Acknowledgments leave only for what is on file.
 //   - Every station's state (open periods, final periods kept, deadline
 //     bases, versions per period, inbox) and the messages it sends in one
 //     step stay under fixed bounds.
+// At the end, with both stations honest: every period settled on both
+// (proofs that a blip refused are sent and proven again), the same final
+// period, documents, position and payments.
 //
 // Where the scheduler is restricted, and why:
-//   - The lane delivers at least one message each half credit window
-//     while faults run. A close is agreed within two credit windows: a
-//     peer whose notices are lost for longer records its final period on
-//     its own, and the two final periods may differ.
+//   - The lane delivers a close notice at least once each half credit
+//     window (other messages it may lose for any length of time). A close
+//     records its final period on the peer's matching notice, or on its
+//     own two credit windows after it was set: notices lost for longer let
+//     one station record that period final (paying the change carried below
+//     the minimum) while the other recorded it as an ordinary period, and
+//     their documents differ (seed 11918).
 //   - A restarted station is held to the gate invariants once it has
 //     stepped (the final period) and read a header tip (the deadlines):
 //     until then its gate is the one on file, as it was when it last
 //     saved.
 //   - Faults stop when the final period (the contract's last, or a
-//     close's) ends: past the payer's resend bound a period not mined is
-//     final unsettled on the payer by design, so liveness is checked on a
-//     quiet drain.
+//     close's) ends, so liveness is checked on a quiet drain: a payer whose
+//     chain view keeps failing it past the final period gives its period
+//     up by design (unsettled), and the books then differ.
 //   - The truth never reorganizes deeper than 3 blocks below its best
 //     tip so far, fewer than netBury: a deeper one would undo what both
 //     stations hold final.
+//   - View fault stretches are short (at most a credit window over 40 s
+//     steps); header faults are not.
 
 import (
 	"context"
@@ -113,6 +133,13 @@ var modelRegressions = map[string]uint64{
 	"close notice lost after the peer closed":      89,
 	"paid while the state file could not be saved": 172,
 	"closes answered forever":                      407,
+	"payer gave up at a stalled tip":               21,
+	"reorg below a deadline base":                  1241,
+	"payer's headers caught up at once":            4284,
+	"close after the contract ended":               4558,
+	"a proof dropped in the step it arrived":       17990,
+	"a BEEF without a proof pushed out a proof":    13013,
+	"a late stale proof pushed out a good one":     16640,
 }
 
 func TestNetModel(t *testing.T) {
@@ -193,6 +220,9 @@ type mView struct {
 	tip     uint32 // the last tip it gave, at step tipStep
 	tipStep int
 	seen    bool
+	// blipTo: through this step the view holds another block at the top
+	// two heights (a header source on a losing fork for a moment).
+	blipTo int
 }
 
 var errModelDown = errors.New("model view: connection reset")
@@ -257,6 +287,9 @@ func (v *mView) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, 
 	if h > v.capTip() {
 		return false, nil
 	}
+	if v.m.stepN <= v.blipTo && h+2 > v.capTip() {
+		return false, nil
+	}
 	return v.m.truth.Tracker().IsValidRootForHeight(ctx, root, h)
 }
 
@@ -301,19 +334,31 @@ func (w *mWallet) Inputs(_ context.Context, sats uint64) ([]settle.WalletInput, 
 }
 
 const (
-	crashSubmit = 1
-	crashAck    = 2
+	crashSubmit  = 1
+	crashAck     = 2
+	crashRefused = 3 // after the save, as NET_REFUSED leaves
 )
 
 // mHostile is what a hostile station does.
 type mHostile struct {
 	withhold, silent, noAck, spamRefused, wrongPeriod bool
 	silentFrom                                        int // the step it went silent at (0: not yet)
+	// lowReport: as the payer of its own half, it reports its use at
+	// lowFactor of what the honest payee meters (0: none at all).
+	lowReport bool
+	lowFactor float64
+	// withholdSum: it withholds its METER_SUMMARY on half sumHalf from
+	// period sumFrom on, until sumUntil (zero: for good).
+	withholdSum bool
+	sumHalf     int
+	sumFrom     uint64
+	sumUntil    time.Time
 }
 
 func (h *mHostile) String() string {
 	var s []string
-	for name, on := range map[string]bool{"withhold": h.withhold, "silent": h.silent, "noAck": h.noAck, "spamRefused": h.spamRefused, "wrongPeriod": h.wrongPeriod} {
+	for name, on := range map[string]bool{"withhold": h.withhold, "silent": h.silent, "noAck": h.noAck, "spamRefused": h.spamRefused, "wrongPeriod": h.wrongPeriod,
+		"lowReport": h.lowReport, "withholdSummary": h.withholdSum} {
 		if on {
 			s = append(s, name)
 		}
@@ -380,6 +425,11 @@ func (p *mProc) restart() error {
 	}
 	p.pays, p.paid = pays, paid
 	p.hook()
+	ls := map[uint64]string{} // what the restored station holds
+	for n, r := range pays.snap.Net {
+		ls[n] = r.State
+	}
+	p.m.lastSt[p] = ls
 	return nil
 }
 
@@ -392,6 +442,8 @@ func (p *mProc) hook() {
 		st.saveFail = func() bool { return p.view.f.saveFail }
 		half := p.m.halfOf(st)
 		st.netReconciled = func(n uint64) (uint64, [32]byte, [32]byte, bool) { return p.m.reconciled(p, half, n) }
+		st.netPeerLateHook = func() uint64 { return p.m.peerLate(p, half) }
+		st.netMeterHook = func() *netMeter { return p.m.meter(p, half) }
 		st.mu.Unlock()
 	}
 }
@@ -437,7 +489,10 @@ type model struct {
 	hashAB   [32]byte
 	a, b     *mProc
 	last     uint64
-	floors   [2][]uint64 // cumulative reconciled floor per half (0: a-b), by period
+	floors   [2][]uint64                  // cumulative reconciled floor per half (0: a-b), by period: what the documents bill
+	metered  [2][]uint64                  // what the payee of each half meters: floors, unless its payer reports low
+	endTip   map[*mProc]map[uint64]uint32 // the truth's tip when each period's deadline base was first on a station
+	lastSt   map[*mProc]map[uint64]string // each period's state on a station at the last step
 	queue    []mMsg
 	stepN    int
 	quiet    bool
@@ -450,19 +505,19 @@ type model struct {
 	submits  int
 	msgs     int
 	// lane faults per direction (0: from A, 1: from B)
-	down   [2]int
-	drop   [2]float64
-	dup    [2]float64
-	delay  [2]int
-	mineP  float64
-	cw     time.Duration
-	hold   time.Duration
-	sb, sw uint64
-	minSat uint64
-	ackErr error
-	// fault stretches: remaining steps per proc, and per lane direction
+	down    [2]int
+	closeOK [2]time.Time // when the lane last took a close notice, by direction
+	drop    [2]float64
+	dup     [2]float64
+	delay   [2]int
+	mineP   float64
+	cw      time.Duration
+	hold    time.Duration
+	sb, sw  uint64
+	minSat  uint64
+	ackErr  error
+	// fault stretches: remaining steps per proc
 	stretch map[*mProc]int
-	laneOK  [2]time.Time // when the lane last took a message
 }
 
 func (m *model) tracef(format string, args ...any) {
@@ -496,8 +551,40 @@ func modelHash(parts ...uint64) [32]byte {
 	return sha256.Sum256(b)
 }
 
+// withheld reports whether the honest station p does not hold the
+// peer's METER_SUMMARY of half's period n now (and so of no later one:
+// periods reconcile in order).
+func (m *model) withheld(p *mProc, half int, n uint64) bool {
+	h := p.peer.hostile
+	if p.hostile != nil || h == nil || !h.withholdSum || h.sumHalf != half || n < h.sumFrom {
+		return false
+	}
+	return h.sumUntil.IsZero() || m.clock.Now().Before(h.sumUntil)
+}
+
+// peerLate is the first period of half that station p has not reconciled
+// because the peer withholds its summary, or 0.
+func (m *model) peerLate(p *mProc, half int) uint64 {
+	if h := p.peer.hostile; h != nil && m.withheld(p, half, h.sumFrom) {
+		return h.sumFrom
+	}
+	return 0
+}
+
+// meter is what the payee station p of half has metered against what the
+// latest period it reconciled bills (NetMeter).
+func (m *model) meter(p *mProc, half int) *netMeter {
+	var nm *netMeter
+	for n := uint64(1); ; n++ {
+		if _, _, _, ok := m.reconciled(p, half, n); !ok {
+			return nm
+		}
+		nm = &netMeter{Period: n, Own: m.metered[half][n], Billed: m.floors[half][n]}
+	}
+}
+
 func (m *model) reconciled(p *mProc, half int, n uint64) (uint64, [32]byte, [32]byte, bool) {
-	if n == 0 || n >= uint64(len(m.floors[half])) {
+	if n == 0 || n >= uint64(len(m.floors[half])) || m.withheld(p, half, n) {
 		return 0, [32]byte{}, [32]byte{}, false
 	}
 	at, ok := p.lag[[2]uint64{uint64(half), n}]
@@ -542,6 +629,11 @@ func (m *model) sent(p *mProc, st *Station, typ string, body []byte) {
 			m.tracef("%s crashes as it sends an ack", p.name)
 		}
 	}
+	if typ == channel.TypeNetRefused && p.crashAt == crashRefused && !p.crashed {
+		p.crashAt = 0
+		p.crash()
+		m.tracef("%s crashes as it sends a refusal", p.name)
+	}
 	if p.crashed {
 		return
 	}
@@ -563,15 +655,23 @@ func (m *model) sent(p *mProc, st *Station, typ string, body []byte) {
 		}
 	}
 	toPaid := st == p.pays
-	// The lane loses messages, but delivers at least one each half credit
-	// window (see the header).
-	if !m.quiet && m.clock.Now().Before(m.laneOK[dir].Add(m.cw/2)) {
-		if m.down[dir] > 0 || m.r.Float64() < m.drop[dir] {
-			m.tracef("lane %s: %s dropped", p.name, typ)
-			return
+	// The lane loses anything, but a close notice gets through at least
+	// once each half credit window (see the header).
+	lose := true
+	if typ == channel.TypeClose {
+		now := m.clock.Now()
+		if m.closeOK[dir].IsZero() {
+			m.closeOK[dir] = now
 		}
+		lose = now.Before(m.closeOK[dir].Add(m.cw / 2))
 	}
-	m.laneOK[dir] = m.clock.Now()
+	if !m.quiet && lose && (m.down[dir] > 0 || m.r.Float64() < m.drop[dir]) {
+		m.tracef("lane %s: %s dropped", p.name, typ)
+		return
+	}
+	if typ == channel.TypeClose {
+		m.closeOK[dir] = m.clock.Now()
+	}
 	at := m.stepN
 	if !m.quiet && m.delay[dir] > 0 {
 		at += m.r.IntN(m.delay[dir] + 1)
@@ -622,7 +722,9 @@ func (m *model) deliver() {
 }
 
 // handed notes a NET_SETTLEMENT handed to payee p whose proof checks on
-// the truth now.
+// the truth now. The payee keeps the newest message of a period, so one
+// that does not check (a proof into a block a reorg took away, sent before
+// and delivered late) pushes out the proofs handed before it.
 func (m *model) handed(p *mProc, body []byte) {
 	ns, err := channel.DecodeNetSettlement(body)
 	if err != nil || len(ns.Beef) < 36 {
@@ -631,13 +733,48 @@ func (m *model) handed(p *mProc, body []byte) {
 	id, _ := chainhash.NewHash(ns.Beef[4:36])
 	tx, h, root, err := settle.MinedProof(m.ctx, ns.Beef, id, m.truth.Tracker())
 	if err != nil || tx == nil {
+		m.forgetProofs(p, ns.Period) // above the truth's tip too: a block gone
 		return
 	}
-	k := 0
-	_ = k
+	if m.viewRefuses(p, root, h) {
+		m.tracef("%s handed the proof of period %d, which its headers refuse (a blip)", p.name, ns.Period)
+		m.forgetProofs(p, ns.Period) // refused: none of the period is kept
+		return
+	}
 	if len(p.handed) < 256 {
 		p.handed = append(p.handed, mProof{period: ns.Period, id: *id, height: h, root: root})
 		m.tracef("%s handed the proof of period %d: %s at %d", p.name, ns.Period, short(id.String()), h)
+	}
+}
+
+// viewRefuses reports whether p's header view holds another block at
+// height h than the one root is the Merkle root of (a blip): p refuses a
+// proof into it for good.
+func (m *model) viewRefuses(p *mProc, root chainhash.Hash, h uint32) bool {
+	ok, err := p.view.IsValidRootForHeight(m.ctx, &root, h)
+	return err == nil && !ok && h <= p.view.capTip()
+}
+
+// forgetProofs forgets every proof of period n payee p was handed.
+func (m *model) forgetProofs(p *mProc, n uint64) {
+	delete(m.proofs, [2]uint64{uint64(p.peer.dir), n})
+	kept := p.handed[:0]
+	for _, x := range p.handed {
+		if x.period != n {
+			kept = append(kept, x)
+		}
+	}
+	p.handed = kept
+}
+
+// dropRefused forgets, before p steps, the proofs p holds of periods whose
+// newest proof its header view now refuses: p drops that proof (and kept
+// only the newest of the period).
+func (m *model) dropRefused(p *mProc) {
+	for k, xs := range m.proofs {
+		if int(k[0]) == p.peer.dir && len(xs) > 0 && m.viewRefuses(p, xs[len(xs)-1].root, xs[len(xs)-1].height) {
+			delete(m.proofs, k)
+		}
 	}
 }
 
@@ -689,7 +826,8 @@ func runModel(t *testing.T, seed uint64, verbose bool) (err error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	m := &model{t: t, seed: seed, r: rand.New(rand.NewPCG(seed, 0x6e6574)), ctx: ctx, verbose: verbose,
-		txs: map[chainhash.Hash]mTx{}, ever: map[chainhash.Hash]bool{}, proofs: map[[2]uint64][]mProof{}, stretch: map[*mProc]int{}}
+		txs: map[chainhash.Hash]mTx{}, ever: map[chainhash.Hash]bool{}, proofs: map[[2]uint64][]mProof{}, stretch: map[*mProc]int{},
+		endTip: map[*mProc]map[uint64]uint32{}, lastSt: map[*mProc]map[uint64]string{}}
 	dir, derr := os.MkdirTemp(modelTmp(), "bflow-model-")
 	if derr != nil {
 		return derr
@@ -765,6 +903,7 @@ func (m *model) setup(dir string) error {
 			}
 			m.floors[h][n] = m.floors[h][n-1] + d
 		}
+		m.metered[h] = append([]uint64(nil), m.floors[h]...)
 	}
 	m.mineP = 0.2 + 0.8*r.Float64()
 	for i := 0; i < 2; i++ {
@@ -779,6 +918,17 @@ func (m *model) setup(dir string) error {
 		for hostile.String() == "" {
 			hostile.withhold, hostile.silent, hostile.noAck = r.IntN(3) == 0, r.IntN(4) == 0, r.IntN(3) == 0
 			hostile.spamRefused, hostile.wrongPeriod = r.IntN(3) == 0, r.IntN(3) == 0
+			hostile.lowReport, hostile.withholdSum = r.IntN(4) == 0, r.IntN(4) == 0
+		}
+		if hostile.lowReport && r.IntN(2) == 0 {
+			hostile.lowFactor = 0.5 + 0.48*r.Float64()
+		}
+		if hostile.withholdSum {
+			hostile.sumHalf, hostile.sumFrom = r.IntN(2), uint64(1+r.IntN(int(m.last)))
+			if r.IntN(2) == 0 { // for one period: it comes minutes late
+				_, end, _ := summary.PeriodBounds(m.cAB, hostile.sumFrom)
+				hostile.sumUntil = end.Add(time.Duration(1+r.IntN(10)) * time.Minute)
+			}
 		}
 	}
 	pol := Policy{SettleFeeSat: 300, Grace: 2 * time.Second}
@@ -857,6 +1007,11 @@ func (m *model) setup(dir string) error {
 			h = m.b
 		}
 		h.hostile = hostile
+		if hostile.lowReport { // the documents bill the payer's low report (the lower meter)
+			for n := range m.floors[h.dir] {
+				m.floors[h.dir][n] = uint64(float64(m.metered[h.dir][n]) * hostile.lowFactor)
+			}
+		}
 		if hostile.withhold {
 			h.pays.mu.Lock()
 			h.pays.snap.Withhold = true
@@ -934,7 +1089,13 @@ func (m *model) faults() {
 				m.tracef("%s view faults %+v (for %d steps)", p.name, *f, m.stretch[p]+1)
 			}
 		}
-		// Header view: down, lagging or stalled, for any length of time.
+		// Header view: down, lagging (catching up a block a step at the
+		// end) or stalled, for any length of time; or for one step or a
+		// few, another block at the top two heights.
+		if v.h.lag > 1 && m.stepN >= v.h.until {
+			v.h.lag--
+			v.h.until = m.stepN + 1
+		}
 		if v.h != (mHeaders{stall: -1}) && m.stepN >= v.h.until {
 			v.h = mHeaders{stall: -1}
 			m.tracef("%s headers back", p.name)
@@ -945,11 +1106,15 @@ func (m *model) faults() {
 			case 0:
 				v.h.down = true
 			case 1:
-				v.h.lag = uint32(1 + r.IntN(3))
+				v.h.lag = uint32(1 + r.IntN(12))
 			default:
 				v.h.stall = int64(v.capTip())
 			}
 			m.tracef("%s headers %+v", p.name, v.h)
+		}
+		if m.stepN > v.blipTo && r.Float64() < 0.03 {
+			v.blipTo = m.stepN + r.IntN(3)
+			m.tracef("%s headers blip through step %d", p.name, v.blipTo)
 		}
 		if m.down[i] > 0 {
 			m.down[i]--
@@ -1002,6 +1167,7 @@ func (m *model) calm() {
 	for i, p := range []*mProc{m.a, m.b} {
 		p.view.f = mFaults{}
 		p.view.h = mHeaders{stall: -1}
+		p.view.blipTo = 0
 		m.down[i] = 0
 		m.stretch[p] = 0
 	}
@@ -1048,7 +1214,6 @@ func (m *model) hostileStep(p *mProc) {
 
 func (m *model) run() error {
 	r := m.r
-	end := m.cAB.End()
 	drain := 0
 	for {
 		m.stepN++
@@ -1085,10 +1250,7 @@ func (m *model) run() error {
 			}
 		}
 		for _, p := range []*mProc{m.a, m.b} {
-			if p.closeAsked || r.Float64() > 0.006 || m.clock.Now().After(end.Add(m.cw)) {
-				continue
-			}
-			if p.hostile != nil && !p.hostile.silent && r.IntN(2) == 0 {
+			if p.closeAsked || r.Float64() > 0.006 {
 				continue
 			}
 			p.closeAsked = true
@@ -1110,11 +1272,12 @@ func (m *model) run() error {
 				}
 			}
 			if !m.quiet && r.Float64() < 0.04 {
-				p.crashAt = 1 + r.IntN(2)
+				p.crashAt = 1 + r.IntN(3)
 			}
 			m.hostileStep(p)
 			m.deliver()
 			p.sends = map[string]int{}
+			m.dropRefused(p)
 			if err := p.sv().Step(m.ctx); err != nil {
 				return m.fail("%s step: %v", p.name, err)
 			}
@@ -1126,6 +1289,9 @@ func (m *model) run() error {
 			p.stepped = !p.crashed
 			if !p.crashed && !p.view.f.saveFail {
 				for _, x := range p.handed {
+					if m.viewRefuses(p, x.root, x.height) {
+						continue // refused (a blip) in this very step, and dropped
+					}
 					x.step = m.stepN
 					k := [2]uint64{uint64(p.peer.dir), x.period}
 					if len(m.proofs[k]) < 64 {
@@ -1134,6 +1300,7 @@ func (m *model) run() error {
 				}
 				p.handed = nil
 			}
+			m.observe(p, !p.crashed && !p.view.f.saveFail)
 			if p.crashed {
 				if err := p.restart(); err != nil {
 					return m.fail("%v", err)
@@ -1177,6 +1344,43 @@ func (m *model) pastBounds() bool {
 	return true
 }
 
+// observe notes, after p stepped, the truth's best tip when a period's deadline
+// base is on p's state file for the first time (saved), and again when p
+// holds a period awaiting payment after holding it paid (a reorg restarts
+// the deadline). The invariants count deadlines from these, not from the
+// bases p keeps; both are at or above p's own (its headers are never ahead
+// of the truth).
+func (m *model) observe(p *mProc, saved bool) {
+	p.pays.mu.Lock()
+	var tips []uint64
+	for n := range p.pays.snap.NetTips {
+		tips = append(tips, n)
+	}
+	states := map[uint64]string{}
+	for n, r := range p.pays.snap.Net {
+		states[n] = r.State
+	}
+	p.pays.mu.Unlock()
+	if m.endTip[p] == nil {
+		m.endTip[p] = map[uint64]uint32{}
+	}
+	if m.lastSt[p] == nil {
+		m.lastSt[p] = map[uint64]string{}
+	}
+	et, ls, h := m.endTip[p], m.lastSt[p], m.top // the best tip so far: p read its tip before any reorg since
+	for _, n := range tips {
+		if _, ok := et[n]; !ok && saved {
+			et[n] = h
+		}
+	}
+	for n, st := range states {
+		if st == netAwait && (ls[n] == netMined || ls[n] == netSettled) {
+			et[n] = h
+		}
+		ls[n] = st
+	}
+}
+
 // settled: every period on both stations is final.
 func (m *model) settled() bool {
 	for _, p := range []*mProc{m.a, m.b} {
@@ -1194,7 +1398,7 @@ func (m *model) settled() bool {
 // bounds whatever the peer does.
 func (m *model) bounded(p *mProc) error {
 	s := p.sends
-	if s[channel.TypeNetSettlement] > netSendsPerStep || s[channel.TypeClose] > 1 || s[channel.TypeNetAck]+s[channel.TypeNetRefused] > maxNetInbox+netSendsPerStep {
+	if s[channel.TypeNetSettlement] > netSendsPerStep || s[channel.TypeClose] > 1 || s[channel.TypeNetAck]+s[channel.TypeNetRefused] > maxNetInbox+2*netSendsPerStep {
 		return m.fail("%s sent %v in one step", p.name, s)
 	}
 	p.pays.mu.Lock()
@@ -1224,17 +1428,6 @@ func (m *model) minedBy() map[[2]uint64][]mTx {
 		}
 	}
 	return out
-}
-
-// everMined reports whether any transaction of direction dir and period n
-// was mined on the truth at some point.
-func (m *model) everMined(dir int, n uint64) bool {
-	for id, x := range m.txs {
-		if x.dir == dir && x.period == n && m.ever[id] {
-			return true
-		}
-	}
-	return false
 }
 
 // recOf is period n's record on a station process.
@@ -1298,6 +1491,7 @@ func (m *model) safety() error {
 // payeeSafe checks honest station p as the payee of its peer.
 func (m *model) payeeSafe(p *mProc) error {
 	dir := p.peer.dir
+	half := m.halfOf(p.paid)
 	st := p.paid.Gate().Status()
 	funded := st.State != enforce.StateClosed && st.Action == enforce.ActionFunded
 	tip, tipOK := p.view.tip, p.view.seen
@@ -1312,11 +1506,17 @@ func (m *model) payeeSafe(p *mProc) error {
 		tips[n] = h
 	}
 	final := p.pays.finalPeriodLocked()
+	base := uint64(0)
+	if b := p.pays.snap.NetBase; b != nil {
+		base = b.Period
+	}
 	p.pays.mu.Unlock()
 	_, finalEnd, _ := summary.PeriodBounds(m.cAB, max(final, 1))
 	if funded && p.stepped && final > 0 && !p.paid.now().Before(finalEnd) { // its own clock
 		return m.fail("%s's gate is funded after its final period %d ended", p.name, final)
 	}
+	// Paid only by a transaction the truth mined that pays this period's
+	// key of this station at least the document's amount.
 	for _, r := range append(done, recs...) {
 		if r.Self || r.State == netNone || r.State == netAwait {
 			continue
@@ -1328,23 +1528,54 @@ func (m *model) payeeSafe(p *mProc) error {
 		if r.State == netSettled && m.truth.TxStatus(*id).Height == 0 {
 			return m.fail("%s holds period %d final by %s, not mined on the truth now", p.name, r.Period, short(r.Txid))
 		}
+		if why := m.paysPeriod(p, *id, dir, r); why != "" {
+			return m.fail("%s holds period %d paid by %s, which %s", p.name, r.Period, short(r.Txid), why)
+		}
 	}
 	if !tipOK {
 		return nil
 	}
+	recAt := map[uint64]netRec{}
+	for _, r := range recs {
+		recAt[r.Period] = r
+	}
+	// Not funded while a period is unproven past its stale deadline, its
+	// base the truth's tip when the station first held one (recorded and
+	// awaiting, or not recorded at all).
+	for n := base + 1; n <= final; n++ {
+		if _, end, _ := summary.PeriodBounds(m.cAB, n); p.paid.now().Before(end) {
+			break
+		}
+		if r, ok := recAt[n]; ok && (r.Self || r.State != netAwait) {
+			continue
+		}
+		e, ok := m.endTip[p][n]
+		if ok && funded && uint64(tip) >= uint64(e)+m.sb {
+			return m.fail("%s's gate is funded with period %d unproven past its deadline (truth base %d, tip %d)", p.name, n, e, tip)
+		}
+	}
+	// Not funded while what the documents bill falls short of its own meter
+	// beyond tolerance, past the lapse distance of the short period.
+	if nm := m.meter(p, half); nm != nil && funded {
+		in := enforce.Inputs{BestSat: satAdd(nm.Billed, satMul(nm.Own, m.cAB.Settlement.ReconciliationToleranceBp)/10_000), OwedSat: nm.Own}
+		if e, ok := m.endTip[p][nm.Period]; !enforce.Funded(in) && ok && uint64(tip) >= uint64(e)+m.sb*(1+m.sw) {
+			return m.fail("%s's gate is funded with period %d billed %d sat of %d metered", p.name, nm.Period, nm.Billed, nm.Own)
+		}
+	}
 	p.paid.mu.Lock()
 	lapsed := p.paid.snap.NetLapse && st.State != enforce.StateClosed
+	short := p.paid.snap.NetShort != nil && st.State != enforce.StateClosed
 	p.paid.mu.Unlock()
+	if short && p.peer.hostile == nil {
+		return m.fail("%s holds an honest peer's documents short of its own meter", p.name)
+	}
 	justified := false
 	for _, r := range recs {
 		h, ok := tips[r.Period]
 		if r.Self || r.State != netAwait || !ok {
 			continue
 		}
-		if funded && uint64(tip) >= uint64(h)+m.sb && !m.everMined(dir, r.Period) {
-			return m.fail("%s's gate is funded with period %d past its deadline (h_p %d, tip %d) and never paid on the truth", p.name, r.Period, h, tip)
-		}
-		if lapsed && uint64(tip) >= uint64(h)+m.sb*(1+m.sw) && !m.onTime(dir, r.Period, tip, p.view.tipStep) {
+		if lapsed && uint64(tip) >= uint64(h)+m.sb*(1+m.sw) && !m.onTime(p, dir, r.Period, tip, p.view.tipStep) {
 			justified = true
 		}
 	}
@@ -1354,16 +1585,51 @@ func (m *model) payeeSafe(p *mProc) error {
 	return nil
 }
 
-// onTime reports whether the payee held on file, by the step its gate
+// paysPeriod is why transaction id does not pay period r of the payee p
+// (direction dir) at least r's amount to p's key of the period, or "".
+func (m *model) paysPeriod(p *mProc, id chainhash.Hash, dir int, r netRec) string {
+	x, ok := m.txs[id]
+	if !ok {
+		return "the model never saw"
+	}
+	tx, err := transaction.NewTransactionFromBytes(x.raw)
+	if err != nil || len(tx.Outputs) == 0 || tx.Outputs[0].LockingScript == nil {
+		return "does not parse"
+	}
+	key, err := keys.PayeeNetKey(p.paid.cfg.Deriver, p.paid.peer, p.paid.ch, r.Period)
+	if err != nil {
+		return err.Error()
+	}
+	lock, err := settle.P2PKH(key)
+	if err != nil {
+		return err.Error()
+	}
+	switch {
+	case x.dir != dir:
+		return "pays the other way"
+	case !tx.Outputs[0].LockingScript.Equals(lock):
+		return fmt.Sprintf("pays another key (it is period %d's)", x.period)
+	case tx.Outputs[0].Satoshis < r.Sat:
+		return fmt.Sprintf("pays %d sat, the document says %d", tx.Outputs[0].Satoshis, r.Sat)
+	}
+	return ""
+}
+
+// onTime reports whether the payee p held on file, by the step its gate
 // input was last set at (with header tip tip), a proof of period n
-// (direction dir) still mined on the truth at its height, a height its
-// headers had: it checks the inbox before it sets the gate input.
-func (m *model) onTime(dir int, n uint64, tip uint32, step int) bool {
+// (direction dir) still mined on the truth at its height, in a block its
+// own headers hold (a blip or an outage of its header view makes it no
+// proof there): it checks the inbox before it sets the gate input.
+func (m *model) onTime(p *mProc, dir int, n uint64, tip uint32, step int) bool {
 	for _, x := range m.proofs[[2]uint64{uint64(dir), n}] {
 		if x.step > step || x.height > tip {
 			continue
 		}
-		if ok, err := m.truth.Tracker().IsValidRootForHeight(m.ctx, &x.root, x.height); err == nil && ok {
+		ok, err := m.truth.Tracker().IsValidRootForHeight(m.ctx, &x.root, x.height)
+		if err != nil || !ok {
+			continue
+		}
+		if ok, err := p.view.IsValidRootForHeight(m.ctx, &x.root, x.height); err == nil && ok {
 			return true
 		}
 	}
