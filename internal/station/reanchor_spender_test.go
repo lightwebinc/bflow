@@ -244,3 +244,56 @@ func TestClaimSpenderSeenLater(t *testing.T) {
 		t.Fatalf("watch %+v", w)
 	}
 }
+
+// TestSettlementRefundShown: the chain does not take the payee's settlement
+// of a leg, and the payee's chain view names the payer's refund of the leg
+// as its spender. The refund carries both of the leg's signatures (the
+// payee counter-signed it), and pays the payee nothing: it is not booked as
+// the payee's settlement, which stays on file and is broadcast again.
+func TestSettlementRefundShown(t *testing.T) {
+	r := newRig(t, nil)
+	qc := &pickyChain{Chain: r.client, refuse: func(*transaction.Transaction) bool { return true }}
+	r.qcfg.Chain = qc
+	r.start()
+	var n uint64
+	r.run(&n, func() bool { return r.payee().Info().Pending })
+	q := r.payee()
+	q.mu.Lock()
+	raw, _ := hex.DecodeString(q.snap.Unbroadcast[0].Raw)
+	leg := q.snap.Unbroadcast[0].Leg
+	pl := q.payeeLegLocked(leg)
+	q.mu.Unlock()
+	tx, err := transaction.NewTransactionFromBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.payer.mu.Lock()
+	refund, err := r.payer.payer.Refund(leg)
+	r.payer.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The refund is a spend of the leg both keys signed.
+	if _, err := channel.SpendSigned(pl, refund); err != nil {
+		t.Fatalf("the refund's signatures: %v", err)
+	}
+	qc.set(func() { qc.fake = refund })
+	tried := qc.sent(tx.TxID().String())
+	r.step()
+	qi := q.Info()
+	if !qi.Pending || len(qi.Settlements) != 0 || countEvents(q, "settlement_lost", "does not pay what") != 1 {
+		t.Fatalf("payee %+v events %v", qi, q.Events())
+	}
+	q.mu.Lock()
+	w := q.snap.ReanchorWatch
+	q.mu.Unlock()
+	if w != nil || qc.sent(refund.TxID().String()) != 0 || qc.sent(tx.TxID().String()) == tried {
+		t.Fatalf("watch %+v; the refund was sent %d times, the settlement %d more", w, qc.sent(refund.TxID().String()), qc.sent(tx.TxID().String())-tried)
+	}
+	qc.set(func() { qc.refuse, qc.fake = nil, nil })
+	r.step()
+	qi = q.Info()
+	if qi.Pending || len(qi.Settlements) != 1 || qi.Settlements[0].Txid != tx.TxID().String() {
+		t.Fatalf("after the chain took it: payee %+v", qi)
+	}
+}

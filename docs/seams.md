@@ -310,7 +310,10 @@ Known limits:
   moves until the view shows the spender or the payer's release arrives. No
   coin is lost: the re-anchor pays the payee the same, and the payer holds
   its refunds. The channel is stalled, and the gate acts as it does for any
-  payer whose commitments stop.
+  payer whose commitments stop. The same holds for a re-anchor mined
+  with an unlocking script a miner changed (another dummy item, say): the
+  payee does not recognize it, since it takes a spender only in the exact
+  two-signature form, and the leg stalls with no coin lost.
 - **Two settlements of one leg on the network at once.** When the payee's
   wait runs out it offers the chain its commitment, and gives the re-anchor
   up as soon as a broadcaster takes it. If the payer's re-anchor reached

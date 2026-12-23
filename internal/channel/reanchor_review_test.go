@@ -379,6 +379,19 @@ func TestSpendSigned(t *testing.T) {
 		}
 		return c
 	}
+	// The same two signatures behind another first item, and with a push
+	// too many.
+	unlock := func(first func(u *script.Script), pushes ...[]byte) *transaction.Transaction {
+		c := tx.ShallowClone()
+		u := &script.Script{}
+		first(u)
+		for _, p := range pushes {
+			_ = u.AppendPushData(p)
+		}
+		c.Inputs[0].UnlockingScript = u
+		return c
+	}
+	zero := func(u *script.Script) { _ = u.AppendOpcodes(script.Op0) }
 	elsewhere := chainhash.Hash{1}
 	for name, bad := range map[string]*transaction.Transaction{
 		"junk signatures":                    with(nil, junk, junk),
@@ -389,6 +402,10 @@ func TestSpendSigned(t *testing.T) {
 		"signatures out of key order":        with(nil, payee, payer),
 		"the payer's signature twice":        with(nil, payer, payer),
 		"one signature":                      with(nil, payer),
+		"a dummy that is not zero":           unlock(func(u *script.Script) { _ = u.AppendPushData([]byte{1}) }, payer, payee),
+		"OP_1 for the dummy":                 unlock(func(u *script.Script) { _ = u.AppendOpcodes(script.Op1) }, payer, payee),
+		"a push after the signatures":        unlock(zero, payer, payee, []byte{1}),
+		"a push before the signatures":       unlock(zero, []byte{1}, payer, payee),
 		"another sighash type":               with(nil, append(append([]byte(nil), payer[:len(payer)-1]...), 0x43), payee),
 		"another output spent":               with(func(c *transaction.Transaction) { c.Inputs[0].SourceTxOutIndex++ }, payer, payee),
 		"another transaction's output spent": with(func(c *transaction.Transaction) { c.Inputs[0].SourceTXID = &elsewhere }, payer, payee),
