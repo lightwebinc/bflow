@@ -77,7 +77,7 @@ configuration. bflow: one set of packages; the contract's
 | 3. The settlement layer is unit-blind | `COMMITMENT` carries cumulative satoshis and a summary hash only; units live in leaves and dims, rates in the pinned schedule. |
 | 4. One admission authority | In bound mode the gate is exported state (the feed). The broker suspend path is the named `enforce.Escalator` seam; the listener admission input is a network question (seams.md). |
 | 5. Edges hold no value | `bflow-agent` verifies with public keys only: the payer's identity from the contract, the pinned payee identity, and leg and settlement keys from payee-signed descriptors. A test asserts no agent field can hold a key and its channel core cannot counter-sign. |
-| 6. Adopt, don't reinvent | go-sdk v1.7.11 for transactions, scripts, BRC-42, BEEF, SPV; the native libsecp256k1 backend through go-sdk's `transaction/bdk`; bcommon v0.62.0 for RFC 6962 roots (`commit`) and the anyone-counterparty derivation (`pushdrop`); payments verify through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)). Every externally supplied key passes the strict gate first (bcommon `guard.ParsePubKey`; go-sdk up to v1.7.6 accepted a compressed key with x >= p, and the gate does not depend on the SDK refusing it). go-wallet-toolbox and ARC are seams, not used. |
+| 6. Adopt, don't reinvent | go-sdk v1.7.11 for transactions, scripts, BRC-42, BEEF, SPV; the native libsecp256k1 backend through go-sdk's `transaction/bdk`; bcommon v0.68.0 for RFC 6962 roots (`commit`), the anyone-counterparty derivation (`pushdrop`) and a real chain's header source, broadcaster, chain view and wallet; payments verify through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)). Every externally supplied key passes the strict gate first (bcommon `guard.ParsePubKey`; go-sdk up to v1.7.6 accepted a compressed key with x >= p, and the gate does not depend on the SDK refusing it). go-wallet-toolbox is a seam, not used; a broadcaster with the ARC interface is used through bcommon on a real chain. |
 
 ## Terminology
 
@@ -388,10 +388,13 @@ F1); a 105-byte payload is refused (tested).
 
 ### Broadcast and proofs
 
-**PoC simplification S8.** Only the lab chain: `station.Chain` is satisfied
-by the lab chain's loopback client, which mines on demand (`-lab-mine`); the
-lab chain mints the BUMPs. There is no real broadcast path. ARC and the
-fabric-native ingress lane are the `Chain` seam. A settlement whose
+**PoC simplification S8.** `station.Chain` is satisfied by the lab chain's
+loopback client, which mines on demand (`-lab-mine`) and mints the BUMPs,
+and by `realchain.Chain`, which submits through a broadcaster with the ARC
+interface, reads proofs from it and from a chain view, and checks them
+against a header source ([architecture.md](architecture.md#a-real-chain)).
+There are no mined-status callbacks: a station asks at every step. The
+fabric-native ingress lane is still the `Chain` seam. A settlement whose
 broadcast fails is kept and retried every step, never dropped (tested).
 
 ### Close

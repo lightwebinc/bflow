@@ -122,6 +122,16 @@ func (r *recTracker) IsValidRootForHeight(ctx context.Context, root *chainhash.H
 	return ok, err
 }
 
+// ProveDepth passes a depth proof to the live chain when it can give one
+// (settle.DepthProver). Nothing is recorded: a replay takes the recorded
+// roots and tip, as it does for a chain that cannot.
+func (r *recTracker) ProveDepth(ctx context.Context, height, depth uint32, root chainhash.Hash) error {
+	if p, ok := r.t.(settle.DepthProver); ok {
+		return p.ProveDepth(ctx, height, depth, root)
+	}
+	return nil
+}
+
 func (r *recTracker) CurrentHeight(ctx context.Context) (uint32, error) {
 	h, err := r.t.CurrentHeight(ctx)
 	if err == nil && h > r.rec.Tip {
@@ -349,7 +359,11 @@ type legInfo struct {
 	// settled base (design 3.9 step 5).
 	BaseAfter  uint64 `json:"base_after,omitempty"`
 	SettleTxid string `json:"settle_txid,omitempty"`
-	RefundTxid string `json:"refund_txid,omitempty"`
+	// FundingTried: payer, the leg's funding was given to the chain at least
+	// once (written before the first attempt). Whatever the answer was, the
+	// funding may be on chain: such a leg is never treated as unsent.
+	FundingTried bool   `json:"funding_tried,omitempty"`
+	RefundTxid   string `json:"refund_txid,omitempty"`
 	// OpenBody and FundedBody are the payer's CHANNEL_OPEN and
 	// CHANNEL_FUNDED bodies, kept for resends.
 	OpenBody   json.RawMessage `json:"open_body,omitempty"`
@@ -396,7 +410,7 @@ type snapshot struct {
 	RejectReason string          `json:"reject_reason,omitempty"`
 	ProposeEnv   json.RawMessage `json:"propose_env,omitempty"`
 	AcceptEnv    json.RawMessage `json:"accept_env,omitempty"`
-	AcceptedAt   string          `json:"accepted_at,omitempty"` // payee: when the contract was accepted (unfunded expiry)
+	AcceptedAt   string          `json:"accepted_at,omitempty"` // when the contract was accepted (payee: unfunded expiry; payer: the first leg's window)
 	// LegDescs: payee, the latest signed LegDescriptor of each funded leg
 	// not yet settled, kept outside the tee ring for its pinned header.
 	LegDescs       map[uint32]json.RawMessage  `json:"leg_descs,omitempty"`
@@ -411,25 +425,34 @@ type snapshot struct {
 	Pending        json.RawMessage             `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
 	PendingSettled json.RawMessage             `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
 	PendingFunded  map[uint32]json.RawMessage  `json:"pending_funded,omitempty"`  // CHANNEL_FUNDED awaiting depth
-	Acks           map[uint32]json.RawMessage  `json:"acks,omitempty"`            // payee: OPEN_ACK bodies, for resend
-	LastSettled    json.RawMessage             `json:"last_settled,omitempty"`    // payee: last LEG_SETTLED body, for resend
-	IntentLeg      uint32                      `json:"intent_leg"`
-	Seeds          map[uint32]uint64           `json:"seeds"`
-	UnitsAtSettle  uint64                      `json:"units_at_settle"`
-	Settlements    []Settlement                `json:"settlements"`
-	Unbroadcast    []pendingTx                 `json:"unbroadcast,omitempty"`
-	Gate           *enforce.Snapshot           `json:"gate,omitempty"`
-	Flagged        uint64                      `json:"flagged"`
-	FlaggedN       []uint64                    `json:"flagged_periods,omitempty"`
-	Disputes       []json.RawMessage           `json:"disputes,omitempty"`
-	Results        map[string]uint64           `json:"results"` // COMMITMENT_RESULT reasons received or sent
-	Withhold       bool                        `json:"withhold"`
-	Closed         bool                        `json:"closed"`
-	DescCounter    uint64                      `json:"desc_counter"`
-	KeysThrough    uint32                      `json:"keys_through"`
-	Tee            []TeeRecord                 `json:"tee,omitempty"`
-	TeeNext        uint64                      `json:"tee_next"`
-	Events         []Event                     `json:"events"`
+	// WalletCoin: payer, the coin the wallet handed over for the next leg
+	// (its inputs and change lock; no other field is set), saved before the
+	// leg is built and until the leg is journalled. A leg that could not be
+	// built, or a restart in between, uses this coin again: the wallet is
+	// not asked to pay twice for one leg.
+	WalletCoin *openRec `json:"wallet_coin,omitempty"`
+	// Wallet: payer, the record of a RecordedWallet (what was asked of it,
+	// and a hold). It outlives a restart.
+	Wallet        WalletRecord               `json:"wallet,omitempty"`
+	Acks          map[uint32]json.RawMessage `json:"acks,omitempty"`         // payee: OPEN_ACK bodies, for resend
+	LastSettled   json.RawMessage            `json:"last_settled,omitempty"` // payee: last LEG_SETTLED body, for resend
+	IntentLeg     uint32                     `json:"intent_leg"`
+	Seeds         map[uint32]uint64          `json:"seeds"`
+	UnitsAtSettle uint64                     `json:"units_at_settle"`
+	Settlements   []Settlement               `json:"settlements"`
+	Unbroadcast   []pendingTx                `json:"unbroadcast,omitempty"`
+	Gate          *enforce.Snapshot          `json:"gate,omitempty"`
+	Flagged       uint64                     `json:"flagged"`
+	FlaggedN      []uint64                   `json:"flagged_periods,omitempty"`
+	Disputes      []json.RawMessage          `json:"disputes,omitempty"`
+	Results       map[string]uint64          `json:"results"` // COMMITMENT_RESULT reasons received or sent
+	Withhold      bool                       `json:"withhold"`
+	Closed        bool                       `json:"closed"`
+	DescCounter   uint64                     `json:"desc_counter"`
+	KeysThrough   uint32                     `json:"keys_through"`
+	Tee           []TeeRecord                `json:"tee,omitempty"`
+	TeeNext       uint64                     `json:"tee_next"`
+	Events        []Event                    `json:"events"`
 }
 
 func newSnapshot() snapshot {

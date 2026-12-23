@@ -1,0 +1,226 @@
+package realchain
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/lightwebinc/bcommon/headers"
+	"github.com/lightwebinc/bcommon/jsonwallet"
+	"github.com/lightwebinc/bcommon/nodeapi"
+	"github.com/lightwebinc/bcommon/producer"
+	"github.com/lightwebinc/bcommon/publish"
+
+	"github.com/lightwebinc/bflow/core/keys"
+)
+
+// Config names a real chain's services, each in the form bcommon reads.
+type Config struct {
+	// HeaderSource is the SPV header source (headers.Parse): this host's
+	// own header daemon by its bare loopback URL, which is trusted, or a
+	// service that serves header fields, whose every header is checked for
+	// its work (OpenHeaders).
+	HeaderSource string
+	// Regtest says the chain is a test chain with no work floor: a header
+	// is held to its own target, not to mainnet's floor. Without it only a
+	// mainnet source is taken.
+	Regtest bool
+	// Settle is the broadcaster (publish.ParseSettler): arcade:URL or
+	// arc:URL.
+	Settle string
+	// View is the chain view (nodeapi.ParseChain): asset:URL, woc:main ...
+	View string
+	// Note receives lines an operator should see (optional).
+	Note func(format string, args ...any)
+}
+
+// loopbackURL reports whether raw is an http(s) URL whose host is a loopback
+// IP literal (a name, localhost included, is not).
+func loopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return ip != nil && ip.IsLoopback()
+}
+
+// OpenHeaders is the header source spec names, with a first read of its tip
+// (and, from a source that serves header fields, of the tip's header and
+// its work) so that a source that is down or misnamed fails at start.
+//
+// Two kinds of source are taken. A native one (a bare URL: the routes of a
+// header daemon or bridge) serves no header fields, so nothing it says can
+// be checked: it is trusted, and for that reason it must be on this host, a
+// loopback IP literal. Every other kind serves header fields, each hashed
+// and held to its work, and may be anywhere. A source of a network with no
+// work floor (anything but mainnet) is refused unless regtest says that is
+// meant.
+func OpenHeaders(ctx context.Context, spec string, regtest bool) (*Headers, error) {
+	if spec == "" {
+		return nil, fmt.Errorf("%w: no header source", ErrConfig)
+	}
+	hc, err := headers.NewSource(spec)
+	if err != nil {
+		return nil, fmt.Errorf("header source: %w", err)
+	}
+	switch {
+	case hc.Kind == headers.Native && !loopbackURL(hc.Base):
+		return nil, errors.New("header source: a bare URL is a header daemon's own routes, which carry nothing to check, so it is trusted and must be on this host (a loopback IP literal, such as http://127.0.0.1:8090); name a source on another host by a kind whose headers are checked (chaintracks:URL, bhs:URL, arcade:URL)")
+	case hc.Kind == headers.Native:
+	case regtest && hc.Network == headers.Mainnet && hc.Kind == headers.WhatsOnChain:
+		return nil, errors.New("header source: a test chain's headers do not come from the public mainnet API")
+	case regtest && hc.Kind != headers.WhatsOnChain:
+		hc.Network = headers.Regtest
+	case !regtest && hc.Network != headers.Mainnet:
+		return nil, fmt.Errorf("header source: network %q has no work floor (a header is held only to its own target); give -regtest to say that is meant", hc.Network)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	tip, err := hc.CurrentHeight(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("header source %s: %w", spec, err)
+	}
+	if tip == 0 {
+		return nil, fmt.Errorf("header source %s reports height 0: it has not started", spec)
+	}
+	if hc.Kind != headers.Native {
+		// Its tip header must carry the work its network asks for, so that
+		// a test chain's source named without regtest, or a source of
+		// another chain, fails here and not at the first proof.
+		if _, err := hc.HeaderAt(ctx, tip); err != nil {
+			return nil, fmt.Errorf("header source %s: tip header %d: %w", spec, tip, err)
+		}
+	}
+	return &Headers{Client: hc}, nil
+}
+
+// Open builds a Chain from cfg. The settlement leg must be one that answers
+// (arcade or arc): a leg with no answer cannot say a transaction was taken.
+// The chain follows its header source's tip until ctx ends.
+func Open(ctx context.Context, cfg Config) (*Chain, error) {
+	hs, err := OpenHeaders(ctx, cfg.HeaderSource, cfg.Regtest)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.View == "" {
+		return nil, fmt.Errorf("%w: no chain view", ErrConfig)
+	}
+	view, err := nodeapi.ParseChain(cfg.View, nodeapi.ChainOptions{Headers: hs.Client})
+	if err != nil {
+		return nil, fmt.Errorf("chain view: %w", err)
+	}
+	if cfg.Settle == "" {
+		return nil, fmt.Errorf("%w: no broadcaster", ErrConfig)
+	}
+	settler, arcade, err := publish.ParseSettler(cfg.Settle, publish.SettleOptions{Spends: view, Note: cfg.Note})
+	if err != nil {
+		return nil, fmt.Errorf("broadcaster: %w", err)
+	}
+	if arcade == nil {
+		return nil, errors.New("broadcaster: arcade:URL or arc:URL only (a leg that gives no answer cannot say a transaction was taken)")
+	}
+	// Follow the tip until ctx ends: the header client drops the roots it
+	// kept on any sign that blocks were reorganized away, so a proof of a
+	// block that is gone is not taken on a remembered root.
+	go func() { _ = hs.Follow(ctx, 0, func(headers.Tip) {}) }()
+	c := &Chain{Headers: hs, Settler: settler, Status: arcade, Txs: view, Spends: view, Note: cfg.Note}
+	// Proofs holds an unmined transaction this process kept to the chain
+	// view's word on its inputs: one whose input another transaction spent
+	// never mines, whatever the broadcaster says.
+	c.Proofs = producer.Proofs{Arcade: arcade, Source: view, Spends: view, Tx: c.Kept}
+	return c, nil
+}
+
+// OpenWallet is a Wallet over the BRC-100 wallet at raw (jsonwallet.Open:
+// json+http://127.0.0.1:PORT for a desktop wallet's JSON interface,
+// http://127.0.0.1:PORT for the wallet wire). The wallet must be on this
+// host: a wallet on another machine behind a gate (auth+https) is not
+// taken.
+func OpenWallet(raw string, d keys.Deriver, budget uint64, c *Chain, note func(string, ...any)) (*Wallet, error) {
+	if raw == "" || d == nil {
+		return nil, fmt.Errorf("%w: wallet", ErrConfig)
+	}
+	if !loopbackURL(strings.TrimPrefix(raw, jsonwallet.Scheme)) {
+		return nil, errors.New("wallet: this host only, json+http://127.0.0.1:PORT or http://127.0.0.1:PORT (a loopback IP literal)")
+	}
+	if budget == 0 {
+		return nil, fmt.Errorf("%w: a wallet needs a budget above zero", ErrConfig)
+	}
+	w, err := jsonwallet.Open(Originator, raw, DefaultWalletTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("wallet: %w", err)
+	}
+	out := &Wallet{D: d, W: w, Budget: budget, Note: note}
+	if c != nil {
+		out.Keep = c.Remember
+	}
+	return out, nil
+}
+
+// Flags are the daemons' real-chain flags. A daemon is on a real chain when
+// -header-source is given.
+type Flags struct {
+	Config
+	WalletURL    string
+	WalletBudget uint64
+	// WalletClearHold is the key id of the wallet hold to drop from the
+	// state file.
+	WalletClearHold string
+}
+
+// Register adds the flags a role takes: every role the header source, a
+// payer and a payee the broadcaster and the chain view, a payer the wallet.
+func (f *Flags) Register(fs *flag.FlagSet, submits, pays bool) {
+	fs.StringVar(&f.HeaderSource, "header-source", "", "run on a real chain: its SPV header source. This host's own header daemon, http://127.0.0.1:8090, is trusted (loopback only); a source on any host whose headers are checked for their work: chaintracks:URL, bhs:URL, arcade:URL (replaces -chain)")
+	fs.BoolVar(&f.Regtest, "regtest", false, "with -header-source: the chain is a test chain with no work floor; headers are held to their own target, not to mainnet's floor")
+	if submits {
+		fs.StringVar(&f.Settle, "settle", "", "with -header-source: the broadcaster, arcade:URL or arc:URL")
+		fs.StringVar(&f.View, "chain-view", "", "with -header-source: where transactions and proofs are read, for example asset:http://node.example.com:8090")
+	}
+	if pays {
+		fs.StringVar(&f.WalletURL, "wallet", "", "with -header-source: the BRC-100 wallet that funds each leg, json+http://127.0.0.1:3321 or http://127.0.0.1:PORT (this host only)")
+		fs.StringVar(&f.WalletClearHold, "wallet-clear-hold", "", "with -wallet, when resuming a state file: the key id of the hold to drop, as the wallet_held log line names it. The hold was left by a payment the wallet may have made and this payer does not hold; look into that payment first. Refused when it is not the key id of the hold on file, or when no hold is on file. What was asked so far stays counted against the budget")
+		fs.Uint64Var(&f.WalletBudget, "wallet-budget", 0, "with -wallet: the most satoshis this channel may take from the wallet, counted in its state file across restarts (required; each leg takes the deposit, the funding fee and 1000)")
+	}
+}
+
+// Real reports whether the flags select a real chain.
+func (f *Flags) Real() bool { return f.HeaderSource != "" }
+
+// Check refuses flag combinations before anything is dialed: a real-chain
+// flag without -header-source, a lab-chain flag with it, a missing part, and
+// a lab key on a chain that is not a private test chain.
+func (f *Flags) Check(fs *flag.FlagSet, submits, pays bool, labKey string) error {
+	set := map[string]bool{}
+	fs.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
+	if !f.Real() {
+		for _, name := range []string{"regtest", "settle", "chain-view", "wallet", "wallet-budget", "wallet-clear-hold"} {
+			if set[name] {
+				return fmt.Errorf("-%s needs -header-source", name)
+			}
+		}
+		return nil
+	}
+	if set["chain"] {
+		return errors.New("-chain is the synthetic lab chain; give it or -header-source, not both")
+	}
+	if fl := fs.Lookup("lab-mine"); fl != nil && set["lab-mine"] && fl.Value.String() == "true" {
+		return errors.New("-lab-mine is for the synthetic lab chain; a real chain is not mined on demand")
+	}
+	if labKey != "" && !f.Regtest {
+		return errors.New("-lab-key is a key anyone can derive; on a real chain it is allowed only with -regtest")
+	}
+	if submits && (f.Settle == "" || f.View == "") {
+		return errors.New("-header-source needs -settle and -chain-view")
+	}
+	if pays && (f.WalletURL == "" || f.WalletBudget == 0) {
+		return errors.New("-header-source needs -wallet and -wallet-budget")
+	}
+	return nil
+}

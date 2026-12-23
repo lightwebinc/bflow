@@ -12,8 +12,15 @@
 //	bflow-payee -lab-key payee -chain 127.0.0.1:18332 -listen 127.0.0.1:9600 \
 //	    -http 127.0.0.1:9601 -state-dir /var/lib/bflow/payee -meter usagerecord:records.jsonl
 //
-// Everything binds to loopback only; the chain is the lab chain (bflow-sim
-// chain). Nothing here broadcasts to a real network.
+// Every listener binds to loopback only. By default the chain is the
+// synthetic lab chain (bflow-sim chain). With -header-source the payee runs
+// on a real chain instead: it submits settlements through a broadcaster with
+// the ARC interface (-settle), reads transactions and proofs from a chain
+// view (-chain-view), and checks funding against the header source:
+//
+//	bflow-payee -key-file payee.key -state-dir /var/lib/bflow/payee \
+//	    -header-source http://127.0.0.1:8090 -settle arcade:http://192.0.2.10:8080 \
+//	    -chain-view asset:http://192.0.2.11:8090
 package main
 
 import (
@@ -30,6 +37,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/realchain"
 	"github.com/lightwebinc/bflow/internal/station"
 )
 
@@ -39,7 +47,7 @@ func run(args []string) int {
 	fs := flag.NewFlagSet("bflow-payee", flag.ExitOnError)
 	keyFile := fs.String("key-file", "", "identity private key, 32 bytes as hex")
 	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
-	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API (loopback)")
+	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API (loopback). Not with -header-source")
 	listen := fs.String("listen", "127.0.0.1:9600", "payment lane (loopback)")
 	httpAddr := fs.String("http", "127.0.0.1:9601", "funded-state feed and tee, GET /v1/funded and /v1/tee (loopback; empty disables)")
 	feedFile := fs.String("feed-file", "", "also write the funded-state feed atomically to this file every tick")
@@ -52,9 +60,15 @@ func run(args []string) int {
 	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast; coinbase: only on the synthetic lab chain (development and tests)")
 	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELED EXAMPLE: the feed's throttle bytes per second")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
+	var real realchain.Flags
+	real.Register(fs, true, false)
 	_ = fs.Parse(args)
 
 	if err := install(*backend); err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+		return 2
+	}
+	if err := real.Check(fs, true, false, *labKey); err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 		return 2
 	}
@@ -68,16 +82,28 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 		return 2
 	}
-	client, err := labchain.NewClient(*chainAddr)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
-		return 2
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	var chain station.Chain
+	if real.Real() {
+		real.Note = func(format string, a ...any) { fmt.Fprintf(os.Stderr, "bflow-payee: "+format+"\n", a...) }
+		rc, err := realchain.Open(ctx, real.Config)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+			return 2
+		}
+		chain, *mine = rc, false
+	} else {
+		client, err := labchain.NewClient(*chainAddr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+			return 2
+		}
+		chain = client
+	}
 	board := enforce.NewBoard(enforce.Throttle{BytesPerSecond: *throttleBps, PacketsPerSecond: 10}, nil)
 	cfg := station.Config{
-		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: client, Board: board,
+		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board,
 		Escalator: &enforce.RecordEscalator{Path: *escalations},
 		Policy:    station.Policy{MineOnBroadcast: *mine},
 		Log: func(role contract.Role, ch string, e station.Event) {

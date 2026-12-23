@@ -27,7 +27,7 @@ usage.
    bflow-payer ══ payment lane (signed envelopes, loopback) ══▶ bflow-payee
      own meter ─▶ METER_SUMMARY ─────────────────────────────▶ own meter ─▶ reconcile (lower settles)
      COMMITMENT (cumulative, signed) ────────────────────────▶ verify ─▶ gate ─▶ GET /v1/funded
-     SPV check ◀── LEG_SETTLED (txid) ◀──────────────────────── settle ─▶ lab chain (PPF OP_RETURN)
+     SPV check ◀── LEG_SETTLED (txid) ◀──────────────────────── settle ─▶ chain (PPF OP_RETURN)
                                                                   │
                                             tee (GET /v1/tee): every record signed by payer or payee
                                                                   ▼
@@ -40,22 +40,34 @@ usage.
 
 ## Status and supported networks
 
-bflow runs **only on its own synthetic lab chain, over loopback**. There is
-no mainnet or testnet support: no real broadcast path, no real header
-source, no wallet that holds real coin. Every listener and client refuses an
-address that is not a loopback IP literal (`127.0.0.1`, `[::1]`). Coins on
-the lab chain come from its faucet, which mints each in a lab faucet
-transaction (faucet and coinbase: only on the synthetic lab chain, for
-development and tests). Connecting a
-real network is a named seam (`station.Chain`, see
-[docs/seams.md](docs/seams.md)), not built.
+By default bflow runs **on its own synthetic lab chain, over loopback**.
+Coins on the lab chain come from its faucet, which mints each in a lab
+faucet transaction (faucet and coinbase: only on the synthetic lab chain,
+for development and tests). The simulation and the unit tests always use it.
+
+The daemons can also run **on a real chain**, selected with
+`-header-source`: transactions go out through a broadcaster with the ARC
+interface, transactions and proofs are read from a chain view, every proof
+is checked by SPV against a header source (the host's own header daemon,
+or a service whose headers carry their work),
+and a BRC-100 wallet funds each leg within a budget you set
+([docs/architecture.md](docs/architecture.md#a-real-chain)). This path has
+been run end to end on a private test chain with real proof of work. It has
+not been run on mainnet or the public testnet, and several things a real
+deployment needs are still missing: prepaid coin that is left over stays at
+keys derived from the payer's and the payee's identity keys and is not
+swept back to a wallet, every settlement funds a new leg, and the payee
+holds its own key. Use it with coin you can afford to leave behind.
+
+In both cases the payment lane, the feed and the tee refuse an address that
+is not a loopback IP literal (`127.0.0.1`, `[::1]`).
 
 bflow picks no prices: every rate, deposit, fee, cap and throttle in code,
 fixtures and the simulation is a labeled example. It proves the mechanism
 end to end in both modes and binds to the bgateway router and the 1BSV
 listener's usage record shape; the commercial seams it names and does not
 build (custody, the consumer wallet, value shaping, rating, pricing,
-admission, durable enforcement, disputes, operations, BRC-103/104, broadcast,
+admission, durable enforcement, disputes, operations, BRC-103/104,
 net-settle, cooperative re-anchor) are in [docs/seams.md](docs/seams.md).
 
 ## Install
@@ -105,9 +117,9 @@ your own, runs the bgateway seam test and the container.
 | `bflow-sim` | the end-to-end simulation: a bound channel, a refund channel and a sovereign link in one process, 30 invariants checked |
 | `bflow-sim chain` | serves the synthetic lab chain and its faucet on loopback, for the daemons and other projects' tests (coinbase: only on the synthetic lab chain, for development and tests) |
 | `bflow-sim contract` | prints a labeled example contract proposal for `bflow-payer` |
-| `bflow-payee` | the payee: lane listener, one station per channel, the funded-state feed and the tee; holds the payee key (the claim and treasury stand-in) |
-| `bflow-payer` | the payer: proposes, funds legs from the lab faucet, meters, reconciles, commits, verifies settlements, refunds, closes |
-| `bflow-agent` | the verify-only edge agent: follows the tee with public keys only and serves its own feed |
+| `bflow-payee` | the payee: lane listener, one station per channel, the funded-state feed and the tee; holds the payee key (the claim and treasury stand-in). On the lab chain, or on a real chain with `-header-source` |
+| `bflow-payer` | the payer: proposes, funds legs from the lab faucet or, on a real chain, from a BRC-100 wallet, meters, reconciles, commits, verifies settlements, refunds, closes |
+| `bflow-agent` | the verify-only edge agent: follows the tee with public keys only and serves its own feed; its header source is the lab chain's or a real chain's |
 | `bflow-lab`, `bflow-claim`, `bflow-audit` | not built: placeholders that print what replaces them and exit 2 (`bflow-sim`, `bflow-payee`, and the simulation's in-process audit) |
 
 Every flag is in [docs/configuration.md](docs/configuration.md).
@@ -130,9 +142,9 @@ Modules come from the public Go module proxy. `make help` lists the targets.
 
 | Document | What |
 | --- | --- |
-| [Architecture](docs/architecture.md) | modes, stations, the lane, the channel lifecycle, metering and reconciliation, settlement, enforcement, the agent, the lab chain, the package map, design decisions and open questions |
+| [Architecture](docs/architecture.md) | modes, stations, the lane, the channel lifecycle, metering and reconciliation, settlement, enforcement, the agent, the lab chain, a real chain, the package map, design decisions and open questions |
 | [Configuration](docs/configuration.md) | every flag of every command, the contract and rate-schedule formats, the container image |
-| [Examples](docs/examples.md) | runnable loopback walkthroughs: the simulation, the daemons, the feed, a custom rate schedule, the bgateway seam test, the container |
+| [Examples](docs/examples.md) | runnable walkthroughs: the simulation, the daemons, the feed, a custom rate schedule, the bgateway seam test, the container, a channel on a real chain |
 | [Protocol](docs/protocol.md) | the pay-per-flow protocol as bflow builds it, and every place the proof of concept simplifies it |
 | [Seams](docs/seams.md) | the commercial seams (named, not built) and the integration seams (built) |
 | [Golden files](testdata/README.md) | the frozen fixtures |
@@ -141,8 +153,12 @@ Modules come from the public Go module proxy. `make help` lists the targets.
 
 bflow requires Go 1.27.2, [go-sdk](https://github.com/bsv-blockchain/go-sdk)
 v1.7.11 exactly, and [bcommon](https://github.com/lightwebinc/bcommon)
-v0.62.0 for the RFC 6962 roots (`commit`) and the anyone-counterparty
-derivation (`pushdrop`). Funding and settlement evidence is a payment, so it
+v0.68.0 for the RFC 6962 roots (`commit`), the anyone-counterparty
+derivation (`pushdrop`), and everything the real-chain path talks to: the
+header source and its proof-of-work check (`headers`), the broadcaster
+(`publish`), the chain view (`nodeapi`), the wallet (`walletfund`,
+`jsonwallet`) and the checks on bytes a service answers (`guard`). Funding
+and settlement evidence is a payment, so it
 goes through go-sdk's `spv.Verify` itself, with its finality and coinbase
 maturity rules. Every externally
 supplied public key passes `keys.ParsePubKey` (length and prefix checks in

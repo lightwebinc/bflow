@@ -11,10 +11,23 @@
 //
 // The state file is written atomically after every step and message; with
 // an existing state file the payer resumes (the -contract flag is then
-// ignored). The wallet is the lab faucet, which mints each deposit in a lab
-// faucet transaction. Faucet: only on the synthetic lab chain (development
-// and tests). Every deposit and fee default is a LABELED EXAMPLE. Loopback
-// only; nothing broadcasts to a real network.
+// ignored). By default the chain is the synthetic lab chain and the wallet
+// is its faucet, which mints each deposit in a lab faucet transaction.
+// Faucet: only on the synthetic lab chain (development and tests).
+//
+// With -header-source the payer runs on a real chain instead: it submits
+// through a broadcaster with the ARC interface (-settle), reads transactions
+// and proofs from a chain view (-chain-view), checks every proof against the
+// header source, and funds each leg from a BRC-100 wallet (-wallet) within
+// -wallet-budget:
+//
+//	bflow-payer -key-file payer.key -contract proposal.json -state payer.json \
+//	    -header-source http://127.0.0.1:8090 -settle arcade:http://192.0.2.10:8080 \
+//	    -chain-view asset:http://192.0.2.11:8090 \
+//	    -wallet json+http://127.0.0.1:3321 -wallet-budget 500000
+//
+// Every deposit and fee default is a LABELED EXAMPLE. The payment lane is
+// loopback only.
 package main
 
 import (
@@ -30,6 +43,7 @@ import (
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/realchain"
 	"github.com/lightwebinc/bflow/internal/station"
 )
 
@@ -41,7 +55,7 @@ func run(args []string) int {
 	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
 	contractFile := fs.String("contract", "", "the proposal: a canonical contract v3 file (channel_id of 64 zeros draws a fresh one)")
 	payeeAddr := fs.String("payee", "127.0.0.1:9600", "the payee's payment lane (loopback)")
-	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API and faucet (loopback); the faucet mints each deposit; coinbase: only on the synthetic lab chain (development and tests)")
+	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API and faucet (loopback); the faucet mints each deposit; coinbase: only on the synthetic lab chain (development and tests). Not with -header-source")
 	statePath := fs.String("state", "", "state file (required: the payer's deposits depend on it)")
 	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
 	var schedules station.Strings
@@ -54,9 +68,15 @@ func run(args []string) int {
 	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast; coinbase: only on the synthetic lab chain (development and tests)")
 	var counterRefs station.Strings
 	fs.Var(&counterRefs, "accept-counter-schedule", "take a counter-proposal that only switches to this rate schedule ref (repeatable; default: refuse counters that change pricing, segments or enforcement)")
+	var real realchain.Flags
+	real.Register(fs, true, true)
 	_ = fs.Parse(args)
 
 	if err := install(*backend); err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+		return 2
+	}
+	if err := real.Check(fs, true, true, *labKey); err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
 		return 2
 	}
@@ -74,21 +94,39 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
 		return 2
 	}
-	client, err := labchain.NewClient(*chainAddr)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
-		return 2
-	}
-	faucet, err := station.NewFaucetClient(*chainAddr)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
-		return 2
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	var chain station.Chain
+	var wallet station.Wallet
+	if real.Real() {
+		real.Note = func(format string, a ...any) { fmt.Fprintf(os.Stderr, "bflow-payer: "+format+"\n", a...) }
+		rc, err := realchain.Open(ctx, real.Config)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+			return 2
+		}
+		rw, err := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, real.Note)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+			return 2
+		}
+		chain, wallet, *mine = rc, rw, false
+	} else {
+		client, err := labchain.NewClient(*chainAddr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+			return 2
+		}
+		faucet, err := station.NewFaucetClient(*chainAddr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+			return 2
+		}
+		chain, wallet = client, &station.LabWallet{D: d, F: faucet}
+	}
 	cfg := station.Config{
-		Role: contract.RolePayer, Deriver: d, Schedules: sch, Chain: client,
-		Wallet: &station.LabWallet{D: d, F: faucet}, StatePath: *statePath,
+		Role: contract.RolePayer, Deriver: d, Schedules: sch, Chain: chain,
+		Wallet: wallet, StatePath: *statePath,
 		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine},
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
@@ -97,13 +135,24 @@ func run(args []string) int {
 	if len(counterRefs) > 0 {
 		cfg.Policy.AcceptCounter = station.AcceptScheduleCounter(counterRefs...)
 	}
+	if real.Real() {
+		cfg.WalletBudgetSat = real.WalletBudget
+		cfg.ClearWalletHold = real.WalletClearHold
+	}
 	var st *station.Station
 	if _, err := os.Stat(*statePath); err == nil {
 		if st, err = station.Restore(ctx, cfg); err != nil {
 			fmt.Fprintln(os.Stderr, "bflow-payer: resume:", err)
+			if errors.Is(err, station.ErrConfig) {
+				return 2
+			}
 			return 1
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
+		if cfg.ClearWalletHold != "" {
+			fmt.Fprintln(os.Stderr, "bflow-payer: -wallet-clear-hold names a hold in a state file, and there is no state file")
+			return 2
+		}
 		if *contractFile == "" {
 			fmt.Fprintln(os.Stderr, "bflow-payer: no state file and no -contract to propose")
 			return 2

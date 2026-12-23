@@ -76,6 +76,18 @@ type Limits struct {
 	RestoreRetry time.Duration
 }
 
+// DefaultUnfundedTTL is how long a payee keeps an accepted contract with no
+// funded leg. A payer's Policy.FirstLegWindow is derived from it.
+const DefaultUnfundedTTL = time.Hour
+
+// unfundedTTL is UnfundedTTL with its default.
+func (l *Limits) unfundedTTL() time.Duration {
+	if l.UnfundedTTL <= 0 {
+		return DefaultUnfundedTTL
+	}
+	return l.UnfundedTTL
+}
+
 func (l *Limits) defaults() {
 	if l.MaxChannels <= 0 {
 		l.MaxChannels = 4096
@@ -89,9 +101,7 @@ func (l *Limits) defaults() {
 	if l.MaxAcceptsPerConn <= 0 {
 		l.MaxAcceptsPerConn = 4
 	}
-	if l.UnfundedTTL <= 0 {
-		l.UnfundedTTL = time.Hour
-	}
+	l.UnfundedTTL = l.unfundedTTL()
 	if l.RestoreRetry <= 0 {
 		l.RestoreRetry = 30 * time.Second
 	}
@@ -749,12 +759,19 @@ func (s *Station) onFundedLocked(ctx context.Context, body []byte) {
 		_ = s.faultLocked("funded body")
 		return
 	}
+	if l := s.snap.Legs[f.Leg]; l != nil && l.State != "acked" {
+		return // a resend for a leg already funded: the payer has not seen it acknowledged yet
+	}
 	rt := s.recTrackerLocked()
 	if err := s.payee.Funded(ctx, f, rt); err != nil {
 		if settle.Retryable(err) {
+			if _, waiting := s.snap.PendingFunded[f.Leg]; !waiting {
+				s.logLocked("funding_waits", "leg %d: funding evidence kept until the chain shows it or the leg's refund lock time passes: %v", f.Leg, err)
+			}
 			s.snap.PendingFunded[f.Leg] = append(json.RawMessage(nil), body...)
 			return
 		}
+		delete(s.snap.PendingFunded, f.Leg)
 		s.logLocked("funding_refused", "leg %d: %v", f.Leg, err)
 		return
 	}
@@ -1211,7 +1228,14 @@ func (s *Station) stepPayeeLocked(ctx context.Context) {
 	if s.m.Closed() != before {
 		s.payee.ResetPeriod() // the ban budget is per period (design 3.4)
 	}
-	for _, body := range s.snap.PendingFunded {
+	for leg, body := range s.snap.PendingFunded {
+		// Evidence that has not checked by the leg's refund lock time is of
+		// no use: the payer can take the deposit back from that height.
+		if l := s.snap.Legs[leg]; l != nil && h != 0 && h >= l.RefundLockTime {
+			delete(s.snap.PendingFunded, leg)
+			s.logLocked("funding_expired", "leg %d: funding evidence dropped, it did not check before the refund lock time %d (tip %d)", leg, l.RefundLockTime, h)
+			continue
+		}
 		s.onFundedLocked(ctx, body)
 	}
 	s.evaluateLocked(ctx, h)

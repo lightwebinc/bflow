@@ -7,8 +7,10 @@ behavior; the packages are the same in both modes. This page is the map.
 and records every place the proof of concept simplifies or reads it;
 [seams.md](seams.md) lists what a commercial implementation adds.
 
-Everything runs on bflow's synthetic lab chain over loopback; no other
-network is supported ([The lab chain](#the-lab-chain)).
+By default everything runs on bflow's synthetic lab chain over loopback
+([The lab chain](#the-lab-chain)). The daemons can run on a real chain
+instead ([A real chain](#a-real-chain)); the stations are the same in both,
+and only what sits behind the chain seam differs.
 
 ```text
    payer station                      payee station (payee server: one per channel)
@@ -52,7 +54,7 @@ for concurrent use with one lock per channel.
 
 | Station | Command | Holds | Does |
 | --- | --- | --- | --- |
-| payer `Station` (`NewPayer`, `Connect`) | `bflow-payer` | the payer identity key, a wallet | proposes the contract, opens legs (refund counter-signed before funding), meters what it receives, reconciles, signs commitments, SPV-verifies every settlement, refunds a matured unsettled leg, closes |
+| payer `Station` (`NewPayer`, `Connect`) | `bflow-payer` | the payer identity key, a wallet (the lab faucet, or a BRC-100 wallet on a real chain) | proposes the contract, opens legs (refund counter-signed before funding), meters what it receives, reconciles, signs commitments, SPV-verifies every settlement, refunds a matured unsettled leg, closes |
 | payee `Server` (`NewServer`, `Listen`) | `bflow-payee` | the payee identity key | accepts contracts, runs one `Station` per channel: counter-signs refunds, checks funding with SPV, verifies commitments, reconciles, gates, fires settlement triggers, rolls legs, completes and broadcasts, serves the feed and the tee |
 | `Agent` (`NewAgent`) | `bflow-agent` | public keys only | follows the payee's tee, verifies every record, reconciles, gates, serves its own feed |
 | `Sovereign` | in `bflow-sim` | both halves of one station | pairs a payer half and a payee half and computes the net summary |
@@ -254,9 +256,94 @@ and tests):
 | `GET /v1/tx/{txid}/status` | its status |
 | `POST /v1/faucet` | `{"pubkey":<33-byte hex>,"sats":n}` returns `{"tx":<raw hex>}`, a mined lab faucet transaction paying the key's P2PKH (faucet: lab chain only) |
 
-`station.LabChainHandler` mounts the same in process. There is no real
-broadcast path and no mainnet or testnet support; `station.Chain` is the
-seam for ARC or a fabric-native ingress lane.
+`station.LabChainHandler` mounts the same in process. The lab chain is one
+implementation of the chain seam, `station.Chain`; a real chain is the
+other.
+
+## A real chain
+
+A station needs four things of a chain (`station.Chain`): a header source
+for SPV, a way to submit a transaction, the Atomic BEEF of a transaction by
+txid, and, on the lab chain only, mining on demand. `internal/realchain`
+gives the first three from a real chain's services and refuses the fourth.
+A payer also needs a wallet (`station.Wallet`).
+
+```text
+   station ── Submit(raw) ──▶ realchain.Chain ── status? then Extended Format ──▶ broadcaster (ARC interface)
+                                   │  parents of the inputs ◀── chain view (kept copies first)
+   station ◀─ AtomicBEEF(txid) ── realchain.Chain ◀── proof: broadcaster, then chain view
+                                   │  only once the header source has reached the proof's block
+   station ── SPV (settle.VerifyTx: go-sdk spv.Verify, then depth) ──▶ header source (work checked)
+   payer   ── Inputs(sats) ──▶ realchain.Wallet ── createAction, one output to the payer's key ──▶ BRC-100 wallet
+```
+
+- **Submit.** The broadcaster is asked first what it knows of the
+  transaction. One it holds as taken by the network is done, unless the
+  chain view shows one of its inputs spent by another transaction, which is
+  a refusal; one it holds as refused stays refused; anything else is sent, in Extended Format, with
+  each input's parent taken from the copies this process kept or from the
+  chain view. Submit succeeds only when the network took the transaction.
+  A refusal, or no verdict within the wait, is an error, and the station
+  keeps the transaction and submits it again at each step: a settlement
+  until it is taken, a leg's funding until it is taken or the leg's refund
+  lock time is reached, a refund from its lock time on. A funding submitted
+  even once may be on chain whatever the answer was: the payer writes that
+  to its state file before the first submission, keeps the contract alive
+  for it, and sends the refund at the lock time.
+- **Evidence.** A funding or settlement transaction's evidence is the
+  transaction with its merkle path as Atomic BEEF, the same bytes the lab
+  chain hands out. The proof comes from the broadcaster for a transaction it
+  was sent, else from the chain view. It is handed on only once the header
+  source's tip has reached the proof's block, so a header source that is a
+  block behind delays the check; it does not fail it.
+- **SPV.** Unchanged: `settle.VerifyTx` runs go-sdk's `spv.Verify` against
+  the header source and then checks `confirmation_depth`. A header source
+  that serves header fields has every header hashed and its proof of work
+  checked by bcommon's `headers` before its merkle root is believed; the
+  host's own header daemon, named by a bare loopback URL, serves no header
+  fields and is trusted. A tip is only a source's word, so a source that
+  serves header fields must also show the blocks counted toward
+  `confirmation_depth`: the header of the transaction's block and of each
+  block on top, every one with its work and naming the one below as its
+  parent. A root the header source does not hold at a height it has
+  reached is a refusal. A proof one or two blocks above the verifier's own
+  tip is treated as not deep enough yet and tried again, which is what lets
+  a payee whose header source trails the payer's take the funding a moment
+  later; a proof further above the tip is refused, and funding evidence
+  still waiting at its leg's refund lock time is dropped. A block
+  that is reorganized away takes its proof with it: evidence checked later
+  against the new chain is refused, and `confirmation_depth` is the
+  protection against acting on a shallow block, as on the lab chain. A
+  payee and a payer follow the header source's tip while they run, so merkle
+  roots they kept for a few minutes are dropped as soon as the source shows
+  a reorganization.
+- **The wallet.** For each leg the payer asks the BRC-100 wallet for one
+  output to a fresh key of its own derivation (`walletfund.Pay`): the wallet
+  picks its coins, pays its own fee and keeps its own change. The payer
+  checks the answer is the payment it asked for, and funds the leg from it.
+  The funding transaction may be sent while the payment is still unmined;
+  the payee counts the leg only once the funding has `confirmation_depth`.
+  The wallet is asked only once the tip is read and the leg's numbers have
+  passed their checks, for at most `-wallet-budget` satoshis over the
+  channel's life (counted when asked, given back only on a plain denial),
+  and for nothing more after a payment that may have been made and is not
+  held. That hold and the count are in the state file, the hold from before
+  the wallet is asked, and only an operator lifts it. The coin the wallet
+  hands over is written to the state file before the leg is built, so a leg
+  that could not be built, or a restart, uses the same coin again. The first
+  leg is tried at each step, with the wallet asked only over a live
+  connection and within 30 minutes of the acceptance; after that the
+  contract is dead, because the payee drops an unfunded contract at one
+  hour.
+- **Time.** Nothing mines on demand, so funding and settlement each wait for
+  a block of the chain's own. Refund lock times are block heights read from
+  the header source.
+
+What is still lab-shaped on a real chain: every settlement ends its leg and
+needs a new funded leg ([seams.md](seams.md), cooperative re-anchor), change
+and income stay at derived keys and are not swept, and the payee process
+holds its key. The path has been run on a private test chain with real
+proof of work, not on mainnet or the public testnet.
 
 ## Seams
 
@@ -280,8 +367,9 @@ questions on the network side ([below](#open-questions)), not bflow work.
 **Commercial seams (named, not built).** Custody, the consumer wallet, value
 shaping, rating and invoicing, pricing, subject ownership, admission,
 incentivization, durable enforcement, disputes, operations, scale,
-BRC-103/104, broadcast, net-settle and cooperative re-anchor. Each stand-in
-and interface is in [seams.md](seams.md).
+BRC-103/104, net-settle and cooperative re-anchor. Broadcast and the
+consumer wallet are built as far as [A real chain](#a-real-chain) says.
+Each stand-in and interface is in [seams.md](seams.md).
 
 ## Package map
 
@@ -299,6 +387,7 @@ and interface is in [seams.md](seams.md).
 | `internal/enforce` | funded predicate, gate, escalator seam, funded-state feed |
 | `internal/station` | payer and payee stations, payee server, tee, verify-only agent, sovereign pairing, state files |
 | `internal/labchain` | synthetic chain: UTXOs, scripts, lock times, BUMPs, tracker, loopback API and faucet |
+| `internal/realchain` | the chain seam on a real chain: broadcaster, chain view, header source and BRC-100 wallet, all through bcommon; the daemons' real-chain flags |
 | bcommon `sigbackend` | native (`-tags bdk`, cgo) and pure-Go signature backends, shared with other applications |
 | `internal/seam` | integration proofs against bgateway and the 1BSV listener record shape (tests only) |
 | `cmd/bflow-sim` | the end-to-end simulation; `chain` serves the lab chain, `contract` prints an example proposal |
@@ -321,7 +410,7 @@ comments.
 | F7 | a stale funded-state feed holds one credit window, then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; an N-credit-window contract term is a possible later upgrade |
 | F8 | an exhausted payee key window throttles after one credit window | the agent reads it as a stale control input and evaluates nothing meanwhile |
 | F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; close pays `"<channel_id> close"`, carried in every key window; contract v3 has no `operator_output` |
-| | shared routines come from bcommon rather than being duplicated | `commit` (roots), `pushdrop` (the anyone-counterparty derivation); not `verify`, the carrier SPV with no finality rule: funding and settlement are payments and go through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)) |
+| | shared routines come from bcommon rather than being duplicated | `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `headers`, `publish`, `nodeapi`, `producer`, `walletfund`, `jsonwallet` and `guard` (a real chain); not `verify`, the carrier SPV with no finality rule: funding and settlement are payments and go through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)) |
 
 Contract v3 has no `operator_output`: a contract carrying it on either party
 is refused as an unknown key, and the refusal names it
