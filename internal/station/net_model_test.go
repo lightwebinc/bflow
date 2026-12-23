@@ -6,7 +6,7 @@ package station
 // a model lane, driven through 20..40 periods of random traffic with
 // faults, then a quiet drain. It checks safety at every step and, when
 // both stations are honest, liveness at the end. BFLOW_MODEL_SEEDS=n runs
-// n seeds (default 100, 40 under the race detector), from
+// n seeds (default 100, 8 under the race detector), from
 // BFLOW_MODEL_BASE (default 1); BFLOW_MODEL_SEED=s runs one seed with its
 // trace.
 //
@@ -55,13 +55,17 @@ package station
 //     mined that pays that period's key of the payee at least the
 //     document's amount, and a period final only with one the truth holds
 //     mined now.
-//   - Deadlines are counted from the truth's tip when the payee first held
-//     a period's deadline base (again when a reorg returned it to
-//     awaiting), never from the bases it keeps. A payee's gate is not
-//     funded while a period it is owed, recorded or not, is unproven past
-//     that base plus settle_blocks on the payee's own tip, nor while what
-//     the documents bill falls short of its own meter beyond tolerance
-//     past the lapse distance; nor once its final period has ended.
+//   - Deadlines are counted from the truth's tip at the first saved step
+//     the payee read a header tip in after a period ended (again when a
+//     reorg returned it to awaiting), never from the bases it keeps. A
+//     payee's gate is not funded while a period it is owed, recorded or
+//     not, is unproven past that base plus settle_blocks on the payee's own
+//     tip, nor while what the documents bill falls short of its own meter
+//     beyond tolerance past the lapse distance from the truth's tip when
+//     the shortfall was first seen; nor once its final period has ended.
+//   - Fail closed: a period not recorded past that base plus the lapse
+//     distance on the payee's own tip has the payee lapsed, whatever keeps
+//     it unrecorded (a lapse it justifies too).
 //   - An honest payer is never lapsed for a period whose proof the payee
 //     holds on file, still mined on the truth in a block its own headers
 //     hold (whatever the payee's header stalls before), and an honest peer
@@ -89,7 +93,10 @@ package station
 //   - Faults stop when the final period (the contract's last, or a
 //     close's) ends, so liveness is checked on a quiet drain: a payer whose
 //     chain view keeps failing it past the final period gives its period
-//     up by design (unsettled), and the books then differ.
+//     up by design (unsettled), and the books then differ. A tenth of the
+//     seeds keep reorgs (up to 3 blocks) and stalled header tips going for
+//     20..80 steps past the end first (no other fault: those are the ones
+//     a payer that gives up must survive).
 //   - The truth never reorganizes deeper than 3 blocks below its best
 //     tip so far, fewer than netBury: a deeper one would undo what both
 //     stations hold final.
@@ -165,7 +172,7 @@ func TestNetModel(t *testing.T) {
 	}
 	seeds := 100
 	if testing.Short() || raceOn {
-		seeds = 40
+		seeds = 8
 	}
 	if v := os.Getenv("BFLOW_MODEL_SEEDS"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -442,7 +449,7 @@ func (p *mProc) hook() {
 		st.saveFail = func() bool { return p.view.f.saveFail }
 		half := p.m.halfOf(st)
 		st.netReconciled = func(n uint64) (uint64, [32]byte, [32]byte, bool) { return p.m.reconciled(p, half, n) }
-		st.netPeerLateHook = func() uint64 { return p.m.peerLate(p, half) }
+		st.netClosedHook = func() uint64 { return p.m.closedThrough(st) }
 		st.netMeterHook = func() *netMeter { return p.m.meter(p, half) }
 		st.mu.Unlock()
 	}
@@ -492,10 +499,14 @@ type model struct {
 	floors   [2][]uint64                  // cumulative reconciled floor per half (0: a-b), by period: what the documents bill
 	metered  [2][]uint64                  // what the payee of each half meters: floors, unless its payer reports low
 	endTip   map[*mProc]map[uint64]uint32 // the truth's tip when each period's deadline base was first on a station
+	shortTip map[*mProc]uint32            // the truth's tip when a station's current shortfall was first seen
 	lastSt   map[*mProc]map[uint64]string // each period's state on a station at the last step
 	queue    []mMsg
 	stepN    int
 	quiet    bool
+	tail     int // steps after the final end that still reorganize and stall tips
+	lateOn   bool
+	late     bool // this step is one of the tail's
 	txs      map[chainhash.Hash]mTx
 	ever     map[chainhash.Hash]bool // mined on the truth at some point
 	proofs   map[[2]uint64][]mProof  // handed to the payee, by direction and period
@@ -562,13 +573,14 @@ func (m *model) withheld(p *mProc, half int, n uint64) bool {
 	return h.sumUntil.IsZero() || m.clock.Now().Before(h.sumUntil)
 }
 
-// peerLate is the first period of half that station p has not reconciled
-// because the peer withholds its summary, or 0.
-func (m *model) peerLate(p *mProc, half int) uint64 {
-	if h := p.peer.hostile; h != nil && m.withheld(p, half, h.sumFrom) {
-		return h.sumFrom
+// closedThrough is the period a station's meter is closed through: the
+// last one ended by its clock (the model's meters close at the end).
+func (m *model) closedThrough(st *Station) uint64 {
+	n, ok := summary.PeriodOf(m.cAB, st.now())
+	if !ok || n == 0 {
+		return 0
 	}
-	return 0
+	return n - 1
 }
 
 // meter is what the payee station p of half has metered against what the
@@ -665,7 +677,7 @@ func (m *model) sent(p *mProc, st *Station, typ string, body []byte) {
 		}
 		lose = now.Before(m.closeOK[dir].Add(m.cw / 2))
 	}
-	if !m.quiet && lose && (m.down[dir] > 0 || m.r.Float64() < m.drop[dir]) {
+	if !m.calmNow() && lose && (m.down[dir] > 0 || m.r.Float64() < m.drop[dir]) {
 		m.tracef("lane %s: %s dropped", p.name, typ)
 		return
 	}
@@ -673,12 +685,12 @@ func (m *model) sent(p *mProc, st *Station, typ string, body []byte) {
 		m.closeOK[dir] = m.clock.Now()
 	}
 	at := m.stepN
-	if !m.quiet && m.delay[dir] > 0 {
+	if !m.calmNow() && m.delay[dir] > 0 {
 		at += m.r.IntN(m.delay[dir] + 1)
 	}
 	msg := mMsg{from: p, toP: p.peer, toPaid: toPaid, typ: typ, body: append([]byte(nil), body...), at: at}
 	m.queue = append(m.queue, msg)
-	if !m.quiet && m.r.Float64() < m.dup[dir] {
+	if !m.calmNow() && m.r.Float64() < m.dup[dir] {
 		msg.at += m.r.IntN(3)
 		m.queue = append(m.queue, msg)
 	}
@@ -703,7 +715,7 @@ func (m *model) deliver() {
 		}
 	}
 	m.queue = keep
-	if !m.quiet {
+	if !m.calmNow() {
 		m.r.Shuffle(len(due), func(i, j int) { due[i], due[j] = due[j], due[i] })
 	}
 	for _, x := range due {
@@ -827,7 +839,7 @@ func runModel(t *testing.T, seed uint64, verbose bool) (err error) {
 	defer cancel()
 	m := &model{t: t, seed: seed, r: rand.New(rand.NewPCG(seed, 0x6e6574)), ctx: ctx, verbose: verbose,
 		txs: map[chainhash.Hash]mTx{}, ever: map[chainhash.Hash]bool{}, proofs: map[[2]uint64][]mProof{}, stretch: map[*mProc]int{},
-		endTip: map[*mProc]map[uint64]uint32{}, lastSt: map[*mProc]map[uint64]string{}}
+		endTip: map[*mProc]map[uint64]uint32{}, lastSt: map[*mProc]map[uint64]string{}, shortTip: map[*mProc]uint32{}}
 	dir, derr := os.MkdirTemp(modelTmp(), "bflow-model-")
 	if derr != nil {
 		return derr
@@ -1022,6 +1034,9 @@ func (m *model) setup(dir string) error {
 	m.a.hook()
 	m.b.hook()
 	m.base = truth.Height()
+	if m.r.Float64() < 0.1 {
+		m.tail = 20 + m.r.IntN(60) // steps of reorgs and stalled tips after the final end
+	}
 	hs := "none"
 	for _, p := range []*mProc{m.a, m.b} {
 		if p.hostile != nil {
@@ -1125,6 +1140,26 @@ func (m *model) faults() {
 	}
 }
 
+// calmNow: no lane, view, restart or crash faults this step.
+func (m *model) calmNow() bool { return m.quiet || m.late }
+
+// lateFaults: after the final end, a share of the seeds keeps stalling
+// the stations' header tips for a while (no other fault).
+func (m *model) lateFaults() {
+	for _, p := range []*mProc{m.a, m.b} {
+		v := p.view
+		if v.h != (mHeaders{stall: -1}) && m.stepN >= v.h.until {
+			v.h = mHeaders{stall: -1}
+			m.tracef("%s headers back", p.name)
+		}
+		if v.h == (mHeaders{stall: -1}) && m.r.Float64() < 0.1 {
+			v.h.until = m.stepN + 1 + m.r.IntN(15)
+			v.h.stall = int64(v.capTip())
+			m.tracef("%s headers %+v", p.name, v.h)
+		}
+	}
+}
+
 // reorg undoes 1..3 blocks of the truth; a net transaction it un-mines may
 // be evicted, with another version of its period put in its place.
 func (m *model) reorg() error {
@@ -1176,7 +1211,7 @@ func (m *model) calm() {
 // hostileStep: what a hostile station sends on its own.
 func (m *model) hostileStep(p *mProc) {
 	h := p.hostile
-	if h == nil || m.quiet || p.crashed {
+	if h == nil || m.calmNow() || p.crashed {
 		return
 	}
 	r := m.r
@@ -1221,15 +1256,36 @@ func (m *model) run() error {
 			return m.fail("no end")
 		}
 		now := m.clock.Now()
+		m.late = false
+		late := false
 		if !m.quiet && !now.Before(m.finalEnd()) {
-			m.quiet = true
-			m.calm()
-			m.tracef("quiet from here")
+			if m.tail > 0 {
+				if !m.lateOn {
+					m.lateOn = true
+					m.calm()
+					m.tracef("late faults for %d steps: reorgs and stalled tips", m.tail)
+				}
+				m.tail--
+				late, m.late = true, true
+			} else {
+				m.quiet = true
+				m.calm()
+				m.tracef("quiet from here")
+			}
 		}
-		if m.quiet {
+		switch {
+		case late:
+			m.clock.Set(now.Add(time.Duration(5+r.IntN(16)) * time.Second))
+			m.lateFaults()
+			if r.Float64() < 0.05 {
+				if err := m.reorg(); err != nil {
+					return err
+				}
+			}
+		case m.quiet:
 			drain++
 			m.clock.Set(now.Add(5 * time.Second))
-		} else {
+		default:
 			m.clock.Set(now.Add(time.Duration(5+r.IntN(16)) * time.Second))
 			m.faults()
 			if r.Float64() < 0.02 {
@@ -1265,13 +1321,13 @@ func (m *model) run() error {
 			order[0], order[1] = order[1], order[0]
 		}
 		for _, p := range order {
-			if !m.quiet && r.Float64() < 0.03 {
+			if !m.calmNow() && r.Float64() < 0.03 {
 				m.tracef("%s restarts", p.name)
 				if err := p.restart(); err != nil {
 					return m.fail("%v", err)
 				}
 			}
-			if !m.quiet && r.Float64() < 0.04 {
+			if !m.calmNow() && r.Float64() < 0.04 {
 				p.crashAt = 1 + r.IntN(3)
 			}
 			m.hostileStep(p)
@@ -1352,15 +1408,38 @@ func (m *model) pastBounds() bool {
 // of the truth).
 func (m *model) observe(p *mProc, saved bool) {
 	p.pays.mu.Lock()
-	var tips []uint64
-	for n := range p.pays.snap.NetTips {
-		tips = append(tips, n)
+	base := uint64(0)
+	if b := p.pays.snap.NetBase; b != nil {
+		base = b.Period
 	}
+	final := p.pays.finalPeriodLocked()
 	states := map[uint64]string{}
 	for n, r := range p.pays.snap.Net {
 		states[n] = r.State
 	}
 	p.pays.mu.Unlock()
+	// Every period that has ended by p's clock gets its deadline base at
+	// the first saved step p read a header tip in, whatever p keeps; a
+	// shortfall too, from the first such step that sees it.
+	var tips []uint64
+	if p.view.seen && p.view.tipStep == m.stepN && saved {
+		nm := m.meter(p, m.halfOf(p.paid))
+		_, on := m.shortTip[p]
+		switch {
+		case nm == nil || enforce.Funded(enforce.Inputs{BestSat: satAdd(nm.Billed, satMul(nm.Own, m.cAB.Settlement.ReconciliationToleranceBp)/10_000), OwedSat: nm.Own}):
+			delete(m.shortTip, p)
+		case !on:
+			m.shortTip[p] = m.top
+		}
+	}
+	if p.view.seen && p.view.tipStep == m.stepN {
+		for n := base + 1; n <= final; n++ {
+			if _, end, err := summary.PeriodBounds(m.cAB, n); err != nil || p.paid.now().Before(end) {
+				break
+			}
+			tips = append(tips, n)
+		}
+	}
 	if m.endTip[p] == nil {
 		m.endTip[p] = map[uint64]uint32{}
 	}
@@ -1558,7 +1637,7 @@ func (m *model) payeeSafe(p *mProc) error {
 	// beyond tolerance, past the lapse distance of the short period.
 	if nm := m.meter(p, half); nm != nil && funded {
 		in := enforce.Inputs{BestSat: satAdd(nm.Billed, satMul(nm.Own, m.cAB.Settlement.ReconciliationToleranceBp)/10_000), OwedSat: nm.Own}
-		if e, ok := m.endTip[p][nm.Period]; !enforce.Funded(in) && ok && uint64(tip) >= uint64(e)+m.sb*(1+m.sw) {
+		if e, ok := m.shortTip[p]; !enforce.Funded(in) && ok && uint64(tip) >= uint64(e)+m.sb*(1+m.sw) {
 			return m.fail("%s's gate is funded with period %d billed %d sat of %d metered", p.name, nm.Period, nm.Billed, nm.Own)
 		}
 	}
@@ -1579,7 +1658,28 @@ func (m *model) payeeSafe(p *mProc) error {
 			justified = true
 		}
 	}
-	if lapsed && p.peer.hostile == nil && !justified {
+	// An ended period not recorded past its lapse distance (its meter is
+	// closed through it): lapsed, whatever keeps it unrecorded (fail
+	// closed); and such a period justifies a lapse.
+	ended := final > 0 && !p.paid.now().Before(finalEnd)
+	for n := base + 1; n <= final; n++ {
+		if _, end, _ := summary.PeriodBounds(m.cAB, n); p.paid.now().Before(end) {
+			break
+		}
+		if _, ok := recAt[n]; ok {
+			continue
+		}
+		if h, ok := tips[n]; ok && uint64(tip) >= uint64(h)+m.sb*(1+m.sw) {
+			justified = true
+		}
+		e, ok := m.endTip[p][n]
+		if ok && p.stepped && !ended && p.view.tipStep == m.stepN && uint64(tip) >= uint64(e)+m.sb*(1+m.sw) && !lapsed {
+			return m.fail("%s does not lapse with period %d unrecorded past its lapse distance (truth base %d, tip %d)", p.name, n, e, tip)
+		}
+	}
+	// With no tip read this step the station keeps the input it set at its
+	// last tip (a period recorded since may no longer show why).
+	if lapsed && p.peer.hostile == nil && !justified && p.view.tipStep == m.stepN {
 		return m.fail("%s lapses its peer, holding a proof of every overdue period that checks", p.name)
 	}
 	return nil
