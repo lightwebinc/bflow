@@ -733,6 +733,9 @@ func (s *Station) handlePayeeLocked(ctx context.Context, e *lane.Envelope, raw [
 				s.onCloseNoticeLocked(cl)
 				break
 			}
+			if s.snap.Closed {
+				break // sent again until this side's own close reaches the peer
+			}
 			s.logLocked("close_requested", "payer requested close: %s", cl.Reason)
 			if s.netSettleLocked() && !s.snap.Closed {
 				// Nothing to settle on the channel: the net transactions did.

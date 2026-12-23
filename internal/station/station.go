@@ -312,6 +312,10 @@ type Station struct {
 	// sendTap, when set, takes each message instead of the lane (tests: a
 	// model lane); true means it was taken.
 	sendTap func(typ string, body []byte) bool
+	// netCloseHeard (net-settle payee half): the CLOSE messages the peer
+	// sent this run; netCloseAnswered (its paying half): the count this
+	// station last answered with its own CLOSE (noticeClose).
+	netCloseHeard, netCloseAnswered uint64
 	// saveFail, when set and true, fails the next save (tests).
 	saveFail func() bool
 	// netReconciled, when set, stands in for the reconciled periods of a
@@ -1044,7 +1048,8 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 	// A closed channel still takes LEG_SETTLED, and a closed net-settle half
 	// still takes the net messages: the payer sends each net transaction
 	// until the payee acknowledges it, close or no close.
-	netMsg := e.Type == channel.TypeNetSettlement || e.Type == channel.TypeNetAck || e.Type == channel.TypeNetRefused
+	// A CLOSE too: a close notice may arrive after the close itself.
+	netMsg := e.Type == channel.TypeNetSettlement || e.Type == channel.TypeNetAck || e.Type == channel.TypeNetRefused || e.Type == channel.TypeClose
 	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && !(netMsg && s.netSettleLocked())) {
 		return
 	}

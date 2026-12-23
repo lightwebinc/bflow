@@ -725,6 +725,13 @@ func (sv Sovereign) pay(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.finishLocked()
+	// Nothing leaves that is not on file: a restart that lost a version
+	// would build another on a fresh coin.
+	if err := s.durableLocked(); err != nil {
+		s.logOnceLocked("net save", "error", "net payments wait: the state file cannot be saved (%v)", err)
+		return
+	}
+	s.forgetLocked("net save")
 	bound, hasBound := s.netResendBoundLocked()
 	for _, rec := range s.netRecsLocked() {
 		if !rec.Self || rec.State == netUnsettled || s.snap.Net[rec.Period] == nil {
@@ -1584,18 +1591,40 @@ func (sv Sovereign) adoptClose() {
 	s.finishLocked()
 }
 
-// noticeClose sends the close notice (CLOSE naming the final period) on
-// the paying half's lane at every step while a close is under way.
+// noticeClose keeps the close going on the lane; either message may be
+// lost. While a close is under way and the peer's own CLOSE has not closed
+// the payee half, it sends the close notice (CLOSE naming the final period)
+// at every step: the peer records the final period only once this
+// station's notice names it. Once the paying half has closed it sends its
+// CLOSE too, at every step until the peer's CLOSE arrives, and after that
+// once for each close notice the peer sends again (the peer has not had
+// it yet). Nothing is sent past the resend bound.
 func (sv Sovereign) noticeClose() {
+	q := sv.Paid
+	q.mu.Lock()
+	peerDone, heard := q.snap.Closed, q.netCloseHeard
+	q.mu.Unlock()
 	s := sv.Pays
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cl := s.snap.NetClose
-	if cl == nil || cl.Period == 0 || s.snap.Closed {
+	if cl == nil || cl.Period == 0 {
 		return
 	}
-	if b, err := (&channel.Close{Reason: cl.Reason, FinalPeriod: cl.Period}).Encode(); err == nil {
-		_ = s.sendLocked(channel.TypeClose, b)
+	if bound, ok := s.netResendBoundLocked(); ok && s.now().After(bound) {
+		return
+	}
+	if !peerDone {
+		if b, err := (&channel.Close{Reason: cl.Reason, FinalPeriod: cl.Period}).Encode(); err == nil {
+			_ = s.sendLocked(channel.TypeClose, b)
+		}
+	}
+	answer := heard != s.netCloseAnswered
+	s.netCloseAnswered = heard
+	if s.snap.Closed && (!peerDone || answer) {
+		if b, err := (&channel.Close{Reason: cl.Reason}).Encode(); err == nil {
+			_ = s.sendLocked(channel.TypeClose, b)
+		}
 	}
 }
 
@@ -1606,6 +1635,7 @@ func (s *Station) onCloseNoticeLocked(cl *channel.Close) {
 		s.logLocked("lane_refused", "a close notice on a channel that does not net-settle")
 		return
 	}
+	s.netCloseHeard++
 	if n := s.snap.NetCloseNotice; n != nil && n.Period == cl.FinalPeriod {
 		return // sent again every step
 	}
