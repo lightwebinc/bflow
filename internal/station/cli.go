@@ -139,6 +139,7 @@ func (s *Strings) Set(v string) error { *s = append(*s, v); return nil }
 //	none                                  no meter (a payer that only pays)
 //	usagerecord:<file>[:<edge_id>]        recorded 1BSV listener records, one JSON per line (design 5.2)
 //	bgw-tap:<url>                         the bgateway router's bflow tap over loopback (design 5.1)
+//	flow5-tap:<url>                       a bgateway site gateway's link meter over loopback (flow5-v1)
 //	flow5:<link>:<seed>[:<scale_bp>]      synthetic flow5-v1 readings, one period per contract period
 //
 // now is the daemon's clock, for the synthetic source.
@@ -154,7 +155,14 @@ func MeterSpec(spec string, c *contract.Contract, now func() time.Time) (meter.A
 			return nil, err
 		}
 		return meter.NewUsageRecordLines(f, meter.UsageRecordConfig{Contract: c, EdgeID: edge}), nil
-	case "bgw-tap":
+	case "bgw-tap", "flow5-tap":
+		want := contract.SchemaBgwV1
+		if kind == "flow5-tap" {
+			want = contract.SchemaFlow5V1
+		}
+		if c == nil || c.Arrangement.LeafSchema != want {
+			return nil, fmt.Errorf("meter %s needs a %s contract", kind, want)
+		}
 		return meter.NewBgwTapHTTP(meter.BgwTapConfig{Contract: c, URL: rest})
 	case "flow5":
 		parts := strings.Split(rest, ":")

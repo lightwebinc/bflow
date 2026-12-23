@@ -392,7 +392,9 @@ read with `-meter bgw-tap:<url>`, and the agent's funded-state feed gates
 the router's `funded` policy rule (`bgw-router -funded-feed`). A publisher
 that withholds commitments is throttled, then dropped, and forwarded again
 once it commits. `internal/seam` proves it against bgateway's own binaries
-([examples.md](examples.md#5-the-bgateway-seam-test)).
+([examples.md](examples.md#5-the-bgateway-seam-test)). A bgateway site
+gateway's link meter serves the same tap document with `flow5-v1` leaves, one
+per directed link, read with `-meter flow5-tap:<url>`.
 
 **1BSV bound mode (built to the record shape).** `meter.UsageRecordConfig`
 maps the listener's metering record (egress per class, the aggregate as class

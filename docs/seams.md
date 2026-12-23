@@ -129,6 +129,16 @@ same bounds and key gate as `enforce.DecodeFeed`.
   ingress at rate zero). Daemons read recorded files with
   `-meter usagerecord:<file>`. A live read needs a read-only aggregator tee
   (a network question).
+- **bgateway link meter.** Built in bgateway: a site gateway
+  (`bgw-site`, `"meter": {"listen": "<loopback>"}`) counts what each
+  sealed link carried, one flow5-v1 leaf per directed link, whose `link`
+  is the subject a contract names. It serves the same tap document as the
+  router, and `meter.BgwTap` reads it for a flow5-v1 contract
+  (`-meter flow5-tap:http://<loopback>:<port>`). The record gives the
+  period (a flow5-v1 leaf has none); periods are unix aligned, so the
+  contract's `effective_from` should fall on a period boundary. The epoch is
+  unix nanoseconds, compared only for equality. The tap's `/v1/usage` lines
+  carry no period bounds, so bflow does not read them.
 - **Sovereign links.** `meter.Flow5Synth` (synthetic flow5-v1) with
   `-meter flow5:<link>:<seed>`; an eBPF/XDP meter would implement the same
   `meter.Adapter`.

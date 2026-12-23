@@ -34,6 +34,15 @@ import (
 // counters within the epoch; the Meter turns them into channel-local
 // cumulatives. An optional "v" member, when present, must be 1 (design
 // section 10 item 12 freezes the tap as format v 1).
+//
+// bgateway's site gateway serves the same document from its link meter
+// (bgateway internal/flowtap), with flow5-v1 leaves in place of bgw-v1
+// ones: one leaf per directed link, whose subject is the link id. Its epoch
+// is unix nanoseconds at the meter's start, compared only for equality, and
+// its periods are whole seconds aligned to the unix epoch. A flow5-v1 leaf
+// carries no period, so the record's period_start and period_end are the
+// leaf's period. The tap's /v1/usage lines carry no period bounds, so bflow
+// reads only the tap document.
 
 // TapPath is the tap's request path.
 const TapPath = "/v1/bflow/usage"
@@ -121,7 +130,7 @@ func DecodeTapResponse(data []byte) (*TapResponse, error) {
 	return &t, nil
 }
 
-// BgwTapConfig configures a tap reader for one bgw-v1 channel.
+// BgwTapConfig configures a tap reader for one bgw-v1 or flow5-v1 channel.
 type BgwTapConfig struct {
 	Contract *contract.Contract
 	// URL is the tap's base URL, http://<loopback address>:<port>. The host
@@ -140,10 +149,12 @@ type TapStats struct {
 
 // BgwTap is an Adapter over the router's tap, over loopback HTTP
 // (NewBgwTapHTTP) or a recorded file of tap responses, one per line
-// (NewBgwTapLines). It yields one Reading per (record, publisher) with
-// RecordID "<epoch>/<seq>/<publisher>" and the router's epoch.
+// (NewBgwTapLines). It yields one Reading per (record, subject) with
+// RecordID "<epoch>/<seq>/<subject>" and the tap's epoch. The subject is
+// the publisher (bgw-v1) or the link id (flow5-v1).
 type BgwTap struct {
 	cfg      BgwTapConfig
+	schema   string
 	subjects map[string]bool
 	base     *url.URL
 	client   *http.Client
@@ -174,10 +185,10 @@ func CheckLoopbackURL(raw string) (*url.URL, error) {
 
 func newBgwTap(cfg BgwTapConfig) (*BgwTap, error) {
 	c := cfg.Contract
-	if c == nil || c.Arrangement.LeafSchema != leaf.SchemaBgwV1 {
-		return nil, fmt.Errorf("%w: a bgw tap needs a %s contract", ErrTap, leaf.SchemaBgwV1)
+	if c == nil || (c.Arrangement.LeafSchema != leaf.SchemaBgwV1 && c.Arrangement.LeafSchema != leaf.SchemaFlow5V1) {
+		return nil, fmt.Errorf("%w: a tap needs a %s or %s contract", ErrTap, leaf.SchemaBgwV1, leaf.SchemaFlow5V1)
 	}
-	t := &BgwTap{cfg: cfg, subjects: map[string]bool{}}
+	t := &BgwTap{cfg: cfg, schema: c.Arrangement.LeafSchema, subjects: map[string]bool{}}
 	for _, s := range c.Arrangement.Subjects {
 		t.subjects[s] = true
 	}
@@ -288,10 +299,11 @@ func (t *BgwTap) fetch(ctx context.Context) (*TapResponse, error) {
 	return DecodeTapResponse(body)
 }
 
-// Map turns one tap response into Readings. Each leaf is decoded strictly as
-// bgw-v1 and must carry its record's period; a leaf that does not is
-// counted and skipped (one bad leaf never stops the rest). Leaves of
-// publishers without a channel here are skipped.
+// Map turns one tap response into Readings. Each leaf is decoded strictly in
+// the contract's leaf schema; a bgw-v1 leaf must carry its record's period,
+// and a flow5-v1 leaf, which carries none, takes the record's. A leaf that
+// fails is counted and skipped (one bad leaf never stops the rest). Leaves
+// of subjects without a channel here are skipped.
 func (t *BgwTap) Map(resp *TapResponse) []Reading {
 	if !t.started || resp.Epoch != t.epoch {
 		if t.started {
@@ -319,12 +331,12 @@ func (t *BgwTap) Map(resp *TapResponse) []Reading {
 		}
 		byPub := map[string][]Sample{}
 		for _, raw := range rec.Leaves {
-			l, err := leaf.Decode(raw, leaf.SchemaBgwV1)
+			l, err := leaf.Decode(raw, t.schema)
 			if err != nil {
 				t.stats.LeavesRefused++
 				continue
 			}
-			if s, e := l.Period(); s != rec.PeriodStart || e != rec.PeriodEnd {
+			if s, e := l.Period(); t.schema == leaf.SchemaBgwV1 && (s != rec.PeriodStart || e != rec.PeriodEnd) {
 				t.stats.LeavesRefused++
 				continue
 			}

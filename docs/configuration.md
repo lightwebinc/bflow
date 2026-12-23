@@ -37,7 +37,7 @@ Three rules hold for every command:
   lab chain and the wallet are a `host:port` whose host is a loopback IP
   literal (`127.0.0.1`, `[::1]`). Names, `localhost` included, and any other
   address are refused at start
-  (`labchain: address is not a loopback IP literal`). A `bgw-tap` URL must
+  (`labchain: address is not a loopback IP literal`). A `bgw-tap` or `flow5-tap` URL must
   be plain `http` to a loopback IP. The one exception is a real chain's
   services: its broadcaster, its chain view and a header source whose
   headers are checked are URLs and may be on other hosts
@@ -346,6 +346,7 @@ must match the contract's `leaf_schema`.
 | `none` | any | no meter (a payer that only pays) |
 | `usagerecord:<file>[:<edge_id>]` | `usage-v1` | recorded 1BSV listener records, one JSON object per line; `<edge_id>` stands in for records that carry none. Records whose `consumer_id` is not a contract subject are skipped |
 | `bgw-tap:<url>` | `bgw-v1` | the bgateway router's tap, for example `bgw-tap:http://127.0.0.1:18790`; any path in the URL is replaced by the tap's `/v1/bflow/usage` |
+| `flow5-tap:<url>` | `flow5-v1` | a bgateway site gateway's link meter, for example `flow5-tap:http://127.0.0.1:9751`; the same tap document as `bgw-tap`, one leaf per directed link, the record giving the period |
 | `flow5:<link>:<seed>[:<scale_bp>]` | `flow5-v1` | synthetic readings, one period per contract period: 8 flows, about 150,000 bytes per flow per period. Two meters with the same seed see the same true traffic; `<scale_bp>` reads it in basis points of the truth (`9990` reads 0.1% low; omitted or `0` reads exactly) |
 
 ## Contract file

@@ -49,7 +49,7 @@ func run(args []string) int {
 	chainAddr := fs.String("chain", "", "header source for the refund window (lab chain, loopback; optional). Not with -header-source")
 	httpAddr := fs.String("http", "127.0.0.1:9602", "funded-state feed (loopback)")
 	feedFile := fs.String("feed-file", "", "also write the funded-state feed atomically to this file every tick")
-	meterSpec := fs.String("meter", "none", "meter adapter: usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
+	meterSpec := fs.String("meter", "none", "meter adapter: usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
 	var schedules station.Strings
 	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labeled example)")
 	tick := fs.Duration("tick", time.Second, "follow interval")

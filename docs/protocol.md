@@ -555,6 +555,8 @@ The stations never meter; they ingest `meter.Reading` values from adapters:
   (recorded files; `-meter usagerecord:<file>`);
 - bgateway: `meter.BgwTap` reads the router's tap over loopback
   (`-meter bgw-tap:<url>`);
+- a bgateway site gateway's link meter: the same reader over flow5-v1
+  leaves, the record giving the period (`-meter flow5-tap:<url>`);
 - sovereign: `meter.Flow5Synth`, synthetic (`-meter flow5:<link>:<seed>`).
 
 Periods close at their end plus a grace (default 2 s); each side then signs
