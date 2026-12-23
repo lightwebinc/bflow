@@ -37,6 +37,7 @@ func TestWireRoundTrips(t *testing.T) {
 	}
 	o, a, f, cm := sampleOpen(), &OpenAck{Leg: 3, PayeeRefundSig: []byte{0x30, 0x06}}, &Funded{Leg: 1, AtomicBEEF: []byte{1, 1, 1, 1, 9}}, sampleCommitment()
 	ns, na := &NetSettlement{Period: 7, Tx: []byte{1, 0, 0, 0}}, &NetAck{Period: 7, Txid: chainhash.Hash(h32("net"))}
+	cn := &Close{Reason: "link_end", FinalPeriod: 12}
 	r, si, ls, cl := &CommitmentResult{Seq: 17, Reason: ResultAccepted}, &SettleIntent{Leg: 4}, &LegSettled{Leg: 4, Seq: 99, Txid: chainhash.Hash(h32("tx"))}, &Close{Reason: "contract_end"}
 	for name, c := range map[string]codec{
 		"open":       {o, o.Encode, func(b []byte) (any, error) { return DecodeOpen(b) }},
@@ -47,6 +48,7 @@ func TestWireRoundTrips(t *testing.T) {
 		"intent":     {si, si.Encode, func(b []byte) (any, error) { return DecodeSettleIntent(b) }},
 		"settled":    {ls, ls.Encode, func(b []byte) (any, error) { return DecodeLegSettled(b) }},
 		"close":      {cl, cl.Encode, func(b []byte) (any, error) { return DecodeClose(b) }},
+		"close note": {cn, cn.Encode, func(b []byte) (any, error) { return DecodeClose(b) }},
 		"net":        {ns, ns.Encode, func(b []byte) (any, error) { return DecodeNetSettlement(b) }},
 		"net ack":    {na, na.Encode, func(b []byte) (any, error) { return DecodeNetAck(b) }},
 	} {
@@ -123,6 +125,13 @@ func TestWireRefusals(t *testing.T) {
 	}
 	if _, err := (&Close{Reason: "Bad Reason"}).Encode(); !errors.Is(err, ErrWire) {
 		t.Fatalf("close reason: %v", err)
+	}
+	// A close notice's final period is absent when 0, never written as 0.
+	if b, _ := (&Close{Reason: "x"}).Encode(); string(b) != `{"reason":"x"}` {
+		t.Fatalf("plain close: %s", b)
+	}
+	if _, err := DecodeClose([]byte(`{"final_period":0,"reason":"x"}`)); !errors.Is(err, ErrWire) {
+		t.Fatalf("close notice period 0: %v", err)
 	}
 	o := sampleOpen()
 	o.RefundTx = make([]byte, MaxRefundTxBytes+1)

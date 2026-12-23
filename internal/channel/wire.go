@@ -320,7 +320,8 @@ func DecodeLegSettled(b []byte) (*LegSettled, error) {
 }
 
 type closeWire struct {
-	Reason string `json:"reason"`
+	FinalPeriod uint64 `json:"final_period,omitempty"`
+	Reason      string `json:"reason"`
 }
 
 // Encode writes CLOSE's canonical body.
@@ -328,7 +329,7 @@ func (c *Close) Encode() ([]byte, error) {
 	if !validReason(c.Reason) {
 		return nil, wireErr("reason %q", c.Reason)
 	}
-	return canon.Marshal(closeWire{Reason: c.Reason})
+	return canon.Marshal(closeWire{Reason: c.Reason, FinalPeriod: c.FinalPeriod})
 }
 
 // DecodeClose reads a canonical CLOSE body.
@@ -340,7 +341,7 @@ func DecodeClose(b []byte) (*Close, error) {
 	if !validReason(w.Reason) {
 		return nil, wireErr("reason is not a token")
 	}
-	return &Close{Reason: w.Reason}, nil
+	return &Close{Reason: w.Reason, FinalPeriod: w.FinalPeriod}, nil
 }
 
 // MaxNetTxBytes bounds a NET_SETTLEMENT's transaction (64 wallet inputs fit

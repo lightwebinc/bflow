@@ -108,7 +108,12 @@ type NetAck struct {
 	Txid   chainhash.Hash
 }
 
-// Close is CLOSE {reason} (design 3.11).
+// Close is CLOSE {reason} (design 3.11). On a net-settle half-channel a
+// CLOSE with FinalPeriod set is a sovereign close notice: the payer closes
+// once every period through FinalPeriod is paid, and the peer adopts that
+// final period (station net.go). FinalPeriod 0 (absent on the wire) is the
+// close itself.
 type Close struct {
-	Reason string
+	Reason      string
+	FinalPeriod uint64
 }
