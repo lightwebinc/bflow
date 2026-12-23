@@ -491,11 +491,13 @@ func TestNetSettleUnpaid(t *testing.T) {
 		l.step()
 		return gate.Status()
 	}
-	// The clock alone changes nothing.
-	l.clock.Set(l.clock.Now().Add(time.Hour))
+	// The clock alone changes nothing: to the last second of period 2 (no
+	// later period ends, so none is left unrecorded), with no block.
+	_, end2, _ := summary.PeriodBounds(l.ab.c, 2)
+	l.clock.Set(end2.Add(-time.Second))
 	l.step()
 	if st := gate.Status(); st.Action != enforce.ActionFunded {
-		t.Fatalf("an hour later, no block: %+v", st)
+		t.Fatalf("a period later, no block: %+v", st)
 	}
 	if st := at(hp + sb - 1); st.Action != enforce.ActionFunded {
 		t.Fatalf("before the deadline: %+v", st)
