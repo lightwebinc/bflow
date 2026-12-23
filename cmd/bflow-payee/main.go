@@ -59,6 +59,7 @@ func run(args []string) int {
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
 	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast; coinbase: only on the synthetic lab chain (development and tests)")
 	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELED EXAMPLE: the feed's throttle bytes per second")
+	noReanchor := fs.Bool("no-reanchor", false, "sign no cooperative re-anchor: every leg is settled once the payer funds the next one with new coin")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
 	closedGrace := fs.Duration("closed-grace", enforce.DefaultClosedGrace, "LABELED EXAMPLE: how long a closed channel stays listed in the feed (0: the default)")
 	var real realchain.Flags
@@ -111,7 +112,7 @@ func run(args []string) int {
 	cfg := station.Config{
 		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board,
 		Escalator: &enforce.RecordEscalator{Path: *escalations},
-		Policy:    station.Policy{MineOnBroadcast: *mine},
+		Policy:    station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor},
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
 		},

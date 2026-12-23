@@ -112,6 +112,10 @@ type Chain struct {
 	// found while waiting for a proof.
 	Note func(format string, args ...any)
 
+	// ReadOnly is a chain that only reads (OpenReader): it has no
+	// broadcaster and Submit refuses.
+	ReadOnly bool
+
 	mu   sync.Mutex
 	kept map[chainhash.Hash][]byte
 }
@@ -122,7 +126,7 @@ func (c *Chain) check() error {
 		return fmt.Errorf("%w: nil chain", ErrConfig)
 	case isNilTracker(c.Headers):
 		return fmt.Errorf("%w: no header source", ErrConfig)
-	case c.Settler == nil || c.Status == nil:
+	case !c.ReadOnly && (c.Settler == nil || c.Status == nil):
 		return fmt.Errorf("%w: no broadcaster", ErrConfig)
 	case c.Proofs == nil || c.Txs == nil || c.Spends == nil:
 		return fmt.Errorf("%w: no chain view", ErrConfig)
@@ -252,6 +256,9 @@ func (c *Chain) tx(ctx context.Context, id chainhash.Hash) (*transaction.Transac
 func (c *Chain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error) {
 	if err := c.check(); err != nil {
 		return chainhash.Hash{}, err
+	}
+	if c.ReadOnly {
+		return chainhash.Hash{}, fmt.Errorf("%w: this chain only reads", ErrConfig)
 	}
 	if len(raw) > MaxTxBytes {
 		return chainhash.Hash{}, fmt.Errorf("%w: %d bytes", ErrTx, len(raw))

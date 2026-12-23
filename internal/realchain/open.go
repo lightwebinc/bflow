@@ -137,6 +137,28 @@ func Open(ctx context.Context, cfg Config) (*Chain, error) {
 	return c, nil
 }
 
+// OpenReader is Open without a broadcaster: the header source and the chain
+// view only, for a program that reads and never submits (bflow-audit). Its
+// Submit refuses.
+func OpenReader(ctx context.Context, cfg Config) (*Chain, error) {
+	hs, err := OpenHeaders(ctx, cfg.HeaderSource, cfg.Regtest)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.View == "" {
+		return nil, fmt.Errorf("%w: no chain view", ErrConfig)
+	}
+	view, err := nodeapi.ParseChain(cfg.View, nodeapi.ChainOptions{Headers: hs.Client})
+	if err != nil {
+		return nil, fmt.Errorf("chain view: %w", err)
+	}
+	go func() { _ = hs.Follow(ctx, 0, func(headers.Tip) {}) }()
+	return &Chain{
+		Headers: hs, Txs: view, Spends: view, Note: cfg.Note, ReadOnly: true,
+		Proofs: producer.Proofs{Source: view, Spends: view},
+	}, nil
+}
+
 // OpenWallet is a Wallet over the BRC-100 wallet at raw (jsonwallet.Open:
 // json+http://127.0.0.1:PORT for a desktop wallet's JSON interface,
 // http://127.0.0.1:PORT for the wallet wire). The wallet must be on this

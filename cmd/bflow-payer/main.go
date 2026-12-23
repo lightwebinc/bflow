@@ -63,6 +63,7 @@ func run(args []string) int {
 	tick := fs.Duration("tick", time.Second, "step interval")
 	deposit := fs.Uint64("deposit", 100_000, "LABELED EXAMPLE: deposit per leg (value shaping is a commercial seam)")
 	refundBlocks := fs.Uint("refund-blocks", 144, "LABELED EXAMPLE: refund lock time above the tip, in blocks")
+	reanchor := fs.Bool("reanchor", false, "settle by cooperative re-anchor: when the payee asks to settle, the rest of the leg's deposit becomes the next leg in the settlement itself, with no new coin; a re-anchor the payee does not take falls back to a newly funded leg")
 	closeAfter := fs.Duration("close-after", 0, "close the channel after this long (0: run until interrupted)")
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
 	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast; coinbase: only on the synthetic lab chain (development and tests)")
@@ -127,7 +128,7 @@ func run(args []string) int {
 	cfg := station.Config{
 		Role: contract.RolePayer, Deriver: d, Schedules: sch, Chain: chain,
 		Wallet: wallet, StatePath: *statePath,
-		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine},
+		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine, Reanchor: *reanchor},
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
 		},

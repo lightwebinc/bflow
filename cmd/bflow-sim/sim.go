@@ -201,6 +201,9 @@ func Run(ctx context.Context, opt Options) (*Report, error) {
 	if err := s.refundChannel(); err != nil {
 		s.rep.check(false, "refund channel ran", "%v", err)
 	}
+	if err := s.reanchorChannel(); err != nil {
+		s.rep.check(false, "re-anchor channel ran", "%v", err)
+	}
 	if err := s.sovereignLink(); err != nil {
 		s.rep.check(false, "sovereign link ran", "%v", err)
 	}
