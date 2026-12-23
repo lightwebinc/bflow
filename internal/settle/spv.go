@@ -174,6 +174,11 @@ func VerifyTx(ctx context.Context, tx *transaction.Transaction, tracker chaintra
 	return p, nil
 }
 
+// MaxRootAhead is how far above the tracker's tip a Merkle proof's block may
+// be and still wait for a verdict (CheckRoot): a header source a day behind
+// catches up; a proof further ahead is refused, not kept.
+const MaxRootAhead = 144
+
 // ErrNoVerdict: the header source gave no answer on a Merkle proof yet (it
 // could not be read, or its tip is below the proof's block). Retry later;
 // it is no refusal.
@@ -238,6 +243,9 @@ func CheckRoot(ctx context.Context, tracker chaintracker.ChainTracker, root chai
 		return fmt.Errorf("%w: current height: %v", ErrNoVerdict, err)
 	}
 	if tip < height {
+		if height-tip > MaxRootAhead {
+			return fmt.Errorf("%w: block %d is %d above the tip %d (at most %d waits)", ErrSPV, height, height-tip, tip, MaxRootAhead)
+		}
 		return fmt.Errorf("%w: tip %d below block %d", ErrNoVerdict, tip, height)
 	}
 	return fmt.Errorf("%w: block %d has another Merkle root", ErrSPV, height)

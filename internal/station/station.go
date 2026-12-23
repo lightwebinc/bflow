@@ -307,6 +307,10 @@ type Station struct {
 	// netReconciled, when set, stands in for the reconciled periods of a
 	// net-settle half (tests: a model link without METER_SUMMARY).
 	netReconciled func(n uint64) (floor uint64, hash, root [32]byte, ok bool)
+	// netPeerLateHook and netMeterHook, when set, stand in for
+	// netPeerLateLocked and the NetMeter on file (tests: the model link).
+	netPeerLateHook func() uint64
+	netMeterHook    func() *netMeter
 	// saveErr is the last failed save (nil once a save succeeds): while it
 	// is set the station's promises are not durable (Info.SaveFailing).
 	saveErr error
@@ -1088,6 +1092,9 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 			if owed, err := s.owedLocked(); err == nil {
 				s.snap.Spend.Observe(owed)
 			}
+			if s.netSettleLocked() {
+				s.netOwnLocked(n)
+			}
 		}
 		ms, err := summary.BuildMeterSummary(s.c, n, leaves)
 		if err != nil {
@@ -1200,6 +1207,9 @@ func (s *Station) reconcileLocked(ctx context.Context) {
 			}
 		}
 		floor, _ := s.rateLocked(res.Summary)
+		if s.role == contract.RolePayee && s.netSettleLocked() {
+			s.netMeterLocked(n, floor)
+		}
 		if len(res.Flags) > 0 {
 			s.snap.Flagged++
 			s.snap.FlaggedN = append(s.snap.FlaggedN, n)
@@ -1305,7 +1315,10 @@ func (s *Station) latestLocked() (*summary.Summary, uint64) {
 // owedLocked is owed(c): the payee's rating of its own meter, the period in
 // progress included (design 3.14). PoC: across a segment boundary the base
 // is the latest reconciled summary's.
-func (s *Station) owedLocked() (uint64, error) {
+func (s *Station) owedLocked() (uint64, error) { return s.owedOfLocked(s.m.Units()) }
+
+// owedOfLocked rates cumulative units of the payee's own meter.
+func (s *Station) owedOfLocked(units map[string]uint64) (uint64, error) {
 	ref, _, _ := s.c.ActiveSegment(s.now())
 	sc, ok := s.sched[ref]
 	if !ok {
@@ -1315,7 +1328,7 @@ func (s *Station) owedLocked() (uint64, error) {
 	if lat := s.rec.Latest(); lat != nil && lat.RateScheduleRef == ref {
 		base = lat.SegmentBase
 	}
-	return summary.RateUnits(s.m.Units(), base, sc)
+	return summary.RateUnits(units, base, sc)
 }
 
 // broadcastLocked submits a completed transaction to the chain and, on the

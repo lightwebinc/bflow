@@ -435,7 +435,13 @@ func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
 // Units returns the channel-local cumulative per rating dimension, including
 // the period in progress: the payee's own meter for the funded predicate's
 // owed(c) (design 3.14). A sum that would overflow saturates.
-func (m *Meter) Units() map[string]uint64 {
+func (m *Meter) Units() map[string]uint64 { return m.units(true) }
+
+// ClosedUnits is Units through the last closed period only, without the
+// period in progress.
+func (m *Meter) ClosedUnits() map[string]uint64 { return m.units(false) }
+
+func (m *Meter) units(pending bool) map[string]uint64 {
 	out := map[string]uint64{}
 	for _, st := range m.keys {
 		if st.tmpl == nil {
@@ -446,7 +452,9 @@ func (m *Meter) Units() map[string]uint64 {
 		for i, u := range base {
 			c := st.local[i]
 			for _, add := range st.pending {
-				c = satAdd(c, add[i])
+				if pending {
+					c = satAdd(c, add[i])
+				}
 			}
 			units[i] = leaf.Unit{Name: u.Name, Cum: c}
 		}

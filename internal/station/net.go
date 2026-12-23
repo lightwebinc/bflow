@@ -149,6 +149,10 @@ type netRec struct {
 	Out bool `json:"out,omitempty"`
 	// Acked (payer): the peer acknowledged the mined transaction.
 	Acked bool `json:"acked,omitempty"`
+	// Refused (payee): the transaction this station held as paid until its
+	// block left this station's headers. NET_REFUSED for it is repeated,
+	// with backoff, until a proof checks again.
+	Refused string `json:"refused,omitempty"`
 }
 
 // raw is version txid's bytes, or nil.
@@ -172,11 +176,33 @@ type netBase struct {
 
 // netClose is a sovereign close under way: the station's paying half closes
 // once every period through Period (the one holding the close time) is
-// recorded and paid. At is when Period was last set.
+// recorded and paid. At is when Period was last set. Own: this station's
+// own Close asked for it (not only a peer's notice adopted).
 type netClose struct {
 	At     string `json:"at"`
 	Reason string `json:"reason"`
 	Period uint64 `json:"period"`
+	Own    bool   `json:"own,omitempty"`
+}
+
+// netMeter is a payee half's own meter of the peer's use at the close of
+// Period, and what the reconciled summary of Period bills for it, both
+// rated and cumulative.
+type netMeter struct {
+	Period uint64 `json:"period"`
+	Own    uint64 `json:"own"`
+	Billed uint64 `json:"billed"`
+}
+
+// netEnd is the payer half's final period, the highest header tip it has
+// read since the first step at or after that period's end (with every
+// period through it recorded), and how many steps found that tip higher
+// (Seen: at most one block a step, so a header source that was behind and
+// catches up all at once counts one block, not the gap).
+type netEnd struct {
+	Period uint64 `json:"period"`
+	Tip    uint32 `json:"tip"`
+	Seen   uint64 `json:"seen,omitempty"`
 }
 
 // maxNetDone bounds the final periods kept for reports and acknowledgments.
@@ -239,6 +265,50 @@ func (s *Station) reconciledAt(n uint64) (floor uint64, hash, root [32]byte, ok 
 		return 0, hash, root, false
 	}
 	return f, res.Hash, r, true
+}
+
+// netOwnLocked keeps this payee half's own meter of the peer's use at the
+// close of period n, rated (as prepay's funded predicate reads it, without
+// the period in progress), until n is reconciled.
+func (s *Station) netOwnLocked(n uint64) {
+	own, err := s.owedOfLocked(s.m.ClosedUnits())
+	if err != nil {
+		return
+	}
+	if s.snap.NetOwn == nil {
+		s.snap.NetOwn = map[uint64]uint64{}
+	}
+	if len(s.snap.NetOwn) < maxNetOpen {
+		s.snap.NetOwn[n] = own
+	}
+}
+
+// netMeterLocked notes, once period n is reconciled on this payee half,
+// its own meter at n's close against what the reconciled summary bills.
+func (s *Station) netMeterLocked(n, billed uint64) {
+	own, ok := s.snap.NetOwn[n]
+	for k := range s.snap.NetOwn {
+		if k <= n {
+			delete(s.snap.NetOwn, k)
+		}
+	}
+	if ok {
+		s.snap.NetMeter = &netMeter{Period: n, Own: own, Billed: billed}
+	}
+}
+
+// netPeerLateLocked is the first period this half has not reconciled
+// because of the peer (its own summary of it is held, the peer's is not,
+// or did not reconcile), or 0.
+func (s *Station) netPeerLateLocked() uint64 {
+	if s.netPeerLateHook != nil {
+		return s.netPeerLateHook()
+	}
+	k := s.rec.Last() + 1
+	if _, ok := s.snap.Own[k]; ok {
+		return k
+	}
+	return 0
 }
 
 // netClosePayerLocked ends a net-settle half on the payer's side: nothing
@@ -322,15 +392,17 @@ func (s *Station) onNetRefusedLocked(body []byte) {
 }
 
 // evaluateNetLocked runs a net-settle payee half's gate from the input the
-// sovereign step set: lapsed with the overdue amount owed (NetLapse),
-// throttled (NetStale), or funded. The control input is as fresh as the
-// last sovereign step (NetFresh; the acceptance time before any): a
-// station whose sovereign step stops goes stale, held and then throttled.
-// While its state file cannot be saved the gate only tightens: it lapses
-// or throttles as the input says, and is not funded again.
+// sovereign step set: lapsed with the overdue amount owed (NetLapse, at
+// least 1 sat), lapsed by the funded predicate when what the reconciled
+// summaries bill falls short of this station's own meter beyond tolerance
+// (NetShort), throttled (NetStale), or funded. The control input is as
+// fresh as the last sovereign step (NetFresh; the acceptance time before
+// any): a station whose sovereign step stops goes stale, held and then
+// throttled. While its state file cannot be saved the gate only tightens:
+// it lapses or throttles as the input says, and is not funded again.
 func (s *Station) evaluateNetLocked() {
 	now := s.now()
-	if s.saveErr != nil && !s.snap.NetLapse && !s.snap.NetStale {
+	if s.saveErr != nil && !s.snap.NetLapse && !s.snap.NetStale && s.snap.NetShort == nil {
 		s.gate.Tick(now)
 		return
 	}
@@ -346,7 +418,9 @@ func (s *Station) evaluateNetLocked() {
 	var after enforce.Status
 	switch {
 	case s.snap.NetLapse:
-		after = s.gate.Evaluate(now, enforce.Inputs{OwedSat: s.snap.NetOverdue})
+		after = s.gate.Evaluate(now, enforce.Inputs{OwedSat: max(s.snap.NetOverdue, 1)})
+	case s.snap.NetShort != nil:
+		after = s.gate.Evaluate(now, *s.snap.NetShort)
 	case s.snap.NetStale && before.State == enforce.StateFunded:
 		after = s.gate.Throttle(now)
 	case s.snap.NetStale && s.saveErr != nil:
@@ -704,9 +778,13 @@ func hash32Hex(s string) ([32]byte, error) {
 
 // pay builds and broadcasts this station's net transactions, follows each
 // until its own chain shows it mined and buried, and sends the peer the
-// proofs it has not acknowledged, also after the paying half has closed,
-// up to the resend bound. Past the resend bound a period this station
-// could not get mined is final unsettled.
+// proofs it has not acknowledged, also after the final period and after the
+// paying half has closed. A period this station could not get mined is
+// final unsettled only by its own header tip, never by the clock: once
+// settle_blocks*(1+stale_windows)+netBury steps found its tip higher than
+// any it read before, from the first step at or after the final period's
+// end with every period through it recorded (NetEnd). A tip that does not
+// move gives nothing up, and one that jumps counts one block.
 func (sv Sovereign) pay(ctx context.Context) {
 	s := sv.Pays
 	s.mu.Lock()
@@ -720,9 +798,22 @@ func (sv Sovereign) pay(ctx context.Context) {
 	}
 	s.forgetLocked("net save")
 	now := s.now()
-	bound, hasBound := s.netResendBoundLocked()
-	past := hasBound && now.After(bound)
 	tip, tipErr := s.cfg.Chain.CurrentHeight(ctx)
+	past := false
+	if final := s.finalPeriodLocked(); final > 0 && tipErr == nil {
+		next, _, _ := s.netNextLocked()
+		if _, end, err := summary.PeriodBounds(s.c, final); err == nil && !now.Before(end) && next > final {
+			e := s.snap.NetEnd
+			switch {
+			case e == nil || e.Period != final:
+				s.snap.NetEnd = &netEnd{Period: final, Tip: tip}
+			case tip > e.Tip:
+				e.Tip, e.Seen = tip, e.Seen+1
+			}
+			give := contract.SettleBlocksOf(s.c)*(1+contract.StaleWindowsOf(s.c)) + netBury
+			past = s.snap.NetEnd.Seen >= give
+		}
+	}
 	for _, rec := range s.netRecsLocked() {
 		r := s.snap.Net[rec.Period]
 		if r == nil || !r.Self {
@@ -730,30 +821,34 @@ func (sv Sovereign) pay(ctx context.Context) {
 		}
 		switch r.State {
 		case netOwe, netSent:
+			sent := r.State == netSent
+			if sent {
+				s.sentLocked(ctx, r) // followed first: one mined is never given up
+			}
+			if r.State != netOwe && r.State != netSent {
+				continue
+			}
 			if past {
 				r.State = netUnsettled
-				s.logLocked("net_unsettled", "period %d: not mined by %s (%d version(s) built); it is final but unsettled", r.Period, canon.FormatTime(bound), len(r.Vers))
+				s.logLocked("net_unsettled", "period %d: not mined by tip %d (%d version(s) built); it is final but unsettled", r.Period, tip, len(r.Vers))
 				s.netPutLocked(r)
 				continue
 			}
-			if r.State == netOwe {
-				if s.snap.Withhold {
-					s.logOnceLocked("net withhold", "withhold", "net payment for period %d withheld (lab lapse injection)", r.Period)
-					continue
-				}
-				s.buildNetLocked(ctx, r)
+			if sent {
 				continue
 			}
-			s.sentLocked(ctx, r)
+			if s.snap.Withhold {
+				s.logOnceLocked("net withhold", "withhold", "net payment for period %d withheld (lab lapse injection)", r.Period)
+				continue
+			}
+			s.buildNetLocked(ctx, r)
 		case netMined:
 			if tipErr == nil {
 				s.minedLocked(ctx, r, tip)
 			}
 		}
 	}
-	if !past {
-		s.resendNetLocked(ctx, now)
-	}
+	s.resendNetLocked(ctx, now)
 }
 
 // buildNetLocked builds the next version of this station's net transaction
@@ -842,6 +937,7 @@ func (s *Station) minedVersionLocked(ctx context.Context, r *netRec) bool {
 			s.logLocked("net_adopted", "period %d: version %s is mined, not the current %s", r.Period, short(v.Txid), short(r.Txid))
 		}
 		r.State, r.Txid, r.Height, r.Block, r.Out, r.Acked = netMined, v.Txid, h, root, true, false
+		delete(s.netBackoff, r.Period) // sent at once, also when mined again after a reorg
 		s.logLocked("net_mined", "period %d: net transaction %s mined at height %d", r.Period, short(v.Txid), h)
 		s.netPutLocked(r)
 		return true
@@ -953,6 +1049,12 @@ func (s *Station) resendNetLocked(ctx context.Context, now time.Time) {
 		if err != nil {
 			continue
 		}
+		// Only a proof leaves: the payee keeps the newest message of a
+		// period, so a BEEF without one (the chain un-mined it before these
+		// headers noticed) would push out a good proof sent before.
+		if _, _, _, err := settle.MinedProof(ctx, beef, id, s.cfg.Chain); err != nil {
+			continue
+		}
 		body, err := (&channel.NetSettlement{Period: r.Period, Beef: beef}).Encode()
 		if err != nil {
 			continue
@@ -964,12 +1066,13 @@ func (s *Station) resendNetLocked(ctx context.Context, now time.Time) {
 	}
 }
 
-// netResendBoundLocked is when this station stops sending its proofs and
-// close notices and gives up on getting a period mined: stale_windows plus
-// one credit windows after the end of the final period, or after the
-// latest time a close records its final period (two credit windows after
-// it was set), whichever is later. ok is false when there is no such
-// period.
+// netResendBoundLocked is when this station stops sending its close
+// notices: stale_windows plus one credit window after the end of the final
+// period, or after the latest time a close records its final period (two
+// credit windows after it was set), whichever is later. A close naming the
+// contract's last period needs no agreement (record takes the last period
+// as final either way), so a close set after the contract ended does not
+// move the bound. ok is false when there is no such period.
 func (s *Station) netResendBoundLocked() (time.Time, bool) {
 	n := s.finalPeriodLocked()
 	if n == 0 {
@@ -980,7 +1083,7 @@ func (s *Station) netResendBoundLocked() (time.Time, bool) {
 		return time.Time{}, false
 	}
 	terms := enforce.TermsOf(s.c)
-	if cl := s.snap.NetClose; cl != nil {
+	if cl := s.snap.NetClose; cl != nil && cl.Period < lastPeriod(s.c) {
 		if at, err := canon.ParseTime(cl.At); err == nil && at.Add(2*terms.CreditWindow()).After(end) {
 			end = at.Add(2 * terms.CreditWindow())
 		}
@@ -1200,7 +1303,8 @@ func (sv Sovereign) receive(ctx context.Context) {
 		case r.State != netAwait:
 			continue
 		}
-		r.State, r.Txid, r.Height, r.Block = netMined, x.txid, x.height, x.root
+		r.State, r.Txid, r.Height, r.Block, r.Refused = netMined, x.txid, x.height, x.root, ""
+		delete(s.netBackoff, x.period)
 		s.logLocked("net_mined", "period %d: the peer's net transaction %s, mined at height %d, pays %d sat to this station's key %q", x.period, short(x.txid), x.height, r.Sat, keys.NetKeyID(q.ch, x.period))
 		s.netPutLocked(r)
 		ack(x.period, x.txid)
@@ -1256,7 +1360,6 @@ func (sv Sovereign) confirm(ctx context.Context) {
 		s.mu.Unlock()
 		return
 	}
-	var msgs []peerMsg
 	for _, rec := range s.netRecsLocked() {
 		r := s.snap.Net[rec.Period]
 		if r == nil || r.Self || r.State != netMined {
@@ -1277,10 +1380,7 @@ func (sv Sovereign) confirm(ctx context.Context) {
 		default:
 			s.logLocked("net_reorg", "period %d: the block at height %d holding the peer's net transaction %s left this station's headers; awaiting payment again, late from tip %d",
 				r.Period, r.Height, short(r.Txid), tip)
-			if m, ok := netRefusedMsg(r.Period, r.Txid, "its block left this side's headers"); ok {
-				msgs = append(msgs, m)
-			}
-			r.State, r.Txid, r.Height, r.Block = netAwait, "", 0, ""
+			r.State, r.Refused, r.Txid, r.Height, r.Block = netAwait, r.Txid, "", 0, ""
 			if s.snap.NetTips == nil {
 				s.snap.NetTips = map[uint64]uint32{}
 			}
@@ -1289,29 +1389,82 @@ func (sv Sovereign) confirm(ctx context.Context) {
 		}
 	}
 	err = s.durableLocked()
+	var msgs []peerMsg
+	if err == nil {
+		msgs = s.refuseAgainLocked(s.now())
+	}
 	s.signalLocked()
 	s.mu.Unlock()
-	if err == nil {
-		sv.tellPeer(msgs)
+	sv.tellPeer(msgs)
+}
+
+// refuseAgainLocked is NET_REFUSED for every period the peer pays that this
+// station held as paid and holds as awaiting again (Refused): the first
+// refusal may be lost, and the payer, holding it acknowledged, would not
+// send its proof again. Each is repeated with the proofs' backoff, oldest
+// first, at most netSendsPerStep a step, until a proof checks again.
+func (s *Station) refuseAgainLocked(now time.Time) []peerMsg {
+	if s.netBackoff == nil {
+		s.netBackoff = map[uint64]*netBack{}
 	}
+	cw := enforce.TermsOf(s.c).CreditWindow()
+	var msgs []peerMsg
+	for _, rec := range s.netRecsLocked() {
+		if len(msgs) >= netSendsPerStep {
+			break
+		}
+		if rec.Self || rec.State != netAwait || rec.Refused == "" {
+			continue
+		}
+		b := s.netBackoff[rec.Period]
+		if b != nil && b.txid == rec.Refused && now.Before(b.next) {
+			continue
+		}
+		if b == nil || b.txid != rec.Refused {
+			b = &netBack{txid: rec.Refused}
+			s.netBackoff[rec.Period] = b
+		}
+		m, ok := netRefusedMsg(rec.Period, rec.Refused, "its block left this side's headers")
+		if !ok {
+			continue
+		}
+		msgs = append(msgs, m)
+		b.next = now.Add(min(cw/16<<min(b.n, 3), cw/2))
+		b.n++
+	}
+	return msgs
 }
 
 // control sets the payee half's gate input from this station's header tip.
 // Each period that has ended gets its deadline base h_p, the tip at the
-// first step at or after its end (NetTips). A period the peer has not paid
-// (recorded and awaiting, or not recorded yet) is stale from tip
-// h_p+settle_blocks (the gate throttles); a recorded one awaiting payment
-// lapses from tip h_p+settle_blocks*(1+stale_windows) (the gate lapses on
-// the owed amount). With no tip this step nothing changes. Once the final
-// period has ended the gate is closed for good.
+// first step at or after its end (NetTips), reconciled or not. A period the
+// peer has not paid (recorded and awaiting, or not recorded yet) is stale
+// from tip h_p+settle_blocks (the gate throttles). From tip
+// h_p+settle_blocks*(1+stale_windows) it lapses (the gate lapses on the
+// owed amount) when it is recorded and awaiting, or not recorded because
+// the peer's METER_SUMMARY is missing on either half. With no tip this step
+// nothing of that changes. Apart from the blocks, when what the latest
+// reconciled summary bills for the peer's use falls short of this station's
+// own meter of it beyond reconciliation_tolerance_bp (prepay's funded
+// predicate on the payee's own meter), the gate lapses too (NetShort). Once
+// the final period has ended the gate is closed for good.
 func (sv Sovereign) control(ctx context.Context) {
 	q := sv.Paid
 	now := q.now()
 	c := q.Contract()
 	sb, sw := contract.SettleBlocksOf(c), contract.StaleWindowsOf(c)
 	tip, tipErr := q.cfg.Chain.CurrentHeight(ctx)
+	q.mu.Lock()
+	lateQ := q.netPeerLateLocked()
+	nm := q.snap.NetMeter
+	if q.netMeterHook != nil {
+		nm = q.netMeterHook()
+	}
+	q.mu.Unlock()
 	s := sv.Pays
 	s.mu.Lock()
+	lateS := s.netPeerLateLocked()
+	peerLate := func(m uint64) bool { return (lateQ != 0 && lateQ <= m) || (lateS != 0 && lateS <= m) }
 	base := uint64(0)
 	if b := s.snap.NetBase; b != nil {
 		base = b.Period
@@ -1344,14 +1497,26 @@ func (sv Sovereign) control(ctx context.Context) {
 			if uint64(tip) >= uint64(h)+sb {
 				stale = true
 			}
-			if r != nil && uint64(tip) >= uint64(h)+sb*(1+sw) {
-				lapse, overdue = true, overdue+r.Sat
+			if uint64(tip) >= uint64(h)+sb*(1+sw) {
+				switch {
+				case r != nil:
+					lapse, overdue = true, overdue+r.Sat
+				case peerLate(m):
+					lapse = true
+				}
 			}
 		}
 	}
 	next, _, _ := s.netNextLocked()
 	s.finishLocked()
 	s.mu.Unlock()
+	var short *enforce.Inputs
+	if nm != nil {
+		in := enforce.Inputs{BestSat: satAdd(nm.Billed, satMul(nm.Own, c.Settlement.ReconciliationToleranceBp)/10_000), OwedSat: nm.Own}
+		if !enforce.Funded(in) {
+			short = &in
+		}
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer q.finishLocked()
@@ -1367,6 +1532,15 @@ func (sv Sovereign) control(ctx context.Context) {
 	if tipErr == nil {
 		q.snap.NetStale, q.snap.NetLapse, q.snap.NetOverdue = stale, lapse, overdue
 	}
+	if (short == nil) != (q.snap.NetShort == nil) {
+		if short != nil {
+			q.logLocked("net_short", "through period %d the reconciled summaries bill %d sat of the peer's use, this station metered %d sat: short beyond the %d bp tolerance",
+				nm.Period, nm.Billed, nm.Own, c.Settlement.ReconciliationToleranceBp)
+		} else {
+			q.logLocked("net_short", "the reconciled summaries bill the peer's use within tolerance of this station's own meter again")
+		}
+	}
+	q.snap.NetShort = short
 	q.snap.NetFresh = canon.FormatTime(now)
 	if !q.snap.Closed && q.snap.Status == StatusAccepted {
 		q.evaluateNetLocked()
@@ -1435,12 +1609,21 @@ func (sv Sovereign) Close(ctx context.Context, reason string) error {
 		s.mu.Unlock()
 		return fmt.Errorf("%w: channel is %s", ErrNotYet, st)
 	}
-	if s.snap.NetClose == nil {
+	if cl := s.snap.NetClose; cl == nil || !cl.Own {
 		now := s.now()
 		n, _ := summary.PeriodOf(s.c, now) // 0 before effective_from
 		next, _, _ := s.netNextLocked()
 		n = min(max(n, next), lastPeriod(s.c))
-		s.snap.NetClose = &netClose{At: canon.FormatTime(now), Reason: reason, Period: n}
+		switch {
+		case cl == nil:
+			s.snap.NetClose = &netClose{At: canon.FormatTime(now), Reason: reason, Period: n, Own: true}
+		case n < cl.Period && s.closeFitsLocked(n):
+			// A peer's notice adopted before names a later period: this
+			// station's own close names its own, and the notices converge.
+			cl.At, cl.Reason, cl.Period, cl.Own = canon.FormatTime(now), reason, n, true
+		default:
+			cl.Own, n = true, cl.Period
+		}
 		s.logLocked("net_close", "closing (%s): the link closes once every period through %d is recorded and paid", reason, n)
 	}
 	s.finishLocked()

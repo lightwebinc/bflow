@@ -504,8 +504,12 @@ func TestNetSettlementTx(t *testing.T) {
 	if _, _, _, err := MinedProof(ctx, beef, &chainhash.Hash{1}, c.Tracker()); !errors.Is(err, ErrSubject) {
 		t.Fatalf("other subject: %v", err)
 	}
-	if _, _, _, err := MinedProof(ctx, beef, tx.TxID(), labchain.NewHeaderStore()); !errors.Is(err, ErrNoVerdict) {
-		t.Fatalf("headers below the block: %v", err)
+	if _, _, _, err := MinedProof(ctx, beef, tx.TxID(), labchain.NewHeaderStore()); !errors.Is(err, ErrSPV) {
+		t.Fatalf("headers more than MaxRootAhead below the block: %v", err)
+	}
+	behind, _ := labchain.New(labchain.Options{Seed: 8, StartHeight: c.Height() - 3, GrindBits: 1})
+	if _, _, _, err := MinedProof(ctx, beef, tx.TxID(), behind.Tracker()); !errors.Is(err, ErrNoVerdict) {
+		t.Fatalf("headers a few blocks below the block: %v", err)
 	}
 	other, _ := labchain.New(labchain.Options{Seed: 9, StartHeight: c.Height() + 5, GrindBits: 1})
 	_ = other.MineEmpty(1)

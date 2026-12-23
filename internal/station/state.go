@@ -567,6 +567,19 @@ type snapshot struct {
 	NetStale   bool              `json:"net_stale,omitempty"`
 	NetOverdue uint64            `json:"net_overdue,omitempty"`
 	NetLapse   bool              `json:"net_lapse,omitempty"`
+	// NetOwn: a net-settle payee half, its own meter of the peer's use,
+	// rated, at the close of each period not yet reconciled. NetMeter: the
+	// latest reconciled period's own meter against what the reconciled
+	// summary bills. NetShort: the gate input when that falls short of the
+	// own meter beyond the contract's tolerance (set by the sovereign step).
+	NetOwn   map[uint64]uint64 `json:"net_own,omitempty"`
+	NetMeter *netMeter         `json:"net_meter,omitempty"`
+	NetShort *enforce.Inputs   `json:"net_short,omitempty"`
+	// NetEnd: a net-settle payer half, the final period and this station's
+	// header tip at the first step at or after its end: a period not mined
+	// settle_blocks*(1+stale_windows)+netBury blocks above it is final
+	// unsettled.
+	NetEnd *netEnd `json:"net_end,omitempty"`
 }
 
 func newSnapshot() snapshot {
