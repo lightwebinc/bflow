@@ -22,19 +22,25 @@ release's `SHA256SUMS`. The image is described [below](#container-image).
 
 ## Networks
 
-The only supported network is bflow's synthetic lab chain, served by
-`bflow-sim chain` on loopback (or in process by `bflow-sim`). There is no
-mainnet or testnet support. Every coin on the lab chain is minted by its
-faucet (faucet and coinbase: only on the synthetic lab chain, for
-development and tests).
+The default network is bflow's synthetic lab chain, served by
+`bflow-sim chain` on loopback (or in process by `bflow-sim`). Every coin on
+the lab chain is minted by its faucet (faucet and coinbase: only on the
+synthetic lab chain, for development and tests).
+
+The daemons run on a real chain instead when `-header-source` is given
+([A real chain](#a-real-chain)). That path has been run on a private test
+chain with real proof of work, not on mainnet or the public testnet.
 
 Three rules hold for every command:
 
-- **Loopback only.** Every listen and dial address is a `host:port` whose
-  host is a loopback IP literal (`127.0.0.1`, `[::1]`). Names, `localhost`
-  included, and any other address are refused at start
+- **Loopback only.** Every listen address, the payment lane, the tee, the
+  lab chain and the wallet are a `host:port` whose host is a loopback IP
+  literal (`127.0.0.1`, `[::1]`). Names, `localhost` included, and any other
+  address are refused at start
   (`labchain: address is not a loopback IP literal`). A `bgw-tap` URL must
-  be plain `http` to a loopback IP.
+  be plain `http` to a loopback IP. The one exception is a real chain's
+  services: its header source, broadcaster and chain view are URLs and may
+  be on other hosts.
 - **Labeled examples.** A value marked LABELED EXAMPLE or LAB ONLY is a
   lab value, never a commercial term (see [seams.md](seams.md)).
 - **Exit codes.** `2` for a flag or input the command refuses before it runs,
@@ -50,7 +56,8 @@ Three rules hold for every command:
 | --- | --- | --- |
 | `-key-file` | none | identity private key: one line of 64 lowercase hex characters (32 bytes), file at most 256 bytes. Not on `bflow-agent`, which holds no private key |
 | `-lab-key` | none | LAB ONLY: a deterministic lab identity from a label (`payer`, `payee`, ...). Give `-key-file` or `-lab-key`, never both, never neither. Not on `bflow-agent` |
-| `-chain` | `127.0.0.1:18332`; none on the agent | the lab chain API (`bflow-sim chain`). The payer also takes every deposit from its faucet (coinbase: only on the synthetic lab chain, for development and tests). Optional on the agent, where it is the header source for the refund window |
+| `-chain` | `127.0.0.1:18332`; none on the agent | the lab chain API (`bflow-sim chain`). The payer also takes every deposit from its faucet (coinbase: only on the synthetic lab chain, for development and tests). Optional on the agent, where it is the header source for the refund window. Not with `-header-source` |
+| `-header-source`, `-regtest` | none | run on a real chain: see [A real chain](#a-real-chain) |
 | `-schedule` | the labeled example | a `bflow-rates-v1` rate-schedule file; repeatable. When given, only the listed schedules are held, so list every schedule the contract pins |
 | `-meter` | `none` | the meter adapter; see [Meter specs](#meter-specs) |
 | `-tick` | `1s` | the step (payee, payer) or follow (agent) interval; must be positive (zero or less panics at start) |
@@ -69,7 +76,8 @@ feed and the tee. It holds the payee key (the claim and treasury stand-in).
 | `-state-dir` | none (memory only) | one state file per channel, `<channel id>.json`, resumed on restart. A channel whose file does not restore is logged, kept on disk and retried, never deleted |
 | `-escalations` | none | append escalation records (the durable-path seam) to this file, one canonical JSON line each |
 | `-throttle-bps` | `8333` | LABELED EXAMPLE: the feed's throttle, bytes per second (the packet rate is fixed at 10 per second) |
-| `-lab-mine` | `true` | LAB ONLY: mine `confirmation_depth` blocks after each broadcast (coinbase: only on the synthetic lab chain, for development and tests) |
+| `-lab-mine` | `true` | LAB ONLY: mine `confirmation_depth` blocks after each broadcast (coinbase: only on the synthetic lab chain, for development and tests). Off on a real chain, where setting it is refused |
+| `-settle`, `-chain-view` | none | with `-header-source`: see [A real chain](#a-real-chain) |
 
 The payee accepts any valid contract that names it and pins a schedule it
 holds, within subject ownership and its admission bounds. It has no
@@ -82,8 +90,9 @@ contract never funded expires after an hour.
 ## bflow-payer
 
 The payer: proposes, funds legs from the lab faucet (coinbase: only on the
-synthetic lab chain, for development and tests), meters, reconciles,
-commits, SPV-verifies every settlement, refunds, closes.
+synthetic lab chain, for development and tests) or, on a real chain, from a
+BRC-100 wallet, meters, reconciles, commits, SPV-verifies every settlement,
+refunds, closes.
 
 | Flag | Default | Notes |
 | --- | --- | --- |
@@ -95,6 +104,7 @@ commits, SPV-verifies every settlement, refunds, closes.
 | `-close-after` | `0` (never) | close the channel this long after start. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain |
 | `-accept-counter-schedule` | none | take a counter-proposal that only switches to this rate-schedule ref; repeatable. Without it the payer refuses any counter that changes pricing, segments or enforcement, and never takes one that changes the channel, the parties or the arrangement |
 | `-lab-mine` | `true` | LAB ONLY: as on the payee |
+| `-settle`, `-chain-view`, `-wallet`, `-wallet-budget` | none | with `-header-source`: see [A real chain](#a-real-chain) |
 
 Fixed in code (labeled examples, `station.Policy`): settle fee 300,
 refund fee 200 and funding fee 100 satoshis, headroom of
@@ -116,9 +126,55 @@ The verify-only edge agent. It has no flag that loads a private key.
 | `-escalations` | none | as on the payee |
 | `-throttle-bps` | `8333` | LABELED EXAMPLE: as on the payee |
 
+With `-header-source` (and `-regtest` for a private test chain) the agent
+reads the chain tip for the refund window from a real chain's header source
+in place of `-chain`. It takes no broadcaster, chain view or wallet: it
+sends nothing and holds no coin.
+
 The agent builds its meter once the tee has shown it the contract. It keeps
 no state file: it rebuilds from the tee, whose ring holds 4,096 records per
 channel.
+
+## A real chain
+
+`-header-source` moves a daemon from the lab chain to a real chain. The
+values are in the forms bcommon reads, the same as in the other
+applications built on it.
+
+| Flag | On | Notes |
+| --- | --- | --- |
+| `-header-source` | payee, payer, agent | the SPV header source. A header daemon's base URL (`http://127.0.0.1:8090`) is taken at its word: it received the headers from the network itself. A source that serves header fields has every header hashed and its proof of work checked: `chaintracks:<url>`, `bhs:<url>` (a block-headers-service), `arcade:<url>`, `wallet:<url>`, `woc:main`, `woc:test`. The daemon reads the tip once at start (and, from a source that serves header fields, checks the tip header's work) and exits `2` if the source is down, reports height 0 or fails the check |
+| `-regtest` | payee, payer, agent | the chain is a private test chain: a header is held to its own target. Without it a source that serves header fields is held to mainnet's difficulty floor, so a test chain's headers are refused. Also what allows `-lab-key` on a real chain |
+| `-settle` | payee, payer | the broadcaster: `arcade:<url>` or `arc:<url>`. A leg that gives no answer (`tcp:`, `rpc:`) is refused: the daemon must know the network took a transaction. **Required** |
+| `-chain-view` | payee, payer | where transactions and proofs are read by txid: `asset:<url>` for a node's asset API, `woc:main` or `woc:test`, or several separated by commas. Every proof it answers is checked against the header source. **Required** |
+| `-wallet` | payer | the BRC-100 wallet that funds each leg: `json+http://127.0.0.1:3321` for a desktop wallet's JSON interface, `http://127.0.0.1:<port>` for the wallet wire. This host only. The wallet may ask its user to approve each payment. **Required** |
+| `-wallet-budget` | payer | the most satoshis this run may take from the wallet. Each leg takes the deposit, the funding fee and 1,000 satoshis; every settlement needs a new leg. **Required**, no default. The count starts again at a restart |
+
+Refused at start, exit `2`: any of these flags without `-header-source`;
+`-header-source` together with `-chain` or `-lab-mine=true`; a missing
+required flag; `-lab-key` without `-regtest`.
+
+What differs from the lab chain while running:
+
+- Nothing is mined on demand. A leg is funded, and a settlement verified,
+  when the chain's next block holds the transaction and `confirmation_depth`
+  is reached.
+- A transaction the broadcaster or the network does not take is logged and
+  sent again every `-tick`; the broadcaster is asked first what became of
+  it, so it is not sent twice.
+- If the wallet refuses a payment, the payer waits 30 seconds before asking
+  again. If the wallet may have paid and the payer does not hold the payment
+  (it could not finish sending, the wait of 2 minutes ended, or the answer
+  was not the payment asked for), the payer logs the txid if it has one and
+  the key id the coin is at, and asks the wallet for nothing more until it
+  is restarted.
+- Coin the channel leaves over is not returned to the wallet. It stays at
+  keys derived from the payer's identity key: funding change at key id
+  `bflow wallet <random> change`, settlement change at
+  `<channel_id> change <leg>`, a refund at `<channel_id> refund <leg>`. The
+  payer logs each wallet payment with its key id. The payee's income is at
+  its settlement and close keys. Keep the key files: they are the only way
+  to that coin.
 
 ## bflow-sim
 

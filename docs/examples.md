@@ -1,10 +1,13 @@
 # Examples
 
-Runnable walkthroughs, all on loopback and bflow's synthetic lab chain,
-the only network bflow supports. Every coin in them is minted by the lab
-chain's faucet (faucet and coinbase: only on the synthetic lab chain, for
-development and tests); no real coin is involved. Every command here was
-run as written, from the repository root, with the output shown abridged.
+Runnable walkthroughs. Sections 1 to 6 are on loopback and bflow's
+synthetic lab chain: every coin in them is minted by the lab chain's faucet
+(faucet and coinbase: only on the synthetic lab chain, for development and
+tests), and no real coin is involved. Section 7 runs a channel on a real
+chain and spends that chain's coin. Every command in sections 1 to 6 was
+run as written, from the repository root, with the output shown abridged;
+section 7 was run on a private test chain, and is shown here with example
+addresses in place of that chain's.
 Run-specific values (channel ids, txids, times) differ on every run. Lab
 state goes under `state/`, which git ignores.
 
@@ -340,3 +343,113 @@ bflow-payer: channel closed
 
 The image's stop signal is SIGINT, which the daemons handle, so `docker
 stop` shuts them down at once.
+
+## 7. A channel on a real chain
+
+The same three daemons, on a real chain instead of the lab chain: a header
+source for SPV, a broadcaster with the ARC interface, a chain view, and a
+BRC-100 wallet that funds the leg
+([configuration.md](configuration.md#a-real-chain)). This walkthrough is for
+a **private test chain**: `-regtest` holds each header to its own target and
+allows the lab keys. It spends the chain's coin: the wallet pays 7,100
+satoshis plus its own fee, and what the channel does not spend stays at keys
+derived from the payer's identity key. Nothing here returns it to the wallet.
+
+You need, on that chain:
+
+| Service | In this example |
+| --- | --- |
+| a header daemon (or another header source) | `http://127.0.0.1:8090` |
+| a broadcaster with the ARC interface | `http://192.0.2.10:8080` |
+| a node's asset API, as the chain view | `http://192.0.2.11:8090` |
+| a BRC-100 wallet with coin, on this host | `json+http://127.0.0.1:3321` |
+
+```sh
+mkdir -p state/real
+REAL="-header-source http://127.0.0.1:8090 -regtest -settle arcade:http://192.0.2.10:8080 -chain-view asset:http://192.0.2.11:8090"
+
+# The payee. No -chain and no mining: it waits for the chain's own blocks.
+bin/bflow-payee -lab-key payee -state-dir state/real/payee -feed-file state/real/funded.json \
+    $REAL 2> state/real/payee.log &
+
+# A proposal with a 1,000 sat prepay cap, so that a 6,000 sat deposit is
+# enough (LABELED EXAMPLE values). The payer meters nothing: it only pays.
+bin/bflow-sim contract -interval 5 -in 15s | sed 's/"prepay_cap_sat":10000/"prepay_cap_sat":1000/' > state/real/proposal.json
+
+# The payer: the wallet funds leg 1, within a budget of exactly one leg
+# (deposit 6,000 + funding fee 100 + 1,000).
+bin/bflow-payer -lab-key payer -contract state/real/proposal.json -state state/real/payer.json \
+    -deposit 6000 -close-after 100s $REAL \
+    -wallet json+http://127.0.0.1:3321 -wallet-budget 7100 2> state/real/payer.log &
+
+# The verify-only agent reads the chain tip from the same header source.
+CHANNEL=$(sed -n 's/.*"channel_id":"\([0-9a-f]*\)".*/\1/p' state/real/proposal.json)
+PAYEE_KEY=$(sed -n 's/.*identity \([0-9a-f]*\),.*/\1/p' state/real/payee.log)
+bin/bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" -header-source http://127.0.0.1:8090 -regtest \
+    -feed-file state/real/agent-funded.json 2> state/real/agent.log &
+```
+
+The payer asks the wallet for the leg's coin, sends the funding transaction
+once the payee has counter-signed the refund, and waits for a block. It
+signs one commitment of 750 satoshis of headroom, closes after 100 seconds,
+and exits `0` once it has verified the mined close by SPV. The run takes
+the 100 seconds plus the wait for two blocks.
+
+After three periods the payee asks to settle the leg, which needs a second
+funded leg. The budget covers one, so the payer logs the refusal once and
+the channel stays on its first leg until the close:
+
+```text
+... payee 19a354bd settle_intent        leg 1: trigger elapsed fired (owed on leg 750 sat), asking for leg 2
+... payer 19a354bd error                wallet: realchain: wallet budget reached: 7100 sat asked, 7100 of 7100 already taken
+```
+
+Give `-wallet-budget 14200` to let the leg roll instead.
+
+```sh
+grep -E "wallet paid| funding | funded | close | settlement_verified " state/real/payer.log
+```
+
+```text
+bflow-payer: wallet paid 7100 sat in 25c11bec... output 0, key id "bflow wallet 8c8151a216f30fde" (change of the funding goes to "bflow wallet 8c8151a216f30fde change")
+... payer 19a354bd funding              leg 1 funding broadcast, txid de59b2f0...
+... payer 19a354bd funded               leg 1 funded to depth, SPV verified; CHANNEL_FUNDED sent
+... payer 19a354bd close                close commitment signed: cumulative 750 over period 16 (payer_close)
+... payer 19a354bd settlement_verified  leg 1 settled by seq 4294967295, txid 023430b9...: SPV verified to depth 1
+... payer 19a354bd close                channel closed on-chain
+```
+
+```sh
+kill -INT %1 %3     # payee and agent (the payer has exited)
+```
+
+What to expect when a part is missing or wrong:
+
+| You see | Why |
+| --- | --- |
+| `-header-source needs -settle and -chain-view`, exit 2 | a payee or payer on a real chain needs all three |
+| `-lab-key is a key anyone can derive; on a real chain it is allowed only with -regtest`, exit 2 | use `-key-file` anywhere but a private test chain |
+| `header source ...: tip header ...: headers: header fails its proof of work`, exit 2 | a test chain's header source that serves header fields, without `-regtest` |
+| `wallet: realchain: wallet budget reached` in the payer's log | the next leg would take more than `-wallet-budget`; restart with a larger one to let legs roll |
+| `wallet: wirewallet: the wallet URL must be loopback`, exit 2 | the wallet must be on this host |
+| `the wallet may have paid and the payment is not held; not asking again` | the payer stopped asking the wallet; the line names the key id the coin is at |
+| `broadcast ... failed, kept for retry` | the broadcaster or the network did not take a transaction; it is sent again every tick |
+
+**The live test.** `internal/realchain` has one test that runs a whole
+channel on a real chain from fresh keys: a wallet payment, the funding,
+three paid periods, the close, and an audit of the mined settlement by SPV
+from the header source. It is skipped unless asked for:
+
+```sh
+BFLOW_LIVE=1 BFLOW_LIVE_REGTEST=1 \
+BFLOW_LIVE_HEADERS=http://127.0.0.1:8090 \
+BFLOW_LIVE_SETTLE=arcade:http://192.0.2.10:8080 \
+BFLOW_LIVE_VIEW=asset:http://192.0.2.11:8090 \
+BFLOW_LIVE_WALLET=json+http://127.0.0.1:3321 \
+BFLOW_LIVE_KEYS=$HOME/bflow-live-keys \
+go test -count=1 -run TestLiveChannel -v ./internal/realchain/
+```
+
+`BFLOW_LIVE_KEYS` keeps the run's two identity keys in that directory
+(mode 0600), which is the only way back to the coin the run leaves at
+their derived keys. Without it the keys are dropped and that coin is gone.

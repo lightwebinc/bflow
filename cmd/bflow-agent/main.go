@@ -12,7 +12,10 @@
 //
 // Fail functional: a tee it cannot read changes nothing at once; the gate
 // holds its last state for one credit window, then throttles a funded payer,
-// and never drops on an outage alone. Loopback only.
+// and never drops on an outage alone. Its listener and the tee are loopback
+// only. With -header-source the header source for the refund window is a
+// real chain's (a header daemon, or a service whose headers are checked for
+// their work) in place of the lab chain's.
 package main
 
 import (
@@ -32,6 +35,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/realchain"
 	"github.com/lightwebinc/bflow/internal/station"
 )
 
@@ -42,7 +46,7 @@ func run(args []string) int {
 	payeeKey := fs.String("payee-key", "", "the operator's payee identity key, 33-byte compressed hex (pinned; strict gate)")
 	channelID := fs.String("channel", "", "channel id, 64 hex")
 	teeAddr := fs.String("tee", "127.0.0.1:9601", "the payee's tee (loopback)")
-	chainAddr := fs.String("chain", "", "header source for the refund window (lab chain, loopback; optional)")
+	chainAddr := fs.String("chain", "", "header source for the refund window (lab chain, loopback; optional). Not with -header-source")
 	httpAddr := fs.String("http", "127.0.0.1:9602", "funded-state feed (loopback)")
 	feedFile := fs.String("feed-file", "", "also write the funded-state feed atomically to this file every tick")
 	meterSpec := fs.String("meter", "none", "meter adapter: usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
@@ -53,9 +57,15 @@ func run(args []string) int {
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
 	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELED EXAMPLE: the feed's throttle bytes per second")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
+	var real realchain.Flags
+	real.Register(fs, false, false)
 	_ = fs.Parse(args)
 
 	if err := install(*backend); err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-agent:", err)
+		return 2
+	}
+	if err := real.Check(fs, false, false, ""); err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-agent:", err)
 		return 2
 	}
@@ -79,8 +89,17 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-agent:", err)
 		return 2
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 	var tracker chaintracker.ChainTracker
-	if *chainAddr != "" {
+	if real.Real() {
+		hc, err := realchain.OpenHeaders(ctx, real.HeaderSource, real.Regtest)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-agent:", err)
+			return 2
+		}
+		tracker = hc
+	} else if *chainAddr != "" {
 		cl, err := labchain.NewClient(*chainAddr)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "bflow-agent:", err)
@@ -88,8 +107,6 @@ func run(args []string) int {
 		}
 		tracker = cl
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
 	board := enforce.NewBoard(enforce.Throttle{BytesPerSecond: *throttleBps, PacketsPerSecond: 10}, nil)
 	ag, err := station.NewAgent(station.AgentConfig{
 		Payee: payee, Channel: ch, Schedules: sch, Tee: tee, Board: board, Tracker: tracker,

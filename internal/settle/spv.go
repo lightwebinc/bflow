@@ -12,6 +12,8 @@ import (
 	"github.com/bsv-blockchain/go-sdk/spv"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+
+	"github.com/lightwebinc/bcommon/headers"
 )
 
 // MaxBEEFBytes bounds settlement or funding evidence, checked before it is
@@ -93,6 +95,16 @@ func VerifyTx(ctx context.Context, tx *transaction.Transaction, tracker chaintra
 	// Every refusal (a proof or script, missing ancestry, finality, maturity,
 	// or a tracker that could not answer) is ErrSPV here, as before.
 	if ok, err := spv.Verify(ctx, tx, tracker, nil); err != nil || !ok {
+		// A header source answers "no" both for a root that differs and for
+		// a height it does not hold yet. When the transaction's own proof
+		// names a block above the tracker's tip, the "no" was no verdict:
+		// that is the same shallow evidence as below, retryable, and it is
+		// still not accepted.
+		if tx.MerklePath != nil {
+			if reached, rerr := headers.Reached(ctx, tracker, tx.MerklePath.BlockHeight); rerr == nil && !reached {
+				return nil, fmt.Errorf("%w: tracker tip below block %d", ErrDepth, tx.MerklePath.BlockHeight)
+			}
+		}
 		return nil, fmt.Errorf("%w: %v", ErrSPV, err)
 	}
 	p := &Proof{Tx: tx, Txid: *tx.TxID()}

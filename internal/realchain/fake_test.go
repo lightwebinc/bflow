@@ -1,0 +1,275 @@
+package realchain
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+
+	"github.com/lightwebinc/bcommon/nodeapi"
+	"github.com/lightwebinc/bcommon/producer"
+	"github.com/lightwebinc/bcommon/publish"
+	"github.com/lightwebinc/bcommon/sigbackend"
+
+	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/station"
+)
+
+func TestMain(m *testing.M) {
+	sigbackend.InstallBest()
+	os.Exit(m.Run())
+}
+
+var _ station.Chain = (*Chain)(nil)
+var _ station.Wallet = (*Wallet)(nil)
+var _ ProofSource = producer.Proofs{}
+var _ StatusSource = (*publish.Arcade)(nil)
+
+// network is the services of a real chain, faked over a synthetic lab chain
+// so that scripts, lock times, blocks and merkle paths are real: the
+// broadcaster (Submit, Status), who is asked for a proof (Of) and the chain
+// view's transactions (TxRaw). Each can be made to fail.
+type network struct {
+	c *labchain.Chain
+
+	mu         sync.Mutex
+	sent       map[string]int // txid: times given to Submit
+	submitErr  error          // Submit answers this
+	statusErr  error          // Status answers this
+	forced     map[string]string
+	proofErr   error // Of answers this
+	hideProofs bool  // Of answers not mined
+	txErr      error // TxRaw answers this
+	wrongTx    []byte
+	block      chan struct{} // when set, Of waits for it or the context
+}
+
+func newNetwork(t *testing.T, seed uint64) *network {
+	t.Helper()
+	c, err := labchain.New(labchain.Options{Seed: seed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &network{c: c, sent: map[string]int{}, forced: map[string]string{}}
+}
+
+func (n *network) Name() string { return "fake" }
+
+func (n *network) Submit(_ context.Context, tx *transaction.Transaction) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.sent[tx.TxID().String()]++
+	if n.submitErr != nil {
+		return n.submitErr
+	}
+	// A broadcaster with the ARC interface takes Extended Format only.
+	if _, err := tx.EF(); err != nil {
+		return fmt.Errorf("fake broadcaster: not extended format: %w", err)
+	}
+	if _, err := n.c.SubmitRaw(tx.Bytes()); err != nil && !errors.Is(err, labchain.ErrKnown) {
+		return fmt.Errorf("fake broadcaster refused: %w", err)
+	}
+	return nil
+}
+
+func (n *network) Status(_ context.Context, txid string) (*publish.ArcadeStatus, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.statusErr != nil {
+		return nil, n.statusErr
+	}
+	if s, ok := n.forced[txid]; ok {
+		return &publish.ArcadeStatus{TxID: txid, TxStatus: s, ExtraInfo: "forced by the test"}, nil
+	}
+	h, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return nil, err
+	}
+	st := n.c.TxStatus(*h)
+	switch {
+	case !st.Known || n.sent[txid] == 0:
+		return nil, fmt.Errorf("%w: %s", publish.ErrArcadeUnknown, txid)
+	case st.Height == 0:
+		return &publish.ArcadeStatus{TxID: txid, TxStatus: "SEEN_ON_NETWORK"}, nil
+	}
+	return &publish.ArcadeStatus{TxID: txid, TxStatus: "MINED", BlockHeight: st.Height, MerklePath: "set"}, nil
+}
+
+func (n *network) Of(ctx context.Context, txid string) (*transaction.MerklePath, uint32, error) {
+	n.mu.Lock()
+	perr, hide, block := n.proofErr, n.hideProofs, n.block
+	n.mu.Unlock()
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+	}
+	if perr != nil {
+		return nil, 0, perr
+	}
+	h, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return nil, 0, err
+	}
+	if hide || n.c.TxStatus(*h).Height == 0 {
+		return nil, 0, nodeapi.ErrNotMined
+	}
+	tx, err := n.c.Transaction(*h)
+	if err != nil || tx.MerklePath == nil {
+		return nil, 0, nodeapi.ErrNotMined
+	}
+	return tx.MerklePath, tx.MerklePath.BlockHeight, nil
+}
+
+func (n *network) TxRaw(_ context.Context, txid string) ([]byte, error) {
+	n.mu.Lock()
+	terr, wrong := n.txErr, n.wrongTx
+	n.mu.Unlock()
+	if terr != nil {
+		return nil, terr
+	}
+	if wrong != nil {
+		return wrong, nil
+	}
+	h, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := n.c.Transaction(*h)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", nodeapi.ErrTxNotFound, txid)
+	}
+	return tx.Bytes(), nil
+}
+
+func (n *network) set(f func()) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	f()
+}
+
+func (n *network) sentCount(txid string) int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.sent[txid]
+}
+
+// lagging is a header source that holds the lab chain's headers only up to
+// a height: it answers "no" above it, as a real source that is behind does.
+type lagging struct {
+	t   *labchain.HeaderStore
+	mu  sync.Mutex
+	cap uint32 // 0: no cap
+	err error
+}
+
+func (l *lagging) limit() (uint32, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.cap, l.err
+}
+
+func (l *lagging) setCap(h uint32) {
+	l.mu.Lock()
+	l.cap = h
+	l.mu.Unlock()
+}
+
+func (l *lagging) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, h uint32) (bool, error) {
+	c, err := l.limit()
+	if err != nil {
+		return false, err
+	}
+	if c != 0 && h > c {
+		return false, nil
+	}
+	return l.t.IsValidRootForHeight(ctx, root, h)
+}
+
+func (l *lagging) CurrentHeight(ctx context.Context) (uint32, error) {
+	c, err := l.limit()
+	if err != nil {
+		return 0, err
+	}
+	h, err := l.t.CurrentHeight(ctx)
+	if err == nil && c != 0 && h > c {
+		h = c
+	}
+	return h, err
+}
+
+// chainOver is a Chain whose every service is n, with headers hs.
+func chainOver(n *network, hs *lagging) *Chain {
+	return &Chain{Headers: hs, Settler: n, Status: n, Proofs: n, Txs: n}
+}
+
+// fakeWallet is a BRC-100 wallet that pays from the lab chain's faucet
+// (faucet: only on the synthetic lab chain, for development and tests).
+// Only CreateAction is implemented; any other call panics on the nil
+// embedded interface.
+type fakeWallet struct {
+	sdkwallet.Interface
+	c *labchain.Chain
+
+	mu      sync.Mutex
+	calls   int
+	err     error
+	noBEEF  bool
+	short   bool // pays one satoshi less
+	garbage bool
+	block   bool // waits for the context to end
+}
+
+func (w *fakeWallet) CreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, originator string) (*sdkwallet.CreateActionResult, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.calls++
+	if originator != Originator {
+		return nil, fmt.Errorf("fake wallet: originator %q", originator)
+	}
+	if w.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if w.err != nil {
+		return nil, w.err
+	}
+	if len(args.Outputs) != 1 {
+		return nil, errors.New("fake wallet: one output")
+	}
+	lock := script.Script(args.Outputs[0].LockingScript)
+	sats := args.Outputs[0].Satoshis
+	if w.short {
+		sats--
+	}
+	tx, err := w.c.Fund(&lock, sats)
+	if err != nil {
+		return nil, err
+	}
+	res := &sdkwallet.CreateActionResult{Txid: *tx.TxID()}
+	switch {
+	case w.noBEEF:
+	case w.garbage:
+		res.Tx = []byte{1, 1, 1, 1, 0xff}
+	default:
+		if res.Tx, err = tx.AtomicBEEF(false); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
+func (w *fakeWallet) callCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.calls
+}

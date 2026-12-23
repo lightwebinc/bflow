@@ -216,8 +216,16 @@ func TestSPVWrapper(t *testing.T) {
 	if _, err := VerifyAtomicBEEF(ctx, trunc, nil, tracker, 1); !errors.Is(err, ErrBEEF) {
 		t.Fatalf("truncated: %v", err)
 	}
-	// A tracker of another chain knows no such roots.
-	if _, err := VerifyAtomicBEEF(ctx, beef, &txid, newChain(t, 2).Tracker(), 1); !errors.Is(err, ErrSPV) {
+	// A tracker that has not reached the proof's block gave no verdict: the
+	// evidence is not accepted, and the refusal is retryable.
+	foreign := newChain(t, 2)
+	if _, err := VerifyAtomicBEEF(ctx, beef, &txid, foreign.Tracker(), 1); !errors.Is(err, ErrDepth) || !Retryable(err) {
+		t.Fatalf("tracker behind the block: %v", err)
+	}
+	// Once it is past that height, a tracker of another chain knows no such
+	// root, and that is final.
+	_ = foreign.MineEmpty(5)
+	if _, err := VerifyAtomicBEEF(ctx, beef, &txid, foreign.Tracker(), 1); !errors.Is(err, ErrSPV) || Retryable(err) {
 		t.Fatalf("foreign tracker: %v", err)
 	}
 	// A spend with a bad signature fails SPV while unmined.
