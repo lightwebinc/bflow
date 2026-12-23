@@ -599,20 +599,15 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		return // a resend
 	}
 	// One settlement waits for depth at a time, the oldest leg's first: a
-	// later leg's (a close on the leg a re-anchor made, say) waits behind it.
-	if len(s.snap.PendingSettled) > 0 {
-		if w, err := channel.DecodeLegSettled(s.snap.PendingSettled); err == nil && w.Leg < m.Leg {
-			s.snap.PendingSettledNext = append(json.RawMessage(nil), body...)
-			s.leaveLegLocked(ctx, m, body)
-			return
-		}
+	// later leg's (a close on the leg a re-anchor made, or the next roll's)
+	// waits behind it.
+	if w := s.pendingSettledLegLocked(); w != 0 && w < m.Leg {
+		s.pendSettledLocked(m.Leg, body)
+		s.leaveLegLocked(ctx, m, body)
+		return
 	}
-	keep := func() {
-		s.snap.PendingSettled = append(json.RawMessage(nil), body...)
-	}
-	done := func() {
-		s.snap.PendingSettled, s.snap.PendingSettledNext = s.snap.PendingSettledNext, nil
-	}
+	keep := func() { s.pendSettledLocked(m.Leg, body) }
+	done := func() { s.unpendSettledLocked(m.Leg) }
 	var beef []byte
 	if m.Seq != 0 {
 		if beef, err = s.cfg.Chain.AtomicBEEF(ctx, m.Txid); err != nil {
@@ -645,7 +640,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	if s.snap.ReanchorRefused == m.Leg {
 		s.snap.ReanchorRefused = 0
 	}
-	li.State, li.SettledSeq, li.Left = "settled", m.Seq, false
+	li.State, li.SettledSeq = "settled", m.Seq
 	if m.Seq != 0 {
 		li.SettleTxid = m.Txid.String()
 	}
@@ -666,6 +661,8 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		}
 	}
 	next := s.snap.Legs[m.Leg+1]
+	wasLeft := li.Left
+	li.Left = false
 	cum := li.Base
 	if m.Seq != 0 {
 		signed, ok := s.snap.Signed[m.Seq]
@@ -682,8 +679,16 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		s.snap.Closed, s.snap.Status = true, StatusClosed
 		s.strandedLocked(s.snap.WalletCoin, "channel closed")
 	}
-	if next != nil && m.Seq != settle.SeqClose {
+	switch {
+	case next == nil || m.Seq == settle.SeqClose:
+	case !wasLeft:
 		next.Base = cum
+	case next.Base != cum:
+		// Commitments moved to the next leg on the payee's word that the
+		// last commitment settled this one, and the chain shows an older
+		// one. The next leg keeps the base it was signed on: the payee took
+		// less on this leg than it could have.
+		s.logLocked("leg_roll", "leg %d: settled on chain by seq %d, an older commitment than the one the payee named; it paid the payee %d sat less on this leg, and leg %d keeps the base its commitments were signed on (%d)", m.Leg, m.Seq, next.Base-min(cum, next.Base), m.Leg+1, next.Base)
 	}
 	if m.Seq != 0 {
 		s.snap.Settlements = append(s.snap.Settlements, Settlement{
@@ -731,6 +736,90 @@ func (s *Station) leaveLegLocked(ctx context.Context, m *channel.LegSettled, bod
 	li.Left, next.Base = true, cum
 	s.logLocked("leg_roll", "leg %d: the payee settled it by seq %d (%s, not yet verified on chain), the last commitment signed on it; commitments continue on leg %d at once", m.Leg, m.Seq, m.Txid, m.Leg+1)
 	s.commitLocked(ctx, "leg rolled")
+}
+
+// maxPendingSettled bounds the LEG_SETTLED messages a payer keeps while
+// their settlements wait for depth.
+const maxPendingSettled = 8
+
+// pendingSettledLocked lists the LEG_SETTLED bodies that wait for depth,
+// oldest leg first.
+func (s *Station) pendingSettledLocked() []json.RawMessage {
+	var out []json.RawMessage
+	for _, b := range append([]json.RawMessage{s.snap.PendingSettled, s.snap.PendingSettledNext}, s.snap.PendingSettledLater...) {
+		if len(b) > 0 {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// pendingSettledLegLocked is the oldest leg whose LEG_SETTLED waits for
+// depth (0: none).
+func (s *Station) pendingSettledLegLocked() uint32 {
+	if len(s.snap.PendingSettled) > 0 {
+		if w, err := channel.DecodeLegSettled(s.snap.PendingSettled); err == nil {
+			return w.Leg
+		}
+	}
+	return 0
+}
+
+// setPendingSettledLocked stores the waiting LEG_SETTLED bodies: the oldest
+// leg's is the one tried at each step.
+func (s *Station) setPendingSettledLocked(list []json.RawMessage) {
+	s.snap.PendingSettled, s.snap.PendingSettledNext, s.snap.PendingSettledLater = nil, nil, nil
+	if len(list) > 0 {
+		s.snap.PendingSettled = list[0]
+	}
+	if len(list) > 1 {
+		s.snap.PendingSettledNext = list[1]
+	}
+	if len(list) > 2 {
+		s.snap.PendingSettledLater = list[2:]
+	}
+}
+
+// pendSettledLocked keeps a LEG_SETTLED until its settlement is at depth.
+// One is kept per leg (the latest word on that leg), in leg order, and one
+// leg's never displaces another's; beyond maxPendingSettled legs the newest
+// leg's is not kept (the payee sends its last one again on a new
+// connection).
+func (s *Station) pendSettledLocked(leg uint32, body []byte) {
+	var list []json.RawMessage
+	placed := false
+	b := append(json.RawMessage(nil), body...)
+	for _, q := range s.pendingSettledLocked() {
+		w, err := channel.DecodeLegSettled(q)
+		switch {
+		case err != nil:
+			continue
+		case w.Leg == leg:
+			q, placed = b, true
+		case w.Leg > leg && !placed:
+			list, placed = append(list, b), true
+		}
+		list = append(list, q)
+	}
+	if !placed {
+		if len(list) >= maxPendingSettled {
+			s.logOnceLocked("pending settled", "error", "LEG_SETTLED of leg %d not kept: %d settlements already wait for depth", leg, len(list))
+			return
+		}
+		list = append(list, b)
+	}
+	s.setPendingSettledLocked(list)
+}
+
+// unpendSettledLocked drops the LEG_SETTLED kept for leg.
+func (s *Station) unpendSettledLocked(leg uint32) {
+	var list []json.RawMessage
+	for _, q := range s.pendingSettledLocked() {
+		if w, err := channel.DecodeLegSettled(q); err == nil && w.Leg != leg {
+			list = append(list, q)
+		}
+	}
+	s.setPendingSettledLocked(list)
 }
 
 // commitLocked signs the next commitment when it would raise the best: the

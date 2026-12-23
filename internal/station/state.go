@@ -493,6 +493,9 @@ type snapshot struct {
 	// while PendingSettled waits (a re-anchored leg's settlement still short
 	// of depth when the next leg is settled or closed).
 	PendingSettledNext json.RawMessage `json:"pending_settled_next,omitempty"`
+	// PendingSettledLater: payer, those of the legs after that, in leg
+	// order (at most maxPendingSettled wait in all).
+	PendingSettledLater []json.RawMessage `json:"pending_settled_later,omitempty"`
 	// Reanchor is the re-anchor under way.
 	Reanchor *reanchorRec `json:"reanchor,omitempty"`
 	// ReanchorWatch: payee, the re-anchor settlement completed and not yet
