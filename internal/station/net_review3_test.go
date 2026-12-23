@@ -715,3 +715,48 @@ func TestNetNoPayWhileSaveFails(t *testing.T) {
 		t.Fatalf("after: A %+v B %+v", va.State, vb.State)
 	}
 }
+
+// beefDown is a chain view that serves no Atomic BEEF while on is set (no
+// verdict on anything).
+type beefDown struct {
+	Chain
+	on *atomic.Bool
+}
+
+func (c beefDown) AtomicBEEF(ctx context.Context, txid chainhash.Hash) ([]byte, error) {
+	if c.on.Load() {
+		return nil, errors.New("chain view: connection reset")
+	}
+	return c.Chain.AtomicBEEF(ctx, txid)
+}
+
+// TestNetFeeParentUnservedKept (HA1, HA2): while the payee's chain view
+// cannot serve the parent of the payer's net transaction, its fee is not
+// known yet: the message stays in the inbox and nothing is refused; once
+// the parent is served it checks, and the period settles.
+func TestNetFeeParentUnservedKept(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	if !l.stA.SideA() {
+		t.Skip("lab keys")
+	}
+	var on atomic.Bool
+	on.Store(true)
+	setChain(l.stB.Paid, func(c Chain) Chain { return beefDown{c, &on} })
+	l.next(900_000, 300_000)
+	q := l.stB.Paid
+	q.mu.Lock()
+	_, kept := q.snap.NetInbox[1]
+	q.mu.Unlock()
+	if v := l.view(l.stB, 1); v.State != netAwait || v.Vers != 0 || !kept {
+		t.Fatalf("parent unserved: %+v, kept %v", v, kept)
+	}
+	if countEvents(l.stB.Pays, "net_refused", "") != 0 || countEvents(l.stA.Pays, "net_peer_refused", "") != 0 {
+		t.Fatal("refused for want of a parent")
+	}
+	on.Store(false)
+	l.step()
+	if va, vb := l.view(l.stA, 1), l.view(l.stB, 1); va.State != netSettled || vb.State != netSettled || !va.Acked {
+		t.Fatalf("after: A %+v B %+v", va.State, vb.State)
+	}
+}
