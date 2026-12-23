@@ -543,6 +543,10 @@ func (s *Station) fundLocked(ctx context.Context, leg uint32) {
 		return
 	}
 	li.OpenBody, li.FundedBody = nil, b
+	if s.fundedAt == nil {
+		s.fundedAt = map[uint32]time.Time{}
+	}
+	s.fundedAt[leg] = s.now()
 	s.sentFundedLocked(leg, b)
 	s.logLocked("funded", "leg %d funded to depth, SPV verified; CHANNEL_FUNDED sent", leg)
 	if s.payer.ActiveLeg() == leg {
@@ -599,6 +603,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	if len(s.snap.PendingSettled) > 0 {
 		if w, err := channel.DecodeLegSettled(s.snap.PendingSettled); err == nil && w.Leg < m.Leg {
 			s.snap.PendingSettledNext = append(json.RawMessage(nil), body...)
+			s.leaveLegLocked(ctx, m, body)
 			return
 		}
 	}
@@ -612,6 +617,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	if m.Seq != 0 {
 		if beef, err = s.cfg.Chain.AtomicBEEF(ctx, m.Txid); err != nil {
 			keep()
+			s.leaveLegLocked(ctx, m, body)
 			return
 		}
 	}
@@ -619,6 +625,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	if err := s.payer.LegSettled(ctx, m, beef, rt); err != nil {
 		if settle.Retryable(err) {
 			keep()
+			s.leaveLegLocked(ctx, m, body)
 			return
 		}
 		done()
@@ -638,7 +645,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	if s.snap.ReanchorRefused == m.Leg {
 		s.snap.ReanchorRefused = 0
 	}
-	li.State, li.SettledSeq = "settled", m.Seq
+	li.State, li.SettledSeq, li.Left = "settled", m.Seq, false
 	if m.Seq != 0 {
 		li.SettleTxid = m.Txid.String()
 	}
@@ -698,6 +705,34 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	s.commitLocked(ctx, "new leg")
 }
 
+// leaveLegLocked moves commitments to the next leg on the payee's
+// LEG_SETTLED, while the settlement it names is not yet on chain to depth.
+// The payee counts nothing more on the leg from the moment it settles it, so
+// a payer that waited for the block would pay nothing in between and its
+// sender would run out of prepaid credit. The move is made only when it
+// cannot cost the payer anything (channel.Payer.LeaveLeg): the next leg is
+// funded to depth with its refund held, and the commitment named is the last
+// one signed on the leg. Otherwise the payer waits for the chain. Either way
+// the settlement is still verified by SPV when it is mined
+// (onLegSettledLocked), and the leg is "settled" only then.
+func (s *Station) leaveLegLocked(ctx context.Context, m *channel.LegSettled, body []byte) {
+	li, next := s.snap.Legs[m.Leg], s.snap.Legs[m.Leg+1]
+	if li == nil || li.Left || li.State != "funded" || next == nil || next.State != "funded" || s.snap.Closed || s.snap.Reanchor != nil || m.Seq == 0 || m.Seq == settle.SeqClose {
+		return
+	}
+	if err := s.payer.LeaveLeg(m); err != nil {
+		if errors.Is(err, channel.ErrSettlement) {
+			s.logOnceLocked(fmt.Sprintf("leave %d", m.Leg), "leg_roll", "leg %d: the payee says it settled the leg; commitments stay on it until the settlement is verified on chain: %v", m.Leg, err)
+		}
+		return
+	}
+	s.journal(op{K: opLegLeft, A: append(json.RawMessage(nil), body...)})
+	_, cum := s.payer.Best()
+	li.Left, next.Base = true, cum
+	s.logLocked("leg_roll", "leg %d: the payee settled it by seq %d (%s, not yet verified on chain), the last commitment signed on it; commitments continue on leg %d at once", m.Leg, m.Seq, m.Txid, m.Leg+1)
+	s.commitLocked(ctx, "leg rolled")
+}
+
 // commitLocked signs the next commitment when it would raise the best: the
 // rated reconciled floor plus headroom (the HeadroomPolicy seam, design 3.4:
 // HeadroomPeriods periods of recent spend plus the tolerance on the floor,
@@ -718,6 +753,14 @@ func (s *Station) commitLocked(ctx context.Context, why string) {
 	li := s.snap.Legs[leg]
 	if leg == 0 || li == nil || li.State != "funded" {
 		return
+	}
+	if next := s.snap.Legs[leg+1]; next != nil && next.State == "funded" && next.ReanchorOf == 0 {
+		// The next leg is funded: the payee is settling this one and counts
+		// nothing more on it. A commitment signed here now would be refused,
+		// and would stand in the way of the move to the next leg.
+		if at, ok := s.fundedAt[leg+1]; ok && s.now().Sub(at) < s.cfg.Policy.RollHold {
+			return
+		}
 	}
 	lat, period := s.latestLocked()
 	floor, err := s.rateLocked(lat)
