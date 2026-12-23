@@ -532,12 +532,14 @@ func TestFeedStaleWindows(t *testing.T) {
 	b, _ := boardFixture()
 	c := summary.ExampleContractV4("stale", contract.SchemaUsageV1, []string{"cu_lab000000009"}, []string{contract.DirEgress})
 	c.ChannelID = strings.Repeat("ef", 32)
-	c.Enforcement.StaleWindows = 3
+	c.Enforcement.StaleWindows, c.Enforcement.SettleBlocks = 3, 9
+	c.Arrangement.Mode, c.Arrangement.Discipline = contract.ModeSovereign, contract.DisciplineNetSettle
 	g := NewGate(GateConfig{Channel: c.ChannelID, Payer: c.Parties.Payer.IdentityKey, Schema: c.Arrangement.LeafSchema,
 		Subjects: c.Arrangement.Subjects, Terms: TermsOf(c)})
 	b.Add(g)
 	f := b.Feed()
-	if f.Channels[c.ChannelID].StaleWindows != 3 || f.Channels[strings.Repeat("cd", 32)].StaleWindows != 1 {
+	if f.Channels[c.ChannelID].StaleWindows != 3 || f.Channels[strings.Repeat("cd", 32)].StaleWindows != 1 ||
+		f.Channels[c.ChannelID].SettleBlocks != 9 || f.Channels[strings.Repeat("cd", 32)].SettleBlocks != 0 {
 		t.Fatalf("stale windows: %+v", f.Channels)
 	}
 	doc, err := f.Encode()
@@ -546,6 +548,7 @@ func TestFeedStaleWindows(t *testing.T) {
 	}
 	old := strings.ReplaceAll(string(doc), `"stale_windows":1,`, "")
 	old = strings.ReplaceAll(old, `"stale_windows":3,`, "")
+	old = strings.ReplaceAll(old, `"settle_blocks":9,`, "")
 	back, err := DecodeFeed([]byte(old))
 	if err != nil || back.Channels[c.ChannelID].StaleWindows != 0 {
 		t.Fatalf("a feed without stale_windows: %v", err)

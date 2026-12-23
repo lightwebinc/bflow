@@ -488,6 +488,28 @@ func TestVersion4StaleWindows(t *testing.T) {
 	}
 }
 
+// Version 4 adds enforcement.settle_blocks (1 to 144, optional, default 6);
+// version 3 refuses it.
+func TestVersion4SettleBlocks(t *testing.T) {
+	b := mutate(t, func(c *Contract) { c.Version, c.Enforcement.StaleWindows, c.Enforcement.SettleBlocks = Version4, 1, 12 })
+	c, err := Decode(b)
+	if err != nil || !strings.Contains(string(b), `"settle_blocks":12`) || SettleBlocksOf(c) != 12 {
+		t.Fatalf("v4 settle blocks: %v %s", err, b)
+	}
+	c, err = Decode(mutate(t, func(c *Contract) { c.Version, c.Enforcement.StaleWindows = Version4, 1 }))
+	if err != nil || SettleBlocksOf(c) != DefaultSettleBlocks {
+		t.Fatalf("v4 default: %v", err)
+	}
+	for name, f := range map[string]func(c *Contract){
+		"v4 settle_blocks 145":  func(c *Contract) { c.Version, c.Enforcement.StaleWindows, c.Enforcement.SettleBlocks = Version4, 1, 145 },
+		"v3 with settle_blocks": func(c *Contract) { c.Enforcement.SettleBlocks = 6 },
+	} {
+		if _, err := Decode(mutate(t, f)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
 // Net-settle is a version 4 discipline of sovereign contracts only.
 func TestNetSettleDiscipline(t *testing.T) {
 	sov := func(c *Contract) {

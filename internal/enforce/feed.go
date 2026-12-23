@@ -55,10 +55,17 @@ type PayerEntry struct {
 // holds it once the feed goes stale, before it throttles a funded payer.
 // It is an additive member, always written by this feed; a reader that
 // ignores it, or reads a feed without it, holds one window.
+//
+// SettleBlocks is a net-settle contract's enforcement.settle_blocks (6
+// when the term is absent), written with stale_windows on a net-settle
+// channel and absent on any other: the blocks past a period's end its
+// payment's proof may take before the gate throttles, and stale_windows
+// times as many more before it lapses.
 type ChannelEntry struct {
 	Gate         State    `json:"gate"`
 	Payer        string   `json:"payer"`
 	Schema       string   `json:"schema"`
+	SettleBlocks uint64   `json:"settle_blocks,omitempty"`
 	Since        string   `json:"since"`
 	StaleWindows uint64   `json:"stale_windows,omitempty"`
 	State        Action   `json:"state"`
@@ -151,8 +158,8 @@ func DecodeFeed(b []byte) (*Feed, error) {
 		if !validState(e.Gate) || !validAction(e.State) {
 			return nil, fmt.Errorf("enforce: feed channel %.70s: gate %.20q state %.20q", id, e.Gate, e.State)
 		}
-		if e.StaleWindows > contract.MaxStaleWindows {
-			return nil, fmt.Errorf("enforce: feed channel %.70s: stale_windows %d", id, e.StaleWindows)
+		if e.StaleWindows > contract.MaxStaleWindows || e.SettleBlocks > contract.MaxSettleBlocks {
+			return nil, fmt.Errorf("enforce: feed channel %.70s: stale_windows %d, settle_blocks %d", id, e.StaleWindows, e.SettleBlocks)
 		}
 	}
 	return &f, nil
@@ -338,7 +345,7 @@ func (b *Board) Feed() *Feed {
 			pe.Channels = append(pe.Channels, st.Channel)
 			subjects := append([]string{}, st.Subjects...)
 			f.Channels[st.Channel] = ChannelEntry{Gate: st.State, Payer: st.Payer, Schema: st.Schema, Since: st.Since,
-				StaleWindows: max(terms[i].StaleWindows, 1), State: st.Action, Subjects: subjects}
+				StaleWindows: max(terms[i].StaleWindows, 1), SettleBlocks: terms[i].SettleBlocks, State: st.Action, Subjects: subjects}
 		}
 		if pe.Channels == nil {
 			pe.Channels = []string{}

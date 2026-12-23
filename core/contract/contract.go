@@ -74,12 +74,16 @@ const (
 	// MaxStaleWindows bounds enforcement.stale_windows (ruling O42): the
 	// credit windows a gate holds the last known state once its control
 	// input is stale, before it throttles.
-	MaxStaleWindows    = 4
-	MaxReasonLen       = 64
-	maxSummaryMembers  = 256
-	delinquencyNotify  = "notify"
-	delinquencySuspend = "suspend"
-	delinquencyClose   = "close"
+	MaxStaleWindows = 4
+	// MaxSettleBlocks bounds enforcement.settle_blocks: the blocks a net
+	// payee waits past a period's end for its payment's proof.
+	MaxSettleBlocks     = 144
+	DefaultSettleBlocks = 6
+	MaxReasonLen        = 64
+	maxSummaryMembers   = 256
+	delinquencyNotify   = "notify"
+	delinquencySuspend  = "suspend"
+	delinquencyClose    = "close"
 )
 
 // Contract is the canonical contract document. Field order here is the
@@ -154,10 +158,14 @@ type Settlement struct {
 // Enforcement holds the lapse and delinquency terms. StaleWindows is a
 // version 4 key, required there (1 to MaxStaleWindows) and absent from a
 // version 3 document, which holds for one window (StaleWindowsOf).
+// SettleBlocks is a version 4 key, optional (1 to MaxSettleBlocks, default
+// DefaultSettleBlocks, SettleBlocksOf): under net-settle, the blocks past a
+// period's end its payment's proof may take before the payee throttles.
 type Enforcement struct {
 	DelinquencyAction string `json:"delinquency_action"`
 	DisputeWindowSec  uint64 `json:"dispute_window_sec"`
 	LapseAction       string `json:"lapse_action"`
+	SettleBlocks      uint64 `json:"settle_blocks,omitempty"`
 	StaleWindows      uint64 `json:"stale_windows,omitempty"`
 }
 
@@ -325,6 +333,15 @@ func StaleWindowsOf(c *Contract) uint64 {
 	return c.Enforcement.StaleWindows
 }
 
+// SettleBlocksOf is enforcement.settle_blocks, or DefaultSettleBlocks when
+// the term is absent.
+func SettleBlocksOf(c *Contract) uint64 {
+	if c == nil || c.Enforcement.SettleBlocks == 0 {
+		return DefaultSettleBlocks
+	}
+	return c.Enforcement.SettleBlocks
+}
+
 // Validate checks every term against design 3.2 and the rules above.
 func (c *Contract) Validate() error {
 	if c.Version != Version3 && c.Version != Version4 {
@@ -335,6 +352,10 @@ func (c *Contract) Validate() error {
 		return invalid("enforcement.stale_windows is not a version 3 key")
 	case c.Version == Version4 && (c.Enforcement.StaleWindows < 1 || c.Enforcement.StaleWindows > MaxStaleWindows):
 		return invalid("enforcement.stale_windows %d outside [1, %d] (required in version 4)", c.Enforcement.StaleWindows, MaxStaleWindows)
+	case c.Version == Version3 && c.Enforcement.SettleBlocks != 0:
+		return invalid("enforcement.settle_blocks is not a version 3 key")
+	case c.Enforcement.SettleBlocks > MaxSettleBlocks:
+		return invalid("enforcement.settle_blocks %d outside [1, %d]", c.Enforcement.SettleBlocks, MaxSettleBlocks)
 	}
 	if _, err := keys.ParseChannelID(c.ChannelID); err != nil {
 		return invalid("channel_id: %v", err)

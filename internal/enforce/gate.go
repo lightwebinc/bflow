@@ -169,6 +169,24 @@ func (g *Gate) Evaluate(now time.Time, in Inputs) Status {
 	return st
 }
 
+// Throttle throttles a funded gate at now without evaluating the
+// predicate, as a control input stale past its hold does (net settlement:
+// a payment whose proof is late in blocks). A lapsed or closed gate is left
+// as it is; the next Evaluate on a fresh control input decides again.
+func (g *Gate) Throttle(now time.Time) Status {
+	g.mu.Lock()
+	changed := g.state == StateFunded && g.action == ActionFunded
+	if changed {
+		g.action, g.reason = ActionThrottled, ReasonControlStale
+	}
+	st, cb := g.statusLocked(), g.onChange
+	g.mu.Unlock()
+	if changed && cb != nil {
+		cb(st)
+	}
+	return st
+}
+
 // Tick re-applies the timers at now with the last inputs: control staleness
 // and delinquency. It never evaluates a new predicate result.
 func (g *Gate) Tick(now time.Time) Status {

@@ -47,15 +47,22 @@ type Terms struct {
 	// StaleWindows is enforcement.stale_windows (contract version 4; 1 for
 	// version 3): the credit windows a stale control input is held.
 	StaleWindows uint64
+	// SettleBlocks is enforcement.settle_blocks (default 6) on a net-settle
+	// contract, 0 on any other: the blocks a net payment's proof may take.
+	SettleBlocks uint64
 }
 
 // TermsOf reads a validated contract's enforcement terms.
 func TermsOf(c *contract.Contract) Terms {
-	return Terms{
+	t := Terms{
 		LapseAction: c.Enforcement.LapseAction, DelinquencyAction: c.Enforcement.DelinquencyAction,
 		Period: c.Period(), LookaheadPeriods: c.Settlement.LookaheadPeriods, MaxUnsettledPeriods: c.Settlement.MaxUnsettledPeriods,
 		StaleWindows: contract.StaleWindowsOf(c),
 	}
+	if c.NetSettle() {
+		t.SettleBlocks = contract.SettleBlocksOf(c)
+	}
+	return t
 }
 
 // StaleHold is how long a stale control input holds the last known state
