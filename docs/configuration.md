@@ -297,7 +297,7 @@ What differs from the lab chain while running:
 
 `bflow-sim [flags]` runs a bound channel, a refund channel and a sovereign
 link in one process on a virtual clock, then a channel that settles by
-cooperative re-anchor, is claimed and is audited, and checks 37 invariants.
+cooperative re-anchor, is claimed and is audited, and checks 39 invariants.
 
 | Flag | Default | Notes |
 | --- | --- | --- |
@@ -412,7 +412,7 @@ its keys are lab keys):
 | `version` | `3` or `4`; a version 3 document that carries a version 4 key is refused |
 | `channel_id` | 64 lowercase hex; new per (payer, payee). 64 zeros in a `-contract` file draws a fresh one |
 | `arrangement.mode` | `bound` or `sovereign` |
-| `arrangement.discipline` | `prepay` only (net-settle is not built) |
+| `arrangement.discipline` | `prepay`, or `net-settle` (version 4, sovereign only: one net transaction per period, no deposit) |
 | `arrangement.metered_directions` | non-empty, strictly ascending subset of `egress`, `ingress` |
 | `arrangement.billed_directions` | non-empty, strictly ascending subset of the metered directions |
 | `arrangement.leaf_schema` | `usage-v1`, `flow5-v1` or `bgw-v1` |

@@ -33,7 +33,7 @@ go run -tags bdk ./cmd/bflow-sim -sig-backend native   # with the native signatu
 The simulation runs in one process over loopback: a lab chain with its HTTP
 API and faucet, a payee server, a payer station, a verify-only agent, the
 funded-state feed over HTTP, then a second channel for the refund path and a
-sovereign link. It checks 37 invariants (listed at the end) and prints a
+sovereign link. It checks 39 invariants (listed at the end) and prints a
 per-period table.
 
 The daemons run the same code as separate processes on loopback:
@@ -118,17 +118,26 @@ Two stations, identical software, both directions metered by both parties
 carriage it receives and the payee of the other). Each station's own wallet
 funds its deposits.
 
-**PoC simplification S1 (net settlement).** DESIGN's A4 discipline is
-net-settle: one net transaction per period from the net payer. The contract
-v3 schema has only `discipline: prepay`, and net-settle is protocol still
-to build (DESIGN phase 6, design lever 8.2).
-bflow runs the link as two prepay half-channels, each settling its own legs,
-and computes DESIGN's SettlementSummary every period (`Sovereign.Net`: owed
-each way, net payer, net amount) from the two half-channels' reconciled
-summaries; the simulation checks both stations reach identical values. The
-net transaction builder exists (`settle.BuildNetTx`, `CheckNetTx`) and is not
-wired into the stations. The sovereign meter is synthetic flow5-v1
-(`meter.Flow5Synth`); eBPF/XDP is lever 8.7.
+A sovereign link settles by either discipline. With `prepay` (contract v3
+or v4) each half-channel funds its own legs and settles them as in bound
+mode. With `net-settle` (contract v4 only, sovereign only: DESIGN's A4
+discipline, phase 6) the stations pay one net transaction per period from
+the net payer (see [Net settlement](#net-settlement-sovereign)). A bound
+contract with `net-settle` is refused by the contract check and by the
+verify-only agent.
+
+**PoC simplification S1 (net-settle half-channels hold no deposit).** DESIGN
+leaves open whether net-settle half-channels are funded. bflow does not fund
+them and they carry no commitments: a payee keeps every commitment it
+accepted, and each stays spendable while the funding output is unspent, so
+commitments for the gross amounts next to net payments made outside the
+channel would let a payee take from the deposit what the net transactions
+already paid. Net-settle is therefore DESIGN's bounded-window discipline
+("Genuinely bidirectional value, trusted counterparty | `net-settle` (fewer
+TXs, bounded window both ways)"): each station's exposure is one credit
+window plus the stale hold. A link that wants a deposit both ways uses
+`prepay`. The sovereign meter is synthetic flow5-v1 (`meter.Flow5Synth`);
+eBPF/XDP is lever 8.7.
 
 ## Identity and session
 
@@ -228,7 +237,10 @@ signature triple is.
 signed "close requests", named in design 3.11 and 3.15), and the three
 messages of a cooperative re-anchor, `REANCHOR_PROPOSE`, `REANCHOR_SIGNED`
 and `REANCHOR_COMPLETE` (fields under
-[Cooperative re-anchor](#cooperative-re-anchor)).
+[Cooperative re-anchor](#cooperative-re-anchor)), and the two messages of net
+settlement, `NET_SETTLEMENT` and `NET_ACK` (under
+[Net settlement](#net-settlement-sovereign); a net transaction is at most
+32 KiB).
 `LEG_SETTLED` carries the txid; the payer fetches the Atomic BEEF from its
 own chain source and SPV-verifies it (PoC choice: the body format is the
 channel package's and carries no BEEF).
@@ -626,15 +638,61 @@ there, and shows a tampered leaf refused.
 
 ### Net settlement (sovereign)
 
-See S1: computed and cross-checked every period, not broadcast as one net
-transaction.
+DESIGN: "Both stations exchange signed `METER_SUMMARY` messages at tick
+time, compute identical `SettlementSummary` values (amounts owed each way,
+net payer, net amount), and the **net payer** constructs the settlement TX.
+Reconciliation rules above apply first."
+
+As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
+
+1. Each half-channel exchanges signed `METER_SUMMARY` messages and
+   reconciles every period exactly as in prepay (the lower meter settles).
+2. Once both halves have reconciled period n, each station builds the same
+   net document (`settle.NetPeriod`, schema `bflow-net-v1`, canonical JSON):
+   both identity keys, sides ordered by key bytes (side a sorts first), each
+   half's channel id, reconciled cumulative floor, summary hash and usage
+   root, the net payer and the net amount. Its SHA-256 is the period's net
+   summary hash. Both stations hold the same document because both halves'
+   reconciled summaries are byte for byte the same on both stations.
+3. The position through n is the floor a owes b less the floor b owes a.
+   The net payment of period n is the change in the position since period
+   n-1: positive, side a pays; negative, side b pays; zero, no transaction.
+   A reversal is paid by the other side in the same way.
+4. The net payer builds one transaction from its own wallet's coins: output
+   0 pays exactly the net amount to the net payee's key
+   `"<channel_id> net <period>"` on the net payer's half-channel, output 1
+   is the PPF payload (the paying half's contract hash, seq = the period,
+   its reconciled usage root, and the net summary hash), output 2 is change.
+   It is on file before it leaves, so a restart sends it again and never
+   builds a second one. The payer broadcasts it and sends `NET_SETTLEMENT
+   {period, tx}` on its half-channel's lane until `NET_ACK {period, txid}`
+   comes back.
+5. The net payee checks it with `CheckNetTx` against its own net document
+   (exact amount to its own derived key, the payload committing to its own
+   period, usage root and summary hash, nothing else at zero value), puts it
+   to its own chain, answers `NET_ACK`, and SPV-verifies it to the
+   contract's `confirmation_depth`. A refused transaction is logged and never
+   acknowledged; the period keeps waiting for one that checks.
+6. The net payee's gate takes the net transactions as its control input. A
+   period's net transaction not seen by the period's end plus the grace plus
+   one credit window makes the control input stale: the gate holds
+   `stale_windows` credit windows, then throttles, and never drops or
+   escalates for staleness alone. The amount overdue is the gate's owed
+   input. A net transaction that checks restores `funded` at once.
+
+**PoC simplification (net minimum).** DESIGN's `minimum_settlement_sat`
+carry-forward is not applied to net payments: every nonzero period pays.
+A net transaction that checks but is never mined keeps the gate fresh until
+its SPV check fails for good; there is no deadline for mining.
 
 ### Payment addresses
 
 Every settlement pays the payee's BRC-42 key `"<channel_id> <seq>"` under
 `[2, "pay per flow"]`, and the close pays its `"<channel_id> close"` key
 (below); funding, change and refund keys add `fund`, `change` and `refund`
-key ids (design 3.8). No address is reused: the close key id is never a
+key ids (design 3.8), and a net-settle period pays the net payee's
+`"<channel_id> net <period>"` key on the net payer's half-channel, a key id
+no settlement or close key can take. No address is reused: the close key id is never a
 settlement key id, and a test checks the close key against every key of the
 first windows. A verify-only agent receives the payee's settlement keys in
 signed key windows (1,024 keys each), each window also carrying the close
@@ -648,7 +706,9 @@ are refused (tested).
 
 DESIGN's outputs: out 0 to the derived payee key, out 1 the PPF OP_RETURN,
 out 2 change to the payer's derived change key (omitted when zero), or in a
-re-anchor settlement the next leg's 2-of-2 funding output. The
+re-anchor settlement the next leg's 2-of-2 funding output. A net
+transaction spends the net payer's own coins (DESIGN: "payer UTXOs (net
+TX)") and has the same three outputs. The
 payload is 104 bytes, DESIGN's field list (design 3.12 R4, design decision
 F1); a 105-byte payload is refused (tested).
 
@@ -917,4 +977,6 @@ cooperative re-anchor with the wallet asked once and the deposit conserved,
 a leg the payer left claimed by the payee once, the whole channel audited
 with no key, and a leaf proven against a re-anchor; the sovereign net
 summary agreed by both
-stations every period; the sovereign halves funded and closed.
+stations every period; the sovereign halves funded; every net transaction
+the same bytes on both stations, settled to a fresh key; the net payments
+summing to the reconciled difference; the link closed.

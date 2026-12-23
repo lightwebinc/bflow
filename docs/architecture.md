@@ -41,11 +41,12 @@ usage tap, subjects are publisher identity keys).
 directions of a link. Each station is the payer of the half-channel for the
 carriage it receives and the payee of the other (`station.Sovereign`), and
 each funds its own deposits. Leaf schema `flow5-v1`, subjects are link ids;
-the meter is synthetic (`meter.Flow5Synth`). The protocol's net-settle discipline
-is not built: the link runs as two prepay half-channels, and the net
-SettlementSummary is computed and cross-checked every period
-(`Sovereign.Net`); the net transaction builder exists (`settle.BuildNetTx`,
-`CheckNetTx`) and is not wired into the stations.
+the meter is synthetic (`meter.Flow5Synth`). A link settles by `prepay`
+(two funded half-channels, each settling its own legs) or, with a contract
+v4 `net-settle` discipline, by one net transaction per period from the net
+payer's wallet, checked by the net payee against its own net summary
+(`Sovereign.Step`; [protocol.md](protocol.md#net-settlement-sovereign)).
+Net-settle half-channels hold no deposit.
 
 ## Stations
 
@@ -57,7 +58,7 @@ for concurrent use with one lock per channel.
 | payer `Station` (`NewPayer`, `Connect`) | `bflow-payer` | the payer identity key, a wallet (the lab faucet, or a BRC-100 wallet on a real chain) | proposes the contract, opens legs (refund counter-signed before funding), meters what it receives, reconciles, signs commitments, SPV-verifies every settlement, refunds a matured unsettled leg, closes |
 | payee `Server` (`NewServer`, `Listen`) | `bflow-payee` | the payee identity key | accepts contracts, runs one `Station` per channel: counter-signs refunds, checks funding with SPV, verifies commitments, reconciles, gates, fires settlement triggers, rolls legs, completes and broadcasts, serves the feed and the tee |
 | `Agent` (`NewAgent`) | `bflow-agent` | public keys only | follows the payee's tee, verifies every record, reconciles, gates, serves its own feed |
-| `Sovereign` | in `bflow-sim` | both halves of one station | pairs a payer half and a payee half and computes the net summary |
+| `Sovereign` | in `bflow-sim` | both halves of one station | pairs a payer half and a payee half, computes the net summary and, for net-settle, pays, checks and verifies the net transactions and feeds the payee half's gate |
 
 A payee server bounds what an unfunded proposal can cost it
 (`station.Limits`, labeled values): 4,096 stations, 64 unfunded contracts,
@@ -93,8 +94,8 @@ payee over TCP on loopback.
 
 **Messages:** `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT`, `CONTRACT_REJECT`,
 `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `CHANNEL_FUNDED`, `COMMITMENT`,
-`COMMITMENT_RESULT`, `METER_SUMMARY`, `SETTLE_INTENT`, `LEG_SETTLED` and
-`CLOSE`. On BRC-103 they ride as general messages; certificate policy for
+`COMMITMENT_RESULT`, `METER_SUMMARY`, `SETTLE_INTENT`, `LEG_SETTLED`,
+`CLOSE`, the re-anchor messages, and `NET_SETTLEMENT` and `NET_ACK`. On BRC-103 they ride as general messages; certificate policy for
 inter-domain peers is a seam.
 
 ## Channel lifecycle
@@ -407,8 +408,8 @@ questions on the network side ([below](#open-questions)), not bflow work.
 
 **Commercial seams (named, not built).** Custody, the consumer wallet, value
 shaping, rating and invoicing, pricing, subject ownership, admission,
-incentivization, durable enforcement, disputes, operations, scale,
-BRC-103 certificate policy and net-settle. Broadcast and the consumer wallet are built as
+incentivization, durable enforcement, disputes, operations, scale
+and BRC-103 certificate policy. Broadcast and the consumer wallet are built as
 far as [A real chain](#a-real-chain) says; cooperative re-anchor, the claim
 of one channel and the audit are built
 ([protocol.md](protocol.md#cooperative-re-anchor)).

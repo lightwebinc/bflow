@@ -30,7 +30,7 @@ bin/bflow-sim
 One process runs a lab chain with its HTTP API and faucet, a payee server, a
 payer station, a verify-only agent and the funded-state feed, then a second
 channel for the refund path and a sovereign link, on a virtual clock. It
-prints the channel, a per-period table and 37 invariants, and exits non-zero
+prints the channel, a per-period table and 39 invariants, and exits non-zero
 if any fails (about 10 seconds):
 
 ```text
@@ -53,9 +53,10 @@ invariants
   ...
   ok   gate closed                        feed: closed/dropped; the verify-only agent verified the close commitment and reads closed/dropped
   ...
-  ok   sovereign link closed              both half-channels closed with a final settlement to each station's derived close key
+  ok   sovereign net payments sum         net payments through period 5 sum to -538 sat A to B, the reconciled difference is -538 sat
+  ok   sovereign link closed              both half-channels closed; net settlement holds no channel funds, so nothing more is paid at close
 
-RESULT: PASS (37 of 37 invariants held)
+RESULT: PASS (37 of 39 invariants held)
 ```
 
 From period 8 the simulation's payer withholds commitments. Once its
@@ -312,7 +313,7 @@ make docker-smoke     # runs bflow-sim in bflow:dev, the image just built
 invariants
   ok   contract propose/reject/accept     first proposal rejected with a counter pinning the payee's schedule; counter accepted
   ...
-RESULT: PASS (37 of 37 invariants held)
+RESULT: PASS (37 of 39 invariants held)
 docker-smoke: PASS (bflow:dev)
 ```
 
