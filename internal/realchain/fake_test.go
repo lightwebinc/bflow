@@ -48,7 +48,28 @@ type network struct {
 	hideProofs bool  // Of answers not mined
 	txErr      error // TxRaw answers this
 	wrongTx    []byte
-	block      chan struct{} // when set, Of waits for it or the context
+	block      chan struct{}     // when set, Of waits for it or the context
+	skew       uint32            // Of answers a height this much above the proof's
+	spentBy    map[string]string // "txid.vout": the spender Spender answers
+}
+
+// Spender is the chain view's word on what spent an output: the lab
+// chain's, unless the test forces one.
+func (n *network) Spender(_ context.Context, txid string, vout uint32) (string, error) {
+	n.mu.Lock()
+	by, ok := n.spentBy[fmt.Sprintf("%s.%d", txid, vout)]
+	n.mu.Unlock()
+	if ok {
+		return by, nil
+	}
+	h, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return "", err
+	}
+	if s, ok := n.c.SpentBy(transaction.Outpoint{Txid: *h, Index: vout}); ok {
+		return s.String(), nil
+	}
+	return "", nil
 }
 
 func newNetwork(t *testing.T, seed uint64) *network {
@@ -57,7 +78,7 @@ func newNetwork(t *testing.T, seed uint64) *network {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &network{c: c, sent: map[string]int{}, forced: map[string]string{}}
+	return &network{c: c, sent: map[string]int{}, forced: map[string]string{}, spentBy: map[string]string{}}
 }
 
 func (n *network) Name() string { return "fake" }
@@ -104,7 +125,7 @@ func (n *network) Status(_ context.Context, txid string) (*publish.ArcadeStatus,
 
 func (n *network) Of(ctx context.Context, txid string) (*transaction.MerklePath, uint32, error) {
 	n.mu.Lock()
-	perr, hide, block := n.proofErr, n.hideProofs, n.block
+	perr, hide, block, skew := n.proofErr, n.hideProofs, n.block, n.skew
 	n.mu.Unlock()
 	if block != nil {
 		select {
@@ -127,7 +148,7 @@ func (n *network) Of(ctx context.Context, txid string) (*transaction.MerklePath,
 	if err != nil || tx.MerklePath == nil {
 		return nil, 0, nodeapi.ErrNotMined
 	}
-	return tx.MerklePath, tx.MerklePath.BlockHeight, nil
+	return tx.MerklePath, tx.MerklePath.BlockHeight + skew, nil
 }
 
 func (n *network) TxRaw(_ context.Context, txid string) ([]byte, error) {
@@ -209,7 +230,7 @@ func (l *lagging) CurrentHeight(ctx context.Context) (uint32, error) {
 
 // chainOver is a Chain whose every service is n, with headers hs.
 func chainOver(n *network, hs *lagging) *Chain {
-	return &Chain{Headers: hs, Settler: n, Status: n, Proofs: n, Txs: n}
+	return &Chain{Headers: hs, Settler: n, Status: n, Proofs: n, Txs: n, Spends: n}
 }
 
 // fakeWallet is a BRC-100 wallet that pays from the lab chain's faucet
@@ -227,6 +248,9 @@ type fakeWallet struct {
 	short   bool // pays one satoshi less
 	garbage bool
 	block   bool // waits for the context to end
+	// otherLock pays another locking script; otherTxid answers the txid of
+	// another transaction than the one in the BEEF.
+	otherLock, otherTxid bool
 }
 
 func (w *fakeWallet) CreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, originator string) (*sdkwallet.CreateActionResult, error) {
@@ -251,11 +275,18 @@ func (w *fakeWallet) CreateAction(ctx context.Context, args sdkwallet.CreateActi
 	if w.short {
 		sats--
 	}
+	if w.otherLock {
+		lock = append(script.Script{}, lock...)
+		lock[len(lock)-3] ^= 1 // one bit of the key hash
+	}
 	tx, err := w.c.Fund(&lock, sats)
 	if err != nil {
 		return nil, err
 	}
 	res := &sdkwallet.CreateActionResult{Txid: *tx.TxID()}
+	if w.otherTxid {
+		res.Txid[0] ^= 1
+	}
 	switch {
 	case w.noBEEF:
 	case w.garbage:

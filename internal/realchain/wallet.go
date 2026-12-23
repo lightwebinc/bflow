@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,7 +41,7 @@ var (
 	// ErrBudget refuses a payment that would take more from the wallet than
 	// the operator allowed.
 	ErrBudget = errors.New("realchain: wallet budget reached")
-	// ErrWalletWait refuses to ask a wallet again so soon after it refused.
+	// ErrWalletWait refuses to ask a wallet again so soon after it said no.
 	ErrWalletWait = errors.New("realchain: waiting before asking the wallet again")
 	// ErrWalletHeld is a wallet that may have paid without this process
 	// holding the payment. Nothing more is asked of it until an operator has
@@ -60,8 +61,14 @@ const KeyIDPrefix = "bflow wallet "
 // (walletfund.Pay: createAction, the wallet picks its coins, pays its fee
 // and keeps its change), and hands that output to the leg as its input.
 //
-// The wallet is asked for at most Budget satoshis over this value's life. A
-// payment that may have been made and is not held stops every later one.
+// The wallet is asked for at most Budget satoshis over this value's life.
+// Every request counts against the budget before the wallet is asked, and
+// the amount is given back only when the wallet's answer is one known to
+// come before any spend (Denied). Any other failure (a payment the wallet
+// could not finish sending, a wait that ended, a connection that broke, an
+// answer that is not the payment asked for, an error this package does not
+// know) may have left a payment behind: the amount stays counted and no
+// later payment is asked for until the process is restarted.
 type Wallet struct {
 	// D derives the payer's keys.
 	D keys.Deriver
@@ -101,7 +108,29 @@ func (w *Wallet) now() time.Time {
 	return time.Now()
 }
 
-// Asked is how many satoshis the wallet has been asked for and paid.
+// denials are the answers taken as "the wallet spent nothing": its user
+// said no, or it does not hold the coin. They are matched in the error's
+// text, lower case. The list is short on purpose: an answer that is not on
+// it is treated as a payment that may exist.
+var denials = []string{"user denied", "denied by the user", "permission denied", "werr_insufficient_funds"}
+
+// Denied reports whether a wallet's error is one known to come before any
+// spend.
+func Denied(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, d := range denials {
+		if strings.Contains(msg, d) {
+			return true
+		}
+	}
+	return false
+}
+
+// Asked is how many satoshis count against the budget: what the wallet
+// paid, and what it may have paid.
 func (w *Wallet) Asked() uint64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -148,24 +177,31 @@ func (w *Wallet) Inputs(ctx context.Context, sats uint64) ([]settle.WalletInput,
 		return nil, nil, err
 	}
 
+	// Counted before the wallet is asked: from here on the amount is given
+	// back only on an answer known to come before any spend.
+	w.asked += sats
 	pctx, cancel := context.WithTimeout(ctx, orDefault(w.Timeout, DefaultWalletTimeout))
 	defer cancel()
 	pay, err := walletfund.Pay(pctx, w.W, Originator, lock, sats, "bflow channel deposit")
 	if err != nil {
 		var pending *walletfund.PendingError
-		if errors.As(err, &pending) {
+		switch {
+		case errors.As(err, &pending):
 			return nil, nil, w.hold("the wallet made payment %s of %d sat to key id %q and could not finish sending it: %v", pending.Txid, sats, id, err)
-		}
-		if pctx.Err() != nil {
+		case pctx.Err() != nil:
 			// The wallet may still pay after the wait ended.
 			return nil, nil, w.hold("the wait for the wallet ended (%v); if it paid, %d sat is at key id %q", pctx.Err(), sats, id)
+		case Denied(err):
+			w.asked -= sats
+			w.failed = w.now()
+			return nil, nil, fmt.Errorf("realchain: wallet: %w", err)
 		}
-		w.failed = w.now()
-		return nil, nil, fmt.Errorf("realchain: wallet: %w", err)
+		// A broken connection, or an error not known to come before a
+		// spend: the request may have reached the wallet and been paid.
+		return nil, nil, w.hold("the wallet did not answer with a payment (%v); if it paid, %d sat is at key id %q", err, sats, id)
 	}
-	// From here the wallet has paid: anything wrong with what it answered
-	// leaves coin at the key and stops further payments.
-	w.asked += sats
+	// The wallet has paid: anything wrong with what it answered leaves coin
+	// at the key and stops further payments.
 	if len(pay.BEEF) == 0 {
 		return nil, nil, w.hold("the wallet made payment %s of %d sat to key id %q and answered no transaction", pay.Txid, sats, id)
 	}

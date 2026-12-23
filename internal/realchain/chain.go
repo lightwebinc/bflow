@@ -100,6 +100,10 @@ type Chain struct {
 	// Txs reads a transaction by txid: the parents of what is submitted and
 	// a counterparty's settlement.
 	Txs nodeapi.TxSource
+	// Spends says what spent an output. A transaction the broadcaster holds
+	// as taken is still refused when it shows an input spent by another
+	// transaction, as bcommon's Arcade.Submit refuses one it sends.
+	Spends nodeapi.SpendSource
 	// SubmitTimeout and ReadTimeout bound one call (defaults above).
 	SubmitTimeout, ReadTimeout time.Duration
 	// Note receives a line an operator should see (optional): a refusal
@@ -118,7 +122,7 @@ func (c *Chain) check() error {
 		return fmt.Errorf("%w: no header source", ErrConfig)
 	case c.Settler == nil || c.Status == nil:
 		return fmt.Errorf("%w: no broadcaster", ErrConfig)
-	case c.Proofs == nil || c.Txs == nil:
+	case c.Proofs == nil || c.Txs == nil || c.Spends == nil:
 		return fmt.Errorf("%w: no chain view", ErrConfig)
 	}
 	return nil
@@ -182,6 +186,37 @@ func (c *Chain) keep(id chainhash.Hash, raw []byte) {
 	c.kept[id] = raw
 }
 
+// ProveDepth passes a depth proof to the header source when it can give one
+// (Headers); a source that cannot is taken at its tip.
+func (c *Chain) ProveDepth(ctx context.Context, height, depth uint32) error {
+	if c == nil || isNilTracker(c.Headers) {
+		return fmt.Errorf("%w: no header source", ErrConfig)
+	}
+	if p, ok := c.Headers.(interface {
+		ProveDepth(context.Context, uint32, uint32) error
+	}); ok {
+		return p.ProveDepth(ctx, height, depth)
+	}
+	return nil
+}
+
+// Kept is the copy of a transaction this process made or was handed, by
+// txid in hex: producer.Proofs asks it so that an unmined transaction is
+// held to the chain view's word on its inputs.
+func (c *Chain) Kept(txid string) (*transaction.Transaction, error) {
+	id, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrTx, err)
+	}
+	c.mu.Lock()
+	raw, ok := c.kept[*id]
+	c.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: %s is not kept", ErrTx, txid)
+	}
+	return guard.ParseTransaction(raw, MaxTxBytes)
+}
+
 // tx is a fresh copy of the transaction txid names: the kept one, else the
 // chain view's, which must hash to txid.
 func (c *Chain) tx(ctx context.Context, id chainhash.Hash) (*transaction.Transaction, error) {
@@ -236,6 +271,12 @@ func (c *Chain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error) 
 	case err == nil && st.Refused():
 		return id, fmt.Errorf("%w: %s: %s", ErrRefused, id, st.Why())
 	case err == nil && st.Accepted():
+		// Taken, by the broadcaster's record. That record has been wrong
+		// about a transaction whose input was already spent, so it is held
+		// to the chain view as a fresh submission is.
+		if serr := nodeapi.SpentElsewhereIn(ctx, c.Spends, tx); serr != nil {
+			return id, fmt.Errorf("%w: %s: %w", ErrRefused, id, serr)
+		}
 		c.keep(id, raw)
 		return id, nil
 	case err != nil && !errors.Is(err, publish.ErrArcadeUnknown):

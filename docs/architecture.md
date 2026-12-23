@@ -278,8 +278,9 @@ A payer also needs a wallet (`station.Wallet`).
 ```
 
 - **Submit.** The broadcaster is asked first what it knows of the
-  transaction. One it holds as taken by the network is done; one it holds
-  as refused stays refused; anything else is sent, in Extended Format, with
+  transaction. One it holds as taken by the network is done, unless the
+  chain view shows one of its inputs spent by another transaction, which is
+  a refusal; one it holds as refused stays refused; anything else is sent, in Extended Format, with
   each input's parent taken from the copies this process kept or from the
   chain view. Submit succeeds only when the network took the transaction.
   A refusal, or no verdict within the wait, is an error, and the station
@@ -294,12 +295,18 @@ A payer also needs a wallet (`station.Wallet`).
 - **SPV.** Unchanged: `settle.VerifyTx` runs go-sdk's `spv.Verify` against
   the header source and then checks `confirmation_depth`. A header source
   that serves header fields has every header hashed and its proof of work
-  checked by bcommon's `headers` before its merkle root is believed; a
-  header daemon that received the headers from the network itself is taken
-  at its word. A root the header source does not hold at a height it has
-  reached is a refusal. A proof above the verifier's own tip is treated as
-  not deep enough yet and tried again, which is what lets a payee whose
-  header source trails the payer's take the funding a moment later. A block
+  checked by bcommon's `headers` before its merkle root is believed; the
+  host's own header daemon, named by a bare loopback URL, serves no header
+  fields and is trusted. A tip is only a source's word, so a source that
+  serves header fields must also show the blocks counted toward
+  `confirmation_depth`: the header of the transaction's block and of each
+  block on top, every one with its work and naming the one below as its
+  parent. A root the header source does not hold at a height it has
+  reached is a refusal. A proof one or two blocks above the verifier's own
+  tip is treated as not deep enough yet and tried again, which is what lets
+  a payee whose header source trails the payer's take the funding a moment
+  later; a proof further above the tip is refused, and funding evidence
+  still waiting at its leg's refund lock time is dropped. A block
   that is reorganized away takes its proof with it: evidence checked later
   against the new chain is refused, and `confirmation_depth` is the
   protection against acting on a shallow block, as on the lab chain. A
@@ -312,8 +319,12 @@ A payer also needs a wallet (`station.Wallet`).
   checks the answer is the payment it asked for, and funds the leg from it.
   The funding transaction may be sent while the payment is still unmined;
   the payee counts the leg only once the funding has `confirmation_depth`.
-  The wallet is asked for at most `-wallet-budget` satoshis in one run, and
-  for nothing more after a payment that may have been made and is not held.
+  The wallet is asked only once the tip is read and the leg's numbers have
+  passed their checks, for at most `-wallet-budget` satoshis in one run
+  (counted when asked, given back only on a plain denial), and for nothing
+  more after a payment that may have been made and is not held. The coin it
+  hands over is written to the state file before the leg is built, so a leg
+  that could not be built, or a restart, uses the same coin again.
 - **Time.** Nothing mines on demand, so funding and settlement each wait for
   a block of the chain's own. Refund lock times are block heights read from
   the header source.

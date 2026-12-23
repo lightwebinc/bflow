@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -534,5 +535,109 @@ func TestSPVRefusesNonFinalPayment(t *testing.T) {
 	final := spend(t, alice, in, lock, 9_000)
 	if _, err := VerifyTx(ctx, final, c.Tracker(), 0); err != nil {
 		t.Fatalf("final payment: %v", err)
+	}
+}
+
+// viewTracker is a chain tracker seen through a header source that may be
+// behind (cap), unable to give its tip (tipErr), or asked to show the
+// blocks it counts (prove, when proves is set).
+type viewTracker struct {
+	t      *labchain.HeaderStore
+	cap    uint32
+	tipErr error
+	asked  [][2]uint32
+	prove  error
+}
+
+func (v *viewTracker) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, h uint32) (bool, error) {
+	if v.cap != 0 && h > v.cap {
+		return false, nil
+	}
+	return v.t.IsValidRootForHeight(ctx, root, h)
+}
+
+func (v *viewTracker) CurrentHeight(ctx context.Context) (uint32, error) {
+	if v.tipErr != nil {
+		// a number comes back with the error: it must not be used
+		return v.cap, v.tipErr
+	}
+	h, err := v.t.CurrentHeight(ctx)
+	if err == nil && v.cap != 0 && h > v.cap {
+		h = v.cap
+	}
+	return h, err
+}
+
+type provingTracker struct{ *viewTracker }
+
+func (p provingTracker) ProveDepth(_ context.Context, height, depth uint32) error {
+	p.asked = append(p.asked, [2]uint32{height, depth})
+	return p.prove
+}
+
+// TestVerifyTxTipIsNotProof: what a tracker's tip decides. Evidence a block
+// or two above the tip waits; further above it is refused for good; a
+// tracker that cannot give its tip never turns a failed proof into a wait;
+// and a tracker that can show the blocks it counts is asked to.
+func TestVerifyTxTipIsNotProof(t *testing.T) {
+	ctx := context.Background()
+	c := newChain(t, 7)
+	alice := keys.LabDeriver("alice")
+	lock, _ := P2PKH(keys.LabKey("bob").PubKey())
+	tx := spend(t, alice, walletInput(t, c, alice, "lab wallet 1", 5_000), lock, 4_000)
+	blk, err := c.SubmitAndMine(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txid := *tx.TxID()
+	beef, _ := c.AtomicBEEF(txid)
+	if blk.Height <= MaxProofAhead+1 {
+		t.Fatalf("block %d leaves no room under it", blk.Height)
+	}
+
+	for behind := uint32(1); behind <= MaxProofAhead+2; behind++ {
+		v := &viewTracker{t: c.Tracker(), cap: blk.Height - behind}
+		_, err := VerifyAtomicBEEF(ctx, beef, &txid, v, 1)
+		if behind <= MaxProofAhead {
+			if !errors.Is(err, ErrDepth) || !Retryable(err) {
+				t.Fatalf("tracker %d behind: %v", behind, err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrSPV) || Retryable(err) {
+			t.Fatalf("tracker %d behind, past the margin: %v", behind, err)
+		}
+	}
+	// The tracker cannot give its tip: the failed proof stays a refusal.
+	v := &viewTracker{t: c.Tracker(), cap: blk.Height - 1, tipErr: errors.New("header source down")}
+	if _, err := VerifyAtomicBEEF(ctx, beef, &txid, v, 1); !errors.Is(err, ErrSPV) || Retryable(err) {
+		t.Fatalf("no tip: %v", err)
+	}
+
+	// A tracker that can show depth is asked for exactly the blocks counted.
+	_ = c.MineEmpty(2)
+	pv := provingTracker{&viewTracker{t: c.Tracker()}}
+	if p, err := VerifyAtomicBEEF(ctx, beef, &txid, pv, 3); err != nil || p.Confirmations != 3 {
+		t.Fatalf("shown: %v", err)
+	}
+	if len(pv.asked) != 1 || pv.asked[0] != [2]uint32{blk.Height, 3} {
+		t.Fatalf("asked %v", pv.asked)
+	}
+	// Not asked while the count is short, or for depth 0.
+	pv.asked = nil
+	if _, err := VerifyAtomicBEEF(ctx, beef, &txid, pv, 4); !errors.Is(err, ErrDepth) || len(pv.asked) != 0 {
+		t.Fatalf("short: %v, asked %v", err, pv.asked)
+	}
+	if _, err := VerifyAtomicBEEF(ctx, beef, &txid, pv, 0); err != nil || len(pv.asked) != 0 {
+		t.Fatalf("depth 0: %v, asked %v", err, pv.asked)
+	}
+	// It cannot show them yet: retryable. It shows they do not link: final.
+	pv.prove = errors.New("the source does not hold that height")
+	if _, err := VerifyAtomicBEEF(ctx, beef, &txid, pv, 3); !errors.Is(err, ErrDepth) || !Retryable(err) {
+		t.Fatalf("not shown yet: %v", err)
+	}
+	pv.prove = fmt.Errorf("%w: header 9 names another parent", ErrDepthRefuted)
+	if _, err := VerifyAtomicBEEF(ctx, beef, &txid, pv, 3); !errors.Is(err, ErrSPV) || Retryable(err) {
+		t.Fatalf("refuted: %v", err)
 	}
 }

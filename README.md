@@ -48,7 +48,8 @@ for development and tests). The simulation and the unit tests always use it.
 The daemons can also run **on a real chain**, selected with
 `-header-source`: transactions go out through a broadcaster with the ARC
 interface, transactions and proofs are read from a chain view, every proof
-is checked by SPV against a header source whose headers carry their work,
+is checked by SPV against a header source (the host's own header daemon,
+or a service whose headers carry their work),
 and a BRC-100 wallet funds each leg within a budget you set
 ([docs/architecture.md](docs/architecture.md#a-real-chain)). This path has
 been run end to end on a private test chain with real proof of work. It has

@@ -86,6 +86,24 @@ func NewPayer(c *contract.Contract, d keys.Deriver) (*Payer, error) {
 // Terms returns the channel's terms.
 func (p *Payer) Terms() Terms { return p.t }
 
+// Check is the part of OpenLeg's refusals that needs no coin: a caller
+// whose coins cost something to get checks the numbers first.
+func (o OpenParams) Check() error {
+	switch {
+	case o.DepositSat < 1 || o.DepositSat > contract.MaxMoneySat:
+		return fmt.Errorf("%w: deposit %d", ErrOpen, o.DepositSat)
+	case o.SettleFeeSat >= o.DepositSat:
+		return fmt.Errorf("%w: settle fee %d not below deposit %d", ErrOpen, o.SettleFeeSat, o.DepositSat)
+	case o.RefundFeeSat > o.SettleFeeSat:
+		return fmt.Errorf("%w: refund fee %d above settle fee %d", ErrOpen, o.RefundFeeSat, o.SettleFeeSat)
+	case o.FundingFeeSat > contract.MaxMoneySat:
+		return fmt.Errorf("%w: funding fee", ErrOpen)
+	case o.RefundLockTime == 0 || o.RefundLockTime >= labchain.LockTimeThreshold:
+		return fmt.Errorf("%w: refund lock time %d is not a height", ErrOpen, o.RefundLockTime)
+	}
+	return nil
+}
+
 // OpenLeg builds and signs the next leg's funding transaction (held, not
 // broadcast), builds the refund and signs the payer's half of it, and
 // returns CHANNEL_OPEN. The funding transaction is released by FundingTx
@@ -99,19 +117,11 @@ func (p *Payer) Terms() Terms { return p.t }
 func (p *Payer) OpenLeg(o OpenParams) (*Open, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	switch {
-	case p.closed:
+	if p.closed {
 		return nil, fmt.Errorf("%w: channel closed", ErrState)
-	case o.DepositSat < 1 || o.DepositSat > contract.MaxMoneySat:
-		return nil, fmt.Errorf("%w: deposit %d", ErrOpen, o.DepositSat)
-	case o.SettleFeeSat >= o.DepositSat:
-		return nil, fmt.Errorf("%w: settle fee %d not below deposit %d", ErrOpen, o.SettleFeeSat, o.DepositSat)
-	case o.RefundFeeSat > o.SettleFeeSat:
-		return nil, fmt.Errorf("%w: refund fee %d above settle fee %d", ErrOpen, o.RefundFeeSat, o.SettleFeeSat)
-	case o.FundingFeeSat > contract.MaxMoneySat:
-		return nil, fmt.Errorf("%w: funding fee", ErrOpen)
-	case o.RefundLockTime == 0 || o.RefundLockTime >= labchain.LockTimeThreshold:
-		return nil, fmt.Errorf("%w: refund lock time %d is not a height", ErrOpen, o.RefundLockTime)
+	}
+	if err := o.Check(); err != nil {
+		return nil, err
 	}
 	idx := p.next
 	lk, err := keys.PayerLegKeys(p.d, p.t.Payee, p.t.Channel, idx)

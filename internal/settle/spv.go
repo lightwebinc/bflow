@@ -12,8 +12,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/spv"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
-
-	"github.com/lightwebinc/bcommon/headers"
 )
 
 // MaxBEEFBytes bounds settlement or funding evidence, checked before it is
@@ -35,6 +33,35 @@ var (
 	ErrUnmined    = errors.New("settle: transaction is not mined yet")
 	ErrDepth      = errors.New("settle: transaction is below the confirmation depth")
 )
+
+// MaxProofAhead is how far above the tracker's tip a proof's block may be
+// and still wait for the tracker to catch up: a header source a block or
+// two behind is ordinary, and that evidence is retryable. Evidence naming a
+// block further above the tip is refused for good (ErrSPV): a counterparty
+// could otherwise park evidence for a block that will not exist for years
+// and have it checked again on every step.
+const MaxProofAhead = 2
+
+// ErrDepthRefuted is a DepthProver's final "no": the headers above the
+// block do not exist as the tip made them look. A DepthProver wraps it.
+var ErrDepthRefuted = errors.New("settle: the blocks on top of the transaction's block do not check")
+
+// DepthProver is an optional part of a chain tracker. The tip a tracker
+// reports is its word; a tracker that can show the blocks counted on top
+// of a transaction's block implements ProveDepth, and VerifyTx asks it
+// after the count passes. An error wrapping ErrDepthRefuted is final; any
+// other error is retryable (the tracker could not show it yet).
+type DepthProver interface {
+	ProveDepth(ctx context.Context, height, depth uint32) error
+}
+
+// ahead is the refusal for evidence whose block is above the tracker's tip.
+func ahead(tip, block uint32) error {
+	if block-tip > MaxProofAhead {
+		return fmt.Errorf("%w: block %d is %d above the tracker tip %d (at most %d waits)", ErrSPV, block, block-tip, tip, MaxProofAhead)
+	}
+	return fmt.Errorf("%w: tracker tip %d below block %d", ErrDepth, tip, block)
+}
 
 // Retryable reports whether err may clear as the chain grows.
 func Retryable(err error) bool { return errors.Is(err, ErrUnmined) || errors.Is(err, ErrDepth) }
@@ -74,7 +101,9 @@ func VerifyAtomicBEEF(ctx context.Context, beef []byte, want *chainhash.Hash, tr
 // finality, coinbase maturity, no unmined transaction without inputs), then
 // checks depth, which go-sdk does not (design 1.8 fact 5): with depth >= 1
 // the transaction itself must carry a BUMP and tracker.CurrentHeight() -
-// height + 1 must reach depth.
+// height + 1 must reach depth. A tracker that is a DepthProver is then
+// asked to show those blocks. Evidence whose block is above the tracker's
+// tip waits (ErrDepth) within MaxProofAhead blocks and is refused beyond.
 //
 // Funding and settlement are payments, so this is spv.Verify itself and not
 // bcommon's verify.Check, which from bcommon v0.35.0 is the overlay plane's
@@ -101,8 +130,8 @@ func VerifyTx(ctx context.Context, tx *transaction.Transaction, tracker chaintra
 		// that is the same shallow evidence as below, retryable, and it is
 		// still not accepted.
 		if tx.MerklePath != nil {
-			if reached, rerr := headers.Reached(ctx, tracker, tx.MerklePath.BlockHeight); rerr == nil && !reached {
-				return nil, fmt.Errorf("%w: tracker tip below block %d", ErrDepth, tx.MerklePath.BlockHeight)
+			if tip, rerr := tracker.CurrentHeight(ctx); rerr == nil && tip < tx.MerklePath.BlockHeight {
+				return nil, ahead(tip, tx.MerklePath.BlockHeight)
 			}
 		}
 		return nil, fmt.Errorf("%w: %v", ErrSPV, err)
@@ -120,11 +149,19 @@ func VerifyTx(ctx context.Context, tx *transaction.Transaction, tracker chaintra
 	}
 	p.BlockHeight = tx.MerklePath.BlockHeight
 	if tip < p.BlockHeight {
-		return nil, fmt.Errorf("%w: tracker tip %d below block %d", ErrDepth, tip, p.BlockHeight)
+		return nil, ahead(tip, p.BlockHeight)
 	}
 	p.Confirmations = tip - p.BlockHeight + 1
 	if p.Confirmations < depth {
 		return nil, fmt.Errorf("%w: %d of %d", ErrDepth, p.Confirmations, depth)
+	}
+	if dp, ok := tracker.(DepthProver); ok && depth > 0 {
+		if err := dp.ProveDepth(ctx, p.BlockHeight, depth); err != nil {
+			if errors.Is(err, ErrDepthRefuted) {
+				return nil, fmt.Errorf("%w: depth: %v", ErrSPV, err)
+			}
+			return nil, fmt.Errorf("%w: the %d blocks from %d are not shown yet: %v", ErrDepth, depth, p.BlockHeight, err)
+		}
 	}
 	return p, nil
 }

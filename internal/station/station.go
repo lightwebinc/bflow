@@ -138,9 +138,14 @@ type Config struct {
 	Schedules map[string]*summary.Schedule
 	Chain     Chain
 	Wallet    Wallet // payer
-	StatePath string // "" keeps state in memory only
-	Now       func() time.Time
-	Policy    Policy
+	// WalletBudgetSat, when not 0, is the most the payer's wallet will be
+	// asked for in this run (a real wallet's budget). A budget below one
+	// leg's need (Policy.LegNeedSat) could never fund a leg: the station is
+	// refused at start.
+	WalletBudgetSat uint64
+	StatePath       string // "" keeps state in memory only
+	Now             func() time.Time
+	Policy          Policy
 	// Board publishes the payee's gate (enforce.Board); Escalator is its
 	// durable path.
 	Board     *enforce.Board
@@ -191,6 +196,7 @@ type Station struct {
 	sent, handled uint64
 	changed       chan struct{}
 	lastErr       error
+	said          map[string]string // logOnceLocked: the last line per kind
 	// saveErr is the last failed save (nil once a save succeeds): while it
 	// is set the station's promises are not durable (Info.SaveFailing).
 	saveErr error
@@ -242,6 +248,10 @@ func newStation(cfg Config, c *contract.Contract) (*Station, error) {
 	s := &Station{cfg: cfg, role: role, trig: map[uint32]*settle.Trigger{}, results: map[uint64]*reconcile.Result{},
 		changed: make(chan struct{}), snap: newSnapshot(), openSeen: map[uint32]bool{}}
 	s.cfg.Policy.defaults(c)
+	if b, need := cfg.WalletBudgetSat, s.cfg.Policy.LegNeedSat(); cfg.Role == contract.RolePayer && b != 0 && b < need {
+		return nil, fmt.Errorf("%w: wallet budget %d sat is below one leg's need of %d sat (deposit %d, funding fee %d, change floor %d)",
+			ErrConfig, b, need, s.cfg.Policy.DepositSat, s.cfg.Policy.FundingFeeSat, ChangeFloorSat)
+	}
 	s.replay = lane.NewReplay(lane.ReplayConfig{Freshness: cfg.Freshness, Now: s.now})
 	if err := s.setContract(c); err != nil {
 		return nil, err
@@ -473,6 +483,15 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 	s.replaying, s.replayAt = false, time.Time{}
 	s.ops = sf.Ops
 	s.snap = sf.Snap
+	// A chain that sends a transaction with its parents attached is told
+	// again of every wallet coin on file, so that a funding transaction
+	// still to be sent does not depend on the chain view for its parent.
+	for i := range s.ops {
+		if s.ops[i].K == opOpen {
+			s.rememberLocked(s.ops[i].Open)
+		}
+	}
+	s.rememberLocked(s.snap.WalletCoin)
 	if err := s.replay.Restore(s.snap.Replay); err != nil {
 		return nil, err
 	}
@@ -1006,6 +1025,59 @@ func (s *Station) broadcastLocked(ctx context.Context, tx *transaction.Transacti
 		}
 	}
 	return nil
+}
+
+// LegNeedSat is what one leg asks of the wallet: the deposit, the funding
+// fee and a change floor.
+func (p Policy) LegNeedSat() uint64 { return p.DepositSat + p.FundingFeeSat + ChangeFloorSat }
+
+// ChangeFloorSat is the change a leg's funding leaves above deposit and fee.
+const ChangeFloorSat = 1_000
+
+// Rememberer is an optional part of a Chain: one that keeps the
+// transactions it is told of, so that their spenders can be sent with
+// their parents attached (a real chain). A station tells it of every
+// wallet coin it holds, live and after a restart.
+type Rememberer interface {
+	Remember(tx *transaction.Transaction)
+}
+
+// rememberLocked tells the chain of the coins in r.
+func (s *Station) rememberLocked(r *openRec) {
+	rm, ok := s.cfg.Chain.(Rememberer)
+	if !ok || r == nil {
+		return
+	}
+	o, err := r.params()
+	if err != nil {
+		return
+	}
+	for _, in := range o.Inputs {
+		rm.Remember(in.Tx)
+	}
+}
+
+// coinKeyID is the key id of a wallet coin's first input, for the log.
+func coinKeyID(ins []settle.WalletInput) string {
+	if len(ins) == 0 {
+		return ""
+	}
+	return ins[0].KeyID
+}
+
+// logOnceLocked logs like logLocked, but not again while the same line is
+// the last thing said under kind: a step that fails the same way every
+// tick says so once.
+func (s *Station) logOnceLocked(kind, format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	if s.said == nil {
+		s.said = map[string]string{}
+	}
+	if s.said[kind] == line {
+		return
+	}
+	s.said[kind] = line
+	s.logLocked(kind, "%s", line)
 }
 
 func (s *Station) heightLocked(ctx context.Context) uint32 {

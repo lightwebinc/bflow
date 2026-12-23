@@ -106,10 +106,40 @@ func TestSubmit(t *testing.T) {
 	if n.sentCount(tx2.TxID().String()) != before {
 		t.Fatal("a refused transaction was sent again")
 	}
-	// Held as received only: sent again, and now taken.
+	// Held as received only, which is no verdict: it is given to the
+	// broadcaster again, and now taken.
 	n.set(func() { n.forced[tx2.TxID().String()] = "RECEIVED" })
 	if _, err := c.Submit(ctx, tx2.Bytes()); err != nil {
 		t.Fatalf("resend of a held transaction: %v", err)
+	}
+	if got := n.sentCount(tx2.TxID().String()); got != before+1 {
+		t.Fatalf("a transaction held with no verdict was given to the broadcaster %d times more, want 1", got-before)
+	}
+	// The broadcaster holds it as taken, and the chain view shows its
+	// input spent by another transaction: refused, as a fresh submission
+	// of it would be.
+	in0 := tx2.Inputs[0]
+	other := strings.Repeat("ab", 32)
+	n.set(func() {
+		n.forced[tx2.TxID().String()] = "SEEN_ON_NETWORK"
+		n.spentBy[fmt.Sprintf("%s.%d", in0.SourceTXID, in0.SourceTxOutIndex)] = other
+	})
+	if _, err := c.Submit(ctx, tx2.Bytes()); !errors.Is(err, ErrRefused) || !errors.Is(err, nodeapi.ErrDoubleSpent) || !strings.Contains(err.Error(), other) {
+		t.Fatalf("taken by the broadcaster, input spent elsewhere: %v", err)
+	}
+	n.set(func() { delete(n.spentBy, fmt.Sprintf("%s.%d", in0.SourceTXID, in0.SourceTxOutIndex)) })
+	if _, err := c.Submit(ctx, tx2.Bytes()); err != nil {
+		t.Fatalf("taken, inputs unspent elsewhere: %v", err)
+	}
+	// An input that names an output its parent does not have is refused
+	// here and never sent.
+	tx4, _ := spendOf(t, n, "coin 4")
+	tx4.Inputs[0].SourceTxOutIndex = 7
+	if _, err := c.Submit(ctx, tx4.Bytes()); !errors.Is(err, ErrTx) || !strings.Contains(err.Error(), "output 7") {
+		t.Fatalf("parent output out of range: %v", err)
+	}
+	if n.sentCount(tx4.TxID().String()) != 0 {
+		t.Fatal("a transaction spending an output that does not exist was sent")
 	}
 	// The broadcaster cannot be asked: nothing is sent blind.
 	tx3, _ := spendOf(t, n, "coin 3")
@@ -178,6 +208,13 @@ func TestAtomicBEEF(t *testing.T) {
 		t.Fatalf("proof missing: %v", err)
 	}
 	n.set(func() { n.hideProofs = false })
+	// The proof source names one height and hands a proof of another: no
+	// evidence is built from that.
+	n.set(func() { n.skew = 1 })
+	if _, err := c.AtomicBEEF(ctx, id); err == nil || !strings.Contains(err.Error(), "no single height") {
+		t.Fatalf("proof of another height: %v", err)
+	}
+	n.set(func() { n.skew = 0 })
 	// Mined, and the header source has not reached the block: no evidence
 	// is handed on, and the answer says why.
 	hs.setCap(blk.Height - 1)
@@ -273,12 +310,13 @@ func TestChainNeedsEveryPart(t *testing.T) {
 	var nilChain *Chain
 	for name, c := range map[string]*Chain{
 		"nil chain":        nilChain,
-		"no headers":       {Settler: n, Status: n, Proofs: n, Txs: n},
-		"typed nil header": {Headers: typedNil, Settler: n, Status: n, Proofs: n, Txs: n},
-		"no settler":       {Headers: hs, Status: n, Proofs: n, Txs: n},
-		"no status":        {Headers: hs, Settler: n, Proofs: n, Txs: n},
-		"no proofs":        {Headers: hs, Settler: n, Status: n, Txs: n},
-		"no view":          {Headers: hs, Settler: n, Status: n, Proofs: n},
+		"no headers":       {Settler: n, Status: n, Proofs: n, Txs: n, Spends: n},
+		"typed nil header": {Headers: typedNil, Settler: n, Status: n, Proofs: n, Txs: n, Spends: n},
+		"no settler":       {Headers: hs, Status: n, Proofs: n, Txs: n, Spends: n},
+		"no status":        {Headers: hs, Settler: n, Proofs: n, Txs: n, Spends: n},
+		"no proofs":        {Headers: hs, Settler: n, Status: n, Txs: n, Spends: n},
+		"no view":          {Headers: hs, Settler: n, Status: n, Proofs: n, Spends: n},
+		"no spends":        {Headers: hs, Settler: n, Status: n, Proofs: n, Txs: n},
 	} {
 		if _, err := c.Submit(ctx, []byte{1}); !errors.Is(err, ErrConfig) {
 			t.Errorf("%s: submit: %v", name, err)
@@ -370,17 +408,34 @@ func TestOpen(t *testing.T) {
 	if h, err := c.CurrentHeight(ctx); err != nil || h != 900 {
 		t.Fatalf("tip: %d %v", h, err)
 	}
+	// The proof reader is given the transactions this process kept, so
+	// that an unmined one is held to the chain view's word on its inputs.
+	pr, ok := c.Proofs.(producer.Proofs)
+	if !ok || pr.Tx == nil || pr.Spends == nil || c.Spends == nil {
+		t.Fatalf("proofs are read without the spend check: %+v", c.Proofs)
+	}
+	keptTx, _ := spendOf(t, newNetwork(t, 15), "kept")
+	if _, err := pr.Tx(keptTx.TxID().String()); !errors.Is(err, ErrTx) {
+		t.Fatalf("a transaction never kept: %v", err)
+	}
+	c.Remember(keptTx)
+	if got, err := pr.Tx(keptTx.TxID().String()); err != nil || *got.TxID() != *keptTx.TxID() {
+		t.Fatalf("a kept transaction: %v", err)
+	}
 	for name, mut := range map[string]func(*Config){
-		"no header source":      func(c *Config) { c.HeaderSource = "" },
-		"bad header source":     func(c *Config) { c.HeaderSource = "nope:x" },
-		"header source down":    func(c *Config) { c.HeaderSource = "http://127.0.0.1:1" },
-		"header source at zero": func(c *Config) { c.HeaderSource = nativeHeaders(t, 0) },
-		"public API as regtest": func(c *Config) { c.HeaderSource = "woc:main"; c.Regtest = true },
-		"no broadcaster":        func(c *Config) { c.Settle = "" },
-		"bad broadcaster":       func(c *Config) { c.Settle = "carrier:pigeon" },
-		"leg with no answer":    func(c *Config) { c.Settle = "tcp:192.0.2.10:9000" },
-		"no chain view":         func(c *Config) { c.View = "" },
-		"bad chain view":        func(c *Config) { c.View = "nope:x" },
+		"no header source":       func(c *Config) { c.HeaderSource = "" },
+		"bad header source":      func(c *Config) { c.HeaderSource = "nope:x" },
+		"header source down":     func(c *Config) { c.HeaderSource = "http://127.0.0.1:1" },
+		"header source at zero":  func(c *Config) { c.HeaderSource = nativeHeaders(t, 0) },
+		"public API as regtest":  func(c *Config) { c.HeaderSource = "woc:main"; c.Regtest = true },
+		"test network, no floor": func(c *Config) { c.HeaderSource = "woc:test" },
+		"native on another host": func(c *Config) { c.HeaderSource = "http://192.0.2.14:8090" },
+		"native by name":         func(c *Config) { c.HeaderSource = strings.Replace(hs, "127.0.0.1", "localhost", 1) },
+		"no broadcaster":         func(c *Config) { c.Settle = "" },
+		"bad broadcaster":        func(c *Config) { c.Settle = "carrier:pigeon" },
+		"leg with no answer":     func(c *Config) { c.Settle = "tcp:192.0.2.10:9000" },
+		"no chain view":          func(c *Config) { c.View = "" },
+		"bad chain view":         func(c *Config) { c.View = "nope:x" },
 	} {
 		cfg := good
 		mut(&cfg)
@@ -400,8 +455,16 @@ func TestOpen(t *testing.T) {
 	if _, err := OpenWallet("json+http://127.0.0.1:3321", keys.LabDeriver("payer"), 0, nil, nil); !errors.Is(err, ErrConfig) {
 		t.Fatalf("no budget: %v", err)
 	}
-	if _, err := OpenWallet("json+http://192.0.2.13:3321", keys.LabDeriver("payer"), 1, nil, nil); err == nil {
-		t.Fatal("a wallet on another host was taken")
+	for _, far := range []string{
+		"json+http://192.0.2.13:3321", "http://192.0.2.13:3321", "auth+https://wallet.example:3321", "auth+https://127.0.0.1:3321",
+		"json+http://localhost:3321", "127.0.0.1:3321",
+	} {
+		if _, err := OpenWallet(far, keys.LabDeriver("payer"), 1, c, nil); err == nil || !strings.Contains(err.Error(), "this host only") {
+			t.Fatalf("wallet %s: %v", far, err)
+		}
+	}
+	if _, err := OpenWallet("http://[::1]:3321", keys.LabDeriver("payer"), 1, c, nil); err != nil {
+		t.Fatalf("wallet wire on loopback: %v", err)
 	}
 	if w, err := OpenWallet("json+http://127.0.0.1:3321", keys.LabDeriver("payer"), 5, c, nil); err != nil || w.Budget != 5 || w.Keep == nil {
 		t.Fatalf("wallet: %v", err)

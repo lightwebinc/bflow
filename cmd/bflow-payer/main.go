@@ -135,6 +135,9 @@ func run(args []string) int {
 	if len(counterRefs) > 0 {
 		cfg.Policy.AcceptCounter = station.AcceptScheduleCounter(counterRefs...)
 	}
+	if real.Real() {
+		cfg.WalletBudgetSat = real.WalletBudget
+	}
 	var st *station.Station
 	if _, err := os.Stat(*statePath); err == nil {
 		if st, err = station.Restore(ctx, cfg); err != nil {

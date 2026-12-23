@@ -39,8 +39,9 @@ Three rules hold for every command:
   address are refused at start
   (`labchain: address is not a loopback IP literal`). A `bgw-tap` URL must
   be plain `http` to a loopback IP. The one exception is a real chain's
-  services: its header source, broadcaster and chain view are URLs and may
-  be on other hosts.
+  services: its broadcaster, its chain view and a header source whose
+  headers are checked are URLs and may be on other hosts
+  ([A real chain](#a-real-chain)).
 - **Labeled examples.** A value marked LABELED EXAMPLE or LAB ONLY is a
   lab value, never a commercial term (see [seams.md](seams.md)).
 - **Exit codes.** `2` for a flag or input the command refuses before it runs,
@@ -143,16 +144,30 @@ applications built on it.
 
 | Flag | On | Notes |
 | --- | --- | --- |
-| `-header-source` | payee, payer, agent | the SPV header source. A header daemon's base URL (`http://127.0.0.1:8090`) is taken at its word: it received the headers from the network itself. A source that serves header fields has every header hashed and its proof of work checked: `chaintracks:<url>`, `bhs:<url>` (a block-headers-service), `arcade:<url>`, `wallet:<url>`, `woc:main`, `woc:test`. The daemon reads the tip once at start (and, from a source that serves header fields, checks the tip header's work) and exits `2` if the source is down, reports height 0 or fails the check |
-| `-regtest` | payee, payer, agent | the chain is a private test chain: a header is held to its own target. Without it a source that serves header fields is held to mainnet's difficulty floor, so a test chain's headers are refused. Also what allows `-lab-key` on a real chain |
+| `-header-source` | payee, payer, agent | the SPV header source, one of two kinds. **This host's own header daemon**, by its bare URL (`http://127.0.0.1:8090`): it serves no header fields, so nothing it says can be checked, and it is trusted. For that reason it must be a loopback IP literal; a bare URL to any other host, or to a name, is refused at start. **A source that serves header fields**, on any host: `chaintracks:<url>`, `bhs:<url>` (a block-headers-service), `arcade:<url>`, `wallet:<url>`, `woc:main`, `woc:test`. Every header it serves is hashed and its proof of work checked. The daemon reads the tip once at start (and, from a source that serves header fields, checks the tip header's work) and exits `2` if the source is down, reports height 0 or fails the check |
+| `-regtest` | payee, payer, agent | the chain is a test chain with no work floor: a header is held to its own target. Without it only a source held to mainnet's difficulty floor is taken, so a test chain's headers are refused and so is `woc:test`. Also what allows `-lab-key` on a real chain |
 | `-settle` | payee, payer | the broadcaster: `arcade:<url>` or `arc:<url>`. A leg that gives no answer (`tcp:`, `rpc:`) is refused: the daemon must know the network took a transaction. **Required** |
 | `-chain-view` | payee, payer | where transactions and proofs are read by txid: `asset:<url>` for a node's asset API, `woc:main` or `woc:test`, or several separated by commas. Every proof it answers is checked against the header source. **Required** |
-| `-wallet` | payer | the BRC-100 wallet that funds each leg: `json+http://127.0.0.1:3321` for a desktop wallet's JSON interface, `http://127.0.0.1:<port>` for the wallet wire. This host only. The wallet may ask its user to approve each payment. **Required** |
-| `-wallet-budget` | payer | the most satoshis this run may take from the wallet. Each leg takes the deposit, the funding fee and 1,000 satoshis; every settlement needs a new leg. **Required**, no default. The count starts again at a restart |
+| `-wallet` | payer | the BRC-100 wallet that funds each leg: `json+http://127.0.0.1:3321` for a desktop wallet's JSON interface, `http://127.0.0.1:<port>` for the wallet wire. This host only: the host must be a loopback IP literal, and a wallet on another machine (`auth+https://...`) is refused at start. The wallet may ask its user to approve each payment. **Required** |
+| `-wallet-budget` | payer | the most satoshis this run may take from the wallet. Each leg takes the deposit, the funding fee and 1,000 satoshis; every settlement needs a new leg. **Required**, no default; a budget below one leg's need is refused at start. The count starts again at a restart |
 
 Refused at start, exit `2`: any of these flags without `-header-source`;
 `-header-source` together with `-chain` or `-lab-mine=true`; a missing
-required flag; `-lab-key` without `-regtest`.
+required flag; `-lab-key` without `-regtest`; a bare-URL header source
+that is not a loopback IP literal; a header source of a network with no
+work floor (`woc:test`) without `-regtest`; a wallet that is not on this
+host; a `-wallet-budget` below one leg's need.
+
+**What is trusted.** A header source named by a bare loopback URL is the
+host's own header daemon, and bflow believes what it says about merkle
+roots and the tip: run one you operate, on the same host. Every other
+header source has to show its work. Its tip is still only its word, so
+before a transaction counts as `confirmation_depth` deep, the daemon reads
+the header of the transaction's block and of each block counted on top of
+it, checks the work of each, and checks that each names the one below as
+its parent. With `-regtest` the work asked of a header is only its own
+target, which on a test chain is close to none: `confirmation_depth` on
+such a chain protects against accidents, not against someone who mines.
 
 What differs from the lab chain while running:
 
@@ -162,12 +177,28 @@ What differs from the lab chain while running:
 - A transaction the broadcaster or the network does not take is logged and
   sent again every `-tick`; the broadcaster is asked first what became of
   it, so it is not sent twice.
-- If the wallet refuses a payment, the payer waits 30 seconds before asking
-  again. If the wallet may have paid and the payer does not hold the payment
-  (it could not finish sending, the wait of 2 minutes ended, or the answer
-  was not the payment asked for), the payer logs the txid if it has one and
-  the key id the coin is at, and asks the wallet for nothing more until it
-  is restarted.
+- The wallet is asked only once the chain tip is known and the leg's
+  numbers have passed their checks. The amount counts against
+  `-wallet-budget` from the moment the wallet is asked.
+- If the wallet's answer says its user denied the payment or the wallet
+  lacks the funds (an error text containing `user denied`,
+  `denied by the user`, `permission denied` or `WERR_INSUFFICIENT_FUNDS`),
+  nothing was spent: the amount is given back to the budget and the payer
+  waits 30 seconds before asking again. After any other failure the wallet
+  may have paid: a broken connection, an error of another kind, a payment it
+  could not finish sending, the wait of 2 minutes ending, or an answer that
+  is not the payment asked for. The payer then logs the txid if it has one
+  and the key id the coin is at, keeps the amount counted, and asks the
+  wallet for nothing more until it is restarted.
+- A payment the wallet made is written to the state file before a leg is
+  built from it. If the leg cannot be built then, or the payer restarts, the
+  same coin is used at the next attempt; the wallet is not asked twice for
+  one leg.
+- Funding evidence that names a block one or two above the payee's own tip
+  waits for the payee's header source to catch up. Evidence further above
+  the tip is refused. Evidence still waiting at the leg's refund lock time is
+  dropped, and the payee logs `funding_waits` and `funding_expired` once
+  each.
 - Coin the channel leaves over is not returned to the wallet. It stays at
   keys derived from the payer's identity key: funding change at key id
   `bflow wallet <random> change`, settlement change at

@@ -302,9 +302,15 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 	}
 }
 
-// openLegLocked opens the next funding leg (design 3.3): lab wallet inputs,
-// a refund lock time RefundBlocks above the tip, CHANNEL_OPEN. The funding
+// openLegLocked opens the next funding leg (design 3.3): a refund lock time
+// RefundBlocks above the tip, the wallet's coin, CHANNEL_OPEN. The funding
 // transaction is held until the payee's refund signature verifies.
+//
+// The wallet's coin costs something and cannot be handed back, so the
+// order is: read the tip and check the leg's numbers, only then ask the
+// wallet, put its coin on file (snapshot.WalletCoin), and build the leg
+// from the coin on file. An attempt that stops after the wallet paid, and
+// a restart, find the coin there and do not ask again.
 func (s *Station) openLegLocked(ctx context.Context, why string) {
 	if s.snap.Closed {
 		return
@@ -314,24 +320,56 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 			return // one leg in flight at a time (the payee refuses more)
 		}
 	}
+	// Everything that can be refused without the wallet is checked before
+	// the wallet is asked: a wallet's payment cannot be taken back.
 	p := s.cfg.Policy
-	need := p.DepositSat + p.FundingFeeSat + 1_000
-	ins, change, err := s.cfg.Wallet.Inputs(ctx, need)
-	if err != nil {
-		s.logLocked("error", "wallet: %v", err)
+	tip, ok := s.heightOKLocked(ctx)
+	if !ok || tip == 0 {
+		// A refund lock time counted from an unknown tip is one the payee
+		// refuses, after the coin is paid.
+		s.logOnceLocked("open_deferred", "chain tip unknown: the wallet is not asked for a leg yet")
 		return
 	}
-	tip := s.heightLocked(ctx)
 	params := channel.OpenParams{
 		DepositSat: p.DepositSat, SettleFeeSat: p.SettleFeeSat, RefundFeeSat: p.RefundFeeSat, FundingFeeSat: p.FundingFeeSat,
-		RefundLockTime: tip + p.RefundBlocks, Inputs: ins, ChangeLock: change,
+		RefundLockTime: tip + p.RefundBlocks,
 	}
+	if params.RefundLockTime < tip {
+		s.logOnceLocked("error", "open leg: refund lock time overflows")
+		return
+	}
+	if err := params.Check(); err != nil {
+		s.logOnceLocked("error", "open leg: %v", err)
+		return
+	}
+	if s.snap.WalletCoin == nil {
+		ins, change, err := s.cfg.Wallet.Inputs(ctx, p.LegNeedSat())
+		if err != nil {
+			s.logOnceLocked("error", "wallet: %v", err)
+			return
+		}
+		// The coin is on file before anything is built from it. Should the
+		// save fail, the coin stays in memory and the next attempt saves it.
+		s.snap.WalletCoin = openRecOf(channel.OpenParams{Inputs: ins, ChangeLock: change})
+		s.logLocked("wallet_coin", "the wallet handed over a coin for the next leg (key id %q)", coinKeyID(ins))
+	}
+	if err := s.durableLocked(); err != nil {
+		return // logged; no leg is built from a coin that is not on file
+	}
+	coin, err := s.snap.WalletCoin.params()
+	if err != nil {
+		s.logOnceLocked("error", "wallet coin on file: %v", err)
+		return
+	}
+	params.Inputs, params.ChangeLock = coin.Inputs, coin.ChangeLock
 	o, err := s.payer.OpenLeg(params)
 	if err != nil {
-		s.logLocked("error", "open leg: %v", err)
+		// The coin is kept: the next attempt builds from it again.
+		s.logOnceLocked("error", "open leg (the wallet's coin is kept for the next attempt): %v", err)
 		return
 	}
 	s.journal(op{K: opOpen, Open: openRecOf(params)})
+	s.snap.WalletCoin = nil
 	base := baseAfterPrev(s.snap.Legs, o.Leg)
 	s.snap.Legs[o.Leg] = &legInfo{
 		Index: o.Leg, DepositSat: o.DepositSat, SettleFeeSat: o.SettleFeeSat, RefundLockTime: o.RefundLockTime,
@@ -633,6 +671,18 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 	}
 	for leg := range s.snap.PendingFunded {
 		s.fundLocked(ctx, leg)
+	}
+	// The first leg is opened when the contract is accepted. When it could
+	// not be then (no chain tip, a wallet that said no, a leg that could not
+	// be built), it is tried again here, and so is any leg whose wallet
+	// coin is on file: that coin is paid for and must not be left behind.
+	if s.snap.Status == StatusAccepted && !s.snap.Closed {
+		switch {
+		case s.snap.WalletCoin != nil:
+			s.openLegLocked(ctx, "wallet coin on file")
+		case len(s.snap.Legs) == 0:
+			s.openLegLocked(ctx, "first leg")
+		}
 	}
 	// A CHANNEL_OPEN still unacked a step after it was sent is sent again:
 	// the payee answers a resend with its stored ack, or counter-signs now

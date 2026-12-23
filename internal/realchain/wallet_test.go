@@ -96,6 +96,38 @@ func TestWalletRefusesThenWaits(t *testing.T) {
 	}
 }
 
+// TestWalletAsksOnceWhenTheAnswerIsLost: a wallet that answers with a broken
+// connection may have paid. The amount stays counted and the wallet is not
+// asked again, however often the station steps.
+func TestWalletAsksOnceWhenTheAnswerIsLost(t *testing.T) {
+	ctx := context.Background()
+	n := newNetwork(t, 24)
+	fw := &fakeWallet{c: n.c, err: errors.New("read tcp 127.0.0.1:50000->127.0.0.1:3321: read: connection reset by peer")}
+	now := time.Unix(1_800_000_000, 0)
+	w := &Wallet{D: keys.LabDeriver("payer"), W: fw, Budget: 5_000, Now: func() time.Time { return now }}
+	for i := 0; i < 10; i++ {
+		if _, _, err := w.Inputs(ctx, 1_000); !errors.Is(err, ErrWalletHeld) {
+			t.Fatalf("ask %d: %v", i, err)
+		}
+		now = now.Add(DefaultWalletRetry)
+	}
+	if fw.callCount() != 1 || w.Asked() != 1_000 {
+		t.Fatalf("the wallet was asked %d times, %d sat counted; want 1 and 1000", fw.callCount(), w.Asked())
+	}
+	// Only an answer known to come before any spend gives the amount back.
+	for text, denied := range map[string]bool{
+		"user denied the spend": true, "User Denied": true, "WERR_INSUFFICIENT_FUNDS: 12 more needed": true,
+		"connection reset by peer": false, "EOF": false, "the wallet refused the call": false, "500 internal error": false,
+	} {
+		if Denied(errors.New(text)) != denied {
+			t.Errorf("Denied(%q) = %v", text, !denied)
+		}
+	}
+	if Denied(nil) {
+		t.Error("Denied(nil)")
+	}
+}
+
 func TestWalletHoldsWhenAPaymentMayExist(t *testing.T) {
 	ctx := context.Background()
 	const txid = "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11"
@@ -105,21 +137,24 @@ func TestWalletHoldsWhenAPaymentMayExist(t *testing.T) {
 		"no transaction":      {noBEEF: true},
 		"unreadable":          {garbage: true},
 		"one satoshi too few": {short: true},
+		"another lock":        {otherLock: true},
+		"another txid":        {otherTxid: true},
+		"connection lost":     {err: errors.New("connection reset by peer")},
 	} {
 		n := newNetwork(t, 23)
 		fw.c = n.c
 		var notes int
 		w := &Wallet{D: keys.LabDeriver("payer"), W: fw, Budget: 100_000, Timeout: 50 * time.Millisecond, Note: func(string, ...any) { notes++ }}
 		_, _, err := w.Inputs(ctx, 5_000)
-		if !errors.Is(err, ErrWalletHeld) || notes != 1 {
-			t.Fatalf("%s: %v, %d notes", name, err, notes)
+		if !errors.Is(err, ErrWalletHeld) || notes != 1 || w.Asked() != 5_000 {
+			t.Fatalf("%s: %v, %d notes, %d sat counted", name, err, notes, w.Asked())
 		}
 		if !strings.Contains(err.Error(), KeyIDPrefix) {
 			t.Fatalf("%s: the error does not name the key the coin is at: %v", name, err)
 		}
 		// Nothing more is asked of the wallet, whatever it would answer.
 		fw.mu.Lock()
-		fw.err, fw.block, fw.noBEEF, fw.garbage, fw.short = nil, false, false, false, false
+		fw.err, fw.block, fw.noBEEF, fw.garbage, fw.short, fw.otherLock, fw.otherTxid = nil, false, false, false, false, false, false
 		fw.mu.Unlock()
 		calls := fw.callCount()
 		if _, _, err := w.Inputs(ctx, 5_000); !errors.Is(err, ErrWalletHeld) || fw.callCount() != calls {

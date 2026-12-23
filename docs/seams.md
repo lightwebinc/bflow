@@ -141,25 +141,46 @@ it with `-header-source`; the lab chain stays the default
 
 | Part | Flag | What it is | Who checks what |
 | --- | --- | --- | --- |
-| Header source | `-header-source` | a header daemon's native routes, or a service that serves header fields (chaintracks, a block-headers-service, an arcade installation) | every proof's root is held to it by SPV (`settle.VerifyTx`); a source that serves header fields has each header hashed and its work checked, at mainnet's floor unless `-regtest` says the chain is a private test chain |
-| Broadcaster | `-settle` | `arcade:URL` or `arc:URL` | a transaction counts as sent only once the network took it; a refusal, or no verdict yet, is an error and the station sends it again at its next step, asking the broadcaster first what became of it |
+| Header source | `-header-source` | this host's own header daemon by its bare loopback URL, or a service on any host that serves header fields (chaintracks, a block-headers-service, an arcade installation) | every proof's root is held to it by SPV (`settle.VerifyTx`). The host's own header daemon is trusted: it serves nothing that can be checked, which is why it must be on loopback. A source that serves header fields has each header hashed and its work checked, at mainnet's floor unless `-regtest` says the chain is a test chain, and has to show the linked headers of every block counted toward `confirmation_depth` |
+| Broadcaster | `-settle` | `arcade:URL` or `arc:URL` | a transaction counts as sent only once the network took it; a refusal, or no verdict yet, is an error and the station sends it again at its next step, asking the broadcaster first what became of it. One the broadcaster holds as taken is still refused when the chain view shows an input of it spent by another transaction |
 | Chain view | `-chain-view` | `asset:URL` for a node's asset API, `woc:main` for a public one | supplies the parents a transaction needs to go out in Extended Format, the counterparty's settlement by txid, and proofs the broadcaster does not hold; every transaction it answers must hash to the txid asked for, and every proof is checked against the header source |
-| Wallet | `-wallet`, `-wallet-budget` | a BRC-100 wallet on the same host | pays each leg's coin (deposit, funding fee and 1,000 satoshis) to a fresh key of the payer; the payment must be the transaction, output, script and amount asked for |
+| Wallet | `-wallet`, `-wallet-budget` | a BRC-100 wallet on the same host (a loopback IP literal; any other is refused) | pays each leg's coin (deposit, funding fee and 1,000 satoshis) to a fresh key of the payer; the payment must be the transaction, output, script and amount asked for |
 
 Rules of this path:
 
 - **Evidence waits for the headers.** A proof is handed to the SPV check
   only once the header source has reached its block. A verifier whose own
-  header source is behind the block treats the evidence as not deep enough
-  yet and asks again; it does not refuse the leg or the settlement.
+  header source is a block or two behind the block
+  (`settle.MaxProofAhead`, 2) treats the evidence as not deep enough yet and
+  asks again; it does not refuse the leg or the settlement. Evidence naming a
+  block further above the verifier's tip is refused for good, and funding
+  evidence still waiting at its leg's refund lock time is dropped.
+- **A tip is a word, headers are the proof.** The host's own header daemon
+  (a bare loopback URL) is trusted for roots and for the tip. Any other
+  header source must show, for a transaction to count as
+  `confirmation_depth` deep, the header of its block and of each block
+  counted on top, each with its work and each naming the one below as its
+  parent (`realchain.Headers.ProveDepth`, asked by `settle.VerifyTx`). A
+  header it cannot show yet delays the check; one that does not link, or
+  fails its work, refuses the evidence. On a `-regtest` chain the work asked
+  is each header's own target, so depth there is no defense against someone
+  who mines.
 - **Nothing is mined on demand.** `-lab-mine` is refused; the stations wait
   for the chain's own blocks.
 - **The wallet is bounded.** The payer takes at most `-wallet-budget`
-  satoshis from the wallet in one run. If the wallet may have paid and the
-  payer does not hold the payment (it could not finish sending, its answer
-  was not the payment asked for, or the wait for it ended), the payer asks
-  the wallet for nothing more until it is restarted, and logs the key id the
-  coin is at.
+  satoshis from the wallet in one run, counted when the wallet is asked and
+  given back only when the wallet's answer says its user denied the payment
+  or it lacks the funds. After any other failure the wallet may have paid (a
+  broken connection, another error, a payment it could not finish sending,
+  an answer that was not the payment asked for, or the wait for it ending):
+  the payer asks the wallet for nothing more until it is restarted, and logs
+  the key id the coin is at.
+- **One payment per leg.** The wallet is asked only after the chain tip is
+  read and the leg's numbers pass their checks. The coin it hands over is
+  written to the state file before a leg is built from it and is used again
+  after a failed attempt or a restart. What remains is a crash while the
+  wallet is answering: the payer then holds no record of a payment the
+  wallet may have made, and the wallet's own history is the record.
 - **Lab keys stay in the lab.** `-lab-key` is refused on a real chain unless
   `-regtest` is given.
 
@@ -169,6 +190,18 @@ to `<channel_id> change <leg>`, a refund to `<channel_id> refund <leg>`, and
 the payee's income to its settlement and close keys, all derived from the
 party's identity key (counterparty anyone for the wallet keys). The coin is
 spendable with that identity key and nothing in bflow spends it yet.
+
+Also not built on this path:
+
+- **Waiting outside the station's lock.** A station holds its lock while it
+  asks the wallet, the broadcaster, the chain view or the header source.
+  While a wallet's user takes up to two minutes to approve a payment, that
+  channel's station answers nothing else.
+- **A broadcaster that asks for a key.** `-settle` carries no bearer token,
+  so a broadcaster that requires one cannot be used.
+- **A budget across restarts, and a record of a payment in flight.** The
+  budget counts one run; a payment the wallet made while the payer crashed
+  is not on file.
 
 It has been run on a private test chain with real proof of work, not on
 mainnet or the public testnet.
@@ -209,7 +242,7 @@ duplicate it; bflow's wire formats are its own:
 | `pushdrop` | the reader-side derivation under counterparty anyone (`keys.AnyonePublicKey`, the lane and descriptor verifying key) and its BRC-43 check in tests |
 | `guard` | the strict public-key gate (`keys.ParsePubKey`); on a real chain, the walk of a transaction a service answered and of the BEEF a wallet answered, before go-sdk parses them |
 | `sigbackend` | the native and pure-Go signature backends |
-| `headers` | a real chain's header source: the dialects, the proof-of-work check of every header a source serves, and `Reached`, which tells a source that is behind a block from one that denies it (`realchain`, `settle.VerifyTx`) |
+| `headers` | a real chain's header source: the dialects, the proof-of-work check of every header a source serves (`HeaderAt`, which `realchain.Headers` reads the linked headers of a depth with), and `Reached`, which tells a source that is behind a block from one that denies it (`realchain`) |
 | `publish` | the broadcaster with the ARC interface: Extended Format submission, the network's verdict, the status of a transaction it was sent |
 | `nodeapi` | the chain view: transactions and proofs by txid, each proof checked against the headers, and the spend view a broadcaster's verdict is held to |
 | `producer` | `Proofs`: who is asked whether a transaction mined, the broadcaster first and then the chain view |
