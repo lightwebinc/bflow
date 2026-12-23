@@ -4,10 +4,14 @@
 //   - bgateway: the bgw-router binary's usage tap (GET /v1/bflow/usage)
 //     feeds a payee station and a verify-only agent, and the agent's
 //     funded-state feed (GET /v1/funded) gates the router through its
-//     "funded" policy rule. A publisher that stops paying is throttled,
-//     then dropped, and forwarded again once it pays. The test runs the
-//     router and publisher binaries built from bgateway and skips when
-//     BGW_SEAM_BIN does not name a directory holding them.
+//     "funded" policy rule: by the feed's publishers member, or, with the
+//     publisher's channel registered in the rule, by the router's door on
+//     the channel's own entry. A publisher that stops paying is throttled
+//     (slowed), then dropped (stopped), and forwarded again once it pays.
+//     The tests run the router and publisher binaries built from bgateway
+//     and skip unless BGW_SEAM_BIN names a directory holding them and
+//     BGW_SEAM_HOME a bgw-pub home with a proven sheet (its identity key is
+//     the channel's payer key; its stamps are spent).
 //   - 1BSV bound mode: records in the exact shape the 1BSV listener
 //     ships (a field-for-field mirror of its usage record, checked against
 //     the listener's source when BFLOW_LISTENER_DIR names a checkout) feed the UsageRecord

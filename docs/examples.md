@@ -237,28 +237,53 @@ that does not hold the pinned schedule rejects the proposal with
 `internal/seam` runs bgateway's own `bgw-router` and `bgw-pub` binaries
 against a payee server, a payer station and a verify-only agent on a bound
 `bgw-v1` channel: the router's usage tap feeds the payee and the agent, and
-the agent's feed gates the router. It is skipped unless `BGW_SEAM_BIN` names
-a directory holding both binaries. With the bgateway repository checked out
-beside this one:
+the agent's feed gates the router. Two tests run it:
+`TestBgatewayRouterSeam` judges the publisher by the feed's `publishers`
+member, and `TestBgatewayChannelSeam` registers the publisher's channel in
+the router's `funded.channels`, so the router's door judges each batch on
+the channel's own entry (bgateway `docs/bflow-seam.md`, "Channel senders:
+the door").
+
+`bgw-pub` publishes from a home that holds a proven sheet, and the home's
+identity key is the publisher key of every batch, so it is the channel's
+payer key too. The tests read it from the home and skip unless
+`BGW_SEAM_BIN` names a directory holding both binaries and `BGW_SEAM_HOME`
+names such a home. The channel itself runs on the synthetic lab chain in
+the test process; the router takes the home's sheet under
+`-trust-any-root`, so the sheet may come from any test chain. The three runs
+above spent 759 of the home's stamps, about 250 a test. With the bgateway
+repository checked out beside this one and a home made with `bgw-pub chain
+init`, `chain fund` and `chain mint`:
 
 ```sh
 mkdir -p state/bgw-bin
 (cd ../bgateway && go build -o ../bflow/state/bgw-bin/ ./cmd/bgw-router ./cmd/bgw-pub)
-BGW_SEAM_BIN=$PWD/state/bgw-bin go test -count=1 -v -run TestBgatewayRouterSeam ./internal/seam
+BGW_SEAM_BIN=$PWD/state/bgw-bin BGW_SEAM_HOME=/path/to/bgw-home \
+  go test -count=1 -v -run TestBgateway ./internal/seam
 ```
 
 ```text
 === RUN   TestBgatewayRouterSeam
-    bgateway_test.go:352: funded: payee owed 222 sat, best 533, reconciled 3; tap reads 56 records 3 refused 0
-    bgateway_test.go:385: throttled: gate lapsed, 101 refused unfunded_throttle so far
-    bgateway_test.go:418: dropped: delinquent, owed 542 over best 533 sat; re-admitted on residual credit 0 time(s) before the credit was spent
-    bgateway_test.go:442: resumed: full rate after 4s (0 samples not funded while the headroom estimate rebuilt)
-    bgateway_test.go:461: resumed: payee reconciled 11, best seq 6 cumulative 757 sat, 3 settlements, flagged [], disputes 0; agent reconciled 11 gate funded
---- PASS: TestBgatewayRouterSeam (22.88s)
+    bgateway_test.go:427: funded: payee owed 35 sat, best 300, reconciled 3; tap reads 23 records 2 refused 0
+    bgateway_test.go:462: throttled: gate lapsed, 32 refused unfunded_throttle so far
+    bgateway_test.go:497: dropped: delinquent, owed 306 over best 300 sat; re-admitted on residual credit 0 time(s) before the credit was spent
+    bgateway_test.go:523: resumed: full rate after 2s (0 samples not funded while the headroom estimate rebuilt)
+    bgateway_test.go:549: resumed: payee reconciled 16, best seq 3 cumulative 357 sat, 1 settlements, flagged [], disputes 0; agent reconciled 16 gate funded
+--- PASS: TestBgatewayRouterSeam (31.83s)
+=== RUN   TestBgatewayChannelSeam
+    bgateway_test.go:427: funded: payee owed 66 sat, best 300, reconciled 4; tap reads 39 records 2 refused 0
+    bgateway_test.go:462: throttled: gate lapsed, 33 refused unfunded_throttle so far
+    bgateway_test.go:497: dropped: delinquent, owed 302 over best 300 sat; re-admitted on residual credit 0 time(s) before the credit was spent
+    bgateway_test.go:523: resumed: full rate after 2s (0 samples not funded while the headroom estimate rebuilt)
+    bgateway_test.go:534: door decisions: funded 165, slow 32, stopped 24, stale 0
+    bgateway_test.go:549: resumed: payee reconciled 16, best seq 2 cumulative 401 sat, 1 settlements, flagged [], disputes 0; agent reconciled 16 gate funded
+--- PASS: TestBgatewayChannelSeam (31.83s)
 ```
 
-The publisher that withholds commitments is throttled at the router, then
-dropped, and forwarded again once it commits. The other two seam tests run
+The publisher that withholds commitments is throttled (slowed) at the
+router, then dropped (stopped), and forwarded again once it commits; in the
+channel test the router's door decisions move from `funded` to `slow` to
+`stopped` and back to `funded`. The other two seam tests run
 in every `go test ./...` with no other checkout: `TestBoundModeListenerRecords`
 feeds records in the 1BSV listener's usage record shape through reconciled
 periods to a mined settlement, and `TestListenerShapeUnchanged` checks
