@@ -103,13 +103,17 @@ same bounds and key gate as `enforce.DecodeFeed`.
   reads, and `GET /v1/usage`, the same leaves as JSON lines. Daemons
   select it with `-meter bgw-tap:http://<loopback>:<port>`.
 - **The bgateway proof.** `internal/seam` runs bgateway's `bgw-router` and
-  `bgw-pub` binaries (their directory named by `BGW_SEAM_BIN`; skipped
-  without it) against a payee server, a payer station and a verify-only
-  agent on a bound bgw-v1 channel whose payer is the publisher key. The
-  router's tap feeds the payee and the agent, and the agent's feed gates
-  the router. A publisher that withholds commitments is throttled at the
-  router (lapse), then dropped (delinquent, `suspend`), and it is forwarded
-  again once it commits. PoC simplification: the payer meters by the same
+  `bgw-pub` binaries (their directory named by `BGW_SEAM_BIN`, and a
+  `bgw-pub` home with a proven sheet by `BGW_SEAM_HOME`; skipped without
+  them) against a payee server, a payer station and a verify-only agent on
+  a bound bgw-v1 channel whose payer is the publisher key, the home's
+  identity key. The router's tap feeds the payee and the agent, and the
+  agent's feed gates the router: by its `publishers` member, or, with the
+  channel registered in the router's `funded.channels`, by the router's
+  door on the channel's own entry in `channels`. A publisher that withholds
+  commitments is throttled (slowed) at the router (lapse), then dropped
+  (stopped: delinquent, `suspend`), and it is forwarded again once it
+  commits. PoC simplification: the payer meters by the same
   tap. In production it counts at the publisher's own gateway (bgateway
   design 1.2).
   The run also shows how the fast path treats residual credit. While a

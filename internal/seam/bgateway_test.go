@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,7 +19,6 @@ import (
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
-	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
@@ -34,37 +31,13 @@ import (
 // Labeled examples for the router run (not commercial terms).
 const (
 	bgwTopic       = "tm_bgw_lab"
-	bgwIdentity    = "bflow seam publisher"
 	bgwPeriod      = 2 * time.Second
 	bgwThrottleBps = 2_000 // the feed's throttle: a trickle of the offered load
 	bgwThrottlePps = 2
-	bgwRatePps     = 100 // bgw-pub's offered packets per second
+	bgwRatePps     = 32 // bgw-pub's offered packets per second: 4 batches, 4 stamps
+	bgwBatch       = 8  // packets a batch
 	bgwPacketSize  = 512
 )
-
-// bgwLabKey is bgateway's internal/lab Key(label): SHA-256 of the label and a
-// big-endian counter, the first value that is a valid scalar. bgw-pub derives
-// its publisher identity this way from -identity, and a bgw-v1 channel's
-// payer is that publisher key.
-func bgwLabKey(t *testing.T, label string) *ec.PrivateKey {
-	t.Helper()
-	for ctr := uint32(0); ctr < 16; ctr++ {
-		h := sha256.New()
-		h.Write([]byte(label))
-		var c [4]byte
-		binary.BigEndian.PutUint32(c[:], ctr)
-		h.Write(c[:])
-		d := h.Sum(nil)
-		var s secp256k1.ModNScalar
-		if overflow := s.SetByteSlice(d); overflow || s.IsZero() {
-			continue
-		}
-		priv, _ := ec.PrivateKeyFromBytes(d)
-		return priv
-	}
-	t.Fatal("no lab key")
-	return nil
-}
 
 // bgwBinaries finds bgw-router and bgw-pub built from the bgateway checkout
 // (the directory BGW_SEAM_BIN names), or skips.
@@ -81,6 +54,35 @@ func bgwBinaries(t *testing.T) (router, pub string) {
 		}
 	}
 	return router, pub
+}
+
+// bgwHome is the bgw-pub home BGW_SEAM_HOME names (bgw-pub chain init,
+// fund, mint: a home with a proven sheet, on any test chain; the router
+// runs -trust-any-root, so its chain's headers are not needed), and the
+// home's identity key: the publisher key of every batch bgw-pub writes, so
+// the payer key of a bgw-v1 channel that pays for them. The run spends the
+// home's stamps (about four a second), or skips when it is not set.
+func bgwHome(t *testing.T) (string, *ec.PrivateKey) {
+	t.Helper()
+	dir := os.Getenv("BGW_SEAM_HOME")
+	if dir == "" {
+		t.Skip("BGW_SEAM_HOME is not set: name a bgw-pub home with a proven sheet (bgw-pub chain init, fund, mint)")
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "identity.json")) // bcommon bwallet: {"wif": "..."}
+	if err != nil {
+		t.Skipf("BGW_SEAM_HOME: %v", err)
+	}
+	var id struct {
+		WIF string `json:"wif"`
+	}
+	if err := json.Unmarshal(raw, &id); err != nil || id.WIF == "" {
+		t.Fatalf("BGW_SEAM_HOME: identity.json holds no wif (%v)", err)
+	}
+	priv, err := ec.PrivateKeyFromWif(id.WIF)
+	if err != nil {
+		t.Fatalf("BGW_SEAM_HOME: identity.json: %v", err)
+	}
+	return dir, priv
 }
 
 func freePort(t *testing.T) string {
@@ -115,11 +117,15 @@ func start(t *testing.T, ctx context.Context, name, bin string, args ...string) 
 	t.Helper()
 	p := &proc{name: name, cmd: exec.CommandContext(ctx, bin, args...)}
 	p.cmd.Stdout, p.cmd.Stderr = p, p
+	// An interrupt first: bgw-pub then gives back the stamps it reserved
+	// and did not spend, and leaves its home for the next run.
+	p.cmd.Cancel = func() error { return p.cmd.Process.Signal(os.Interrupt) }
+	p.cmd.WaitDelay = 5 * time.Second
 	if err := p.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = p.cmd.Process.Kill()
+		_ = p.cmd.Process.Signal(os.Interrupt)
 		_ = p.cmd.Wait()
 		if t.Failed() {
 			p.mu.Lock()
@@ -172,26 +178,68 @@ func feedState(feedURL, subject string) enforce.Action {
 	return e.State
 }
 
+// channelState reads one channel's entry from the feed document, as the
+// router's door reads it: its state, when its payer is payer and its schema
+// bgw-v1, else "" (the door refuses it).
+func channelState(feedURL, channel, payer string) enforce.Action {
+	resp, err := http.Get(feedURL)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	f, err := enforce.DecodeFeed(raw)
+	if err != nil {
+		return ""
+	}
+	e, ok := f.Channels[channel]
+	if !ok || e.Payer != payer || e.Schema != contract.SchemaBgwV1 {
+		return ""
+	}
+	return e.State
+}
+
 // TestBgatewayRouterSeam runs bgateway's router binary against bflow over
-// loopback. The router's usage tap feeds the payee station and a
+// loopback, the publisher judged by the feed's publishers member (the
+// funded rule registers no channel). See runBgwSeam.
+func TestBgatewayRouterSeam(t *testing.T) { runBgwSeam(t, false) }
+
+// TestBgatewayChannelSeam is the same run with the publisher's channel
+// registered in the router's funded rule (funded.channels): the router's
+// door (bcommon door, proof kind 2, the channel id) judges each of its
+// batches on the feed's channels member, the registered channel's own
+// state, payer and schema (bgateway docs/bflow-seam.md "Channel senders:
+// the door"). The router's channel decisions must move funded, slow,
+// stopped, funded.
+func TestBgatewayChannelSeam(t *testing.T) { runBgwSeam(t, true) }
+
+// runBgwSeam runs bgateway's router and publisher binaries against bflow
+// over loopback. The router's usage tap feeds the payee station and a
 // verify-only agent (bflow meter.BgwTap, GET /v1/bflow/usage); the agent's
 // funded-state feed (GET /v1/funded) gates the router through its "funded"
-// policy rule. bgw-pub, publishing as the channel's payer, sends
-// continuously: forwarded while the channel is funded, throttled once the
-// payer withholds commitments (lapse), dropped once the lapse lasts
-// max_unsettled_periods (delinquent: the example contract's delinquency
-// action "suspend"), and forwarded again once the payer resumes.
+// policy rule. bgw-pub, publishing from its home (BGW_SEAM_HOME) under the
+// home's identity key, which is the channel's payer key, sends
+// continuously: forwarded while the channel is funded, throttled (slowed)
+// once the payer withholds commitments (lapse), dropped (stopped) once the
+// lapse lasts max_unsettled_periods (delinquent: the example contract's
+// delinquency action "suspend"), and forwarded again once the payer
+// resumes. The channel runs on the synthetic lab chain in this process;
+// the home's sheet is a real test-chain sheet, taken by the router under
+// -trust-any-root.
 //
 // PoC simplification: the payer meters by the same router tap (in
 // production it is the publisher gateway's own count, bgateway design 1.2);
 // the run is two-sided in protocol, one-sided in measurement.
-func TestBgatewayRouterSeam(t *testing.T) {
+func runBgwSeam(t *testing.T, byChannel bool) {
 	routerBin, pubBin := bgwBinaries(t)
+	home, pubKey := bgwHome(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dir := t.TempDir()
 
-	pubKey := bgwLabKey(t, bgwIdentity)
 	pubHex := keys.PubKeyHex(pubKey.PubKey())
 	if _, err := keys.ParsePubKeyHex(pubHex); err != nil { // the strict gate
 		t.Fatal(err)
@@ -243,24 +291,29 @@ func TestBgatewayRouterSeam(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The router: policy with the funded rule, the tap on its own loopback
-	// listener, the agent's feed.
+	// The router: policy with the funded rule (registering the channel when
+	// byChannel), the tap on its own loopback listener, the agent's feed, a
+	// fresh record of the stamps used.
 	listen, usage, metricsAddr := freePort(t), freePort(t), freePort(t)
+	funded := `{"unknown": "dropped"}`
+	if byChannel {
+		funded = fmt.Sprintf(`{"unknown": "dropped", "channels": {%q: %q}}`, pubHex, ch.String())
+	}
 	pol := fmt.Sprintf(`{
   "publisher": {"allow": [%q]},
   "topic": [%q],
   "inner_src": [{"prefix": "2001:db8::/64"}],
-  "inner_dst": {"prefixes": ["2001:db8::/64"]},
-  "funded": {"unknown": "dropped"}
-}`, pubHex, bgwTopic)
+  "inner_dst": {"prefixes": ["2001:db8::/48"]},
+  "funded": %s
+}`, pubHex, bgwTopic, funded)
 	polPath := filepath.Join(dir, "router.json")
 	if err := os.WriteFile(polPath, []byte(pol), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	router := start(t, ctx, "bgw-router", routerBin, "-policy", polPath, "-trust-any-root", "-listen", listen,
+	start(t, ctx, "bgw-router", routerBin, "-policy", polPath, "-trust-any-root", "-listen", listen,
+		"-stamps-log", filepath.Join(dir, "stamps.log"),
 		"-metrics", metricsAddr, "-usage-listen", usage, "-usage-period", bgwPeriod.String(),
 		"-funded-feed", feedURL, "-funded-poll", "100ms", "-emit", "discard")
-	_ = router
 	waitFor(t, 10*time.Second, "the router's metrics", func() bool { _, err := metrics(metricsAddr); return err == nil })
 
 	// Three readers of the router's tap, each with its own cursor.
@@ -304,13 +357,18 @@ func TestBgatewayRouterSeam(t *testing.T) {
 	}()
 	defer func() { cancel(); <-pumpDone }()
 
+	// state is what the router judges the publisher by: the registered
+	// channel's own entry, or the publisher's.
 	state := func() enforce.Action { return feedState(feedURL, pubHex) }
+	if byChannel {
+		state = func() enforce.Action { return channelState(feedURL, ch.String(), pubHex) }
+	}
 	waitFor(t, 30*time.Second, "the agent's feed to list the publisher funded", func() bool { return state() == enforce.ActionFunded })
 
-	// The publisher sends continuously, as delivery records straight to the
-	// router (bgw-pub -deliver: no plane, lab only).
-	start(t, ctx, "bgw-pub", pubBin, "-addr", listen, "-deliver", "-topic", bgwTopic, "-identity", bgwIdentity,
-		"-rate", strconv.Itoa(bgwRatePps), "-packet-size", strconv.Itoa(bgwPacketSize), "-batch-packets", "4",
+	// The publisher sends continuously from its home, as delivery records
+	// straight to the router (bgw-pub -deliver: no plane, lab only).
+	start(t, ctx, "bgw-pub", pubBin, "-chain-home", home, "-addr", listen, "-deliver", "-topic", bgwTopic,
+		"-rate", strconv.Itoa(bgwRatePps), "-packet-size", strconv.Itoa(bgwPacketSize), "-batch-packets", strconv.Itoa(bgwBatch),
 		"-batch-wait", "100ms", "-count", "0", "-log", filepath.Join(dir, "send.log"))
 
 	m := func() map[string]float64 {
@@ -325,16 +383,33 @@ func TestBgatewayRouterSeam(t *testing.T) {
 		unfunded = `bgw_router_policy_dropped_packets_total{reason="unfunded"}`
 		throttle = `bgw_router_policy_dropped_packets_total{reason="unfunded_throttle"}`
 	)
+	decision := func(result string) string {
+		return fmt.Sprintf("bgw_router_channel_decisions_total{result=%q}", result)
+	}
 	// delta measures a counter over d.
 	delta := func(name string, d time.Duration) float64 {
 		a := m()[name]
 		time.Sleep(d)
 		return m()[name] - a
 	}
+	// decided checks, in channel mode, that the door gave result to the
+	// publisher's batches in this phase (the count rose past before).
+	decided := func(phase, result string, before map[string]float64) {
+		t.Helper()
+		if !byChannel {
+			return
+		}
+		waitFor(t, 5*time.Second, phase+": door decisions "+result, func() bool { return m()[decision(result)] > before[decision(result)] })
+	}
 
 	// 1. Funded: the router forwards, and its tap feeds both sides and the
 	// agent through reconciled periods.
-	waitFor(t, 20*time.Second, "forwarding", func() bool { return m()[emitted] > 50 })
+	m0 := m()
+	if byChannel && m0["bgw_router_channel_publishers"] != 1 {
+		t.Fatalf("router registers %v channel publishers, want 1", m0["bgw_router_channel_publishers"])
+	}
+	waitFor(t, 20*time.Second, "forwarding", func() bool { return m()[emitted] > 2*bgwBatch })
+	decided("funded", "funded", m0)
 	waitFor(t, 30*time.Second, "two periods with traffic reconciled on both sides and at the agent", func() bool {
 		qi := r.payeeStation().Info()
 		ai := agent.Info()
@@ -355,10 +430,12 @@ func TestBgatewayRouterSeam(t *testing.T) {
 		t.Fatalf("bflow refused %d of the router's leaves", st.LeavesRefused)
 	}
 
-	// 2. The publisher stops paying: lapse, throttled at the router.
+	// 2. The publisher stops paying: lapse, throttled (slowed) at the router.
+	m1 := m()
 	r.payer.SetWithhold(ctx, true)
 	waitFor(t, 40*time.Second, "the lapse to reach the feed", func() bool { return state() == enforce.ActionThrottled })
-	waitFor(t, 5*time.Second, "the router to throttle", func() bool { return m()[throttle] > 0 })
+	waitFor(t, 5*time.Second, "the router to throttle", func() bool { return m()[throttle] > m1[throttle] })
+	decided("slowed", "slow", m1)
 	// The feed's bucket: about bgwThrottlePps packets per second (plus its
 	// burst of as many), and never more than the bytes allow. The check
 	// always runs: a sample counts only when the feed reads throttled at
@@ -378,20 +455,21 @@ func TestBgatewayRouterSeam(t *testing.T) {
 		}
 		clean = true
 		fwd, refused := after[emitted]-before[emitted], after[throttle]-before[throttle]
-		if fwd > 2*bgwThrottlePps+4 || refused < bgwRatePps/2 {
+		if fwd > 2*bgwThrottlePps+bgwBatch || refused < bgwRatePps/2 {
 			t.Fatalf("throttled: %v forwarded and %v refused in %v", fwd, refused, sample)
 		}
 	}
 	t.Logf("throttled: gate %s, %v refused unfunded_throttle so far", r.payeeStation().Info().Gate.State, after[throttle])
 
-	// 3. The lapse lasts: delinquent, the durable path's "suspend" drops.
-	// The drop is stable once the publisher's prepaid credit is spent
-	// (owed above its best commitment). Before that, a delinquent gate can
-	// return to funded without a new commitment: with no traffic the
+	// 3. The lapse lasts: delinquent, the durable path's "suspend" drops
+	// (stops). The drop is stable once the publisher's prepaid credit is
+	// spent (owed above its best commitment). Before that, a delinquent gate
+	// can return to funded without a new commitment: with no traffic the
 	// payee's expected spend decays (enforce Spend keeps DefaultSpendPeriods
 	// periods), the lookahead with it, and best >= owed + lookahead holds
 	// again on the residual credit, which the publisher then spends. The
 	// test waits through that and counts it.
+	m2 := m()
 	var readmitted int
 	var prev enforce.Action
 	waitFor(t, 60*time.Second, "the publisher's credit to be spent with the feed dropped", func() bool {
@@ -403,7 +481,8 @@ func TestBgatewayRouterSeam(t *testing.T) {
 		g := agent.Info().Gate
 		return s == enforce.ActionDropped && g != nil && g.State == enforce.StateDelinquent && g.Inputs.OwedSat > g.Inputs.BestSat
 	})
-	waitFor(t, 5*time.Second, "the router to drop", func() bool { return m()[unfunded] > 0 })
+	waitFor(t, 5*time.Second, "the router to drop", func() bool { return m()[unfunded] > m2[unfunded] })
+	decided("stopped", "stopped", m2)
 	time.Sleep(300 * time.Millisecond)
 	if d := delta(emitted, 1500*time.Millisecond); d != 0 {
 		t.Fatalf("dropped: %v packets forwarded", d)
@@ -419,9 +498,11 @@ func TestBgatewayRouterSeam(t *testing.T) {
 		g.Inputs.OwedSat, g.Inputs.BestSat, readmitted)
 
 	// 4. The publisher pays again: funded at once, forwarding resumes.
+	m3 := m()
 	r.payer.SetWithhold(ctx, false)
 	waitFor(t, 30*time.Second, "the top-up to reach the feed", func() bool { return state() == enforce.ActionFunded })
-	waitFor(t, 5*time.Second, "forwarding to resume", func() bool { return delta(emitted, 500*time.Millisecond) > 20 })
+	waitFor(t, 5*time.Second, "forwarding to resume", func() bool { return delta(emitted, 500*time.Millisecond) >= bgwBatch })
+	decided("resumed", "funded", m3)
 	// Full rate is checked over a window after the resume, not at once:
 	// the payer's headroom is HeadroomPeriods times its recent spend, and
 	// the throttled and dropped periods lowered that estimate (enforce
@@ -445,6 +526,13 @@ func TestBgatewayRouterSeam(t *testing.T) {
 	if fm[`bgw_router_funded_feed_polls_total{result="ok"}`] == 0 || fm["bgw_router_usage_records_total"] == 0 || fm["bgw_router_funded_feed_stale"] != 0 {
 		t.Fatalf("router seam metrics: polls ok %v, usage records %v, stale %v",
 			fm[`bgw_router_funded_feed_polls_total{result="ok"}`], fm["bgw_router_usage_records_total"], fm["bgw_router_funded_feed_stale"])
+	}
+	if byChannel {
+		if fm[decision("stale")] != 0 {
+			t.Fatalf("door decisions stale %v with a fresh feed", fm[decision("stale")])
+		}
+		t.Logf("door decisions: funded %v, slow %v, stopped %v, stale %v",
+			fm[decision("funded")], fm[decision("slow")], fm[decision("stopped")], fm[decision("stale")])
 	}
 
 	pumpMu.Lock()
