@@ -60,6 +60,7 @@ func run(args []string) int {
 	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast; coinbase: only on the synthetic lab chain (development and tests)")
 	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELED EXAMPLE: the feed's throttle bytes per second")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
+	closedGrace := fs.Duration("closed-grace", enforce.DefaultClosedGrace, "LABELED EXAMPLE: how long a closed channel stays listed in the feed (0: the default)")
 	var real realchain.Flags
 	real.Register(fs, true, false)
 	_ = fs.Parse(args)
@@ -102,6 +103,11 @@ func run(args []string) int {
 		chain = client
 	}
 	board := enforce.NewBoard(enforce.Throttle{BytesPerSecond: *throttleBps, PacketsPerSecond: 10}, nil)
+	board.SetClosedGrace(*closedGrace)
+	// No feed until every channel's state file is restored (or held on its
+	// snapshot): a feed served before would read restored channels as
+	// unfunded.
+	board.Hold()
 	cfg := station.Config{
 		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board,
 		Escalator: &enforce.RecordEscalator{Path: *escalations},
@@ -115,6 +121,7 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 		return 1
 	}
+	board.Ready()
 	for ch, why := range sv.Failed() {
 		// Never delete such a file: it holds the payee's best commitment.
 		fmt.Fprintf(os.Stderr, "bflow-payee: channel %.8s not restored (state file kept; retried by the server): %s\n", ch, why)

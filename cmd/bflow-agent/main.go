@@ -57,6 +57,7 @@ func run(args []string) int {
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
 	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELED EXAMPLE: the feed's throttle bytes per second")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
+	closedGrace := fs.Duration("closed-grace", enforce.DefaultClosedGrace, "LABELED EXAMPLE: how long a closed channel stays listed in the feed (0: the default)")
 	var real realchain.Flags
 	real.Register(fs, false, false)
 	_ = fs.Parse(args)
@@ -108,6 +109,10 @@ func run(args []string) int {
 		tracker = cl
 	}
 	board := enforce.NewBoard(enforce.Throttle{BytesPerSecond: *throttleBps, PacketsPerSecond: 10}, nil)
+	board.SetClosedGrace(*closedGrace)
+	// No feed until the agent has read the payee's tee to its end: an empty
+	// feed would read as every channel unfunded.
+	board.Hold()
 	ag, err := station.NewAgent(station.AgentConfig{
 		Payee: payee, Channel: ch, Schedules: sch, Tee: tee, Board: board, Tracker: tracker,
 		Escalator: &enforce.RecordEscalator{Path: *escalations}, StaleAfter: *staleAfter,
@@ -139,6 +144,9 @@ func run(args []string) int {
 		if err := ag.Follow(ctx); err != nil {
 			fmt.Fprintln(os.Stderr, "bflow-agent: tee:", err)
 		}
+		if ag.CaughtUp() {
+			board.Ready()
+		}
 		if am == nil && *meterSpec != "none" {
 			if c := agentContract(ag); c != nil {
 				if am, err = station.MeterSpec(*meterSpec, c, time.Now); err != nil {
@@ -150,7 +158,7 @@ func run(args []string) int {
 		if _, err := station.Feed(ctx, am, ag.Ingest); err != nil {
 			fmt.Fprintln(os.Stderr, "bflow-agent: meter:", err)
 		}
-		if *feedFile != "" {
+		if *feedFile != "" && ag.CaughtUp() {
 			if err := board.WriteFile(*feedFile); err != nil {
 				fmt.Fprintln(os.Stderr, "bflow-agent: feed file:", err)
 			}
