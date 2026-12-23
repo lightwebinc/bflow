@@ -111,6 +111,14 @@ func TestNetOneSidedRefusalPaysOnce(t *testing.T) {
 	if v := l.view(l.stB, 1); v.State != netSeen || v.Txid != va.Txid {
 		t.Fatalf("the payee holds %+v", v)
 	}
+	// The payer's view recovers: the chain says the replacement conflicts
+	// and holds the original, so the original is current again at once,
+	// before anything mines.
+	on.Store(false)
+	l.step()
+	if v := l.view(l.stA, 1); v.Txid != va.Txid || countEvents(l.stA.Pays, "net_adopted", "") == 0 {
+		t.Fatalf("original not adopted before mining: %+v", v)
+	}
 	if _, err := l.chain.Mine(); err != nil {
 		t.Fatal(err)
 	}
