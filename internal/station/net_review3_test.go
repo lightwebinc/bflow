@@ -644,3 +644,74 @@ func TestChainVerdicts(t *testing.T) {
 		}
 	}
 }
+
+// TestNetUnsettledPastBound (L2): a period never paid (the payer withholds)
+// is final but unsettled on both stations once the resend bound passes:
+// neither polls the chain for it nor sends anything for it any more.
+func TestNetUnsettledPastBound(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, func(c *contract.Contract) { c.ExpiresAt = "2026-09-28T00:02:00Z" })
+	if !l.stA.SideA() {
+		t.Skip("lab keys")
+	}
+	l.stA.Pays.SetWithhold(l.ctx, true)
+	l.next(900_000, 300_000)
+	l.next(0, 0)
+	terms := enforce.TermsOf(l.ab.c)
+	_, end, _ := summary.PeriodBounds(l.ab.c, 2)
+	bound := end.Add(terms.StaleHold() + terms.CreditWindow())
+	l.clock.Set(bound.Add(-time.Second))
+	l.step()
+	if v := l.view(l.stB, 1); v.State != netAwait {
+		t.Fatalf("before the bound: %+v", v)
+	}
+	l.clock.Set(bound.Add(time.Second))
+	l.step()
+	for _, s := range []Sovereign{l.stA, l.stB} {
+		if v := l.view(s, 1); v.State != netUnsettled {
+			t.Fatalf("past the bound: %+v", v)
+		}
+		if through, _ := s.NetThrough(); through != 2 || countEvents(s.Pays, "net_unsettled", "") != 1 {
+			t.Fatalf("through %d", through)
+		}
+	}
+	var submits atomic.Int32
+	for _, st := range []*Station{l.stA.Pays, l.stB.Pays, l.stA.Paid, l.stB.Paid} {
+		setChain(st, func(c Chain) Chain { return onSubmit{c, func([]byte) { submits.Add(1) }} })
+	}
+	l.stA.Pays.SetWithhold(l.ctx, false)
+	l.clock.Set(bound.Add(time.Minute))
+	l.step()
+	if n := submits.Load(); n != 0 {
+		t.Fatalf("%d submits past the bound", n)
+	}
+}
+
+// TestNetNoPayWhileSaveFails: a payer that cannot save its state file
+// builds and sends nothing: a restart would not know of a transaction it
+// had sent, and would pay the period again from a fresh coin.
+func TestNetNoPayWhileSaveFails(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	if !l.stA.SideA() {
+		t.Skip("lab keys")
+	}
+	var fail atomic.Bool
+	fail.Store(true)
+	a := l.stA.Pays
+	a.mu.Lock()
+	a.saveFail = fail.Load
+	a.mu.Unlock()
+	l.next(900_000, 300_000)
+	if v := l.view(l.stB, 1); v.State != netAwait || v.Vers != 0 {
+		t.Fatalf("payee got something: %+v", v)
+	}
+	if r := netRecOf(t, l.stA, 1); r.Txid != "" || len(r.Vers) != 0 {
+		t.Fatalf("payer built %+v without saving", r)
+	}
+	fail.Store(false)
+	l.step()
+	if va, vb := l.view(l.stA, 1), l.view(l.stB, 1); va.State != netSettled || vb.State != netSettled || va.Txid != vb.Txid {
+		t.Fatalf("after: A %+v B %+v", va.State, vb.State)
+	}
+}
