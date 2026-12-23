@@ -73,7 +73,11 @@ listener's usage record shape; the commercial seams it names and does not
 build (custody, the consumer wallet, value shaping, rating, pricing,
 admission, durable enforcement, disputes, operations, BRC-103 certificate
 policy) are in [docs/seams.md](docs/seams.md). A sovereign link settles by
-prepay or by net settlement, one net transaction per period.
+prepay or by net settlement, one net transaction per period
+([docs/protocol.md](docs/protocol.md#net-settlement-sovereign)). Net
+settlement runs in the simulation and the tests only: `bflow-payer` and
+`bflow-payee` refuse a net-settle contract at start, because no daemon runs
+the sovereign net step yet.
 
 ## Install
 

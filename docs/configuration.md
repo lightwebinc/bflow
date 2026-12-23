@@ -412,7 +412,7 @@ its keys are lab keys):
 | `version` | `3` or `4`; a version 3 document that carries a version 4 key is refused |
 | `channel_id` | 64 lowercase hex; new per (payer, payee). 64 zeros in a `-contract` file draws a fresh one |
 | `arrangement.mode` | `bound` or `sovereign` |
-| `arrangement.discipline` | `prepay`, or `net-settle` (version 4, sovereign only: one net transaction per period, no deposit) |
+| `arrangement.discipline` | `prepay`, or `net-settle` (version 4, sovereign only: one net transaction per period, no deposit). `bflow-payer` and `bflow-payee` refuse a `net-settle` contract at start: no daemon runs the sovereign net step yet (it runs in `bflow-sim` and the tests) |
 | `arrangement.metered_directions` | non-empty, strictly ascending subset of `egress`, `ingress` |
 | `arrangement.billed_directions` | non-empty, strictly ascending subset of the metered directions |
 | `arrangement.leaf_schema` | `usage-v1`, `flow5-v1` or `bgw-v1` |
@@ -422,7 +422,7 @@ its keys are lab keys):
 | `pricing.rate_schedule_ref` | SHA-256 of the pinned schedule's canonical bytes, 64 lowercase hex |
 | `pricing.rate_schedule_summary` | optional; an informative object (the ref is normative), at most 8 KiB |
 | `pricing.rounding` | `ceil` only |
-| `pricing.minimum_settlement_sat` | at most the money supply (2.1e15) |
+| `pricing.minimum_settlement_sat` | at most the money supply (2.1e15). Under `net-settle`, a period's net change below it is carried forward and paid once the change carried reaches it, and always in the contract's last period and in the final period of a close |
 | `settlement.interval_sec` | the period, 1 to 31,622,400 (366 days) |
 | `settlement.interval_jitter_pct` | 0 to 99 |
 | `settlement.lookahead_periods` | 0 to 10,000 |
@@ -434,7 +434,7 @@ its keys are lab keys):
 | `enforcement.lapse_action` | `throttle` or `drop` |
 | `enforcement.delinquency_action` | `notify`, `suspend` or `close` |
 | `enforcement.dispute_window_sec` | 0 to 31,622,400 |
-| `enforcement.stale_windows` | version 4 only, required: 1 to 4, the credit windows a gate holds a stale control input before it throttles a funded payer (version 3 holds one) |
+| `enforcement.stale_windows` | version 4 only, required: 1 to 4, the credit windows a gate holds a stale control input before it throttles a funded payer (version 3 holds one). Under `net-settle` it is also the hold before an overdue period lapses the gate with `lapse_action` |
 | `segments` | an array, at most 64: `{effective_from, rate_schedule_ref}`, each starting after the previous one and before `expires_at`, on a period boundary |
 | `effective_from`, `expires_at` | canonical timestamps; `expires_at` after `effective_from` |
 

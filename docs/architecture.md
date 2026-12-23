@@ -46,7 +46,14 @@ the meter is synthetic (`meter.Flow5Synth`). A link settles by `prepay`
 v4 `net-settle` discipline, by one net transaction per period from the net
 payer's wallet, checked by the net payee against its own net summary
 (`Sovereign.Step`; [protocol.md](protocol.md#net-settlement-sovereign)).
-Net-settle half-channels hold no deposit.
+Net-settle half-channels hold no deposit. A period counts as paid once its
+net transaction is on chain to the confirmation depth; an unpaid period
+lapses the payee half's gate after the stale hold, and a close pays every
+period through the one holding the close time before the halves close.
+`Sovereign.Step` runs in `bflow-sim` and the tests only: a station refuses a
+net-settle contract unless its configuration says the process runs that
+step (`station.Config.NetSettle`), so `bflow-payer` and `bflow-payee`
+refuse one at start.
 
 ## Stations
 
@@ -235,7 +242,8 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   `lookahead_periods` periods, at least one; `stale_windows` is a contract
   version 4 term, 1 to 4, and 1 for a version 3 contract), then throttles a
   funded payer, and never drops or escalates on an outage alone (design
-  decision F7, ruling O42). An agent whose payee key window
+  decision F7, ruling O42). A net-settle payee half's unpaid period is not
+  an outage: past the same hold its gate lapses with `lapse_action`. An agent whose payee key window
   is exhausted cannot verify payment, so it treats that the same way and
   evaluates nothing meanwhile, not even its last verified commitment against
   its growing meter (design decision F8).
