@@ -105,3 +105,57 @@ func TestFlow5TapHTTP(t *testing.T) {
 		t.Fatal("a tap on a usage-v1 contract")
 	}
 }
+
+// A site gateway that restarts serves a new epoch with its counters from
+// zero: the tap re-reads the new ring from its start, and the meter counts
+// the new epoch's cumulative as fresh usage on top of the channel's.
+func TestFlow5TapEpochChange(t *testing.T) {
+	raw, err := os.ReadFile("testdata/flow5-tap.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.TrimSpace(raw)
+	const restarted = `{"cursor":1,"epoch":1790553725000000000,"records":[{"leaves":[{"bytes_ab":500,"bytes_ab_cumulative":500,` +
+		`"bytes_ba":0,"bytes_ba_cumulative":0,"dport":0,"dst":"::","first_seen":1790553725,"last_seen":1790553725,` +
+		`"link":"bgw-2888ae515305e0e713b47bbcf6d623b8","packets_ab":1,"packets_ab_cumulative":1,"packets_ba":0,` +
+		`"packets_ba_cumulative":0,"proto":0,"schema":"flow5-v1","sport":0,"src":"::"}],` +
+		`"period_end":"2026-09-28T00:03:00Z","period_start":"2026-09-28T00:02:00Z","seq":1}],"v":1}`
+	reads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads++
+		if reads == 1 {
+			_, _ = w.Write(body)
+			return
+		}
+		// Restarted: a new epoch, its cursor from one again.
+		_, _ = w.Write([]byte(restarted))
+	}))
+	defer srv.Close()
+	c := flow5TapContract(flowLinkBA)
+	tap, err := NewBgwTapHTTP(BgwTapConfig{Contract: c, URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newMeter(t, c)
+	if n, err := Pump(context.Background(), tap, m); err != nil || n != 2 {
+		t.Fatalf("first epoch: %d %v", n, err)
+	}
+	if n, err := Pump(context.Background(), tap, m); err != nil || n != 1 {
+		t.Fatalf("new epoch: %d %v", n, err)
+	}
+	if st := tap.Stats(); st.EpochResets != 1 {
+		t.Fatalf("tap stats %+v", st)
+	}
+	for p := uint64(1); p <= 2; p++ {
+		if _, err := m.Close(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ls, err := m.Close(3)
+	if err != nil || len(ls) != 1 {
+		t.Fatalf("period 3: %v %v", ls, err)
+	}
+	if f := ls[0].(leaf.Flow5V1); f.BytesAB != 500 || f.BytesABCumulative != 2500 {
+		t.Fatalf("after the counter reset: %+v", f)
+	}
+}
