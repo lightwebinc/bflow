@@ -179,6 +179,10 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "bflow-payer: contract:", err)
 			return 2
 		}
+		if cfg.Contract.NetSettle() {
+			fmt.Fprintln(os.Stderr, "bflow-payer: contract:", station.ErrNetSettleDaemon)
+			return 2
+		}
 		if st, err = station.NewPayer(cfg); err != nil {
 			fmt.Fprintln(os.Stderr, "bflow-payer:", err)
 			return 1
