@@ -338,9 +338,11 @@ and no coin is lost. There is no refusal message: silence is the refusal.
 
 - The payee waits `ReanchorWait` (30 seconds by default) from its signature,
   or until the leg reaches its refund window, whichever is first. It then
-  asks the chain what spent leg k. If that is the re-anchor it signed, the
-  payer broadcast it without sending step 6: the payee reads the payer's
-  signature from the chain and carries on as if the message had come.
+  asks its chain view what spent leg k. If that is the re-anchor it signed,
+  and both signatures on it verify, the payer broadcast it without sending
+  step 6: the payee reads the payer's signature from it and carries on as
+  if the message had come. A spender whose signatures do not verify is not
+  believed, whatever the chain view says of it.
   Otherwise it completes the best commitment it holds on leg k and
   broadcasts that, the ordinary settlement with the rest paid to the
   payer's change key. Only once the chain has taken the commitment does it
@@ -379,9 +381,14 @@ and no coin is lost. There is no refusal message: silence is the refusal.
 A payer that broadcasts the settlement before step 4 holds no refund of its
 output 2. That is the payer's own loss to risk: the payee is paid the same
 by either transaction. The payee finds the spender when its wait runs out,
-sees that it is the settlement it signed, and records it as the leg's
-settlement. It opens no leg on an output whose refund it never
-counter-signed.
+or when the chain refuses its own settlement of the leg. It checks that the
+spender pays it what its commitment pays and that the leg's two signatures
+verify on it. Only then does it take the spender as the leg's settlement
+(`reanchor_by_payer`): it keeps the transaction, sends it to the chain
+itself, and follows it to `confirmation_depth` like a settlement of its
+own. It opens no leg on an output whose refund it never counter-signed. A
+spender that fails either check changes nothing: the payee's own settlement
+stays on file and is broadcast again at each step.
 
 The payer re-anchors a leg only while that is worth it and within its cap:
 

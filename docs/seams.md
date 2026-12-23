@@ -298,8 +298,30 @@ Known limits:
 - **A payer that broadcasts early risks its own remainder.** The payer can
   broadcast the settlement from the moment it has the payee's signature.
   Before the refund of output 2 is counter-signed it holds no way to take
-  that output back alone. The payee is paid the same either way and takes
-  the transaction as the leg's settlement.
+  that output back alone. The payee is paid the same either way. It takes
+  the transaction as the leg's settlement once the leg's two signatures
+  verify on it, sends it to the chain itself and follows it to depth.
+- **A chain view that shows no spender can stall a re-anchor.** The payee
+  learns of a re-anchor the payer broadcast without a word only from its
+  chain view. If the view does not show the spender (or names one whose
+  signatures do not verify, which the payee ignores) while the chain
+  refuses the payee's commitment as a double spend, the payee keeps both
+  the re-anchor and the commitment and tries again at each step. Nothing
+  moves until the view shows the spender or the payer's release arrives. No
+  coin is lost: the re-anchor pays the payee the same, and the payer holds
+  its refunds. The channel is stalled, and the gate acts as it does for any
+  payer whose commitments stop.
+- **Two settlements of one leg on the network at once.** When the payee's
+  wait runs out it offers the chain its commitment, and gives the re-anchor
+  up as soon as a broadcaster takes it. If the payer's re-anchor reached
+  other miners at the same moment, either can be mined. If the re-anchor
+  wins, the payee has recorded a commitment that never confirms and has
+  dropped the leg the re-anchor made; the payer waits for a settlement
+  notice it can verify and does not get one. Both are paid what they are
+  owed: the payee by output 0 of the re-anchor, the payer by its refund of
+  output 2 at that leg's lock time. The channel does not continue, the
+  payee's record names a transaction that is not on chain, and the audit
+  reports it. An operator opens a new channel.
 - **One re-anchor at a time.** The next re-anchor waits until both sides
   have verified the one before to `confirmation_depth`. A settle request
   that comes sooner is answered then. Commitments are not held up by it.
