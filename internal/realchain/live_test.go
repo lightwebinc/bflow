@@ -13,6 +13,7 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
+	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/station"
 )
@@ -170,6 +171,13 @@ func TestLiveChannel(t *testing.T) {
 // settings name, funded by the wallet within a budget of one leg.
 func liveRig(t *testing.T, name string) (r *rig, cfg Config, w *Wallet, wait time.Duration, block func()) {
 	t.Helper()
+	return liveRigWith(t, name, testNeed, reanchoring)
+}
+
+// liveRigWith is liveRig with the wallet's budget and the channel's options
+// named.
+func liveRigWith(t *testing.T, name string, budget uint64, opt func(*contract.Contract, *station.Policy)) (r *rig, cfg Config, w *Wallet, wait time.Duration, block func()) {
+	t.Helper()
 	if os.Getenv("BFLOW_LIVE") != "1" {
 		t.Skip("set BFLOW_LIVE=1 (and BFLOW_LIVE_HEADERS, _SETTLE, _VIEW, _WALLET) to run on a real chain")
 	}
@@ -200,7 +208,7 @@ func liveRig(t *testing.T, name string) (r *rig, cfg Config, w *Wallet, wait tim
 		t.Fatal(err)
 	}
 	payerD, payeeD := liveKey(t, name+"-payer"), liveKey(t, name+"-payee")
-	if w, err = OpenWallet(walletURL, payerD, testNeed, payerChain, cfg.Note); err != nil {
+	if w, err = OpenWallet(walletURL, payerD, budget, payerChain, cfg.Note); err != nil {
 		t.Fatal(err)
 	}
 	keep := w.Keep
@@ -218,7 +226,7 @@ func liveRig(t *testing.T, name string) (r *rig, cfg Config, w *Wallet, wait tim
 		t.Fatal(err)
 	}
 	t.Logf("header source tip %d; payer %s, payee %s", tip, keys.PubKeyHex(payerD.IdentityKey()), keys.PubKeyHex(payeeD.IdentityKey()))
-	r = newRig(t, ctx, payerD, payeeD, payerChain, payeeChain, w, reanchoring)
+	r = newRig(t, ctx, payerD, payeeD, payerChain, payeeChain, w, opt)
 	t.Logf("channel %s", r.c.ChannelID)
 	block = func() {
 		select {
@@ -284,6 +292,30 @@ func liveSums(t *testing.T, rep *station.AuditReport) (fees, change uint64) {
 		t.Fatalf("deposit %d: paid %d, fees %d, change %d", testDeposit, rep.PaidSat, fees, change)
 	}
 	return fees, change
+}
+
+// TestLiveRoll runs one prepaid channel on a real chain across a leg roll:
+// the payee asks to settle leg 1, the wallet funds leg 2, and once leg 2 is
+// in a block the payee settles leg 1. The payer pays on leg 2 at once,
+// before that settlement is mined, and the gate stays funded; the
+// settlement is verified at the next block, the channel is closed, and a
+// chain that only reads audits it. It takes the settings TestLiveChannel
+// does, spends the coin of two legs (about 14,200 sat from the wallet, plus
+// the wallet's own fees) and waits for four of the chain's blocks. It mines
+// nothing.
+func TestLiveRoll(t *testing.T) {
+	r, cfg, w, wait, block := liveRigWith(t, "roll", 2*testNeed, rolling)
+	r.runRoll(wait, block, false)
+	if w.Asked() != 2*testNeed {
+		t.Fatalf("the wallet was asked for %d sat, want %d in two payments", w.Asked(), 2*testNeed)
+	}
+	reader, err := OpenReader(r.ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := r.auditChannel(reader, r.payeeState(), "commitment", "close")
+	r.auditChannel(reader, r.pcfg.StatePath, "commitment", "close")
+	t.Logf("wallet asked for %d sat in all, twice; %d sat paid to the payee's keys in two settlements", w.Asked(), rep.PaidSat)
 }
 
 // TestLiveClaim runs the same channel through two cooperative re-anchors,
