@@ -54,7 +54,7 @@ invariants
   ok   gate closed                        feed: closed/dropped; the verify-only agent verified the close commitment and reads closed/dropped
   ...
   ok   sovereign link closed              both half-channels closed once period 6, the one holding the close time, was reconciled and paid; net settlement holds no channel funds
-  ok   sovereign net transactions agreed  6 of 6 periods: 1 net transactions, byte for byte the same on both stations, each settled to a fresh key; 5 periods paid nothing (netted to zero, or a change below the 546 sat minimum carried forward)
+  ok   sovereign net transactions agreed  6 of 6 periods: 1 net transactions, the same txid and height on both stations, each settled to a fresh key; 5 periods paid nothing (netted to zero, or a change below the 546 sat minimum carried forward)
   ok   sovereign net payments sum         net payments through period 6 sum to -538 sat A to B, the reconciled difference is -538 sat
 
 RESULT: PASS (37 of 39 invariants held)

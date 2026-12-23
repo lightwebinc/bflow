@@ -1,11 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"path/filepath"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/canon"
@@ -219,10 +219,10 @@ func (s *sim) sovereignLink() error {
 	}
 	closed := ab.payer.Info().Closed && ba.payer.Info().Closed && stA.Paid.Info().Closed && stB.Paid.Info().Closed
 	r.check(closed, "sovereign link closed", "both half-channels closed once period %d, the one holding the close time, was reconciled and paid; net settlement holds no channel funds", final)
-	// Every net transaction: both stations hold the same bytes, it pays the
-	// period's net from the net payer to a fresh key of the net payee and is
-	// settled on chain, and the signed payments sum to the reconciled
-	// difference.
+	// Every net transaction: both stations hold the same txid at the same
+	// height, settled; the chain's copy pays the period's net from the net
+	// payer to a fresh key of the net payee; and the signed payments sum to
+	// the reconciled difference.
 	sameTx, paid, zero := uint64(0), 0, 0
 	var signed int64
 	fresh := map[string]bool{}
@@ -235,8 +235,12 @@ func (s *sim) sovereignLink() error {
 			ok = va.Sat == 0 && va.Txid == "" && vb.Txid == "" && vb.Payer == "none"
 			zero++
 		default:
-			tx, err := transaction.NewTransactionFromBytes(va.Raw)
-			ok = err == nil && va.State == "settled" && vb.State == "settled" && va.Doc == vb.Doc && bytes.Equal(va.Raw, vb.Raw) &&
+			var tx *transaction.Transaction
+			id, err := chainhash.NewHashFromHex(va.Txid)
+			if err == nil {
+				tx, err = s.chain.Transaction(*id)
+			}
+			ok = err == nil && va.State == "settled" && vb.State == "settled" && va.Doc == vb.Doc && va.Txid == vb.Txid && va.Height == vb.Height &&
 				tx.Outputs[0].Satoshis == va.Sat && !fresh[tx.Outputs[0].LockingScript.String()]
 			if err == nil {
 				fresh[tx.Outputs[0].LockingScript.String()] = true
@@ -249,7 +253,7 @@ func (s *sim) sovereignLink() error {
 			} else {
 				signed -= int64(va.Sat)
 			}
-			r.line("  period %d net transaction %s: %d sat %s, the same bytes on both stations, settled", n, short(va.Txid), va.Sat, who)
+			r.line("  period %d net transaction %s: %d sat %s, the same txid and height on both stations, settled", n, short(va.Txid), va.Sat, who)
 		}
 		if ok {
 			sameTx++
@@ -259,7 +263,7 @@ func (s *sim) sovereignLink() error {
 	if !stA.SideA() {
 		pos = -pos // A to B
 	}
-	r.check(sameTx == final, "sovereign net transactions agreed", "%d of %d periods: %d net transactions, byte for byte the same on both stations, each settled to a fresh key; %d periods paid nothing (netted to zero, or a change below the %d sat minimum carried forward)",
+	r.check(sameTx == final, "sovereign net transactions agreed", "%d of %d periods: %d net transactions, the same txid and height on both stations, each settled to a fresh key; %d periods paid nothing (netted to zero, or a change below the %d sat minimum carried forward)",
 		sameTx, final, paid, zero, ab.payer.Contract().Pricing.MinimumSettlementSat)
 	r.check(through == final && signed == pos, "sovereign net payments sum", "net payments through period %d sum to %d sat A to B, the reconciled difference is %d sat", through, signed, pos)
 	return nil
