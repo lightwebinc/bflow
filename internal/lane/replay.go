@@ -230,7 +230,7 @@ func (r *Replay) Restore(st map[string]ReplayState) error {
 		w := &window{last: s.LastSeq, seen: map[string]bool{}}
 		ns := s.Nonces
 		if r.noNonces {
-			ns = nil
+			ns = nil // a mode switch drops them; lane_seq still refuses a replay
 		}
 		if len(ns) > r.nonces {
 			ns = ns[len(ns)-r.nonces:]

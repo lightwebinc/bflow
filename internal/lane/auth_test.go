@@ -3,6 +3,7 @@ package lane
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -14,7 +15,10 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/auth"
+	"github.com/bsv-blockchain/go-sdk/auth/certificates"
+	"github.com/bsv-blockchain/go-sdk/auth/utils"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/lightwebinc/bflow/core/keys"
@@ -193,6 +197,9 @@ func TestAuthMutual(t *testing.T) {
 		t.Fatal("dialer's peer is not the payee")
 	}
 	sc, got := p.next(t)
+	if sc.PeerKey() != nil {
+		t.Fatal("the listener reports the dialer's key before a message proved it")
+	}
 	e := sealAs(t, payer, 1)
 	if err := dc.Send(e); err != nil {
 		t.Fatal(err)
@@ -343,6 +350,143 @@ func TestAuthStrictKey(t *testing.T) {
 	}
 	if r := waitRecv(t, got); !errors.Is(r.err, ErrHandshake) || !errors.Is(r.err, ErrSessionMsg) {
 		t.Fatalf("want a refused key, got %v", r.err)
+	}
+}
+
+// TestAuthClaimNotProven: an unsigned initial request claiming the payer's
+// key opens a session, but the listener reports no peer key and sends
+// nothing; a general message under that claim that the payer did not sign
+// is refused, and no envelope gets through.
+func TestAuthClaimNotProven(t *testing.T) {
+	p := listenAuth(t, Auth{Wallet: sessionWallet(t, payee)})
+	raw, err := net.Dial("tcp", p.ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	sc, got := p.next(t)
+	req, _ := json.Marshal(&auth.AuthMessage{Version: auth.AUTH_VERSION, MessageType: auth.MessageTypeInitialRequest,
+		IdentityKey: payer.IdentityKey(), InitialNonce: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))})
+	if err := WriteFrame(raw, req, len(req)+1); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.SetReadDeadline(time.Now().Add(5 * time.Second))
+	b, err := ReadFrame(raw, 1<<16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp auth.AuthMessage
+	if err := json.Unmarshal(b, &resp); err != nil || resp.MessageType != auth.MessageTypeInitialResponse {
+		t.Fatalf("no initial response: %v", err)
+	}
+	if sc.PeerKey() != nil || sc.PeerCertificates() != nil {
+		t.Fatal("an unsigned claim is reported as the peer key")
+	}
+	if err := sc.Send(sealAs(t, payee, 1)); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("the listener sends on a claim: %v", err)
+	}
+
+	env, _ := sealAs(t, payer, 1).Encode()
+	h := sha256.Sum256(env)
+	sig, err := keys.LabKey("mallory").Sign(h[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	gm, _ := json.Marshal(&auth.AuthMessage{Version: auth.AUTH_VERSION, MessageType: auth.MessageTypeGeneral,
+		IdentityKey: payer.IdentityKey(), Nonce: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32)),
+		YourNonce: resp.InitialNonce, Payload: env, Signature: sig.Serialize()})
+	if err := WriteFrame(raw, gm, len(gm)+1); err != nil {
+		t.Fatal(err)
+	}
+	r := waitRecv(t, got)
+	if r.e != nil || !errors.Is(r.err, ErrSessionMsg) || !errors.Is(r.err, auth.ErrInvalidSignature) {
+		t.Fatalf("want a refused signature and no envelope, got %v", r.err)
+	}
+	if sc.PeerKey() != nil {
+		t.Fatal("a refused message proved the claim")
+	}
+}
+
+// TestAuthBigFirstFrame: before the handshake, a frame is bound by the
+// handshake bound, so a 3 MB first frame is refused on its length alone.
+func TestAuthBigFirstFrame(t *testing.T) {
+	p := listenAuth(t, Auth{Wallet: sessionWallet(t, payee)})
+	raw, err := net.Dial("tcp", p.ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	_, got := p.next(t)
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], 3<<20)
+	if _, err := raw.Write(append(hdr[:], bytes.Repeat([]byte{'{'}, 1024)...)); err != nil {
+		t.Fatal(err)
+	}
+	if r := waitRecv(t, got); !errors.Is(r.err, ErrHandshake) || !errors.Is(r.err, ErrFrameTooLarge) {
+		t.Fatalf("want a frame refused on its length, got %v", r.err)
+	}
+}
+
+// labCert issues a certificate for subject by a lab certifier, its field
+// revealed to verifier.
+func labCert(t *testing.T, subject *keys.LocalDeriver, verifier *ec.PublicKey) *certificates.VerifiableCertificate {
+	t.Helper()
+	ctx := context.Background()
+	certifier, err := wallet.NewCompletedProtoWallet(keys.LabKey("certifier"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw, err := wallet.NewCompletedProtoWallet(keys.LabKey("payee"))
+	if err != nil || !keys.LabKey("payee").PubKey().IsEqual(subject.IdentityKey()) {
+		t.Fatalf("subject wallet: %v", err)
+	}
+	typ := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))
+	mc, err := certificates.IssueCertificateForSubject(ctx, certifier.ProtoWallet,
+		wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: subject.IdentityKey()},
+		map[string]string{"name": "lab payee"}, typ,
+		func(string) (*transaction.Outpoint, error) { return &transaction.Outpoint{}, nil }, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr, err := certificates.CreateKeyringForVerifier(ctx, sw.ProtoWallet,
+		wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: keys.LabKey("certifier").PubKey()},
+		wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: verifier},
+		mc.Fields, []wallet.CertificateFieldNameUnder50Bytes{"name"}, mc.MasterKeyring, mc.SerialNumber, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return certificates.NewVerifiableCertificate(&mc.Certificate, kr)
+}
+
+// TestAuthCertificates: a listener with certificates answers a request for
+// them once the session is up, and the dialer keeps what it presented in
+// PeerCertificates. The certificates widen the frame bounds by their size.
+func TestAuthCertificates(t *testing.T) {
+	cert := labCert(t, payee, payer.IdentityKey())
+	p := listenAuth(t, Auth{Wallet: sessionWallet(t, payee), Certificates: []*certificates.VerifiableCertificate{cert}})
+	dc, _, err := dialTap(t, p, Auth{Wallet: sessionWallet(t, payer), Peer: payee.IdentityKey()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, _ := p.next(t)
+	if sc.auth.hsMax <= authOverhead || sc.wmax < authFrameMax(sc.lim.MaxFrame) {
+		t.Fatalf("bounds: handshake %d, write %d", sc.auth.hsMax, sc.wmax)
+	}
+	if len(dc.PeerCertificates()) != 0 {
+		t.Fatal("certificates before any were asked")
+	}
+	_ = recvAsync(dc) // hands the certificate response to go-sdk
+	req := utils.RequestedCertificateSet{Certifiers: []*ec.PublicKey{keys.LabKey("certifier").PubKey()}}
+	if err := dc.auth.peer.RequestCertificates(context.Background(), payee.IdentityKey(), req, 5000); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(dc.PeerCertificates()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := dc.PeerCertificates()
+	if len(got) != 1 || got[0].SerialNumber != cert.SerialNumber {
+		t.Fatalf("peer certificates: %d", len(got))
 	}
 }
 

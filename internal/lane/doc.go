@@ -22,7 +22,9 @@
 //     carries each envelope as the payload of a BRC-103 general message on a
 //     mutually authenticated session (go-sdk's auth.Peer, auth.go); the
 //     dialer names the peer key it accepts, every identity key passes the
-//     strict gate before go-sdk parses it, and an envelope whose sender is
+//     strict gate before go-sdk parses it, a listener holds the dialer's
+//     key as a claim until a general message verifies under it (PeerKey),
+//     handshake frames are bound small, and an envelope whose sender is
 //     not the session's peer is refused. SessionPlain is the bare lane.
 //   - Connections: loopback only (Listen and Dial refuse anything else),
 //     with per-connection limits: the frame bound, an idle deadline, a

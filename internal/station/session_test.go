@@ -3,6 +3,7 @@ package station
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,6 +128,59 @@ func TestSessionForgeryStopsAtLane(t *testing.T) {
 	}
 	if qi := q.Info(); qi.Reconciled != 3 || qi.Gate.Action != enforce.ActionFunded || qi.BestSeq < 3 {
 		t.Fatalf("after reconnect: %+v", qi)
+	}
+}
+
+// TestSessionPeerBackstop: the station's own session-peer check, which the
+// lane's sender check keeps out of reach on a live lane, refuses an envelope
+// that arrives on a session whose proven peer is not the contract's
+// counterparty, and charges the connection.
+func TestSessionPeerBackstop(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	q := r.payee()
+	impostor := keys.LabDeriver("impostor")
+	iw, err := impostor.SessionWallet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := lane.ListenAuth("127.0.0.1:0", lane.Limits{}, 0, lane.Auth{Wallet: iw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			_, _, _ = c.Recv()
+		}
+	}()
+	pw, err := r.pcfg.Deriver.(*keys.LocalDeriver).SessionWallet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := lane.DialAuth(r.ctx, ln.Addr().String(), lane.Limits{}, lane.Auth{Wallet: pw, Peer: impostor.IdentityKey()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if pk := c.PeerKey(); pk == nil || !pk.IsEqual(impostor.IdentityKey()) {
+		t.Fatal("the session's peer is not the impostor")
+	}
+	e, err := lane.Seal(lane.DeriverSigner{D: r.pcfg.Deriver}, q.Channel(), lane.TypeMeterSummary, lane.MaxSeqStep, r.clock.Now(), []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	q.inConn = c
+	ok := q.admitLocked(e, false)
+	q.inConn = nil
+	evs := append([]Event(nil), q.snap.Events...)
+	q.mu.Unlock()
+	if ok {
+		t.Fatal("an envelope on another identity's session was admitted")
+	}
+	if last := evs[len(evs)-1]; last.Kind != "lane_refused" || !strings.Contains(last.Detail, "session peer") {
+		t.Fatalf("refused for the wrong reason: %+v", last)
 	}
 }
 

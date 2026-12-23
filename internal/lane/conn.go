@@ -124,16 +124,18 @@ func NewConn(c net.Conn, lim Limits) *Conn {
 }
 
 // newAuthConn wraps an established connection as a BRC-103 connection; the
-// handshake has not run.
+// handshake has not run. Until it has, frames are read under the small
+// handshake bound; bind raises the bound for general messages.
 func newAuthConn(c net.Conn, lim Limits, a Auth) (*Conn, error) {
 	lim = lim.withDefaults()
-	m := authFrameMax(lim.MaxFrame)
-	cn := &Conn{c: c, lim: lim, rmax: m, wmax: m, out: make(chan outFrame, lim.Outbox), done: make(chan struct{})}
+	cn := &Conn{c: c, lim: lim, out: make(chan outFrame, lim.Outbox), done: make(chan struct{})}
 	s, err := newSession(cn, a)
 	if err != nil {
 		return nil, err
 	}
 	cn.auth = s
+	cn.rmax = s.hsMax
+	cn.wmax = max(authFrameMax(lim.MaxFrame), s.hsMax)
 	go cn.writer()
 	return cn, nil
 }

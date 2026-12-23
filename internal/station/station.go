@@ -913,8 +913,9 @@ func (s *Station) admitLocked(e *lane.Envelope, lazy bool) bool {
 		_ = s.faultLocked("channel mismatch")
 		return false
 	}
-	// On a BRC-103 session the session's peer key must be the contract's
-	// counterparty (the lane has already bound the envelope's sender to it).
+	// On a BRC-103 session the session's proven peer key must be the
+	// contract's counterparty. A backstop: the lane has already bound the
+	// envelope's sender to that key.
 	if s.inConn != nil {
 		if pk := s.inConn.PeerKey(); pk != nil && !pk.IsEqual(s.peer) {
 			_ = s.faultLocked("session peer is not the contract's counterparty")
