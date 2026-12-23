@@ -62,6 +62,7 @@ func (s *sim) sovereignLink() error {
 		c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(to.IdentityKey()), Role: "station"}
 		qcfg := s.payeeCfg
 		qcfg.Deriver, qcfg.Board, qcfg.Policy.AcceptContract, qcfg.Escalator = to, nil, nil, nil
+		qcfg.NetSettle = true // this process runs the sovereign net step
 		sv, err := station.NewServer(ctx, qcfg, filepath.Join(s.opt.Dir, "sovereign-"+label))
 		if err != nil {
 			return nil, err
@@ -71,6 +72,7 @@ func (s *sim) sovereignLink() error {
 		}
 		pcfg := s.payerCfg
 		pcfg.Deriver, pcfg.Contract = from, c
+		pcfg.NetSettle = true
 		pcfg.Wallet = &station.LabWallet{D: from, F: s.faucet}
 		pcfg.StatePath = filepath.Join(s.opt.Dir, "sovereign-"+label+"-payer.json")
 		py, err := station.NewPayer(pcfg)
@@ -201,14 +203,30 @@ func (s *sim) sovereignLink() error {
 		}
 	}
 	r.check(funded, "sovereign halves funded", "each station's payee half gates its own interface: both funded after %d periods, both reconciled", sovPeriods)
+	// Close: each station closes its paying half once the period holding
+	// the close time is reconciled, recorded and paid; that final period
+	// pays whatever change is still carried below the settlement minimum.
+	for _, st := range []station.Sovereign{stA, stB} {
+		if err := st.Close(ctx, "link_end"); err != nil {
+			return fmt.Errorf("close %s: %w", st.Pays.Channel(), err)
+		}
+	}
+	_, final := stA.Closing()
+	_, end, _ := summary.PeriodBounds(ab.payer.Contract(), final)
+	s.clock.Set(end.Add(exGrace + time.Second))
+	if err := step(); err != nil {
+		return err
+	}
+	closed := ab.payer.Info().Closed && ba.payer.Info().Closed && stA.Paid.Info().Closed && stB.Paid.Info().Closed
+	r.check(closed, "sovereign link closed", "both half-channels closed once period %d, the one holding the close time, was reconciled and paid; net settlement holds no channel funds", final)
 	// Every net transaction: both stations hold the same bytes, it pays the
 	// period's net from the net payer to a fresh key of the net payee and is
 	// settled on chain, and the signed payments sum to the reconciled
 	// difference.
-	sameTx, paid, zero := 0, 0, 0
+	sameTx, paid, zero := uint64(0), 0, 0
 	var signed int64
 	fresh := map[string]bool{}
-	for n := uint64(1); n <= sovPeriods; n++ {
+	for n := uint64(1); n <= final; n++ {
 		va, vb, ok := netView(stA, n), netView(stB, n), true
 		switch {
 		case va == nil || vb == nil:
@@ -241,18 +259,9 @@ func (s *sim) sovereignLink() error {
 	if !stA.SideA() {
 		pos = -pos // A to B
 	}
-	r.check(sameTx == sovPeriods, "sovereign net transactions agreed", "%d of %d periods: %d net transactions, byte for byte the same on both stations, each settled to a fresh key; %d periods netted to zero with no transaction", sameTx, sovPeriods, paid, zero)
-	r.check(through == sovPeriods && signed == pos, "sovereign net payments sum", "net payments through period %d sum to %d sat A to B, the reconciled difference is %d sat", through, signed, pos)
-	for _, st := range []station.Sovereign{stA, stB} {
-		if err := st.Close(ctx, "link_end"); err != nil {
-			return fmt.Errorf("close %s: %w", st.Pays.Channel(), err)
-		}
-	}
-	if err := step(); err != nil {
-		return err
-	}
-	closed := ab.payer.Info().Closed && ba.payer.Info().Closed && stA.Paid.Info().Closed && stB.Paid.Info().Closed
-	r.check(closed, "sovereign link closed", "both half-channels closed; net settlement holds no channel funds, so nothing more is paid at close")
+	r.check(sameTx == final, "sovereign net transactions agreed", "%d of %d periods: %d net transactions, byte for byte the same on both stations, each settled to a fresh key; %d periods paid nothing (netted to zero, or a change below the %d sat minimum carried forward)",
+		sameTx, final, paid, zero, ab.payer.Contract().Pricing.MinimumSettlementSat)
+	r.check(through == final && signed == pos, "sovereign net payments sum", "net payments through period %d sum to %d sat A to B, the reconciled difference is %d sat", through, signed, pos)
 	return nil
 }
 

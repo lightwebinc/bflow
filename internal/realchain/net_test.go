@@ -106,9 +106,9 @@ func TestLiveNet(t *testing.T) {
 		c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(from.IdentityKey()), Role: "station"}
 		c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(to.IdentityKey()), Role: "station"}
 		qcfg := station.Config{Role: contract.RolePayee, Deriver: to, Schedules: sch, Chain: toChain, Now: clock.Now, Policy: pol, Log: logf,
-			Board: enforce.NewBoard(enforce.Throttle{BytesPerSecond: 1000}, clock.Now)}
+			Board: enforce.NewBoard(enforce.Throttle{BytesPerSecond: 1000}, clock.Now), NetSettle: true}
 		pcfg := station.Config{Role: contract.RolePayer, Deriver: from, Schedules: sch, Chain: fromChain, Now: clock.Now, Policy: pol, Log: logf,
-			Contract: c, StatePath: filepath.Join(dir, label+"-payer.json"), Wallet: w}
+			Contract: c, StatePath: filepath.Join(dir, label+"-payer.json"), Wallet: w, NetSettle: true}
 		h := &netSide{c: c}
 		var err error
 		if h.sv, err = station.NewServer(ctx, qcfg, filepath.Join(dir, label+"-payee")); err != nil {
@@ -299,17 +299,17 @@ func TestLiveNet(t *testing.T) {
 			t.Fatalf("gate %+v", g)
 		}
 	}
+	// Close: each paying half closes once period 3, the one holding the
+	// close time, is reconciled, recorded and paid (nothing moves in it).
 	for _, s := range []station.Sovereign{stA, stB} {
 		if err := s.Close(ctx, "test"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	step()
-	for _, s := range []station.Sovereign{stA, stB} {
-		if !s.Pays.Info().Closed || !s.Paid.Info().Closed {
-			t.Fatalf("not closed: %+v", s.Paid.Info())
-		}
-	}
+	period(3, 0, 0)
+	until("both stations closed", func() bool {
+		return stA.Pays.Info().Closed && stA.Paid.Info().Closed && stB.Pays.Info().Closed && stB.Paid.Info().Closed
+	})
 	t.Logf("net payments sum to %d sat A to B, the reconciled difference; wallets asked for %d sat (A) and %d sat (B)", signed, wA.Asked(), wB.Asked())
 }
 
