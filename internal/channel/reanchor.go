@@ -365,8 +365,12 @@ func (p *Payee) SignReanchor(m *ReanchorPropose, height uint32) (*ReanchorSigned
 		return nil, fmt.Errorf("%w: seq %d is not the best commitment on leg %d", ErrReanchor, m.Seq, m.Leg)
 	}
 	p.observeLocked(height)
-	if h := p.heightLocked(); uint64(h)+1+uint64(p.pol.SafetyBlocks) >= uint64(l.RefundLockTime) {
-		return nil, fmt.Errorf("%w: leg %d at tip %d, refund lock time %d", ErrLegRefundWindow, m.Leg, h, l.RefundLockTime)
+	// A re-anchor has to be completed, broadcast and mined to depth before
+	// the leg's refund can be: the leg must have as many blocks left as a
+	// newly opened leg is asked for (MinRefundBlocks), not just the safety
+	// margin a commitment needs.
+	if h := p.heightLocked(); uint64(h)+uint64(p.reanchorMarginLocked()) > uint64(l.RefundLockTime) {
+		return nil, fmt.Errorf("%w: leg %d at tip %d, refund lock time %d: too few blocks left for a re-anchor", ErrLegRefundWindow, m.Leg, h, l.RefundLockTime)
 	}
 	next, err := keys.PayeeLegKeys(p.signer, p.t.Payer, p.t.Channel, m.Leg+1)
 	if err != nil {
@@ -384,6 +388,43 @@ func (p *Payee) SignReanchor(m *ReanchorPropose, height uint32) (*ReanchorSigned
 	p.freezeLocked(l)
 	l.re = &payeeReanchor{seq: m.Seq, tx: tx, sig: sig, out2: tx.Outputs[ReanchorVout].Satoshis}
 	return &ReanchorSigned{Leg: m.Leg, Seq: m.Seq, PayeeSig: append([]byte(nil), sig...)}, nil
+}
+
+// reanchorMarginLocked is how many blocks a leg must have left before its
+// refund lock time for the payee to sign a re-anchor of it.
+func (p *Payee) reanchorMarginLocked() uint32 {
+	if m := p.pol.SafetyBlocks + 1; m > p.pol.MinRefundBlocks {
+		return m
+	}
+	return p.pol.MinRefundBlocks
+}
+
+// ReanchorOnChain looks at a transaction that spent the funding output of
+// the leg being re-anchored. When it is the re-anchor settlement this payee
+// signed (the same transaction but for its unlocking script), it returns the
+// REANCHOR_COMPLETE the payer never sent, read from the chain: the payer
+// completed and broadcast the settlement itself, which it can do from the
+// moment it holds the payee's signature. Anything else is not the re-anchor.
+func (p *Payee) ReanchorOnChain(leg uint32, spender *transaction.Transaction) (*ReanchorComplete, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.reanchorLocked()
+	if l == nil || l.Index != leg || spender == nil || len(spender.Inputs) != 1 || spender.Inputs[0].UnlockingScript == nil {
+		return nil, false
+	}
+	bare := spender.ShallowClone()
+	bare.Inputs[0].UnlockingScript = nil
+	want := l.re.tx.ShallowClone()
+	want.Inputs[0].UnlockingScript = nil
+	if !bytes.Equal(bare.Bytes(), want.Bytes()) {
+		return nil, false
+	}
+	chunks, err := spender.Inputs[0].UnlockingScript.Chunks()
+	if err != nil || len(chunks) != 3 || len(chunks[1].Data) < 2 || len(chunks[1].Data) > MaxSigBytes+1 {
+		return nil, false
+	}
+	sig := chunks[1].Data
+	return &ReanchorComplete{Leg: leg, PayerSig: append([]byte(nil), sig[:len(sig)-1]...)}, true
 }
 
 // checkReanchorOpenLocked holds a CHANNEL_OPEN to the re-anchor the payee

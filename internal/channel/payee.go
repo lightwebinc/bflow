@@ -184,6 +184,11 @@ type Payee struct {
 	bad     uint32
 	ecdsa   uint64
 	tip     uint32
+	// acked is every funding outpoint whose refund this payee ever
+	// counter-signed, kept for the life of the channel, legs given up
+	// included: a second refund of the same output (another lock time, the
+	// same leg keys) is never counter-signed.
+	acked map[transaction.Outpoint]uint32
 }
 
 // NewPayee starts the payee's side of c. signer may be nil (verify-only);
@@ -276,6 +281,13 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 			return nil, fmt.Errorf("%w: funding outpoint already used by leg %d", ErrOpen, l.Index)
 		}
 	}
+	if was, ok := p.acked[o.FundingOutpoint]; ok {
+		// A leg given up (a re-anchor not completed) left a counter-signed
+		// refund of this output with the payer. A second one, at another
+		// lock time, would let the payer take the deposit back at the
+		// earlier of the two while this side counts on the later.
+		return nil, fmt.Errorf("%w: a refund of this funding outpoint was already counter-signed (leg %d)", ErrOpen, was)
+	}
 	lk, err := keys.PayeeLegKeys(p.signer, p.t.Payer, p.t.Channel, o.Leg)
 	if err != nil {
 		return nil, err
@@ -310,6 +322,10 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 		return nil, err
 	}
 	p.legs[o.Leg] = &payeeLeg{Leg: leg, reanchorOf: o.ReanchorOf}
+	if p.acked == nil {
+		p.acked = map[transaction.Outpoint]uint32{}
+	}
+	p.acked[o.FundingOutpoint] = o.Leg
 	p.next++
 	p.observeLocked(height)
 	return &OpenAck{Leg: o.Leg, PayeeRefundSig: sig}, nil
