@@ -137,6 +137,7 @@ func run(args []string) int {
 	}
 	if real.Real() {
 		cfg.WalletBudgetSat = real.WalletBudget
+		cfg.ClearWalletHold = real.WalletClearHold
 	}
 	var st *station.Station
 	if _, err := os.Stat(*statePath); err == nil {

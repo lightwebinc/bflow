@@ -432,7 +432,8 @@ What to expect when a part is missing or wrong:
 | `header source ...: tip header ...: headers: header fails its proof of work`, exit 2 | a test chain's header source that serves header fields, without `-regtest` |
 | `wallet: realchain: wallet budget reached` in the payer's log | the next leg would take more than `-wallet-budget`; restart with a larger one to let legs roll |
 | `wallet: wirewallet: the wallet URL must be loopback`, exit 2 | the wallet must be on this host |
-| `the wallet may have paid and the payment is not held; not asking again` | the payer stopped asking the wallet; the line names the key id the coin is at |
+| `the wallet may have paid and the payment is not held; not asking again` | the payer holds and asks the wallet for nothing; the line names the key id the coin is at. The hold outlives a restart: look for the payment in the wallet, then start once with `-wallet-clear-hold` |
+| `contract_dead` in the payer's log | no first leg was under way within 30 minutes of the acceptance; propose a new channel |
 | `broadcast ... failed, kept for retry` | the broadcaster or the network did not take a transaction; it is sent again every tick |
 
 **The live test.** `internal/realchain` has one test that runs a whole

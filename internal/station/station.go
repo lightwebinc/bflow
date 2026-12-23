@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,6 +44,10 @@ const (
 	StatusAccepted = "accepted"
 	StatusRejected = "rejected"
 	StatusClosed   = "closed"
+	// StatusDead is a payer's accepted contract whose first leg was not
+	// under way within Policy.FirstLegWindow: the payee has dropped it or
+	// soon will, so nothing more is paid into it.
+	StatusDead = "dead"
 )
 
 // Policy holds a station's PoC parameters. None is a commercial term: the
@@ -54,6 +59,12 @@ type Policy struct {
 	DepositSat, SettleFeeSat, RefundFeeSat, FundingFeeSat uint64
 	// RefundBlocks: a leg's refund lock time is the tip plus this.
 	RefundBlocks uint32
+	// FirstLegWindow: the payer asks its wallet for the first leg, and sends
+	// that leg's funding, only this long after the contract was accepted.
+	// It must stay safely below the payee's Limits.UnfundedTTL, after which
+	// the payee drops a contract with no funded leg (default
+	// DefaultUnfundedTTL / 2).
+	FirstLegWindow time.Duration
 	// InitialSpendSat: the payer's spend estimate before any period has been
 	// reconciled (sizes the opening, pure-headroom commitment).
 	InitialSpendSat uint64
@@ -106,6 +117,9 @@ func (p *Policy) defaults(c *contract.Contract) {
 	if p.RefundBlocks == 0 {
 		p.RefundBlocks = 144
 	}
+	if p.FirstLegWindow <= 0 {
+		p.FirstLegWindow = DefaultUnfundedTTL / 2
+	}
 	if p.SafetyBlocks == 0 {
 		p.SafetyBlocks = 1
 	}
@@ -143,6 +157,10 @@ type Config struct {
 	// leg's need (Policy.LegNeedSat) could never fund a leg: the station is
 	// refused at start.
 	WalletBudgetSat uint64
+	// ClearWalletHold drops a wallet hold found in the state file at
+	// Restore (an operator has looked into the payment that may exist). The
+	// amount asked so far stays counted.
+	ClearWalletHold bool
 	StatePath       string // "" keeps state in memory only
 	Now             func() time.Time
 	Policy          Policy
@@ -196,7 +214,11 @@ type Station struct {
 	sent, handled uint64
 	changed       chan struct{}
 	lastErr       error
-	said          map[string]string // logOnceLocked: the last line per kind
+	said          map[string]string // logOnceLocked: the last line per site
+	// fundedSent: payer, when CHANNEL_FUNDED of a leg was last sent.
+	fundedSent map[uint32]time.Time
+	// sendHook, when set, sees each message type before it is queued (tests).
+	sendHook func(typ string)
 	// saveErr is the last failed save (nil once a save succeeds): while it
 	// is set the station's promises are not durable (Info.SaveFailing).
 	saveErr error
@@ -492,6 +514,25 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 		}
 	}
 	s.rememberLocked(s.snap.WalletCoin)
+	if s.role == contract.RolePayer {
+		if s.snap.AcceptedAt == "" && s.snap.Status == StatusAccepted {
+			s.snap.AcceptedAt = fmtTime(s.now())
+		}
+		if c := s.snap.WalletCoin; c != nil {
+			// Said at every start: a coin that cannot build a leg (the
+			// policy changed under it, say) needs the operator.
+			s.logLocked("wallet_coin", "a wallet coin is on file from an earlier run and the next leg is built from it: %s", coinLine(c))
+		}
+		if h := s.snap.Wallet.Hold; h != nil {
+			if cfg.ClearWalletHold {
+				s.logLocked("wallet_hold_cleared", "hold cleared by the operator: %d sat asked at %s to key id %q (%s); %d sat stay counted against the budget", h.Sat, h.At, h.KeyID, h.Why, s.snap.Wallet.AskedSat)
+				s.snap.Wallet.Hold = nil
+			} else {
+				s.logLocked("wallet_held", "the wallet is not asked for anything: %d sat asked at %s to key id %q may have been paid (%s); look into it, then restart once with the hold cleared", h.Sat, h.At, h.KeyID, h.Why)
+			}
+		}
+		s.recordWalletLocked()
+	}
 	if err := s.replay.Restore(s.snap.Replay); err != nil {
 		return nil, err
 	}
@@ -662,6 +703,9 @@ func (s *Station) attachLocked(c *lane.Conn) bool {
 func (s *Station) sendLocked(typ string, body []byte) error {
 	if s.replaying {
 		return nil
+	}
+	if s.sendHook != nil {
+		s.sendHook(typ)
 	}
 	s.snap.OutSeq++
 	e, err := lane.Seal(lane.DeriverSigner{D: s.cfg.Deriver}, s.ch, typ, s.snap.OutSeq, s.now(), body)
@@ -1057,6 +1101,68 @@ func (s *Station) rememberLocked(r *openRec) {
 	}
 }
 
+// recordWalletLocked hands a RecordedWallet its record and the way to keep
+// it in this station's state.
+func (s *Station) recordWalletLocked() {
+	rw, ok := s.cfg.Wallet.(RecordedWallet)
+	if !ok {
+		return
+	}
+	rw.Record(s.snap.Wallet, func(rec WalletRecord, durable bool) error {
+		// Called from inside Wallet.Inputs, which runs under the station's
+		// lock.
+		s.snap.Wallet = rec
+		if durable {
+			return s.durableLocked()
+		}
+		return nil
+	})
+}
+
+// coinLine names a wallet coin for an operator: transaction, output, key id
+// and amount of each input.
+func coinLine(r *openRec) string {
+	if r == nil {
+		return "none"
+	}
+	o, err := r.params()
+	if err != nil {
+		return fmt.Sprintf("unreadable (%v)", err)
+	}
+	var parts []string
+	for _, in := range o.Inputs {
+		var sat uint64
+		if int(in.Vout) < len(in.Tx.Outputs) {
+			sat = in.Tx.Outputs[in.Vout].Satoshis
+		}
+		parts = append(parts, fmt.Sprintf("txid %s output %d, key id %q, %d sat", in.Tx.TxID(), in.Vout, in.KeyID, sat))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// strandedLocked says, once per coin, that a wallet coin is left behind by a
+// channel that will not use it. Nothing here sweeps it.
+func (s *Station) strandedLocked(r *openRec, why string) {
+	if r == nil {
+		return
+	}
+	s.logOnceLocked("stranded "+coinLine(r), "wallet_coin_stranded", "%s: a coin the wallet paid stays at the payer's key and is not spent by this channel: %s", why, coinLine(r))
+}
+
+// connLiveLocked reports whether the station has a connection that is not
+// closed.
+func (s *Station) connLiveLocked() bool {
+	if s.conn == nil {
+		return false
+	}
+	select {
+	case <-s.conn.Done():
+		return false
+	default:
+		return true
+	}
+}
+
 // coinKeyID is the key id of a wallet coin's first input, for the log.
 func coinKeyID(ins []settle.WalletInput) string {
 	if len(ins) == 0 {
@@ -1066,18 +1172,28 @@ func coinKeyID(ins []settle.WalletInput) string {
 }
 
 // logOnceLocked logs like logLocked, but not again while the same line is
-// the last thing said under kind: a step that fails the same way every
-// tick says so once.
-func (s *Station) logOnceLocked(kind, format string, args ...any) {
+// the last thing said at site (one name per call site): a step that fails
+// the same way every tick says so once. forgetLocked starts it over.
+func (s *Station) logOnceLocked(site, kind, format string, args ...any) {
 	line := fmt.Sprintf(format, args...)
 	if s.said == nil {
 		s.said = map[string]string{}
 	}
-	if s.said[kind] == line {
+	if s.said[site] == line {
 		return
 	}
-	s.said[kind] = line
+	s.said[site] = line
 	s.logLocked(kind, "%s", line)
+}
+
+// forgetLocked drops what was said at the sites with this prefix: the thing
+// they complained of has since worked, so the next failure is said again.
+func (s *Station) forgetLocked(prefix string) {
+	for site := range s.said {
+		if strings.HasPrefix(site, prefix) {
+			delete(s.said, site)
+		}
+	}
 }
 
 func (s *Station) heightLocked(ctx context.Context) uint32 {

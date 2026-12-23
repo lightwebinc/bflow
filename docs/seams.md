@@ -15,7 +15,7 @@ deposits, fees, caps, throttle rates, windows) is a labeled example.
 | Seam | PoC stand-in | Interface left | What a commercial implementation adds |
 | --- | --- | --- | --- |
 | Treasury custody | `keys.LocalDeriver` from a key file or a lab key label; the payee daemon holds the payee key itself | `keys.Deriver` (derive and sign by key id), `lane.Signer` (sign a lane envelope; a claim service's sign API fits it) | a key hierarchy with hot caps, claims batched across channels, sweeps, governance through the operator's own BRC-100 wallets, authentication of edges to the signer |
-| Consumer wallet | `bflow-payer` with a lab key and the lab faucet; on a real chain, a key file and `realchain.Wallet`, which has the consumer's BRC-100 wallet pay each leg's coin to a key of the payer's own derivation, within a budget ([A real chain](#a-real-chain)) | `keys.Deriver`, `station.Wallet` | an SDK, a daemon or a BSV Browser app driving the consumer's own BRC-100 wallet for the keys too (`createSignature` over a digest fits `Deriver.SignDigest`), so that no identity key sits in a file; funding change, settlement change and refunds paid back to the wallet (today they stay at the payer's derived keys); a budget that outlives a restart |
+| Consumer wallet | `bflow-payer` with a lab key and the lab faucet; on a real chain, a key file and `realchain.Wallet`, which has the consumer's BRC-100 wallet pay each leg's coin to a key of the payer's own derivation, within a budget ([A real chain](#a-real-chain)) | `keys.Deriver`, `station.Wallet` | an SDK, a daemon or a BSV Browser app driving the consumer's own BRC-100 wallet for the keys too (`createSignature` over a digest fits `Deriver.SignDigest`), so that no identity key sits in a file; funding change, settlement change and refunds paid back to the wallet (today they stay at the payer's derived keys) |
 | Benford value shaping | fixed example deposit per leg; jitter on trigger thresholds only | `station.Policy` (DepositSat, fees), `station.Wallet`, `settle.Trigger` | deposit sizing, change splits and timing drawn from the treasury's shaping sampler so the operator's on-chain footprint is unremarkable |
 | Rating and invoicing | a local `bflow-rates-v1` schedule file pinned by hash | `summary.Schedule`, the contract's `rate_schedule_ref`, `station.Settlement` records (leg, seq, txid, cumulative, output 0, period, summary hash) | the catalog's resolved plan as the pinned snapshot, settlement posting against invoice periods, prepaid deposits as unearned revenue, the return of prepaid headroom at close, drift monitors between rated and committed volume |
 | Pricing and terms acceptance | example rates, deposit, fees, `prepay_cap_sat`, throttle rates; a payee accepts any valid contract pinning a schedule it holds unless its policy says otherwise; a payer takes a counter-proposal only when its pricing, segments and enforcement equal its own proposal (never one that changes the channel, the parties or the arrangement) unless its operator lists the schedules it agrees to (`AcceptScheduleCounter`, `bflow-payer -accept-counter-schedule`) | contract fields; `station.Policy` (`AcceptContract`, `AcceptCounter`); `enforce.Throttle` | per-tier rates and credit windows, whether `unattributed` volume is priced, minimums, `min_deposit`, `max_channels`, fee policy, which proposals to accept or counter, and which counters a payer takes |
@@ -168,19 +168,35 @@ Rules of this path:
 - **Nothing is mined on demand.** `-lab-mine` is refused; the stations wait
   for the chain's own blocks.
 - **The wallet is bounded.** The payer takes at most `-wallet-budget`
-  satoshis from the wallet in one run, counted when the wallet is asked and
-  given back only when the wallet's answer says its user denied the payment
-  or it lacks the funds. After any other failure the wallet may have paid (a
-  broken connection, another error, a payment it could not finish sending,
-  an answer that was not the payment asked for, or the wait for it ending):
-  the payer asks the wallet for nothing more until it is restarted, and logs
-  the key id the coin is at.
+  satoshis from the wallet over the channel's life, counted when the wallet
+  is asked and given back only when the wallet's answer says its user denied
+  the payment or it lacks the funds. A denying user is asked again after 30
+  seconds, then at twice the wait each time, up to 10 minutes. After any
+  other failure the wallet may have paid (a broken connection, another
+  error, a payment it could not finish sending, an answer that was not the
+  payment asked for, or the wait for it ending): the payer holds, asks the
+  wallet for nothing more, and logs the key id the coin is at.
+- **The hold and the count are on file.** Both live in the station's state
+  file (`station.WalletRecord`). The hold is written before the wallet is
+  asked, so a payer that dies while the wallet answers comes back held, and
+  a restart keeps hold and count. Only an operator lifts a hold, with
+  `-wallet-clear-hold` for one start, after looking into the payment.
+- **The first leg has a window.** It is tried at each step until it opens,
+  with the wallet asked only over a live connection to the payee and only
+  within `Policy.FirstLegWindow` of the acceptance (30 minutes: half of
+  `station.DefaultUnfundedTTL`, after which a payee drops a contract with
+  no funded leg). Past it the contract is dead and a coin already paid for
+  it is named in the log. A later leg's `CHANNEL_FUNDED` is sent again every
+  `station.FundedResend` (30 seconds) until the payee settles the leg
+  before it.
 - **One payment per leg.** The wallet is asked only after the chain tip is
   read and the leg's numbers pass their checks. The coin it hands over is
   written to the state file before a leg is built from it and is used again
-  after a failed attempt or a restart. What remains is a crash while the
-  wallet is answering: the payer then holds no record of a payment the
-  wallet may have made, and the wallet's own history is the record.
+  after a failed attempt or a restart. The leg itself is on file before
+  `CHANNEL_OPEN` is sent. A coin on file that can never build a leg (the
+  policy changed under it) is logged at every start, and when building from it
+  fails, with its transaction, output, key id and amount, and needs the
+  operator: nothing in bflow spends it.
 - **Lab keys stay in the lab.** `-lab-key` is refused on a real chain unless
   `-regtest` is given.
 
@@ -199,9 +215,29 @@ Also not built on this path:
   channel's station answers nothing else.
 - **A broadcaster that asks for a key.** `-settle` carries no bearer token,
   so a broadcaster that requires one cannot be used.
-- **A budget across restarts, and a record of a payment in flight.** The
-  budget counts one run; a payment the wallet made while the payer crashed
-  is not on file.
+- **Sweeping a stranded coin.** A coin named `wallet_coin_stranded` (a
+  contract that died or a channel that closed with the coin on file), a coin
+  on file that cannot build a leg, and the coin behind a hold stay at the
+  payer's derived keys. bflow names them and does not move them.
+- **A hold that clears itself.** The payer does not ask the wallet whether a
+  held payment exists; an operator does, and clears the hold.
+
+Known limits of this path:
+
+- The first leg's window covers asking the wallet and a leg whose funding
+  was never sent. A first leg whose funding is on its way when the payee
+  drops the contract is covered by its refund at the lock time, not sooner.
+- The window is counted from the payer's own record of the acceptance and
+  assumes the payee's default of one hour. A payee run with a shorter
+  unfunded TTL needs a shorter `Policy.FirstLegWindow`, which has no flag.
+- A wallet denial is told by the text of its error, because the wallet's
+  transports carry no error code. A wallet that words a denial another way
+  is treated as one that may have paid, and holds.
+- The wait after denials starts over at a restart.
+- The payer's wait for a settlement's depth has no expiry of its own; the
+  two-block margin above the tip applies to it.
+- The tip a refund lock time is counted from, and the tip a payee
+  counter-signs against, are the header source's word.
 
 It has been run on a private test chain with real proof of work, not on
 mainnet or the public testnet.

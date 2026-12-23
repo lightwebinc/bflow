@@ -169,6 +169,8 @@ type Flags struct {
 	Config
 	WalletURL    string
 	WalletBudget uint64
+	// WalletClearHold drops a wallet hold found in the state file.
+	WalletClearHold bool
 }
 
 // Register adds the flags a role takes: every role the header source, a
@@ -182,7 +184,8 @@ func (f *Flags) Register(fs *flag.FlagSet, submits, pays bool) {
 	}
 	if pays {
 		fs.StringVar(&f.WalletURL, "wallet", "", "with -header-source: the BRC-100 wallet that funds each leg, json+http://127.0.0.1:3321 or http://127.0.0.1:PORT (this host only)")
-		fs.Uint64Var(&f.WalletBudget, "wallet-budget", 0, "with -wallet: the most satoshis this run may take from the wallet (required; each leg takes the deposit, the funding fee and 1000)")
+		fs.BoolVar(&f.WalletClearHold, "wallet-clear-hold", false, "with -wallet, when resuming a state file: drop the hold left by a payment the wallet may have made and this payer does not hold. Give it once, after looking into that payment (the log names the key id and the amount); what was asked so far stays counted against the budget")
+		fs.Uint64Var(&f.WalletBudget, "wallet-budget", 0, "with -wallet: the most satoshis this channel may take from the wallet, counted in its state file across restarts (required; each leg takes the deposit, the funding fee and 1000)")
 	}
 }
 
@@ -196,7 +199,7 @@ func (f *Flags) Check(fs *flag.FlagSet, submits, pays bool, labKey string) error
 	set := map[string]bool{}
 	fs.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
 	if !f.Real() {
-		for _, name := range []string{"regtest", "settle", "chain-view", "wallet", "wallet-budget"} {
+		for _, name := range []string{"regtest", "settle", "chain-view", "wallet", "wallet-budget", "wallet-clear-hold"} {
 			if set[name] {
 				return fmt.Errorf("-%s needs -header-source", name)
 			}

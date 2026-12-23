@@ -177,6 +177,31 @@ type Wallet interface {
 	Inputs(ctx context.Context, sats uint64) ([]settle.WalletInput, *script.Script, error)
 }
 
+// WalletHold is a payment a wallet was asked for and that is not held: the
+// wallet may have paid it. KeyID is the key the coin would be at.
+type WalletHold struct {
+	KeyID string `json:"key_id"`
+	Sat   uint64 `json:"sat"`
+	At    string `json:"at"`
+	Why   string `json:"why"`
+}
+
+// WalletRecord is what a wallet that costs something keeps across restarts:
+// the satoshis asked of it so far, and a hold.
+type WalletRecord struct {
+	AskedSat uint64      `json:"asked_sat,omitempty"`
+	Hold     *WalletHold `json:"hold,omitempty"`
+}
+
+// RecordedWallet is a Wallet whose record lives in the station's state
+// file. The station gives it the record on file and keep, which puts a new
+// record in the station's state (and, with durable, saves the state before
+// it returns). keep is called from inside Inputs only.
+type RecordedWallet interface {
+	Wallet
+	Record(rec WalletRecord, keep func(rec WalletRecord, durable bool) error)
+}
+
 // LabWallet mints one lab coin per request to a fresh key of the payer's own
 // derivation (key id "bflow lab wallet <random>", counterparty anyone), and
 // sends funding change to another. Its coins come from a Funder.

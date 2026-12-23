@@ -125,9 +125,9 @@ func (r *recTracker) IsValidRootForHeight(ctx context.Context, root *chainhash.H
 // ProveDepth passes a depth proof to the live chain when it can give one
 // (settle.DepthProver). Nothing is recorded: a replay takes the recorded
 // roots and tip, as it does for a chain that cannot.
-func (r *recTracker) ProveDepth(ctx context.Context, height, depth uint32) error {
+func (r *recTracker) ProveDepth(ctx context.Context, height, depth uint32, root chainhash.Hash) error {
 	if p, ok := r.t.(settle.DepthProver); ok {
-		return p.ProveDepth(ctx, height, depth)
+		return p.ProveDepth(ctx, height, depth, root)
 	}
 	return nil
 }
@@ -406,7 +406,7 @@ type snapshot struct {
 	RejectReason string          `json:"reject_reason,omitempty"`
 	ProposeEnv   json.RawMessage `json:"propose_env,omitempty"`
 	AcceptEnv    json.RawMessage `json:"accept_env,omitempty"`
-	AcceptedAt   string          `json:"accepted_at,omitempty"` // payee: when the contract was accepted (unfunded expiry)
+	AcceptedAt   string          `json:"accepted_at,omitempty"` // when the contract was accepted (payee: unfunded expiry; payer: the first leg's window)
 	// LegDescs: payee, the latest signed LegDescriptor of each funded leg
 	// not yet settled, kept outside the tee ring for its pinned header.
 	LegDescs       map[uint32]json.RawMessage  `json:"leg_descs,omitempty"`
@@ -426,7 +426,10 @@ type snapshot struct {
 	// leg is built and until the leg is journalled. A leg that could not be
 	// built, or a restart in between, uses this coin again: the wallet is
 	// not asked to pay twice for one leg.
-	WalletCoin    *openRec                   `json:"wallet_coin,omitempty"`
+	WalletCoin *openRec `json:"wallet_coin,omitempty"`
+	// Wallet: payer, the record of a RecordedWallet (what was asked of it,
+	// and a hold). It outlives a restart.
+	Wallet        WalletRecord               `json:"wallet,omitempty"`
 	Acks          map[uint32]json.RawMessage `json:"acks,omitempty"`         // payee: OPEN_ACK bodies, for resend
 	LastSettled   json.RawMessage            `json:"last_settled,omitempty"` // payee: last LEG_SETTLED body, for resend
 	IntentLeg     uint32                     `json:"intent_leg"`

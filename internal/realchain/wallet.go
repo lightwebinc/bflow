@@ -21,6 +21,7 @@ import (
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/settle"
+	"github.com/lightwebinc/bflow/internal/station"
 )
 
 // Originator names bflow to a wallet.
@@ -32,9 +33,14 @@ const MaxPaymentBytes = 4 << 20
 // DefaultWalletTimeout bounds one payment: a wallet may wait on its user.
 const DefaultWalletTimeout = 2 * time.Minute
 
-// DefaultWalletRetry is the wait after a payment the wallet refused before
-// it is asked again.
+// DefaultWalletRetry is the wait after a payment the wallet denied before it
+// is asked again. Each denial in a row doubles the wait, up to
+// MaxWalletRetry; a payment starts it over.
 const DefaultWalletRetry = 30 * time.Second
+
+// MaxWalletRetry caps the wait between two requests a wallet's user keeps
+// denying.
+const MaxWalletRetry = 10 * time.Minute
 
 // Wallet refusals, testable with errors.Is.
 var (
@@ -61,14 +67,20 @@ const KeyIDPrefix = "bflow wallet "
 // (walletfund.Pay: createAction, the wallet picks its coins, pays its fee
 // and keeps its change), and hands that output to the leg as its input.
 //
-// The wallet is asked for at most Budget satoshis over this value's life.
-// Every request counts against the budget before the wallet is asked, and
-// the amount is given back only when the wallet's answer is one known to
-// come before any spend (Denied). Any other failure (a payment the wallet
-// could not finish sending, a wait that ended, a connection that broke, an
-// answer that is not the payment asked for, an error this package does not
-// know) may have left a payment behind: the amount stays counted and no
-// later payment is asked for until the process is restarted.
+// The wallet is asked for at most Budget satoshis. Every request counts
+// against the budget before the wallet is asked, and the amount is given
+// back only when the wallet's answer is one known to come before any spend
+// (Denied). Any other failure (a payment the wallet could not finish
+// sending, a wait that ended, a connection that broke, an answer that is
+// not the payment asked for, an error this package does not know) may have
+// left a payment behind: the amount stays counted and a hold stops every
+// later request.
+//
+// The amount asked and the hold are a station.WalletRecord. A station that
+// keeps state gives the record on file and the way to keep it (Record);
+// the hold is then written before the wallet is asked, so that a process
+// that dies while the wallet answers comes back held, and both outlive a
+// restart. Only an operator clears a hold (station.Config.ClearWalletHold).
 type Wallet struct {
 	// D derives the payer's keys.
 	D keys.Deriver
@@ -89,10 +101,54 @@ type Wallet struct {
 	// Now is the clock (default time.Now).
 	Now func() time.Time
 
-	mu     sync.Mutex
-	asked  uint64
-	held   error
-	failed time.Time
+	mu      sync.Mutex
+	rec     station.WalletRecord
+	keep    func(rec station.WalletRecord, durable bool) error
+	failed  time.Time
+	denials int // in a row
+}
+
+var _ station.RecordedWallet = (*Wallet)(nil)
+
+// Record implements station.RecordedWallet: rec is what the state file
+// holds, keep puts a new record there.
+func (w *Wallet) Record(rec station.WalletRecord, keep func(rec station.WalletRecord, durable bool) error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.rec, w.keep = copyRecord(rec), keep
+}
+
+func copyRecord(r station.WalletRecord) station.WalletRecord {
+	if r.Hold != nil {
+		h := *r.Hold
+		r.Hold = &h
+	}
+	return r
+}
+
+// put hands the record to the station; durable asks for it to be on disk
+// before put returns.
+func (w *Wallet) put(durable bool) error {
+	if w.keep == nil {
+		return nil
+	}
+	return w.keep(copyRecord(w.rec), durable)
+}
+
+// heldErr is the refusal a hold answers every request with.
+func (w *Wallet) heldErr() error {
+	h := w.rec.Hold
+	return fmt.Errorf("%w: %s (asked at %s for %d sat to key id %q)", ErrWalletHeld, h.Why, h.At, h.Sat, h.KeyID)
+}
+
+// wait is how long after a denial the wallet is left alone: doubling with
+// each denial in a row, capped.
+func (w *Wallet) wait() time.Duration {
+	d := orDefault(w.Retry, DefaultWalletRetry)
+	for i := 1; i < w.denials && d < MaxWalletRetry; i++ {
+		d *= 2
+	}
+	return min(d, MaxWalletRetry)
 }
 
 func (w *Wallet) note(format string, args ...any) {
@@ -108,11 +164,16 @@ func (w *Wallet) now() time.Time {
 	return time.Now()
 }
 
-// denials are the answers taken as "the wallet spent nothing": its user
-// said no, or it does not hold the coin. They are matched in the error's
-// text, lower case. The list is short on purpose: an answer that is not on
-// it is treated as a payment that may exist.
-var denials = []string{"user denied", "denied by the user", "permission denied", "werr_insufficient_funds"}
+// A wallet's transports carry no error code of their own (a status and a
+// text), so a denial is told by its text, and narrowly: the wallet
+// toolbox's code for "not enough funds", exactly as it spells it, and the
+// two phrasings of a user's own "no". Anything else that merely says
+// "denied" (an operating system's "permission denied", a gate's "access
+// denied") is not on the list: an answer that is not on it is treated as a
+// payment that may exist.
+const codeInsufficientFunds = "WERR_INSUFFICIENT_FUNDS"
+
+var userDenials = []string{"user denied", "denied by the user"}
 
 // Denied reports whether a wallet's error is one known to come before any
 // spend.
@@ -120,8 +181,12 @@ func Denied(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	for _, d := range denials {
+	msg := err.Error()
+	if strings.Contains(msg, codeInsufficientFunds) {
+		return true
+	}
+	msg = strings.ToLower(msg)
+	for _, d := range userDenials {
 		if strings.Contains(msg, d) {
 			return true
 		}
@@ -134,7 +199,14 @@ func Denied(err error) bool {
 func (w *Wallet) Asked() uint64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.asked
+	return w.rec.AskedSat
+}
+
+// Held is the hold, if any.
+func (w *Wallet) Held() *station.WalletHold {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return copyRecord(w.rec).Hold
 }
 
 // Inputs has the wallet pay sats to a fresh key of the payer and returns
@@ -146,13 +218,13 @@ func (w *Wallet) Inputs(ctx context.Context, sats uint64) ([]settle.WalletInput,
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	switch {
-	case w.held != nil:
-		return nil, nil, w.held
+	case w.rec.Hold != nil:
+		return nil, nil, w.heldErr()
 	case sats == 0 || sats > contract.MaxMoneySat:
 		return nil, nil, fmt.Errorf("%w: %d sat", ErrPayment, sats)
-	case sats > w.Budget || w.asked > w.Budget-sats:
-		return nil, nil, fmt.Errorf("%w: %d sat asked, %d of %d already taken", ErrBudget, sats, w.asked, w.Budget)
-	case !w.failed.IsZero() && w.now().Sub(w.failed) < orDefault(w.Retry, DefaultWalletRetry):
+	case sats > w.Budget || w.rec.AskedSat > w.Budget-sats:
+		return nil, nil, fmt.Errorf("%w: %d sat asked, %d of %d already taken", ErrBudget, sats, w.rec.AskedSat, w.Budget)
+	case !w.failed.IsZero() && w.now().Sub(w.failed) < w.wait():
 		return nil, nil, ErrWalletWait
 	}
 	var r [8]byte
@@ -177,9 +249,19 @@ func (w *Wallet) Inputs(ctx context.Context, sats uint64) ([]settle.WalletInput,
 		return nil, nil, err
 	}
 
-	// Counted before the wallet is asked: from here on the amount is given
-	// back only on an answer known to come before any spend.
-	w.asked += sats
+	// Counted, and held, before the wallet is asked, and on file before it
+	// is asked when a station keeps the record: from here on the amount is
+	// given back, and the hold lifted, only on an answer known to come
+	// before any spend or on the payment asked for. A process that dies in
+	// between comes back held.
+	w.rec.AskedSat += sats
+	w.rec.Hold = &station.WalletHold{KeyID: id, Sat: sats, At: w.now().UTC().Format(time.RFC3339), Why: "the wallet was asked and no answer is on file"}
+	if err := w.put(true); err != nil {
+		w.rec.AskedSat -= sats
+		w.rec.Hold = nil
+		_ = w.put(false)
+		return nil, nil, fmt.Errorf("realchain: the wallet is not asked: its record could not be saved: %w", err)
+	}
 	pctx, cancel := context.WithTimeout(ctx, orDefault(w.Timeout, DefaultWalletTimeout))
 	defer cancel()
 	pay, err := walletfund.Pay(pctx, w.W, Originator, lock, sats, "bflow channel deposit")
@@ -192,9 +274,12 @@ func (w *Wallet) Inputs(ctx context.Context, sats uint64) ([]settle.WalletInput,
 			// The wallet may still pay after the wait ended.
 			return nil, nil, w.hold("the wait for the wallet ended (%v); if it paid, %d sat is at key id %q", pctx.Err(), sats, id)
 		case Denied(err):
-			w.asked -= sats
+			w.rec.AskedSat -= sats
+			w.rec.Hold = nil
+			_ = w.put(true) // if this save fails, the file still says held
 			w.failed = w.now()
-			return nil, nil, fmt.Errorf("realchain: wallet: %w", err)
+			w.denials++
+			return nil, nil, fmt.Errorf("realchain: wallet (asked again in %s at the earliest): %w", w.wait(), err)
 		}
 		// A broken connection, or an error not known to come before a
 		// spend: the request may have reached the wallet and been paid.
@@ -216,6 +301,12 @@ func (w *Wallet) Inputs(ctx context.Context, sats uint64) ([]settle.WalletInput,
 		!bytes.Equal(*tx.Outputs[0].LockingScript, *lock) || tx.Outputs[0].Satoshis != sats {
 		return nil, nil, w.hold("%v: transaction %s, asked for %d sat to key id %q at output 0", ErrPayment, pay.Txid, sats, id)
 	}
+	// The payment is held. The record goes to the station unsaved: the
+	// station saves it together with the coin, so the file never shows the
+	// hold lifted without the coin.
+	w.rec.Hold = nil
+	_ = w.put(false)
+	w.failed, w.denials = time.Time{}, 0
 	if w.Keep != nil {
 		w.Keep(tx)
 	}
@@ -223,9 +314,12 @@ func (w *Wallet) Inputs(ctx context.Context, sats uint64) ([]settle.WalletInput,
 	return []settle.WalletInput{{Tx: tx, Vout: 0, KeyID: id, Counterparty: keys.Anyone()}}, change, nil
 }
 
-// hold stops every later payment and returns why.
+// hold stops every later payment and returns why. The hold was set before
+// the wallet was asked; this gives it its reason and saves it.
 func (w *Wallet) hold(format string, args ...any) error {
-	w.held = fmt.Errorf("%w: %s", ErrWalletHeld, fmt.Sprintf(format, args...))
-	w.note("%v", w.held)
-	return w.held
+	w.rec.Hold.Why = fmt.Sprintf(format, args...)
+	_ = w.put(true)
+	err := w.heldErr()
+	w.note("%v", err)
+	return err
 }

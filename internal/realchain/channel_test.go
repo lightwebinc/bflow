@@ -2,6 +2,7 @@ package realchain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -51,6 +52,7 @@ type rig struct {
 	c     *contract.Contract
 	sv    *station.Server
 	payer *station.Station
+	pcfg  station.Config
 	link  *station.Link
 	cum   map[string]uint64
 }
@@ -82,6 +84,7 @@ func newRig(t *testing.T, ctx context.Context, payerD, payeeD keys.Deriver, paye
 	if err := r.sv.Listen("127.0.0.1:0"); err != nil {
 		t.Fatal(err)
 	}
+	r.pcfg = pcfg
 	if r.payer, err = station.NewPayer(pcfg); err != nil {
 		t.Fatal(err)
 	}
@@ -309,4 +312,57 @@ func TestChannelOverRealChain(t *testing.T) {
 		t.Fatalf("broadcasts: funding %d, settlement %d", n.sentCount(funding.String()), n.sentCount(settlement.String()))
 	}
 	r.audit(chainOver(n, &lagging{t: n.c.Tracker()}), funding, settlement)
+}
+
+// TestWalletHoldOutlivesARestart: a payment the wallet may have made holds
+// the payer across restarts, with the amount counted; a restart with the
+// hold cleared by the operator asks the wallet again.
+func TestWalletHoldOutlivesARestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	n := newNetwork(t, 32)
+	payerD, payeeD := keys.LabDeriver("payer"), keys.LabDeriver("payee")
+	payerChain, payeeChain := chainOver(n, &lagging{t: n.c.Tracker()}), chainOver(n, &lagging{t: n.c.Tracker()})
+	fw := &fakeWallet{c: n.c, err: errors.New("connection reset by peer")}
+	w := &Wallet{D: payerD, W: fw, Budget: 2 * testNeed, Keep: payerChain.Remember}
+	r := newRig(t, ctx, payerD, payeeD, payerChain, payeeChain, w)
+	r.step()
+	r.step()
+	if fw.callCount() != 1 || w.Held() == nil || w.Asked() != testNeed || len(r.payer.Info().Legs) != 0 {
+		t.Fatalf("lost answer: %d calls, hold %+v, asked %d", fw.callCount(), w.Held(), w.Asked())
+	}
+	fw.mu.Lock()
+	fw.err = nil // the wallet is fine from here on
+	fw.mu.Unlock()
+	restart := func(clear bool) *Wallet {
+		t.Helper()
+		r.link.Close()
+		nw := &Wallet{D: payerD, W: fw, Budget: 2 * testNeed, Keep: payerChain.Remember}
+		r.pcfg.Wallet, r.pcfg.ClearWalletHold = nw, clear
+		var err error
+		if r.payer, err = station.Restore(ctx, r.pcfg); err != nil {
+			t.Fatal(err)
+		}
+		if r.link, err = r.payer.Connect(ctx, r.sv.Addr()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(r.link.Close)
+		r.step()
+		r.step()
+		return nw
+	}
+	w2 := restart(false)
+	if fw.callCount() != 1 || w2.Held() == nil || w2.Held().KeyID != w.Held().KeyID || w2.Asked() != testNeed || len(r.payer.Info().Legs) != 0 {
+		t.Fatalf("after a restart: %d calls, hold %+v, asked %d", fw.callCount(), w2.Held(), w2.Asked())
+	}
+	w3 := restart(true)
+	if fw.callCount() != 2 || w3.Held() != nil || w3.Asked() != 2*testNeed || len(r.payer.Info().Legs) != 1 {
+		t.Fatalf("after the hold was cleared: %d calls, hold %+v, asked %d, legs %d", fw.callCount(), w3.Held(), w3.Asked(), len(r.payer.Info().Legs))
+	}
+	// The hold stays cleared, and the budget is spent: a later restart
+	// without the flag asks for nothing.
+	w4 := restart(false)
+	if fw.callCount() != 2 || w4.Held() != nil || w4.Asked() != 2*testNeed {
+		t.Fatalf("a restart after that: %d calls, hold %+v, asked %d", fw.callCount(), w4.Held(), w4.Asked())
+	}
 }

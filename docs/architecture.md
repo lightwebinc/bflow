@@ -320,11 +320,17 @@ A payer also needs a wallet (`station.Wallet`).
   The funding transaction may be sent while the payment is still unmined;
   the payee counts the leg only once the funding has `confirmation_depth`.
   The wallet is asked only once the tip is read and the leg's numbers have
-  passed their checks, for at most `-wallet-budget` satoshis in one run
-  (counted when asked, given back only on a plain denial), and for nothing
-  more after a payment that may have been made and is not held. The coin it
+  passed their checks, for at most `-wallet-budget` satoshis over the
+  channel's life (counted when asked, given back only on a plain denial),
+  and for nothing more after a payment that may have been made and is not
+  held. That hold and the count are in the state file, the hold from before
+  the wallet is asked, and only an operator lifts it. The coin the wallet
   hands over is written to the state file before the leg is built, so a leg
-  that could not be built, or a restart, uses the same coin again.
+  that could not be built, or a restart, uses the same coin again. The first
+  leg is tried at each step, with the wallet asked only over a live
+  connection and within 30 minutes of the acceptance; after that the
+  contract is dead, because the payee drops an unfunded contract at one
+  hour.
 - **Time.** Nothing mines on demand, so funding and settlement each wait for
   a block of the chain's own. Refund lock times are block heights read from
   the header source.

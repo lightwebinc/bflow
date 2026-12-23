@@ -105,7 +105,7 @@ refunds, closes.
 | `-close-after` | `0` (never) | close the channel this long after start. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain |
 | `-accept-counter-schedule` | none | take a counter-proposal that only switches to this rate-schedule ref; repeatable. Without it the payer refuses any counter that changes pricing, segments or enforcement, and never takes one that changes the channel, the parties or the arrangement |
 | `-lab-mine` | `true` | LAB ONLY: as on the payee |
-| `-settle`, `-chain-view`, `-wallet`, `-wallet-budget` | none | with `-header-source`: see [A real chain](#a-real-chain) |
+| `-settle`, `-chain-view`, `-wallet`, `-wallet-budget`, `-wallet-clear-hold` | none | with `-header-source`: see [A real chain](#a-real-chain) |
 
 Fixed in code (labeled examples, `station.Policy`): settle fee 300,
 refund fee 200 and funding fee 100 satoshis, headroom of
@@ -149,7 +149,8 @@ applications built on it.
 | `-settle` | payee, payer | the broadcaster: `arcade:<url>` or `arc:<url>`. A leg that gives no answer (`tcp:`, `rpc:`) is refused: the daemon must know the network took a transaction. **Required** |
 | `-chain-view` | payee, payer | where transactions and proofs are read by txid: `asset:<url>` for a node's asset API, `woc:main` or `woc:test`, or several separated by commas. Every proof it answers is checked against the header source. **Required** |
 | `-wallet` | payer | the BRC-100 wallet that funds each leg: `json+http://127.0.0.1:3321` for a desktop wallet's JSON interface, `http://127.0.0.1:<port>` for the wallet wire. This host only: the host must be a loopback IP literal, and a wallet on another machine (`auth+https://...`) is refused at start. The wallet may ask its user to approve each payment. **Required** |
-| `-wallet-budget` | payer | the most satoshis this run may take from the wallet. Each leg takes the deposit, the funding fee and 1,000 satoshis; every settlement needs a new leg. **Required**, no default; a budget below one leg's need is refused at start. The count starts again at a restart |
+| `-wallet-budget` | payer | the most satoshis this channel may take from the wallet. Each leg takes the deposit, the funding fee and 1,000 satoshis; every settlement needs a new leg. **Required**, no default; a budget below one leg's need is refused at start. What was asked so far is kept in the state file, so the count carries on across restarts; give a larger budget to let more legs roll |
+| `-wallet-clear-hold` | payer | when resuming a state file: drop the hold left by a payment the wallet may have made and the payer does not hold. Give it for one start, after looking into that payment in the wallet (the log line `wallet_held` names the key id, the amount and the time). The amount stays counted against the budget |
 
 Refused at start, exit `2`: any of these flags without `-header-source`;
 `-header-source` together with `-chain` or `-lab-mine=true`; a missing
@@ -181,19 +182,43 @@ What differs from the lab chain while running:
   numbers have passed their checks. The amount counts against
   `-wallet-budget` from the moment the wallet is asked.
 - If the wallet's answer says its user denied the payment or the wallet
-  lacks the funds (an error text containing `user denied`,
-  `denied by the user`, `permission denied` or `WERR_INSUFFICIENT_FUNDS`),
-  nothing was spent: the amount is given back to the budget and the payer
-  waits 30 seconds before asking again. After any other failure the wallet
-  may have paid: a broken connection, an error of another kind, a payment it
-  could not finish sending, the wait of 2 minutes ending, or an answer that
-  is not the payment asked for. The payer then logs the txid if it has one
-  and the key id the coin is at, keeps the amount counted, and asks the
-  wallet for nothing more until it is restarted.
+  lacks the funds (an error text containing `user denied` or
+  `denied by the user`, or the code `WERR_INSUFFICIENT_FUNDS` spelled
+  exactly so), nothing was spent: the amount is given back to the budget and
+  the payer waits before asking again, 30 seconds after the first denial and
+  twice as long after each further one in a row, up to 10 minutes. A payment
+  starts the wait over. After any other failure the wallet may have paid: a
+  broken connection, an error of another kind (any other text with "denied"
+  in it included), a payment it could not finish sending, the wait of 2
+  minutes ending, or an answer that is not the payment asked for. The payer
+  then logs the txid if it has one and the key id the coin is at, keeps the
+  amount counted, and holds: it asks the wallet for nothing more.
+- A hold is written to the state file before the wallet is asked and lifted
+  only when the payment is in hand or plainly denied, so a payer that stops
+  while the wallet is answering comes back held. A restart keeps a hold and
+  logs it (`wallet_held`). Look in the wallet for a payment of that amount
+  to that key id, then start the payer once with `-wallet-clear-hold`.
+- The first leg is opened when the payee accepts the contract. If it cannot
+  be opened then (no chain tip, a denying wallet, no connection), the payer
+  tries again every `-tick`, but it asks the wallet only while it is
+  connected to the payee and only within 30 minutes of the acceptance. A
+  payee drops an accepted contract with no funded leg after one hour, so
+  past the 30 minutes the payer marks the contract dead (`contract_dead`),
+  pays nothing more into it, and names any coin the wallet already paid for
+  it (`wallet_coin_stranded`: transaction, output, key id and amount). A
+  dead contract is not revived: propose a new channel.
 - A payment the wallet made is written to the state file before a leg is
   built from it. If the leg cannot be built then, or the payer restarts, the
   same coin is used at the next attempt; the wallet is not asked twice for
-  one leg.
+  one leg. Each start logs a coin on file (`wallet_coin`). A coin that can
+  never build a leg, for example because the deposit was raised above it
+  between two runs, stays on file, is logged as an error with its details,
+  and needs the operator: nothing here spends it. A channel that closes
+  with a coin on file names it too.
+- The payer sends `CHANNEL_FUNDED` for a new leg again every 30 seconds
+  until the payee has settled the leg before it, so a payee that refused the
+  evidence while its header source was far behind takes it once it has
+  caught up.
 - Funding evidence that names a block one or two above the payee's own tip
   waits for the payee's header source to catch up. Evidence further above
   the tip is refused. Evidence still waiting at the leg's refund lock time is

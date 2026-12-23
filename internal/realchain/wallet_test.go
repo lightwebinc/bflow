@@ -11,6 +11,7 @@ import (
 
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/settle"
+	"github.com/lightwebinc/bflow/internal/station"
 )
 
 func TestWalletFundsALeg(t *testing.T) {
@@ -118,6 +119,11 @@ func TestWalletAsksOnceWhenTheAnswerIsLost(t *testing.T) {
 	for text, denied := range map[string]bool{
 		"user denied the spend": true, "User Denied": true, "WERR_INSUFFICIENT_FUNDS: 12 more needed": true,
 		"connection reset by peer": false, "EOF": false, "the wallet refused the call": false, "500 internal error": false,
+		// "denied" alone is not a denial, nor is another party's refusal.
+		"denied": false, "permission denied": false, "access denied": false, "request denied by policy": false,
+		"open /run/wallet.sock: permission denied": false, "createAction: 403 denied": false,
+		// The code is matched as the wallet spells it, and only that code.
+		"werr_insufficient_funds": false, "WERR_INSUFFICIENT": false, "WERR_REVIEW_ACTIONS": false, "insufficient funds": false,
 	} {
 		if Denied(errors.New(text)) != denied {
 			t.Errorf("Denied(%q) = %v", text, !denied)
@@ -160,5 +166,134 @@ func TestWalletHoldsWhenAPaymentMayExist(t *testing.T) {
 		if _, _, err := w.Inputs(ctx, 5_000); !errors.Is(err, ErrWalletHeld) || fw.callCount() != calls {
 			t.Fatalf("%s: asked again: %v", name, err)
 		}
+	}
+}
+
+// TestWalletBacksOffFromADenyingUser: each denial in a row doubles the wait
+// before the wallet's user is asked again, up to MaxWalletRetry; a payment
+// starts it over.
+func TestWalletBacksOffFromADenyingUser(t *testing.T) {
+	ctx := context.Background()
+	n := newNetwork(t, 25)
+	fw := &fakeWallet{c: n.c, err: errors.New("user denied the spend")}
+	now := time.Unix(1_800_000_000, 0)
+	w := &Wallet{D: keys.LabDeriver("payer"), W: fw, Budget: 100_000, Now: func() time.Time { return now }}
+	want := DefaultWalletRetry
+	for i := 1; i <= 8; i++ {
+		if _, _, err := w.Inputs(ctx, 1_000); err == nil || errors.Is(err, ErrWalletWait) || errors.Is(err, ErrWalletHeld) || fw.callCount() != i {
+			t.Fatalf("denial %d: %v, %d calls", i, err, fw.callCount())
+		}
+		// One second short of the wait: left alone. At the wait: asked.
+		now = now.Add(want - time.Second)
+		if _, _, err := w.Inputs(ctx, 1_000); !errors.Is(err, ErrWalletWait) || fw.callCount() != i {
+			t.Fatalf("after denial %d, %s later: %v, %d calls", i, want-time.Second, err, fw.callCount())
+		}
+		now = now.Add(time.Second)
+		if want *= 2; want > MaxWalletRetry {
+			want = MaxWalletRetry
+		}
+	}
+	if want != MaxWalletRetry || w.Asked() != 0 {
+		t.Fatalf("wait %s, %d sat counted", want, w.Asked())
+	}
+	// A payment, then a denial: the wait is the first one again.
+	fw.mu.Lock()
+	fw.err = nil
+	fw.mu.Unlock()
+	if _, _, err := w.Inputs(ctx, 1_000); err != nil {
+		t.Fatal(err)
+	}
+	fw.mu.Lock()
+	fw.err = errors.New("user denied the spend")
+	fw.mu.Unlock()
+	if _, _, err := w.Inputs(ctx, 1_000); err == nil {
+		t.Fatal("denied payment passed")
+	}
+	now = now.Add(DefaultWalletRetry)
+	calls := fw.callCount()
+	if _, _, err := w.Inputs(ctx, 1_000); errors.Is(err, ErrWalletWait) || fw.callCount() != calls+1 {
+		t.Fatalf("the wait did not start over after a payment: %v", err)
+	}
+}
+
+// TestWalletRecord: the amount asked and the hold go to the station's state
+// before the wallet is asked, so that a process that dies while the wallet
+// answers comes back held; a wallet given a record with a hold asks nothing.
+func TestWalletRecord(t *testing.T) {
+	ctx := context.Background()
+	n := newNetwork(t, 26)
+	d := keys.LabDeriver("payer")
+	type kept struct {
+		rec     station.WalletRecord
+		durable bool
+		calls   int // wallet calls made when the record was kept
+	}
+	var log []kept
+	var saveErr error
+	fw := &fakeWallet{c: n.c}
+	keep := func(rec station.WalletRecord, durable bool) error {
+		log = append(log, kept{rec, durable, fw.calls}) // fw.mu is not held here: Inputs runs on this goroutine
+		if durable {
+			return saveErr
+		}
+		return nil
+	}
+	w := &Wallet{D: d, W: fw, Budget: 100_000}
+	w.Record(station.WalletRecord{AskedSat: 40_000}, keep)
+	if w.Asked() != 40_000 {
+		t.Fatalf("asked %d", w.Asked())
+	}
+	// A payment: held on file before the wallet is called, lifted (not yet
+	// saved: the station saves it with the coin) after.
+	if _, _, err := w.Inputs(ctx, 7_000); err != nil {
+		t.Fatal(err)
+	}
+	if len(log) != 2 || !log[0].durable || log[0].calls != 0 || log[0].rec.Hold == nil || log[0].rec.Hold.Sat != 7_000 ||
+		!strings.HasPrefix(log[0].rec.Hold.KeyID, KeyIDPrefix) || log[0].rec.AskedSat != 47_000 ||
+		log[1].durable || log[1].rec.Hold != nil || log[1].rec.AskedSat != 47_000 {
+		t.Fatalf("records kept around a payment: %+v", log)
+	}
+	// The record cannot be saved: the wallet is not asked, nothing counted.
+	log, saveErr = nil, errors.New("disk full")
+	calls := fw.callCount()
+	if _, _, err := w.Inputs(ctx, 7_000); err == nil || fw.callCount() != calls || w.Asked() != 47_000 || w.Held() != nil {
+		t.Fatalf("record not saved: %v, %d calls, asked %d", err, fw.callCount()-calls, w.Asked())
+	}
+	saveErr = nil
+	// A denial: counted and held while asked, both undone on file after.
+	log = nil
+	fw.err = errors.New("user denied the spend")
+	if _, _, err := w.Inputs(ctx, 7_000); err == nil {
+		t.Fatal("denied")
+	}
+	if len(log) != 2 || log[0].rec.Hold == nil || !log[1].durable || log[1].rec.Hold != nil || log[1].rec.AskedSat != 47_000 {
+		t.Fatalf("records kept around a denial: %+v", log)
+	}
+	// A lost answer: the hold stays on file with its reason, and the budget
+	// counts the amount.
+	log = nil
+	w.failed = time.Time{}
+	fw.err = errors.New("connection reset by peer")
+	_, _, err := w.Inputs(ctx, 7_000)
+	last := log[len(log)-1]
+	if !errors.Is(err, ErrWalletHeld) || !last.durable || last.rec.Hold == nil || last.rec.AskedSat != 54_000 || !strings.Contains(last.rec.Hold.Why, "connection reset") {
+		t.Fatalf("records kept around a lost answer: %v %+v", err, log)
+	}
+	// A new process: the record on file holds it, whatever the wallet would
+	// answer now, and the budget still counts what was asked before.
+	fw2 := &fakeWallet{c: n.c}
+	w2 := &Wallet{D: d, W: fw2, Budget: 100_000}
+	w2.Record(last.rec, keep)
+	if _, _, err := w2.Inputs(ctx, 7_000); !errors.Is(err, ErrWalletHeld) || fw2.callCount() != 0 || !strings.Contains(err.Error(), last.rec.Hold.KeyID) {
+		t.Fatalf("held after a restart: %v, %d calls", err, fw2.callCount())
+	}
+	// The operator cleared the hold: asked again, within what is left.
+	w3 := &Wallet{D: d, W: fw2, Budget: 60_000}
+	w3.Record(station.WalletRecord{AskedSat: last.rec.AskedSat}, keep)
+	if _, _, err := w3.Inputs(ctx, 7_000); !errors.Is(err, ErrBudget) || fw2.callCount() != 0 {
+		t.Fatalf("budget across a restart: %v", err)
+	}
+	if _, _, err := w3.Inputs(ctx, 6_000); err != nil || w3.Asked() != 60_000 {
+		t.Fatalf("within the budget: %v", err)
 	}
 }

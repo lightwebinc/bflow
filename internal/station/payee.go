@@ -76,6 +76,18 @@ type Limits struct {
 	RestoreRetry time.Duration
 }
 
+// DefaultUnfundedTTL is how long a payee keeps an accepted contract with no
+// funded leg. A payer's Policy.FirstLegWindow is derived from it.
+const DefaultUnfundedTTL = time.Hour
+
+// unfundedTTL is UnfundedTTL with its default.
+func (l *Limits) unfundedTTL() time.Duration {
+	if l.UnfundedTTL <= 0 {
+		return DefaultUnfundedTTL
+	}
+	return l.UnfundedTTL
+}
+
 func (l *Limits) defaults() {
 	if l.MaxChannels <= 0 {
 		l.MaxChannels = 4096
@@ -89,9 +101,7 @@ func (l *Limits) defaults() {
 	if l.MaxAcceptsPerConn <= 0 {
 		l.MaxAcceptsPerConn = 4
 	}
-	if l.UnfundedTTL <= 0 {
-		l.UnfundedTTL = time.Hour
-	}
+	l.UnfundedTTL = l.unfundedTTL()
 	if l.RestoreRetry <= 0 {
 		l.RestoreRetry = 30 * time.Second
 	}
@@ -748,6 +758,9 @@ func (s *Station) onFundedLocked(ctx context.Context, body []byte) {
 	if err != nil {
 		_ = s.faultLocked("funded body")
 		return
+	}
+	if l := s.snap.Legs[f.Leg]; l != nil && l.State != "acked" {
+		return // a resend for a leg already funded: the payer has not seen it acknowledged yet
 	}
 	rt := s.recTrackerLocked()
 	if err := s.payee.Funded(ctx, f, rt); err != nil {

@@ -546,6 +546,7 @@ type viewTracker struct {
 	cap    uint32
 	tipErr error
 	asked  [][2]uint32
+	roots  []chainhash.Hash
 	prove  error
 }
 
@@ -570,8 +571,9 @@ func (v *viewTracker) CurrentHeight(ctx context.Context) (uint32, error) {
 
 type provingTracker struct{ *viewTracker }
 
-func (p provingTracker) ProveDepth(_ context.Context, height, depth uint32) error {
+func (p provingTracker) ProveDepth(_ context.Context, height, depth uint32, root chainhash.Hash) error {
 	p.asked = append(p.asked, [2]uint32{height, depth})
+	p.roots = append(p.roots, root)
 	return p.prove
 }
 
@@ -622,6 +624,10 @@ func TestVerifyTxTipIsNotProof(t *testing.T) {
 	}
 	if len(pv.asked) != 1 || pv.asked[0] != [2]uint32{blk.Height, 3} {
 		t.Fatalf("asked %v", pv.asked)
+	}
+	// With the root the proof itself computes: the block's own.
+	if ok, err := c.Tracker().IsValidRootForHeight(ctx, &pv.roots[0], blk.Height); err != nil || !ok {
+		t.Fatalf("the prover was given a root that is not the block's: %v %v", ok, err)
 	}
 	// Not asked while the count is short, or for depth 0.
 	pv.asked = nil

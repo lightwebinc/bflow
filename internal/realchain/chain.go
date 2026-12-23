@@ -33,6 +33,8 @@ import (
 	"github.com/lightwebinc/bcommon/nodeapi"
 	"github.com/lightwebinc/bcommon/producer"
 	"github.com/lightwebinc/bcommon/publish"
+
+	"github.com/lightwebinc/bflow/internal/settle"
 )
 
 // MaxTxBytes bounds one transaction this package submits or reads from the
@@ -188,14 +190,12 @@ func (c *Chain) keep(id chainhash.Hash, raw []byte) {
 
 // ProveDepth passes a depth proof to the header source when it can give one
 // (Headers); a source that cannot is taken at its tip.
-func (c *Chain) ProveDepth(ctx context.Context, height, depth uint32) error {
+func (c *Chain) ProveDepth(ctx context.Context, height, depth uint32, root chainhash.Hash) error {
 	if c == nil || isNilTracker(c.Headers) {
 		return fmt.Errorf("%w: no header source", ErrConfig)
 	}
-	if p, ok := c.Headers.(interface {
-		ProveDepth(context.Context, uint32, uint32) error
-	}); ok {
-		return p.ProveDepth(ctx, height, depth)
+	if p, ok := c.Headers.(settle.DepthProver); ok {
+		return p.ProveDepth(ctx, height, depth, root)
 	}
 	return nil
 }

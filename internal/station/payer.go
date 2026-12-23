@@ -11,9 +11,11 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 
+	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/lane"
@@ -30,7 +32,14 @@ func NewPayer(cfg Config) (*Station, error) {
 	if cfg.Wallet == nil {
 		return nil, fmt.Errorf("%w: a payer needs a wallet", ErrConfig)
 	}
-	return newStation(cfg, cfg.Contract)
+	s, err := newStation(cfg, cfg.Contract)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.recordWalletLocked()
+	s.mu.Unlock()
+	return s, nil
 }
 
 // Link is a payer's connection to its payee: a dialed lane connection and
@@ -207,6 +216,9 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 	if !s.admitLocked(e, false) {
 		return
 	}
+	if s.snap.Status == StatusDead {
+		return // nothing more is done on a dead contract
+	}
 	switch e.Type {
 	case contract.TypeAccept:
 		ab, err := contract.DecodeAccept(e.Body)
@@ -214,6 +226,7 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 			return
 		}
 		s.snap.Status = StatusAccepted
+		s.snap.AcceptedAt = fmtTime(s.now())
 		s.snap.AcceptEnv = append(json.RawMessage(nil), raw...)
 		s.logLocked("contract", "payee accepted contract %x", s.hash[:6])
 		s.openLegLocked(ctx, "first leg")
@@ -312,13 +325,16 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 // from the coin on file. An attempt that stops after the wallet paid, and
 // a restart, find the coin there and do not ask again.
 func (s *Station) openLegLocked(ctx context.Context, why string) {
-	if s.snap.Closed {
+	if s.snap.Closed || s.snap.Status != StatusAccepted {
 		return
 	}
 	for _, l := range s.snap.Legs {
 		if l.State == "opened" || l.State == "acked" || l.State == "broadcast" {
 			return // one leg in flight at a time (the payee refuses more)
 		}
+	}
+	if s.firstLegLateLocked() {
+		return
 	}
 	// Everything that can be refused without the wallet is checked before
 	// the wallet is asked: a wallet's payment cannot be taken back.
@@ -327,7 +343,7 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 	if !ok || tip == 0 {
 		// A refund lock time counted from an unknown tip is one the payee
 		// refuses, after the coin is paid.
-		s.logOnceLocked("open_deferred", "chain tip unknown: the wallet is not asked for a leg yet")
+		s.logOnceLocked("open tip", "open_deferred", "chain tip unknown: the wallet is not asked for a leg yet")
 		return
 	}
 	params := channel.OpenParams{
@@ -335,17 +351,23 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 		RefundLockTime: tip + p.RefundBlocks,
 	}
 	if params.RefundLockTime < tip {
-		s.logOnceLocked("error", "open leg: refund lock time overflows")
+		s.logOnceLocked("open policy", "error", "open leg: refund lock time overflows")
 		return
 	}
 	if err := params.Check(); err != nil {
-		s.logOnceLocked("error", "open leg: %v", err)
+		s.logOnceLocked("open policy", "error", "open leg: %v", err)
 		return
 	}
 	if s.snap.WalletCoin == nil {
+		if !s.connLiveLocked() {
+			// A coin paid while the payee cannot be reached may be paid into
+			// a channel the payee no longer holds.
+			s.logOnceLocked("open conn", "open_deferred", "no connection to the payee: the wallet is not asked for a leg yet")
+			return
+		}
 		ins, change, err := s.cfg.Wallet.Inputs(ctx, p.LegNeedSat())
 		if err != nil {
-			s.logOnceLocked("error", "wallet: %v", err)
+			s.logOnceLocked("open wallet", "error", "wallet: %v", err)
 			return
 		}
 		// The coin is on file before anything is built from it. Should the
@@ -358,18 +380,21 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 	}
 	coin, err := s.snap.WalletCoin.params()
 	if err != nil {
-		s.logOnceLocked("error", "wallet coin on file: %v", err)
+		s.logOnceLocked("open coin", "error", "wallet coin on file: %v", err)
 		return
 	}
 	params.Inputs, params.ChangeLock = coin.Inputs, coin.ChangeLock
 	o, err := s.payer.OpenLeg(params)
 	if err != nil {
-		// The coin is kept: the next attempt builds from it again.
-		s.logOnceLocked("error", "open leg (the wallet's coin is kept for the next attempt): %v", err)
+		// The coin is kept: the next attempt builds from it again. A coin
+		// that can never build a leg (the policy changed under it) stays on
+		// file and needs the operator.
+		s.logOnceLocked("open build", "error", "open leg (the wallet's coin is kept for the next attempt: %s): %v", coinLine(s.snap.WalletCoin), err)
 		return
 	}
 	s.journal(op{K: opOpen, Open: openRecOf(params)})
 	s.snap.WalletCoin = nil
+	s.forgetLocked("open ")
 	base := baseAfterPrev(s.snap.Legs, o.Leg)
 	s.snap.Legs[o.Leg] = &legInfo{
 		Index: o.Leg, DepositSat: o.DepositSat, SettleFeeSat: o.SettleFeeSat, RefundLockTime: o.RefundLockTime,
@@ -380,8 +405,49 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 		return
 	}
 	s.snap.Legs[o.Leg].OpenBody = b
-	_ = s.sendLocked(channel.TypeOpen, b)
 	s.logLocked("open", "leg %d opened (%s): deposit %d, refund lock time %d (tip %d), funding held until the refund is counter-signed", o.Leg, why, o.DepositSat, o.RefundLockTime, tip)
+	// The leg is on file before the payee hears of it: a payee must never
+	// hold a counter-signed refund for a leg (and a refund lock time) this
+	// station would not find again after a crash. If the save fails, the
+	// step's resend sends CHANNEL_OPEN once a save has succeeded.
+	if err := s.durableLocked(); err != nil {
+		return
+	}
+	_ = s.sendLocked(channel.TypeOpen, b)
+}
+
+// firstLegLateLocked reports whether the contract's first leg can no longer
+// be started, and marks the contract dead when so. A payee drops an
+// accepted contract with no funded leg after its unfunded TTL; a coin paid,
+// or a funding sent, after that goes to a channel nobody holds. The window
+// is counted from this station's own record of the acceptance.
+func (s *Station) firstLegLateLocked() bool {
+	if s.snap.Status == StatusDead {
+		return true
+	}
+	if s.snap.Status != StatusAccepted || s.snap.Closed {
+		return false
+	}
+	for _, l := range s.snap.Legs {
+		if l.State != "opened" && l.State != "acked" {
+			return false // a leg's funding went out: its refund covers it
+		}
+	}
+	at, err := canon.ParseTime(s.snap.AcceptedAt)
+	if err != nil || s.now().Sub(at) < s.cfg.Policy.FirstLegWindow {
+		return false
+	}
+	s.snap.Status = StatusDead
+	s.logLocked("contract_dead", "no first leg under way within %s of acceptance: the payee drops such a contract, so nothing more is paid into it; propose a new channel", s.cfg.Policy.FirstLegWindow)
+	s.strandedLocked(s.snap.WalletCoin, "contract dead")
+	for i := len(s.ops) - 1; i >= 0; i-- {
+		if s.ops[i].K == opOpen {
+			// Its funding was built and never sent.
+			s.strandedLocked(s.ops[i].Open, "contract dead, funding never sent")
+			break
+		}
+	}
+	return true
 }
 
 // fundLocked broadcasts an acked leg's funding transaction (once), then
@@ -432,10 +498,43 @@ func (s *Station) fundLocked(ctx context.Context, leg uint32) {
 		return
 	}
 	li.OpenBody, li.FundedBody = nil, b
-	_ = s.sendLocked(channel.TypeFunded, b)
+	s.sentFundedLocked(leg, b)
 	s.logLocked("funded", "leg %d funded to depth, SPV verified; CHANNEL_FUNDED sent", leg)
 	if s.payer.ActiveLeg() == leg {
 		s.commitLocked(ctx, "leg funded")
+	}
+}
+
+// FundedResend is how often a payer sends CHANNEL_FUNDED again for a funded
+// successor leg the payee has not acted on (it settles the leg before once
+// it has taken the funding). A payee whose header source was too far behind
+// refused the evidence for good; it takes it once it has caught up.
+const FundedResend = 30 * time.Second
+
+// sentFundedLocked sends CHANNEL_FUNDED and notes when.
+func (s *Station) sentFundedLocked(leg uint32, body []byte) {
+	if s.fundedSent == nil {
+		s.fundedSent = map[uint32]time.Time{}
+	}
+	s.fundedSent[leg] = s.now()
+	_ = s.sendLocked(channel.TypeFunded, body)
+}
+
+// resendFundedLocked sends CHANNEL_FUNDED again, at most once per
+// FundedResend, for each funded leg whose predecessor is still unsettled.
+func (s *Station) resendFundedLocked() {
+	for _, l := range s.sortedLegs() {
+		if l.State != "funded" || len(l.FundedBody) == 0 {
+			continue
+		}
+		prev := s.snap.Legs[l.Index-1]
+		if prev == nil || prev.State == "settled" || prev.State == "refunded" {
+			continue
+		}
+		if at, ok := s.fundedSent[l.Index]; ok && s.now().Sub(at) < FundedResend {
+			continue
+		}
+		s.sentFundedLocked(l.Index, l.FundedBody)
 	}
 }
 
@@ -488,6 +587,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	li.BaseAfter = cum
 	if m.Seq == settle.SeqClose {
 		s.snap.Closed, s.snap.Status = true, StatusClosed
+		s.strandedLocked(s.snap.WalletCoin, "channel closed")
 	}
 	if next != nil && m.Seq != settle.SeqClose {
 		next.Base = cum
@@ -676,6 +776,11 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 	// not be then (no chain tip, a wallet that said no, a leg that could not
 	// be built), it is tried again here, and so is any leg whose wallet
 	// coin is on file: that coin is paid for and must not be left behind.
+	// The first leg has a window (Policy.FirstLegWindow, below the payee's
+	// unfunded TTL): past it the contract is dead and nothing is paid.
+	if s.firstLegLateLocked() {
+		return
+	}
 	if s.snap.Status == StatusAccepted && !s.snap.Closed {
 		switch {
 		case s.snap.WalletCoin != nil:
@@ -684,6 +789,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 			s.openLegLocked(ctx, "first leg")
 		}
 	}
+	s.resendFundedLocked()
 	// A CHANNEL_OPEN still unacked a step after it was sent is sent again:
 	// the payee answers a resend with its stored ack, or counter-signs now
 	// if it could not read the chain tip before (it never counter-signs
@@ -693,7 +799,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 			delete(s.openSeen, l.Index)
 			continue
 		}
-		if s.openSeen[l.Index] {
+		if s.openSeen[l.Index] && s.saveErr == nil {
 			_ = s.sendLocked(channel.TypeOpen, l.OpenBody)
 		}
 		s.openSeen[l.Index] = true

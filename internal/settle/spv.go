@@ -49,10 +49,14 @@ var ErrDepthRefuted = errors.New("settle: the blocks on top of the transaction's
 // DepthProver is an optional part of a chain tracker. The tip a tracker
 // reports is its word; a tracker that can show the blocks counted on top
 // of a transaction's block implements ProveDepth, and VerifyTx asks it
-// after the count passes. An error wrapping ErrDepthRefuted is final; any
-// other error is retryable (the tracker could not show it yet).
+// after the count passes, with the merkle root the transaction's own proof
+// computes: the block at height must be the one that commits to that root,
+// by the prover's own reading of the header and not by a root it kept. An
+// error wrapping ErrDepthRefuted is final; any other error is retryable
+// (the tracker could not show it yet, or its block at height changed
+// between two reads, in which case the next check of the proof decides).
 type DepthProver interface {
-	ProveDepth(ctx context.Context, height, depth uint32) error
+	ProveDepth(ctx context.Context, height, depth uint32, root chainhash.Hash) error
 }
 
 // ahead is the refusal for evidence whose block is above the tracker's tip.
@@ -156,7 +160,11 @@ func VerifyTx(ctx context.Context, tx *transaction.Transaction, tracker chaintra
 		return nil, fmt.Errorf("%w: %d of %d", ErrDepth, p.Confirmations, depth)
 	}
 	if dp, ok := tracker.(DepthProver); ok && depth > 0 {
-		if err := dp.ProveDepth(ctx, p.BlockHeight, depth); err != nil {
+		root, err := tx.MerklePath.ComputeRoot(&p.Txid)
+		if err != nil || root == nil {
+			return nil, fmt.Errorf("%w: merkle root of the proof: %v", ErrSPV, err)
+		}
+		if err := dp.ProveDepth(ctx, p.BlockHeight, depth, *root); err != nil {
 			if errors.Is(err, ErrDepthRefuted) {
 				return nil, fmt.Errorf("%w: depth: %v", ErrSPV, err)
 			}
