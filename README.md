@@ -58,7 +58,10 @@ deployment needs are still missing: prepaid coin that is left over stays at
 keys derived from the payer's and the payee's identity keys and is not
 swept back to a wallet, and the payee holds its own key. A channel settles
 without new coin only when the payer runs with `-reanchor`; otherwise every
-settlement funds a new leg. Use it with coin you can afford to leave behind.
+settlement funds a new leg. A re-anchor carries a risk a funded leg does
+not: a payee can hold up what it carries on, so it is off by default and
+capped ([docs/protocol.md](docs/protocol.md#what-a-re-anchor-puts-at-risk)).
+Use it with coin you can afford to leave behind.
 
 In both cases the payment lane, the feed and the tee refuse an address that
 is not a loopback IP literal (`127.0.0.1`, `[::1]`).

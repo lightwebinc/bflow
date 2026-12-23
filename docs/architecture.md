@@ -126,13 +126,16 @@ that seam.
    k+1 as its output 2, a new 2-of-2 holding the rest of the deposit. The
    payee signs the settlement first (`REANCHOR_SIGNED`), the payer completes
    it and keeps it, gets the refund of output 2 counter-signed
-   (`CHANNEL_OPEN` with `reanchor_of`, `CHANNEL_OPEN_ACK`), and only then
-   releases it (`REANCHOR_COMPLETE`) for the payee to broadcast. Commitments
-   continue on leg k+1 at once; no wallet is asked and no block is waited
-   for. If either side goes silent, both give the re-anchor up after
-   `ReanchorWait`, the payee settles leg k with the commitment it holds, and
-   the payer funds leg k+1 with new coin
-   ([protocol.md](protocol.md#cooperative-re-anchor)).
+   (`CHANNEL_OPEN` with `reanchor_of`, `CHANNEL_OPEN_ACK`), broadcasts the
+   settlement itself, and only then releases its signature to the payee
+   (`REANCHOR_COMPLETE`). Commitments continue on leg k+1 at once; no wallet
+   is asked and no block is waited for. If either side goes silent before
+   the release, both give the re-anchor up after `ReanchorWait`, the payee
+   settles leg k with the commitment it holds, and the payer funds leg k+1
+   with new coin. A re-anchor is off unless the payer asks for it and is
+   capped (10% of the deposit by default): what it carries on can be held
+   up by a payee that signs the settlement twice
+   ([protocol.md](protocol.md#what-a-re-anchor-puts-at-risk)).
 5. **Close.** The payer sends `CLOSE {reason}` and a close commitment with
    seq `0xFFFFFFFF` paying the payee's freshly derived BRC-42 key
    `"<channel_id> close"` (design decision F9: addresses are never reused, so
@@ -192,7 +195,9 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   payee's state file and with the payee key: it completes the best
   commitment held, records it, broadcasts it and verifies it by SPV. It is
   for a payer that is gone; a running payee settles by itself at the
-  refund-safety trigger at the latest.
+  refund-safety trigger at the latest. A state file has one writer: the
+  daemons and the claim lock it, and the claim is refused while the payee
+  daemon runs.
 - **Audit:** `bflow-audit` holds no key. From one side's state file and the
   chain it verifies every settlement by SPV, follows each leg to the
   funding or re-anchor it spends, and checks the amounts against the

@@ -331,6 +331,11 @@ func (s *Station) onReanchorProposeLocked(ctx context.Context, body []byte) {
 		}
 		return
 	}
+	if s.snap.ReanchorWatch != nil {
+		// The payer has seen the settlement before this one to depth, or
+		// it would not propose: look again now, not at the next step.
+		s.stepReanchorWatchLocked(ctx, s.heightLocked(ctx))
+	}
 	switch {
 	case s.snap.Closed || s.snap.Status != StatusAccepted:
 		return
@@ -428,14 +433,14 @@ type SpendView interface {
 	SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error)
 }
 
-// reanchorFromChainLocked looks at what spent the leg being re-anchored.
-// When that is the settlement this payee signed, the payer completed and
-// broadcast it without sending REANCHOR_COMPLETE: the payer's signature is
-// read from the chain and the re-anchor is completed as if the message had
-// come. It reports whether it did. It needs the leg's refund counter-signed
-// (CHANNEL_OPEN_ACK): a payer that broadcast before that holds no refund of
-// output 2, and the payee then settles nothing more than the chain already
-// did (settledElsewhereLocked).
+// reanchorFromChainLocked looks at what spent the leg being re-anchored,
+// and reports whether that ended the re-anchor. When the spender is the
+// settlement this payee signed, the payer completed and broadcast it
+// without sending REANCHOR_COMPLETE: the payer's signature is read from the
+// chain and the re-anchor is completed as if the message had come. That
+// needs the leg's refund counter-signed (CHANNEL_OPEN_ACK): a payer that
+// broadcast before that holds no refund of output 2, and the payee then
+// records the settlement and opens no leg on it.
 func (s *Station) reanchorFromChainLocked(ctx context.Context, leg uint32) bool {
 	sv, ok := s.cfg.Chain.(SpendView)
 	l := s.payeeLegLocked(leg)
@@ -455,7 +460,29 @@ func (s *Station) reanchorFromChainLocked(ctx context.Context, leg uint32) bool 
 		return false
 	}
 	s.logLocked("reanchor", "leg %d: the payer broadcast the re-anchor %s itself; its signature is read from the chain", leg, tx.TxID())
-	return s.completeReanchorLocked(ctx, m, body, "found on chain")
+	if s.completeReanchorLocked(ctx, m, body, "found on chain") {
+		return true
+	}
+	// The re-anchor is mined or will be, and it cannot be completed here:
+	// the refund of its output 2 was never counter-signed (the payer
+	// broadcast before asking), or was counter-signed for another txid. The
+	// leg is settled by it all the same, and it pays this side what the
+	// commitment would have. No leg follows from it.
+	best, err := s.payee.AbandonReanchor(leg)
+	if err != nil || best == nil {
+		s.logLocked("error", "give up re-anchor of leg %d: %v", leg, err)
+		return false
+	}
+	s.journal(op{K: opPReAbandon, Leg: leg})
+	s.forgetReanchorLegLocked(leg)
+	s.snap.Reanchor, s.snap.IntentLeg = nil, 0
+	s.logLocked("reanchor", "leg %d: the payer broadcast a re-anchor of seq %d (%s) whose output 2 has no refund counter-signed here; it pays this side the same %d sat and is taken as the leg's settlement", leg, best.Commitment.Seq, tx.TxID(), best.Out0Sat())
+	s.settledLocked(pendingTx{
+		Leg: leg, Seq: best.Commitment.Seq, Reason: "reanchor_by_payer",
+		Cum: best.Commitment.CumulativeSat, Out0: best.Out0Sat(), Period: s.snap.SeqPeriod[best.Commitment.Seq],
+		SummaryHash: hex.EncodeToString(best.Summary.Hash[:]),
+	}, *tx.TxID())
+	return true
 }
 
 // settledElsewhereLocked looks at what spent the input of a settlement the
@@ -497,11 +524,20 @@ func (s *Station) settledElsewhereLocked(ctx context.Context, p pendingTx) {
 	s.settledLocked(p, *by.TxID())
 }
 
-// stepPayeeReanchorLocked gives up a re-anchor the payer did not complete:
+// stepPayeeReanchorLocked ends a re-anchor the payer did not complete:
 // after Policy.ReanchorWait, or at once when the leg reaches its refund
 // window (the settlement must be mined before the payer's refund can be).
-// The chain is asked first whether the payer broadcast the re-anchor itself.
-// The leg is then settled with the commitment the payee holds.
+//
+// The payer may have broadcast the re-anchor already, or be doing so now:
+// it can from the moment it holds the payee's signature. So the payee does
+// not decide by its clock alone which spend the leg ends with. It asks the
+// chain what spent the leg, and failing that offers the chain the
+// commitment it holds, with the re-anchor still on its books. Only when the
+// chain has taken the commitment is the re-anchor given up (and the leg it
+// would have made forgotten); if the chain refuses the commitment, the next
+// step looks again for the re-anchor. The commitment is the best one on
+// file and its completion signs nothing new, so nothing is broadcast that
+// the state file does not already hold.
 func (s *Station) stepPayeeReanchorLocked(ctx context.Context, h uint32) {
 	re := s.snap.Reanchor
 	if re == nil {
@@ -514,11 +550,23 @@ func (s *Station) stepPayeeReanchorLocked(ctx context.Context, h uint32) {
 	if l := s.snap.Legs[re.Leg]; l != nil && h != 0 && uint64(h)+1+uint64(s.cfg.Policy.SafetyBlocks) >= uint64(l.RefundLockTime) {
 		why = "the leg reached its refund window"
 	}
-	if why == "" {
+	if why == "" || !s.onFileLocked() {
 		return
 	}
 	if s.reanchorFromChainLocked(ctx, re.Leg) {
 		return
+	}
+	if held := s.payee.Best(); held != nil && held.Commitment.Leg == re.Leg {
+		tx, err := channel.Complete(held, s.cfg.Deriver)
+		if err != nil {
+			s.logLocked("error", "complete leg %d: %v", re.Leg, err)
+			return
+		}
+		if err := s.broadcastLocked(ctx, tx); err != nil && !strings.Contains(err.Error(), labchain.ErrKnown.Error()) {
+			s.logOnceLocked("reanchor fallback", "error", "leg %d: the re-anchor was not completed (%s) and the chain did not take the commitment held; both are tried again: %v", re.Leg, why, err)
+			return
+		}
+		s.forgetLocked("reanchor fallback")
 	}
 	best, err := s.payee.AbandonReanchor(re.Leg)
 	if err != nil {

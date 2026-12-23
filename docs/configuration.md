@@ -103,7 +103,8 @@ refunds, closes.
 | `-state` | none, **required** | the payer's state file, written atomically after every step and message. With an existing file the payer resumes |
 | `-deposit` | `100000` | LABELED EXAMPLE: satoshis per leg; `0` means the default (value shaping is a commercial seam) |
 | `-refund-blocks` | `144` | LABELED EXAMPLE: refund lock time above the tip, in blocks; `0` means the default. The payee refuses fewer than the larger of 6 and `confirmation_depth` + 3 |
-| `-reanchor` | off | settle by cooperative re-anchor: when the payee asks to settle, the rest of the leg's deposit becomes the next leg inside the settlement itself, with no new coin and no wait for a block. A re-anchor the payee does not take within 30 seconds, or one that would leave less than a settlement fee plus the roll margin, falls back to a newly funded leg ([protocol.md](protocol.md#cooperative-re-anchor)) |
+| `-reanchor` | off | settle by cooperative re-anchor: when the payee asks to settle, the rest of the leg's deposit becomes the next leg inside the settlement itself, with no new coin and no wait for a block. A re-anchor the payee does not take within 30 seconds, one that would leave less than a settlement fee plus the roll margin, or one that would carry more than `-reanchor-cap`, falls back to a newly funded leg. Off by default because what a re-anchor carries on can be held up by a payee that signs the settlement twice ([protocol.md](protocol.md#what-a-re-anchor-puts-at-risk)) |
+| `-reanchor-cap` | `10` | with `-reanchor`: the most a re-anchor may carry into the next leg, as a percentage of `-deposit`, 1 to 100. Above it the leg is settled and a new leg is funded. With the default the payer re-anchors only when at most 10% of `-deposit` would be carried on. The remainder must also cover a settlement fee plus the roll margin (twice `prepay_cap_sat`), so with a deposit below about 20 times `prepay_cap_sat` nothing passes both tests at the default and every settlement funds a new leg |
 | `-close-after` | `0` (never) | close the channel this long after start. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain |
 | `-accept-counter-schedule` | none | take a counter-proposal that only switches to this rate-schedule ref; repeatable. Without it the payer refuses any counter that changes pricing, segments or enforcement, and never takes one that changes the channel, the parties or the arrangement |
 | `-lab-mine` | `true` | LAB ONLY: as on the payee |
@@ -144,7 +145,9 @@ Claims a channel for the payee: completes the best commitment the payee
 holds on the open leg, writes it to the state file, broadcasts it, and waits
 until the chain proves it to the contract's `confirmation_depth`. Use it when
 a payer is gone and its channel should be settled now. Stop `bflow-payee`
-first: one process at a time owns a state file. Running it again is safe.
+first: one process at a time owns a state file, and the claim is refused
+(exit `2`) while the payee daemon holds its state directory. Running it
+again is safe.
 
 | Flag | Default | Notes |
 | --- | --- | --- |
@@ -180,7 +183,8 @@ submits a transaction ([protocol.md](protocol.md#audit)).
 
 Exit status: `0` no finding; `1` findings, or a leaf that does not verify;
 `2` the audit could not run (a bad file, a schedule not held, a signature on
-a summary that does not verify, a chain that does not answer).
+a summary that does not verify, a chain that does not answer); `3` the
+state file records no settlement, so nothing was checked on chain.
 
 ## A real chain
 
@@ -466,7 +470,7 @@ sha256sum rates.json
 
 | File | Written by | Form |
 | --- | --- | --- |
-| payer `-state`, payee `-state-dir/<channel id>.json` | the stations | JSON, rewritten atomically after every step and message; the journal and snapshot a station replays on restart, bounded at 256 MiB. Never delete a payee's file: it holds the best commitment, and it is what `bflow-claim` claims from and `bflow-audit` reads |
+| payer `-state`, payee `-state-dir/<channel id>.json` | the stations | JSON, rewritten atomically after every step and message; the journal and snapshot a station replays on restart, bounded at 256 MiB. Never delete a payee's file: it holds the best commitment, and it is what `bflow-claim` claims from and `bflow-audit` reads. One process writes a state file at a time: `bflow-payee` holds a lock on `<state-dir>/.bflow.lock`, `bflow-payer` and `bflow-claim` on `<state>.lock` beside their file, and a second process is refused at start |
 | `-feed-file` | payee, agent | the funded-state feed document, canonical JSON `v: 1`, rewritten atomically every tick ([seams.md](seams.md#the-funded-state-feed-for-bgateway-routers-and-a-1bsv-listener)) |
 | `-escalations` | payee, agent | appended, one canonical JSON line per escalation: channel, payer, subjects, predicate inputs, last summary hashes, lapse and delinquency actions |
 

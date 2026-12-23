@@ -23,24 +23,32 @@ import (
 //     From its signature on, the payee counts nothing more on leg k.
 //  2. the payer signs, completing the settlement: its txid, and so leg
 //     k+1's outpoint, is fixed. The payer keeps the completed settlement
-//     to itself.
+//     to itself. (It could broadcast it from here on; before step 3 is
+//     answered it would hold no refund of output 2.)
 //  3. the payer sends the unsigned refund of output 2 with its signature
 //     (CHANNEL_OPEN, reanchor_of = k); the payee counter-signs it
-//     (CHANNEL_OPEN_ACK).
+//     (CHANNEL_OPEN_ACK). The payee never counter-signs a second refund of
+//     an output, whatever became of the first leg on it (Payee.acked).
 //  4. only then does the payer release its signature on the settlement
-//     (REANCHOR_COMPLETE). The payee completes and broadcasts it, and
-//     commitments continue on leg k+1 at once.
+//     (ReleaseReanchor, REANCHOR_COMPLETE). A station broadcasts the
+//     completed settlement itself before it sends that message. The payee
+//     completes and broadcasts it too, and commitments continue on leg k+1
+//     at once.
 //
 // Either side gives an unfinished re-anchor up (AbandonReanchor): the payee
 // then settles leg k with the commitment it holds, as it would without a
-// re-anchor, and the payer funds its next leg with new coin.
+// re-anchor, and the payer funds its next leg with new coin. A payee that
+// finds the re-anchor on chain instead reads the payer's signature there
+// (ReanchorOnChain).
 //
 // What the order does not cover: the payee can sign its half again, which
 // gives the settlement another txid and leaves the payer's refund of output
-// 2 pointing at nothing (the payer's remaining deposit then needs the
-// payee's signature to move, and every commitment the payee holds on leg
-// k+1 is void with it). A payer that sees that refuses the settlement
-// (LegSettled) and signs nothing more.
+// 2 pointing at nothing. The payer's remaining deposit then moves only with
+// the payee's signature: a hostage position (and every commitment the payee
+// holds on leg k+1 is void with it). A payer that sees that refuses the
+// settlement (LegSettled) and signs nothing more; a station bounds what a
+// re-anchor carries and broadcasts first (docs/protocol.md, "What a
+// re-anchor puts at risk").
 
 // Lane message types of the re-anchor (names are not frozen).
 const (

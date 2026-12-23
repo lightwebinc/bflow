@@ -282,26 +282,50 @@ a real chain ([protocol.md](protocol.md#cooperative-re-anchor)).
 
 Known limits:
 
-- **A re-anchor the payee signs twice.** A payee can sign its half again and
-  broadcast a re-anchor with another txid. The payer's refund of the next
-  leg then names an output that does not exist, and the rest of the deposit
-  needs the payee's signature to move. The payee gains nothing, and the
-  payer sees it when it verifies the settlement, signs nothing more and
-  logs it. Not closed.
-- **One re-anchor at a time.** The next re-anchor waits until the payer has
-  verified the one before to `confirmation_depth`. A settle request that
-  comes sooner is answered then. Commitments are not held up by it.
-- **Timeouts are local clocks.** Each side gives a re-anchor up 30 seconds
-  after its own last step (`Policy.ReanchorWait`, no flag). A payee whose
-  clock runs fast falls back early, which costs the payer one funded leg and
-  no coin.
-- **A fallback leg takes the abandoned leg's number.** A re-anchor that was
-  given up leaves no leg behind; the newly funded leg reuses its number and
-  so its keys.
-- **The claim needs the daemon stopped.** One process at a time owns a state
-  file, and nothing enforces it.
+- **A re-anchor the payee signs twice: a hostage position, not closed.** A
+  payee that holds the payer's signature can sign its half of the
+  settlement again and broadcast a copy with another txid. If that copy is
+  mined, the payer's refund of the next leg names an output that does not
+  exist, and the rest of the deposit moves only with the payee's signature.
+  The payee cannot take it; the payer cannot get it back alone. What limits
+  it: the payer broadcasts its own copy before it releases its signature,
+  so the second copy is a double spend unless a miner or a reorganization
+  prefers it; the payer carries at most its cap into a re-anchor (10% of the
+  deposit by default, `-reanchor-cap`); the payer keeps the payee's signed
+  `REANCHOR_SIGNED` in its journal as proof of the second signature; and it
+  stops signing on the leg. A cooperative re-anchor stays opt-in for this
+  reason.
+- **A payer that broadcasts early risks its own remainder.** The payer can
+  broadcast the settlement from the moment it has the payee's signature.
+  Before the refund of output 2 is counter-signed it holds no way to take
+  that output back alone. The payee is paid the same either way and takes
+  the transaction as the leg's settlement.
+- **One re-anchor at a time.** The next re-anchor waits until both sides
+  have verified the one before to `confirmation_depth`. A settle request
+  that comes sooner is answered then. Commitments are not held up by it.
+- **An unmined re-anchor stops the new leg at the old refund window.** The
+  payee sends a completed settlement again until it is on chain to depth.
+  If it is not there when the old leg's refund window opens, the payee
+  counts nothing more on the new leg until it is. The gate then acts as it
+  does for any payer whose commitments stop.
+- **Timeouts are local clocks.** Each side gives an unfinished re-anchor up
+  30 seconds after it began on that side (`Policy.ReanchorWait`, no flag):
+  the payer counts from its proposal, the payee from its signature. Later
+  steps do not restart the count. A payee whose clock runs fast falls back
+  early, which costs the payer one funded leg and no coin. The clock only
+  starts the fallback; the chain decides it: the payee gives the re-anchor
+  up only when the chain has taken its commitment, and takes the re-anchor
+  if the chain has that one.
+- **One writer per state file, by lock.** `bflow-payee` locks its state
+  directory, `bflow-payer` and `bflow-claim` lock their state file (flock,
+  on `<dir>/.bflow.lock` and `<state>.lock`). A claim is refused while the
+  payee daemon runs. The locks are advisory and local: a state directory
+  shared between hosts is not protected by them.
 - **The audit trusts the list of settlements to be complete at its end.** It
   does not ask the chain whether the last leg on file was spent.
+- **The audit does not check who owns output 0.** It checks how much each
+  settlement paid, not that the key paid is the payee's: those keys can be
+  derived only by the two parties.
 - **The audit reads a whole state file.** There is no smaller evidence
   bundle to hand to a third party.
 - **Leftover coin is not swept.** A claimed or closed channel leaves the

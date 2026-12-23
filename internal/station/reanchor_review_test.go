@@ -28,6 +28,7 @@ type pickyChain struct {
 	mu      sync.Mutex
 	refuse  func(tx *transaction.Transaction) bool // Submit fails for these
 	hide    map[string]bool                        // AtomicBEEF fails for these txids
+	blind   bool                                   // SpentBy shows nothing spent
 	submits map[string]int
 }
 
@@ -60,6 +61,12 @@ func (p *pickyChain) AtomicBEEF(ctx context.Context, txid chainhash.Hash) ([]byt
 }
 
 func (p *pickyChain) SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error) {
+	p.mu.Lock()
+	blind := p.blind
+	p.mu.Unlock()
+	if blind {
+		return nil, nil
+	}
 	return p.Chain.(SpendView).SpentBy(ctx, op)
 }
 
@@ -649,5 +656,45 @@ func TestClaimReanchorOnChain(t *testing.T) {
 	}
 	if countEvents(q, "reanchor", "found on chain") != 1 {
 		t.Fatalf("events %v", q.Events())
+	}
+}
+
+// TestReanchorRaceWithRelease: the payee's wait runs out while the payer's
+// broadcast of the settlement is with the chain and the payee's chain view
+// does not show it yet. The payee does not decide by its clock: it offers
+// the chain its commitment, which the chain refuses, keeps the re-anchor on
+// its books, and completes it once the view shows the spender. Both sides
+// end on the re-anchored leg.
+func TestReanchorRaceWithRelease(t *testing.T) {
+	r, w := reRig(t)
+	qc := &pickyChain{Chain: r.client, blind: true}
+	r.qcfg.Chain = qc
+	r.start()
+	drop(r.payer, channel.TypeReanchorComplete)
+	var n uint64
+	r.run(&n, func() bool { return r.payer.Info().Reanchor == reReleased })
+	r.wait(31 * time.Second)
+	r.step()
+	q := r.payee()
+	qi := q.Info()
+	if qi.Reanchor != reSigned || len(qi.Settlements) != 0 || qi.ActiveLeg != 1 || len(qi.Legs) != 2 {
+		t.Fatalf("payee gave the re-anchor up on its clock: %+v events %v", qi, q.Events())
+	}
+	if countEvents(q, "error", "the chain did not take the commitment held") != 1 || countEvents(q, "reanchor_abandoned", "") != 0 {
+		t.Fatalf("payee events %v", q.Events())
+	}
+	qc.set(func() { qc.blind = false })
+	r.step()
+	pi, qi := r.payer.Info(), r.payee().Info()
+	if got := reasons(qi); len(got) != 1 || got[0] != "reanchor" || qi.ActiveLeg != 2 || pi.ActiveLeg != 2 || qi.Reanchor != "" {
+		t.Fatalf("payee settlements %v, payer %+v payee %+v", got, pi, qi)
+	}
+	if w.count() != 1 {
+		t.Fatalf("the wallet was asked %d times", w.count())
+	}
+	drop(r.payer)
+	r.period(n+1, 2_000_000, 10_000)
+	if pi, qi := r.payer.Info(), r.payee().Info(); pi.BestCum != qi.BestCum || qi.Gate.Action != "funded" {
+		t.Fatalf("after: payer best %d payee best %d gate %+v", pi.BestCum, qi.BestCum, qi.Gate)
 	}
 }

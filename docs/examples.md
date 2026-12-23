@@ -474,25 +474,35 @@ bin/bflow-sim chain 2> state/re/chain.log &
 bin/bflow-payee -lab-key payee -state-dir state/re/payee -meter flow5:link-a-b:7 2> state/re/payee.log &
 bin/bflow-sim contract -schema flow5-v1 -subject link-a-b -interval 5 -in 15s > state/re/proposal.json
 bin/bflow-payer -lab-key payer -contract state/re/proposal.json -state state/re/payer.json \
-    -meter flow5:link-a-b:7 -reanchor 2> state/re/payer.log &
+    -meter flow5:link-a-b:7 -reanchor -reanchor-cap 100 2> state/re/payer.log &
 sleep 67
 ```
 
+`-reanchor-cap 100` lifts the cap on what a re-anchor may carry on, so that
+this short run re-anchors a leg that is still mostly unspent. Leave the cap
+at its default outside a walkthrough: what a re-anchor carries on can be
+held up by the payee
+([protocol.md](protocol.md#what-a-re-anchor-puts-at-risk)).
+
 The wallet (here the lab faucet) pays for leg 1 only. Each time the payee
-asks to settle, the settlement itself carries the next leg:
+asks to settle, the settlement itself carries the next leg. The payer
+broadcasts the settlement itself before it hands its signature to the
+payee:
 
 ```sh
-grep " reanchor " state/re/payer.log | head -3
+grep " reanchor " state/re/payer.log | head -4
 ```
 
 ```text
-... payer dfc47818 reanchor             leg 1: re-anchor proposed at seq 1 (cumulative 7500)
-... payer dfc47818 reanchor             leg 1: payee's signature verified, settlement d2664f1b... completed and held; refund of its output 2 (92200 sat, lock time 1146) sent for counter-signature
-... payer dfc47818 reanchor             leg 1: settlement d2664f1b... released to the payee; commitments continue on leg 2 (92200 sat) at once
+... payer d8f20c64 reanchor             leg 1: re-anchor proposed at seq 1 (cumulative 7500)
+... payer d8f20c64 reanchor             leg 1: payee's signature verified, settlement 8ac841f2... completed and held; refund of its output 2 (92200 sat, lock time 1146) sent for counter-signature
+... payer d8f20c64 reanchor             leg 1: the refund of output 2 is held; settlement 8ac841f2... is broadcast from this side before its signature is released
+... payer d8f20c64 reanchor             leg 1: settlement 8ac841f2... taken by the chain and released to the payee; commitments continue on leg 2 at once
 ```
 
 Now the payer vanishes, and the payee daemon is stopped so that the claim
-owns the state file:
+owns the state file (while the daemon runs, the claim is refused: the
+daemon holds a lock on its state directory):
 
 ```sh
 kill -KILL %3       # the payer
@@ -502,13 +512,13 @@ bin/bflow-claim -lab-key payee -state state/re/payee/$CHANNEL.json -lab-mine 2> 
 ```
 
 ```text
-leg 4 settled by seq 10 (claim): 4875 sat to the payee key, cumulative 28982 sat, txid b9a18d97..., block 1006, 1 confirmations
+leg 4 settled by seq 10 (claim): 4875 sat to the payee key, cumulative 28982 sat, txid c89ac373..., block 1006, 1 confirmations
 ```
 
 Run it again and nothing new is broadcast:
 
 ```text
-no leg is open; the last settlement on file: leg 4 settled by seq 10 (claim): 4875 sat to the payee key, cumulative 28982 sat, txid b9a18d97..., block 1006, 1 confirmations
+no leg is open; the last settlement on file: leg 4 settled by seq 10 (claim): 4875 sat to the payee key, cumulative 28982 sat, txid c89ac373..., block 1006, 1 confirmations
 ```
 
 A payer killed just after a re-anchor has signed no commitment on the new
@@ -525,22 +535,24 @@ bin/bflow-audit -state state/re/payee/$CHANNEL.json
 ```
 
 ```text
-channel dfc47818... (payee state file), contract 67ce4c4e...
-9 periods rebuilt from the signed summaries (0 flagged), metered floor 21323 sat, prepay cap 10000 sat
-leg 1 seq 1 reanchor   d2664f1b... block 1003 (4 conf): input 100000, paid 7500, next leg 92200, fee 300; cumulative 7500 against 0 metered through period 0
-leg 2 seq 4 reanchor   20b771ef... block 1004 (3 conf): input 92200, paid 8043, next leg 83857, fee 300; cumulative 15543 against 7304 metered through period 3
-leg 3 seq 8 reanchor   5a9a28a7... block 1005 (2 conf): input 83857, paid 8564, next leg 74993, fee 300; cumulative 24107 against 16630 metered through period 7
-leg 4 seq 10 commitment b9a18d97... block 1006 (1 conf): input 74993, paid 4875, next leg 0, fee 300; cumulative 28982 against 21323 metered through period 9
+channel d8f20c64... (payee state file), contract 1ce50886...
+10 periods rebuilt from the signed summaries (0 flagged), metered floor 23498 sat, prepay cap 10000 sat
+leg 1 seq 1 reanchor   8ac841f2... block 1003 (4 conf): input 100000, paid 7500, next leg 92200, fee 300; cumulative 7500 against 0 metered through period 0
+leg 2 seq 4 reanchor   26ae4ccd... block 1004 (3 conf): input 92200, paid 8043, next leg 83857, fee 300; cumulative 15543 against 7304 metered through period 3
+leg 3 seq 8 reanchor   44a24d71... block 1005 (2 conf): input 83857, paid 8564, next leg 74993, fee 300; cumulative 24107 against 16630 metered through period 7
+leg 4 seq 10 commitment c89ac373... block 1006 (1 conf): input 74993, paid 4875, next leg 0, fee 300; cumulative 28982 against 21323 metered through period 9
 ok: 4 settlements on chain to depth 1 pay 28982 sat, as metered
 ```
 
 Each leg's input is the amount the settlement before it left in output 2.
 The cumulative runs ahead of the metered floor by the prepaid headroom,
-within the prepay cap. The command exits `1` when something does not match,
-for example a state file whose recorded amount was edited:
+within the prepay cap. A state file with no settlement yet has nothing to
+prove on chain: the command says that nothing was checked and exits `3`.
+It exits `1` when something does not match, for example a state file whose
+recorded amount was edited:
 
 ```text
-FINDING: settlement 1 (leg 1 seq 1, d2664f1bc252): output 0 is 7500 sat on chain, 7400 sat on file
+FINDING: settlement 1 (leg 1 seq 1, 8ac841f2f9cf): output 0 is 7500 sat on chain, 7400 sat on file
 ```
 
 One usage leaf, proven from the state file and then verified with only the
@@ -548,12 +560,12 @@ contract, the proof and the chain:
 
 ```sh
 bin/bflow-audit -state state/re/payee/$CHANNEL.json -prove 3:egress -out state/re/leaf.json
-bin/bflow-audit -contract state/re/proposal.json -txid 20b771ef... -proof state/re/leaf.json
+bin/bflow-audit -contract state/re/proposal.json -txid 26ae4ccd... -proof state/re/leaf.json
 ```
 
 ```text
-leaf proven against the usage root of settlement 20b771ef... (seq 4, block 1004, 3 confirmations)
-  usage root 3fc6e9cb...
+leaf proven against the usage root of settlement 26ae4ccd... (seq 4, block 1004, 3 confirmations)
+  usage root 4294ad1f...
   egress leaf {"bytes_ab":200742,"bytes_ab_cumulative":528454,...,"link":"link-a-b",...,"schema":"flow5-v1",...}
 ```
 
