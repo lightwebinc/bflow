@@ -469,11 +469,18 @@ func newGateFor(c *contract.Contract, esc enforce.Escalator, now func() time.Tim
 	if err != nil {
 		return nil, err
 	}
-	g := enforce.NewGate(enforce.GateConfig{
+	cfg := enforce.GateConfig{
 		Channel: ch.String(), Payer: keys.PubKeyHex(payerKey), Schema: c.Arrangement.LeafSchema,
 		Subjects: append([]string(nil), c.Arrangement.Subjects...), Terms: enforce.TermsOf(c),
 		Escalator: esc, Now: now,
-	})
+	}
+	if c.NetSettle() {
+		// The control input is the net transactions: last fresh at the end
+		// plus grace of the oldest period not yet seen settled (net.go), and
+		// stale one credit window after that.
+		cfg.StaleAfter = cfg.Terms.CreditWindow()
+	}
+	g := enforce.NewGate(cfg)
 	g.SetPrepayCap(c.Settlement.PrepayCapSat)
 	return g, nil
 }
@@ -1414,6 +1421,11 @@ func (s *Station) recTrackerLocked() *recTracker { return &recTracker{t: s.cfg.C
 // fundedOnceLocked reports whether any leg of the channel has been funded
 // (it may since have settled).
 func (s *Station) fundedOnceLocked() bool {
+	if s.netSettleLocked() {
+		// A net-settle half is never funded: it is on the board, and past
+		// the unfunded expiry, once its contract is accepted.
+		return s.snap.Status == StatusAccepted || s.snap.Closed
+	}
 	for _, l := range s.snap.Legs {
 		if l.State == "funded" || l.State == "settled" {
 			return true

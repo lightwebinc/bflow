@@ -241,6 +241,10 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		s.snap.AcceptedAt = fmtTime(s.now())
 		s.snap.AcceptEnv = append(json.RawMessage(nil), raw...)
 		s.logLocked("contract", "payee accepted contract %x", s.hash[:6])
+		if s.netSettleLocked() {
+			s.logLocked("contract", "net-settle: no leg is funded, the link settles by net transactions")
+			return
+		}
 		s.openLegLocked(ctx, "first leg")
 	case contract.TypeReject:
 		rb, err := contract.DecodeReject(e.Body)
@@ -338,6 +342,8 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 			s.logLocked("close_requested", "payee requested close: %s", cl.Reason)
 			_ = s.closeLocked(ctx, "payee_requested")
 		}
+	case channel.TypeNetAck:
+		s.onNetAckLocked(e.Body)
 	default:
 		s.logLocked("lane_refused", "unexpected %s from the payee", e.Type)
 	}
@@ -841,6 +847,9 @@ func (s *Station) unpendSettledLocked(leg uint32) {
 // next leg early when the active one is near its deposit (the DepositPolicy
 // seam).
 func (s *Station) commitLocked(ctx context.Context, why string) {
+	if s.netSettleLocked() {
+		return // net-settle: no commitments
+	}
 	if s.snap.Withhold || s.snap.Closed || s.snap.Status != StatusAccepted || len(s.snap.Pending) > 0 {
 		return
 	}
@@ -932,6 +941,9 @@ func (s *Station) recordSignedLocked(seq uint32, cum, period uint64) {
 func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	if s.snap.Closed || s.snap.Status != StatusAccepted {
 		return fmt.Errorf("%w: channel is %s", ErrNotYet, s.snap.Status)
+	}
+	if s.netSettleLocked() {
+		return s.netClosePayerLocked(reason)
 	}
 	leg := s.payer.ActiveLeg()
 	li := s.snap.Legs[leg]
@@ -1030,6 +1042,13 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 		return
 	}
 	if s.snap.Status != StatusAccepted && s.snap.Status != StatusClosed {
+		return
+	}
+	if s.netSettleLocked() {
+		// Net-settle: no legs and no commitments; the sovereign step pays.
+		if !s.snap.Closed {
+			s.closePeriodsLocked(ctx)
+		}
 		return
 	}
 	h := s.heightLocked(ctx)

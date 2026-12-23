@@ -541,6 +541,17 @@ type snapshot struct {
 	Tee           []TeeRecord                `json:"tee,omitempty"`
 	TeeNext       uint64                     `json:"tee_next"`
 	Events        []Event                    `json:"events"`
+	// Net: a net-settle payer half, the sovereign station's net ledger
+	// (periods not yet final) and its base (net.go).
+	Net     map[uint64]*netRec `json:"net,omitempty"`
+	NetBase *netBase           `json:"net_base,omitempty"`
+	NetDone []*netRec          `json:"net_done,omitempty"` // the recent final periods, for reports
+	// NetInbox: a net-settle payee half, NET_SETTLEMENT transactions (hex)
+	// by period, not yet checked. NetFresh and NetOverdue are its gate's
+	// net control input, set by the sovereign step.
+	NetInbox   map[uint64]string `json:"net_inbox,omitempty"`
+	NetFresh   string            `json:"net_fresh,omitempty"`
+	NetOverdue uint64            `json:"net_overdue,omitempty"`
 }
 
 func newSnapshot() snapshot {

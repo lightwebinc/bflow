@@ -730,7 +730,15 @@ func (s *Station) handlePayeeLocked(ctx context.Context, e *lane.Envelope, raw [
 		if err == nil {
 			s.teeLocked(teeEnv, raw)
 			s.logLocked("close_requested", "payer requested close: %s", cl.Reason)
+			if s.netSettleLocked() && !s.snap.Closed {
+				// Nothing to settle on the channel: the net transactions did.
+				s.snap.Closed = true
+				s.gate.Close(s.now())
+				s.logLocked("close", "net-settle half closed (%s)", cl.Reason)
+			}
 		}
+	case channel.TypeNetSettlement:
+		s.onNetSettlementLocked(e.Body)
 	default:
 		s.logLocked("lane_refused", "unexpected %s from the payer", e.Type)
 	}
@@ -1034,6 +1042,10 @@ func (s *Station) replyResultLocked(seq uint32, err error) {
 // every accepted commitment).
 func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 	if s.snap.Closed {
+		return
+	}
+	if s.netSettleLocked() {
+		s.evaluateNetLocked()
 		return
 	}
 	if !s.fundedOnceLocked() {

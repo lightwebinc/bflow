@@ -432,6 +432,11 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 	if ch != a.cfg.Channel {
 		return fmt.Errorf("channel %s", ch)
 	}
+	if c.NetSettle() {
+		// A verify-only agent follows a prepay channel's commitments; a
+		// net-settle half has none (its stations gate it themselves).
+		return fmt.Errorf("%w: a net-settle channel has no commitments to follow", ErrPolicy)
+	}
 	sched := map[string]*summary.Schedule{}
 	refs := []string{c.Pricing.RateScheduleRef}
 	for _, sg := range c.Segments {
