@@ -7,10 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/enforce"
+	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/lane"
+	"github.com/lightwebinc/bflow/internal/summary"
 )
 
 // dialAs opens a BRC-103 session to the rig's payee server as d.
@@ -204,3 +207,29 @@ func TestSessionNeedsWallet(t *testing.T) {
 
 // legDeriverNoSession hides the session wallet.
 type legDeriverNoSession struct{ keys.Deriver }
+
+// TestSovereignRefusesPlain: a sovereign link needs BRC-103; the plain
+// session is for bound mode only.
+func TestSovereignRefusesPlain(t *testing.T) {
+	t.Parallel()
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	a, b := keys.LabDeriver("station a"), keys.LabDeriver("station b")
+	c := summary.ExampleContractV4("plain sovereign", contract.SchemaFlow5V1, []string{netLinkID}, []string{contract.DirEgress})
+	c.Arrangement.Discipline = contract.DisciplineNetSettle
+	c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(a.IdentityKey()), Role: "station"}
+	c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(b.IdentityKey()), Role: "station"}
+	chain, err := labchain.NewClient("127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Role: contract.RolePayer, Deriver: a, Schedules: map[string]*summary.Schedule{ref: ex}, Chain: chain,
+		Contract: c, NetSettle: true, Session: lane.SessionPlain, Wallet: &LabWallet{D: a}}
+	if _, err := NewPayer(cfg); !errors.Is(err, ErrConfig) {
+		t.Fatalf("plain session on a sovereign link: %v", err)
+	}
+	cfg.Session = ""
+	if _, err := NewPayer(cfg); err != nil {
+		t.Fatalf("BRC-103: %v", err)
+	}
+}

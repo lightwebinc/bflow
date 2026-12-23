@@ -542,10 +542,13 @@ type snapshot struct {
 	TeeNext       uint64                     `json:"tee_next"`
 	Events        []Event                    `json:"events"`
 	// Net: a net-settle payer half, the sovereign station's net ledger
-	// (periods not yet final) and its base (net.go).
+	// (periods not yet final) and its base (net.go). NetTips: each ended
+	// period's deadline base h_p, this station's header tip at the first
+	// step at or after the period's end (until the period is final).
 	Net     map[uint64]*netRec `json:"net,omitempty"`
 	NetBase *netBase           `json:"net_base,omitempty"`
-	NetDone []*netRec          `json:"net_done,omitempty"` // the recent final periods, for reports
+	NetDone []*netRec          `json:"net_done,omitempty"` // the recent final periods
+	NetTips map[uint64]uint32  `json:"net_tips,omitempty"`
 	// NetClose: the sovereign close under way (net.go).
 	NetClose *netClose `json:"net_close,omitempty"`
 	// NetCloseNotice: a net-settle payee half, the peer's close notice (a
@@ -555,11 +558,13 @@ type snapshot struct {
 	// to record (set by the sovereign step). Reconciled results from it on
 	// are never pruned, and a NET_SETTLEMENT far past it is refused.
 	NetNext uint64 `json:"net_next,omitempty"`
-	// NetInbox: a net-settle payee half, NET_SETTLEMENT transactions (hex)
-	// by period, not yet checked. NetFresh, NetOverdue and NetLapse are its
-	// gate's net control input, set by the sovereign step.
+	// NetInbox: a net-settle payee half, NET_SETTLEMENT Atomic BEEF (hex)
+	// by period, not yet checked. NetFresh (the last sovereign step),
+	// NetStale, NetOverdue and NetLapse are its gate's net control input,
+	// set by the sovereign step.
 	NetInbox   map[uint64]string `json:"net_inbox,omitempty"`
 	NetFresh   string            `json:"net_fresh,omitempty"`
+	NetStale   bool              `json:"net_stale,omitempty"`
 	NetOverdue uint64            `json:"net_overdue,omitempty"`
 	NetLapse   bool              `json:"net_lapse,omitempty"`
 }

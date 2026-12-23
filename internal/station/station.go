@@ -131,19 +131,9 @@ type Policy struct {
 	SubjectAllowed func(c *contract.Contract, subject string) bool
 
 	// Both.
-	// NetMinFeePerKB: a net payee refuses a peer's net transaction whose
-	// fee rate is below this, in satoshis per 1000 bytes (default
-	// DefaultNetMinFeePerKB). The contract has no fee rate term: this is
-	// the station's own floor.
-	NetMinFeePerKB uint64
-
 	Grace           time.Duration // a period closes at its end plus Grace (default 2s)
-	MineOnBroadcast bool          // lab: mine confirmation_depth blocks after each broadcast
+	MineOnBroadcast bool          // lab: mine confirmation_depth blocks after each broadcast (net: at least 6)
 }
-
-// DefaultNetMinFeePerKB is Policy.NetMinFeePerKB's default, in satoshis
-// per 1000 bytes.
-const DefaultNetMinFeePerKB = 50
 
 // DefaultReanchorCapPct is Policy.ReanchorCapPct's default.
 const DefaultReanchorCapPct = 10
@@ -166,9 +156,6 @@ func (p *Policy) defaults(c *contract.Contract) {
 	}
 	if p.SettleFeeSat == 0 {
 		p.SettleFeeSat = 300
-	}
-	if p.NetMinFeePerKB == 0 {
-		p.NetMinFeePerKB = DefaultNetMinFeePerKB
 	}
 	if p.RefundFeeSat == 0 {
 		p.RefundFeeSat = 200
@@ -312,10 +299,9 @@ type Station struct {
 	// sendTap, when set, takes each message instead of the lane (tests: a
 	// model lane); true means it was taken.
 	sendTap func(typ string, body []byte) bool
-	// netCloseHeard (net-settle payee half): the CLOSE messages the peer
-	// sent this run; netCloseAnswered (its paying half): the count this
-	// station last answered with its own CLOSE (noticeClose).
-	netCloseHeard, netCloseAnswered uint64
+	// netBackoff (net-settle payer half): each period's NET_SETTLEMENT
+	// resend backoff.
+	netBackoff map[uint64]*netBack
 	// saveFail, when set and true, fails the next save (tests).
 	saveFail func() bool
 	// netReconciled, when set, stands in for the reconciled periods of a
@@ -435,6 +421,11 @@ func newStation(cfg Config, c *contract.Contract) (*Station, error) {
 // setContract (re)binds the station to c and builds fresh cores. Called
 // before any leg exists (a counter-proposal replaces the proposal).
 func (s *Station) setContract(c *contract.Contract) error {
+	if c.Arrangement.Mode == contract.ModeSovereign && s.cfg.Session == lane.SessionPlain {
+		// A sovereign link is two stations on their own: the BRC-103
+		// session is what binds each lane to the peer's identity.
+		return fmt.Errorf("%w: a sovereign link needs session %s, not %s (plain is for bound mode only)", ErrConfig, lane.SessionBRC103, lane.SessionPlain)
+	}
 	cb, err := c.Encode()
 	if err != nil {
 		return err

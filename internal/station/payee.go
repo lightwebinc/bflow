@@ -734,15 +734,15 @@ func (s *Station) handlePayeeLocked(ctx context.Context, e *lane.Envelope, raw [
 				break
 			}
 			if s.snap.Closed {
-				break // sent again until this side's own close reaches the peer
+				break
+			}
+			if s.netSettleLocked() {
+				// A net-settle half closes with its own station's close; the
+				// peer's close comes as a close notice.
+				s.logOnceLocked("net plain close", "lane_refused", "a CLOSE without a final period on a net-settle half (ignored)")
+				break
 			}
 			s.logLocked("close_requested", "payer requested close: %s", cl.Reason)
-			if s.netSettleLocked() && !s.snap.Closed {
-				// Nothing to settle on the channel: the net transactions did.
-				s.snap.Closed = true
-				s.gate.Close(s.now())
-				s.logLocked("close", "net-settle half closed (%s)", cl.Reason)
-			}
 		}
 	case channel.TypeNetSettlement:
 		s.onNetSettlementLocked(e.Body)

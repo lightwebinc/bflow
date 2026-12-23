@@ -73,6 +73,8 @@ func periodTermsDiffer(a, b *contract.Contract) string {
 		return "settlement.lookahead_periods"
 	case contract.StaleWindowsOf(a) != contract.StaleWindowsOf(b):
 		return "enforcement.stale_windows"
+	case contract.SettleBlocksOf(a) != contract.SettleBlocksOf(b):
+		return "enforcement.settle_blocks"
 	case a.Settlement.ConfirmationDepth != b.Settlement.ConfirmationDepth:
 		return "settlement.confirmation_depth"
 	case a.Pricing.MinimumSettlementSat != b.Pricing.MinimumSettlementSat:
