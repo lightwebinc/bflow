@@ -1,0 +1,539 @@
+package station
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/lane"
+	"github.com/lightwebinc/bflow/internal/leaf"
+	"github.com/lightwebinc/bflow/internal/reconcile"
+	"github.com/lightwebinc/bflow/internal/settle"
+	"github.com/lightwebinc/bflow/internal/summary"
+)
+
+// The audit (design 3.5 and 3.12): a reader that holds no key checks, from
+// the chain and from the summaries both parties signed, that what a channel
+// settled is what it metered. It reads a station's state file and never
+// writes it, and it asks the chain only for transactions and proofs.
+//
+// What it takes from the state file is a claim, checked as follows:
+//
+//   - the contract: every settlement's payload must carry its hash;
+//   - the two signed METER_SUMMARY envelopes of each reconciled period: each
+//     signature is verified under the contract's payer or payee key, and the
+//     periods are reconciled again from them, in order;
+//   - the settlement txids: each transaction is read from the chain and
+//     SPV-verified to the contract's confirmation depth.
+//
+// Amounts, the chain of legs and the usage roots are then read from the
+// mined transactions alone.
+
+// ErrAudit is an audit that could not be run (a bad state file, a schedule
+// not held, a chain that does not answer). What an audit finds wrong is not
+// an error: it is a finding in the report.
+var ErrAudit = errors.New("station: audit")
+
+// AuditChain is what an audit asks of a chain: headers and proofs. It never
+// submits.
+type AuditChain interface {
+	chaintracker.ChainTracker
+	AtomicBEEF(ctx context.Context, txid chainhash.Hash) ([]byte, error)
+}
+
+// AuditConfig configures Audit.
+type AuditConfig struct {
+	// StatePath is a payer's or a payee's state file. It is read once and
+	// never written.
+	StatePath string
+	// Schedules are the rate schedules the contract names.
+	Schedules map[string]*summary.Schedule
+	Chain     AuditChain
+}
+
+// AuditLine is one settlement as the chain shows it.
+type AuditLine struct {
+	Leg  uint32 `json:"leg"`
+	Seq  uint32 `json:"seq"`
+	Txid string `json:"txid"`
+	// Kind: commitment (the leg ended here and the rest went to the payer),
+	// reanchor (the rest is the next leg, output 2) or close.
+	Kind          string `json:"kind"`
+	BlockHeight   uint32 `json:"block_height"`
+	Confirmations uint32 `json:"confirmations"`
+	// InputSat is the leg's deposit: the value of the output the settlement
+	// spends, read from a verified transaction.
+	InputSat uint64 `json:"input_sat"`
+	Out0Sat  uint64 `json:"out0_sat"`
+	// NextLegSat is output 2 of a re-anchor: the next leg's deposit.
+	NextLegSat uint64 `json:"next_leg_sat,omitempty"`
+	FeeSat     uint64 `json:"fee_sat"`
+	// PaidSat is every out0 through this settlement: the cumulative paid.
+	PaidSat uint64 `json:"paid_sat"`
+	// Period is the reconciled period whose summary the payload hashes (0:
+	// the empty opening summary), and FloorSat that summary's rating.
+	Period    uint64 `json:"period"`
+	FloorSat  uint64 `json:"floor_sat"`
+	UsageRoot string `json:"usage_root"`
+}
+
+// AuditReport is the result of Audit.
+type AuditReport struct {
+	Channel      string `json:"channel"`
+	Role         string `json:"role"` // whose state file was read
+	ContractHash string `json:"contract_hash"`
+	Depth        uint32 `json:"confirmation_depth"`
+	// Periods is the count of periods reconciled again from the signed
+	// summaries, and Flagged how many of them diverged beyond tolerance.
+	Periods     uint64      `json:"periods"`
+	Flagged     uint64      `json:"flagged"`
+	Settlements []AuditLine `json:"settlements"`
+	PaidSat     uint64      `json:"paid_sat"`
+	// FloorSat is the rating of the latest reconciled summary: what the
+	// meters say is owed. PrepayCapSat is how far above the floor a
+	// commitment may go.
+	FloorSat     uint64 `json:"floor_sat"`
+	PrepayCapSat uint64 `json:"prepay_cap_sat"`
+	// UnsettledLegs are legs the state file records as ended with nothing
+	// settled, between two settlements: no transaction of theirs is on
+	// file, so the audit follows none (their deposit went back to the payer
+	// by refund, which the audit does not look for).
+	UnsettledLegs []uint32 `json:"unsettled_legs,omitempty"`
+	// Findings is everything that did not check. Empty: the settlements
+	// match what was metered.
+	Findings []string `json:"findings"`
+}
+
+// OK reports an audit with no finding. An audit that found no settlement to
+// check also has none: see Empty.
+func (r *AuditReport) OK() bool { return len(r.Findings) == 0 }
+
+// Empty reports an audit that checked no settlement: the state file records
+// none. Nothing was proven on chain, and that is not a pass.
+func (r *AuditReport) Empty() bool { return len(r.Settlements) == 0 && len(r.Findings) == 0 }
+
+func (r *AuditReport) find(format string, a ...any) {
+	r.Findings = append(r.Findings, fmt.Sprintf(format, a...))
+}
+
+// auditState is a state file's contract and its reconciled periods, rebuilt
+// from the signed summaries with every signature verified.
+type auditState struct {
+	sf      *stateFile
+	c       *contract.Contract
+	hash    [32]byte
+	sched   map[string]*summary.Schedule
+	results map[uint64]*reconcile.Result
+	last    uint64
+	flagged uint64
+}
+
+func loadAudit(path string, schedules map[string]*summary.Schedule) (*auditState, error) {
+	sf, err := readState(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	c, err := contract.Decode(sf.Contract)
+	if err != nil {
+		return nil, fmt.Errorf("%w: contract: %w", ErrAudit, err)
+	}
+	if err := c.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: contract: %w", ErrAudit, err)
+	}
+	hash, err := c.Hash()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	payerKey, err := c.PayerKey()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	payeeKey, err := c.PayeeKey()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	sched := map[string]*summary.Schedule{}
+	refs := []string{c.Pricing.RateScheduleRef}
+	for _, sg := range c.Segments {
+		refs = append(refs, sg.RateScheduleRef)
+	}
+	for _, r := range refs {
+		sc, ok := schedules[r]
+		if !ok {
+			return nil, fmt.Errorf("%w: rate schedule %s not held", ErrAudit, r)
+		}
+		if err := sc.CheckContract(c); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+		}
+		sched[r] = sc
+	}
+	rec, err := reconcile.New(reconcile.Config{Contract: c, Schedules: sched})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	a := &auditState{sf: sf, c: c, hash: hash, sched: sched, results: map[uint64]*reconcile.Result{}}
+	var v lane.Verifier
+	side := func(env json.RawMessage, who string, key []byte) (reconcile.Side, error) {
+		e, err := lane.Decode(env, 0)
+		if err != nil {
+			return reconcile.Side{}, err
+		}
+		pub, err := v.Verify(e)
+		if err != nil {
+			return reconcile.Side{}, fmt.Errorf("the %s's summary: %w", who, err)
+		}
+		if e.Type != lane.TypeMeterSummary || e.ChannelID != c.ChannelID || hex.EncodeToString(pub.Compressed()) != hex.EncodeToString(key) {
+			return reconcile.Side{}, fmt.Errorf("the %s's summary is not a METER_SUMMARY of this channel signed by the %s", who, who)
+		}
+		ms, err := summary.DecodeMeterSummary(e.Body)
+		if err != nil {
+			return reconcile.Side{}, err
+		}
+		return reconcile.Side{Summary: ms, Signed: env}, nil
+	}
+	for _, o := range sf.Ops {
+		if o.K != opReconcile {
+			continue
+		}
+		if o.N != a.last+1 {
+			return nil, fmt.Errorf("%w: period %d reconciled after period %d", ErrAudit, o.N, a.last)
+		}
+		ps, err := side(o.A, "payer", payerKey.Compressed())
+		if err != nil {
+			return nil, fmt.Errorf("%w: period %d: %w", ErrAudit, o.N, err)
+		}
+		qs, err := side(o.B, "payee", payeeKey.Compressed())
+		if err != nil {
+			return nil, fmt.Errorf("%w: period %d: %w", ErrAudit, o.N, err)
+		}
+		res, err := rec.Reconcile(o.N, o.H, ps, qs)
+		if err != nil {
+			return nil, fmt.Errorf("%w: period %d: %w", ErrAudit, o.N, err)
+		}
+		a.results[o.N] = res
+		a.last = o.N
+		if len(res.Flags) > 0 {
+			a.flagged++
+		}
+	}
+	return a, nil
+}
+
+// summaryOf is the summary a commitment of seq hashed when its hash is want:
+// a reconciled period's, or the empty opening summary (period 0).
+func (a *auditState) summaryOf(seq uint32, want [32]byte) (*summary.Summary, uint64, bool) {
+	try := func(sm *summary.Summary) (*summary.Summary, bool) {
+		w := sm.WithSeq(seq)
+		h, err := w.Hash()
+		return w, err == nil && h == want
+	}
+	for n := a.last; n > 0; n-- {
+		if w, ok := try(a.results[n].Summary); ok {
+			return w, n, true
+		}
+	}
+	if w, ok := try(summary.Empty(a.c, 1)); ok {
+		return w, 0, true
+	}
+	return nil, 0, false
+}
+
+func (a *auditState) rate(sm *summary.Summary) (uint64, error) {
+	sc, ok := a.sched[sm.RateScheduleRef]
+	if !ok {
+		return 0, fmt.Errorf("rate schedule %s not held", sm.RateScheduleRef)
+	}
+	return summary.Rate(sm, sc)
+}
+
+// Audit checks a channel's settlements against the chain and the signed
+// summaries. It returns an error only when it could not run; what it finds
+// wrong is in the report.
+func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
+	if cfg.Chain == nil {
+		return nil, fmt.Errorf("%w: no chain", ErrAudit)
+	}
+	a, err := loadAudit(cfg.StatePath, cfg.Schedules)
+	if err != nil {
+		return nil, err
+	}
+	depth := uint32(a.c.Settlement.ConfirmationDepth)
+	r := &AuditReport{
+		Channel: a.c.ChannelID, Role: a.sf.Role, ContractHash: hex.EncodeToString(a.hash[:]), Depth: depth,
+		Periods: a.last, Flagged: a.flagged, PrepayCapSat: a.c.Settlement.PrepayCapSat, Findings: []string{},
+	}
+	if a.last > 0 {
+		if r.FloorSat, err = a.rate(a.results[a.last].Summary); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+		}
+	}
+	verified := func(id chainhash.Hash) (*settle.Proof, error) {
+		beef, err := cfg.Chain.AtomicBEEF(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return settle.VerifyAtomicBEEF(ctx, beef, &id, cfg.Chain, depth)
+	}
+	var (
+		prev     *transaction.Transaction // the settlement before, when it was a re-anchor
+		prevLeg  uint32
+		prevSeq  uint32
+		closed   bool
+		seenTxid = map[string]bool{}
+	)
+	for i, st := range a.sf.Snap.Settlements {
+		name := fmt.Sprintf("settlement %d (leg %d seq %d, %.12s)", i+1, st.Leg, st.Seq, st.Txid)
+		if closed {
+			r.find("%s: recorded after the close", name)
+		}
+		if seenTxid[st.Txid] {
+			r.find("%s: the same transaction is recorded twice", name)
+			continue
+		}
+		seenTxid[st.Txid] = true
+		if i > 0 && (st.Leg < prevLeg || (st.Leg == prevLeg)) {
+			r.find("%s: leg %d does not follow leg %d", name, st.Leg, prevLeg)
+		}
+		id, err := chainhash.NewHashFromHex(st.Txid)
+		if err != nil {
+			r.find("%s: bad txid", name)
+			prev = nil
+			continue
+		}
+		proof, err := verified(*id)
+		if err != nil {
+			r.find("%s: not proven on chain to depth %d: %v", name, depth, err)
+			prev = nil
+			prevLeg, prevSeq = st.Leg, st.Seq
+			continue
+		}
+		tx := proof.Tx
+		line := AuditLine{Leg: st.Leg, Seq: st.Seq, Txid: st.Txid, Kind: "commitment", BlockHeight: proof.BlockHeight, Confirmations: proof.Confirmations}
+		if len(tx.Inputs) != 1 || len(tx.Outputs) < 2 || len(tx.Outputs) > 3 || tx.Inputs[0].SourceTXID == nil {
+			r.find("%s: not a settlement: %d inputs, %d outputs", name, len(tx.Inputs), len(tx.Outputs))
+			prev = nil
+			prevLeg, prevSeq = st.Leg, st.Seq
+			continue
+		}
+		p, err := settle.DecodePayloadScript(*tx.Outputs[1].LockingScript)
+		if err != nil {
+			r.find("%s: output 1 is not a PPF payload: %v", name, err)
+			prev = nil
+			prevLeg, prevSeq = st.Leg, st.Seq
+			continue
+		}
+		if p.ContractHash != a.hash {
+			r.find("%s: the payload names contract %x, not this one", name, p.ContractHash[:6])
+		}
+		if p.Seq != st.Seq {
+			r.find("%s: the payload carries seq %d", name, p.Seq)
+		}
+		if i > 0 && p.Seq != settle.SeqClose && p.Seq <= prevSeq {
+			r.find("%s: seq %d does not follow seq %d", name, p.Seq, prevSeq)
+		}
+		// The input: output 2 of the re-anchor before, or a funding
+		// transaction proven on its own.
+		in := tx.Inputs[0]
+		spendsPrev := prev != nil && *in.SourceTXID == *prev.TxID() && in.SourceTxOutIndex == channel.ReanchorVout
+		// The legs between the re-anchor before and this settlement that
+		// the file records as ended with nothing settled: the leg the
+		// re-anchor made was frozen with no commitment on it, and this
+		// settlement is of a leg funded anew.
+		var unsettled []uint32
+		if prev != nil && !spendsPrev {
+			for k := prevLeg + 1; k < st.Leg; k++ {
+				li := a.sf.Snap.Legs[k]
+				if li == nil || li.SettledSeq != 0 || li.SettleTxid != "" || (li.State != "settled" && li.State != "refunded") {
+					unsettled = nil
+					break
+				}
+				unsettled = append(unsettled, k)
+			}
+		}
+		switch {
+		case spendsPrev:
+			line.InputSat = prev.Outputs[channel.ReanchorVout].Satoshis
+			if st.Leg != prevLeg+1 {
+				r.find("%s: leg %d after the re-anchor of leg %d", name, st.Leg, prevLeg)
+			}
+		case prev != nil && len(unsettled) == 0:
+			r.find("%s: does not spend output %d of the re-anchor before it (%.12s)", name, channel.ReanchorVout, prev.TxID().String())
+			if st.Leg != prevLeg+1 {
+				r.find("%s: leg %d after the re-anchor of leg %d", name, st.Leg, prevLeg)
+			}
+		default:
+			r.UnsettledLegs = append(r.UnsettledLegs, unsettled...)
+			fp, err := verified(*in.SourceTXID)
+			switch {
+			case err != nil:
+				r.find("%s: its funding %.12s is not proven on chain to depth %d: %v", name, in.SourceTXID.String(), depth, err)
+			case int(in.SourceTxOutIndex) >= len(fp.Tx.Outputs):
+				r.find("%s: its funding %.12s has no output %d", name, in.SourceTXID.String(), in.SourceTxOutIndex)
+			default:
+				line.InputSat = fp.Tx.Outputs[in.SourceTxOutIndex].Satoshis
+			}
+		}
+		line.Out0Sat = tx.Outputs[0].Satoshis
+		out := line.Out0Sat + tx.Outputs[1].Satoshis
+		prev = nil
+		switch {
+		case p.Seq == settle.SeqClose:
+			line.Kind, closed = "close", true
+			if len(tx.Outputs) == 3 {
+				out += tx.Outputs[2].Satoshis
+			}
+		case len(tx.Outputs) == 3:
+			// Output 2 of a commitment pays the rest to the payer's change
+			// key (P2PKH); of a re-anchor it is the next leg's 2-of-2.
+			out += tx.Outputs[2].Satoshis
+			if !tx.Outputs[2].LockingScript.IsP2PKH() {
+				line.Kind, line.NextLegSat, prev = "reanchor", tx.Outputs[2].Satoshis, tx
+			}
+		}
+		if line.InputSat != 0 {
+			if out > line.InputSat {
+				r.find("%s: pays out %d sat of a %d sat input", name, out, line.InputSat)
+			} else {
+				line.FeeSat = line.InputSat - out
+			}
+		}
+		if line.Out0Sat != st.Out0Sat {
+			r.find("%s: output 0 is %d sat on chain, %d sat on file", name, line.Out0Sat, st.Out0Sat)
+		}
+		r.PaidSat += line.Out0Sat
+		line.PaidSat = r.PaidSat
+		if r.PaidSat != st.Cumulative {
+			r.find("%s: %d sat paid on chain through it, cumulative %d sat on file", name, r.PaidSat, st.Cumulative)
+		}
+		// The payload against the signed summaries.
+		line.UsageRoot = hex.EncodeToString(p.UsageRoot[:])
+		sm, period, ok := a.summaryOf(p.Seq, p.SummaryHash)
+		if !ok {
+			r.find("%s: the payload's summary hash %x is no reconciled period's", name, p.SummaryHash[:6])
+		} else {
+			line.Period = period
+			root, err := sm.UsageRoot()
+			if err != nil || root != p.UsageRoot {
+				r.find("%s: the payload's usage root is not period %d's", name, period)
+			}
+			floor, err := a.rate(sm)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+			}
+			line.FloorSat = floor
+			switch {
+			case r.PaidSat < floor:
+				r.find("%s: %d sat paid through it, below the %d sat metered through period %d", name, r.PaidSat, floor, period)
+			case r.PaidSat-floor > a.c.Settlement.PrepayCapSat:
+				r.find("%s: %d sat paid through it, more than the %d sat metered through period %d plus the prepay cap %d", name, r.PaidSat, floor, period, a.c.Settlement.PrepayCapSat)
+			}
+		}
+		r.Settlements = append(r.Settlements, line)
+		prevLeg, prevSeq = st.Leg, st.Seq
+	}
+	return r, nil
+}
+
+// AuditProve builds, from a state file and with no key, the disclosure proof
+// of one leaf of dir in reconciled period n: the first leaf that discloses
+// one class of one subject, else the first leaf.
+func AuditProve(statePath string, schedules map[string]*summary.Schedule, n uint64, dir string) ([]byte, error) {
+	a, err := loadAudit(statePath, schedules)
+	if err != nil {
+		return nil, err
+	}
+	res := a.results[n]
+	if res == nil {
+		return nil, fmt.Errorf("%w: period %d is not reconciled", ErrAudit, n)
+	}
+	t := res.Trees[dir]
+	if t == nil || t.Count() == 0 {
+		return nil, fmt.Errorf("%w: no %s leaves in period %d", ErrAudit, dir, n)
+	}
+	idx := 0
+	for i := 0; i < t.Count(); i++ {
+		if !json.Valid(t.Leaf(i).Encode()) {
+			continue
+		}
+		var m struct {
+			Class string `json:"class"`
+		}
+		if json.Unmarshal(t.Leaf(i).Encode(), &m) == nil && m.Class != "all" {
+			idx = i
+			break
+		}
+	}
+	p, err := res.Prove(dir, t.Leaf(idx).Key())
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	return p.Encode()
+}
+
+// LeafAudit is one leaf proven against a mined settlement.
+type LeafAudit struct {
+	Txid          string `json:"txid"`
+	BlockHeight   uint32 `json:"block_height"`
+	Confirmations uint32 `json:"confirmations"`
+	Seq           uint32 `json:"seq"`
+	UsageRoot     string `json:"usage_root"`
+	Direction     string `json:"direction"`
+	Leaf          string `json:"leaf"`
+}
+
+// AuditLeaf verifies a disclosure proof against the usage root of a mined
+// settlement alone (design 3.5): the settlement is read from the chain and
+// SPV-verified to depth, its payload must name the contract, and the proof
+// must reach the payload's usage root. It needs the contract only for its
+// hash and its leaf schema.
+func AuditLeaf(ctx context.Context, chain AuditChain, c *contract.Contract, txid string, proof []byte) (*LeafAudit, error) {
+	if chain == nil || c == nil {
+		return nil, fmt.Errorf("%w: no chain or no contract", ErrAudit)
+	}
+	id, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return nil, fmt.Errorf("%w: txid: %w", ErrAudit, err)
+	}
+	hash, err := c.Hash()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	beef, err := chain.AtomicBEEF(ctx, *id)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	pr, err := settle.VerifyAtomicBEEF(ctx, beef, id, chain, uint32(c.Settlement.ConfirmationDepth))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	if len(pr.Tx.Outputs) < 2 {
+		return nil, fmt.Errorf("%w: %s has no payload output", ErrAudit, txid)
+	}
+	p, err := settle.DecodePayloadScript(*pr.Tx.Outputs[1].LockingScript)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	if p.ContractHash != hash {
+		return nil, fmt.Errorf("%w: %s settles another contract", ErrAudit, txid)
+	}
+	lp, err := leaf.DecodeProof(proof)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	l, err := lp.Verify(p.UsageRoot, c.Arrangement.LeafSchema)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	return &LeafAudit{
+		Txid: txid, BlockHeight: pr.BlockHeight, Confirmations: pr.Confirmations, Seq: p.Seq,
+		UsageRoot: hex.EncodeToString(p.UsageRoot[:]), Direction: l.Direction(), Leaf: string(l.Encode()),
+	}, nil
+}

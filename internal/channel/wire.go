@@ -99,6 +99,7 @@ type openWire struct {
 	FundingVout    uint32 `json:"funding_vout"`
 	Leg            uint32 `json:"leg"`
 	PayerRefundSig string `json:"payer_refund_sig"`
+	ReanchorOf     uint32 `json:"reanchor_of"`
 	RefundLocktime uint32 `json:"refund_locktime"`
 	RefundTx       string `json:"refund_tx"`
 	SettleFeeSat   uint64 `json:"settle_fee_sat"`
@@ -112,7 +113,7 @@ func (o *Open) Encode() ([]byte, error) {
 	return canon.Marshal(openWire{
 		ContractHash: fmt.Sprintf("%x", o.ContractHash[:]), DepositSat: o.DepositSat,
 		FundingTxid: o.FundingOutpoint.Txid.String(), FundingVout: o.FundingOutpoint.Index,
-		Leg: o.Leg, PayerRefundSig: fmt.Sprintf("%x", o.PayerRefundSig), RefundLocktime: o.RefundLockTime,
+		Leg: o.Leg, PayerRefundSig: fmt.Sprintf("%x", o.PayerRefundSig), ReanchorOf: o.ReanchorOf, RefundLocktime: o.RefundLockTime,
 		RefundTx: fmt.Sprintf("%x", o.RefundTx), SettleFeeSat: o.SettleFeeSat,
 	})
 }
@@ -123,7 +124,10 @@ func DecodeOpen(b []byte) (*Open, error) {
 	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
 		return nil, wireErr("open: %v", err)
 	}
-	o := &Open{DepositSat: w.DepositSat, Leg: w.Leg, RefundLockTime: w.RefundLocktime, SettleFeeSat: w.SettleFeeSat}
+	o := &Open{DepositSat: w.DepositSat, Leg: w.Leg, RefundLockTime: w.RefundLocktime, SettleFeeSat: w.SettleFeeSat, ReanchorOf: w.ReanchorOf}
+	if o.ReanchorOf != 0 && (o.Leg != o.ReanchorOf+1 || w.FundingVout != ReanchorVout) {
+		return nil, wireErr("reanchor_of %d with leg %d and funding_vout %d", o.ReanchorOf, o.Leg, w.FundingVout)
+	}
 	var err error
 	if o.ContractHash, err = hash32("contract_hash", w.ContractHash); err != nil {
 		return nil, err

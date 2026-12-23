@@ -14,7 +14,7 @@ deposits, fees, caps, throttle rates, windows) is a labeled example.
 
 | Seam | PoC stand-in | Interface left | What a commercial implementation adds |
 | --- | --- | --- | --- |
-| Treasury custody | `keys.LocalDeriver` from a key file or a lab key label; the payee daemon holds the payee key itself | `keys.Deriver` (derive and sign by key id), `lane.Signer` (sign a lane envelope; a claim service's sign API fits it) | a key hierarchy with hot caps, claims batched across channels, sweeps, governance through the operator's own BRC-100 wallets, authentication of edges to the signer |
+| Treasury custody | `keys.LocalDeriver` from a key file or a lab key label; the payee daemon holds the payee key itself; `bflow-claim` claims one channel's open leg with that key from the payee's state file | `keys.Deriver` (derive and sign by key id), `lane.Signer` (sign a lane envelope; a claim service's sign API fits it), `Station.Claim` | a key hierarchy with hot caps, a claim service that signs for edges that hold no key, claims batched across channels, sweeps, governance through the operator's own BRC-100 wallets, authentication of edges to the signer |
 | Consumer wallet | `bflow-payer` with a lab key and the lab faucet; on a real chain, a key file and `realchain.Wallet`, which has the consumer's BRC-100 wallet pay each leg's coin to a key of the payer's own derivation, within a budget ([A real chain](#a-real-chain)) | `keys.Deriver`, `station.Wallet` | an SDK, a daemon or a BSV Browser app driving the consumer's own BRC-100 wallet for the keys too (`createSignature` over a digest fits `Deriver.SignDigest`), so that no identity key sits in a file; funding change, settlement change and refunds paid back to the wallet (today they stay at the payer's derived keys) |
 | Benford value shaping | fixed example deposit per leg; jitter on trigger thresholds only | `station.Policy` (DepositSat, fees), `station.Wallet`, `settle.Trigger` | deposit sizing, change splits and timing drawn from the treasury's shaping sampler so the operator's on-chain footprint is unremarkable |
 | Rating and invoicing | a local `bflow-rates-v1` schedule file pinned by hash | `summary.Schedule`, the contract's `rate_schedule_ref`, `station.Settlement` records (leg, seq, txid, cumulative, output 0, period, summary hash) | the catalog's resolved plan as the pinned snapshot, settlement posting against invoice periods, prepaid deposits as unearned revenue, the return of prepaid headroom at close, drift monitors between rated and committed volume |
@@ -29,7 +29,6 @@ deposits, fees, caps, throttle rates, windows) is a labeled example.
 | BRC-103/104 sessions | the loopback lane with signed envelopes, replay window and freshness | `lane.Session` | a BRC-103 transport that gates identity keys strictly, with BRC-103 nonces replacing the lane nonce window; certificates for inter-domain peers |
 | Broadcast and receipts | built for a broadcaster with the ARC interface (BSV Broadcaster, formerly Arcade), a chain view and a header source such as the header daemon `bheaderd` (`realchain.Chain`, [A real chain](#a-real-chain)); the lab chain's loopback API, with mining on demand and BUMPs it mints, stays the default | `station.Chain` (`Submit`, `AtomicBEEF`, header source), `settle.Broadcaster` | mined-status callbacks in place of asking every step, the operator's fabric-native transaction ingress lane, the BRC-135 header lane as the SPV header source, and a payee that notices and replaces a settlement the network later drops |
 | Net-settle discipline | two prepay half-channels; the net SettlementSummary computed and cross-checked every period | `station.Sovereign.Net`, `settle.BuildNetTx`, `settle.CheckNetTx` | one net transaction per period from the net payer's UTXOs (DESIGN phase 6), with a contract discipline that expresses it |
-| Cooperative re-anchor | a settlement ends its leg and the next leg is funded first (design 3.12 R1), a lab-only reading (design decision F4) | the leg roll in `station` and `channel` | continuing a channel across settlements without a new funding transaction per settlement (design lever 8.1): the design's route outside the lab, required at DESIGN's example cadence |
 
 ## Integration seams (built)
 
@@ -269,6 +268,93 @@ Known limits of this path:
 
 It has been run on a private test chain with real proof of work, not on
 mainnet or the public testnet.
+
+### Cooperative re-anchor, claim and audit
+
+Built in `internal/channel` and `internal/station`, on the lab chain and on
+a real chain ([protocol.md](protocol.md#cooperative-re-anchor)).
+
+| Part | Where | What it does |
+| --- | --- | --- |
+| Cooperative re-anchor | `bflow-payer -reanchor`; `bflow-payee -no-reanchor` refuses it | continues a channel across settlements with no new funding transaction: the settlement's output 2 is the next leg. The rolling leg stays the default and the fallback |
+| Claim | `bflow-claim`, `Station.Claim` | settles the open leg now with the best commitment the payee holds, from the payee's state file |
+| Audit | `bflow-audit`, `station.Audit`, `station.AuditLeaf` | with no key: every settlement by SPV, each leg followed to what it spends, amounts against the periods rebuilt from the signed summaries; single-leaf proofs against a mined usage root |
+
+Known limits:
+
+- **A re-anchor the payee signs twice: a hostage position, not closed.** A
+  payee that holds the payer's signature can sign its half of the
+  settlement again and broadcast a copy with another txid. If that copy is
+  mined, the payer's refund of the next leg names an output that does not
+  exist, and the rest of the deposit moves only with the payee's signature.
+  The payee cannot take it; the payer cannot get it back alone. What limits
+  it: the payer broadcasts its own copy before it releases its signature,
+  so the second copy is a double spend unless a miner or a reorganization
+  prefers it; the payer carries at most its cap into a re-anchor (10% of the
+  deposit by default, `-reanchor-cap`); the payer keeps the payee's signed
+  `REANCHOR_SIGNED` in its journal as proof of the second signature; and it
+  stops signing on the leg. A cooperative re-anchor stays opt-in for this
+  reason.
+- **A payer that broadcasts early risks its own remainder.** The payer can
+  broadcast the settlement from the moment it has the payee's signature.
+  Before the refund of output 2 is counter-signed it holds no way to take
+  that output back alone. The payee is paid the same either way. It takes
+  the transaction as the leg's settlement once the leg's two signatures
+  verify on it, sends it to the chain itself and follows it to depth.
+- **A chain view that shows no spender can stall a re-anchor.** The payee
+  learns of a re-anchor the payer broadcast without a word only from its
+  chain view. If the view does not show the spender (or names one whose
+  signatures do not verify, which the payee ignores) while the chain
+  refuses the payee's commitment as a double spend, the payee keeps both
+  the re-anchor and the commitment and tries again at each step. Nothing
+  moves until the view shows the spender or the payer's release arrives. No
+  coin is lost: the re-anchor pays the payee the same, and the payer holds
+  its refunds. The channel is stalled, and the gate acts as it does for any
+  payer whose commitments stop. The same holds for a re-anchor mined
+  with an unlocking script a miner changed (another dummy item, say): the
+  payee does not recognize it, since it takes a spender only in the exact
+  two-signature form, and the leg stalls with no coin lost.
+- **Two settlements of one leg on the network at once.** When the payee's
+  wait runs out it offers the chain its commitment, and gives the re-anchor
+  up as soon as a broadcaster takes it. If the payer's re-anchor reached
+  other miners at the same moment, either can be mined. If the re-anchor
+  wins, the payee has recorded a commitment that never confirms and has
+  dropped the leg the re-anchor made; the payer waits for a settlement
+  notice it can verify and does not get one. Both are paid what they are
+  owed: the payee by output 0 of the re-anchor, the payer by its refund of
+  output 2 at that leg's lock time. The channel does not continue, the
+  payee's record names a transaction that is not on chain, and the audit
+  reports it. An operator opens a new channel.
+- **One re-anchor at a time.** The next re-anchor waits until both sides
+  have verified the one before to `confirmation_depth`. A settle request
+  that comes sooner is answered then. Commitments are not held up by it.
+- **An unmined re-anchor stops the new leg at the old refund window.** The
+  payee sends a completed settlement again until it is on chain to depth.
+  If it is not there when the old leg's refund window opens, the payee
+  counts nothing more on the new leg until it is. The gate then acts as it
+  does for any payer whose commitments stop.
+- **Timeouts are local clocks.** Each side gives an unfinished re-anchor up
+  30 seconds after it began on that side (`Policy.ReanchorWait`, no flag):
+  the payer counts from its proposal, the payee from its signature. Later
+  steps do not restart the count. A payee whose clock runs fast falls back
+  early, which costs the payer one funded leg and no coin. The clock only
+  starts the fallback; the chain decides it: the payee gives the re-anchor
+  up only when the chain has taken its commitment, and takes the re-anchor
+  if the chain has that one.
+- **One writer per state file, by lock.** `bflow-payee` locks its state
+  directory, `bflow-payer` and `bflow-claim` lock their state file (flock,
+  on `<dir>/.bflow.lock` and `<state>.lock`). A claim is refused while the
+  payee daemon runs. The locks are advisory and local: a state directory
+  shared between hosts is not protected by them.
+- **The audit trusts the list of settlements to be complete at its end.** It
+  does not ask the chain whether the last leg on file was spent.
+- **The audit does not check who owns output 0.** It checks how much each
+  settlement paid, not that the key paid is the payee's: those keys can be
+  derived only by the two parties.
+- **The audit reads a whole state file.** There is no smaller evidence
+  bundle to hand to a third party.
+- **Leftover coin is not swept.** A claimed or closed channel leaves the
+  payer's change at its derived keys, as before.
 
 ### The lab chain
 

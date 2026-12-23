@@ -112,6 +112,10 @@ type Chain struct {
 	// found while waiting for a proof.
 	Note func(format string, args ...any)
 
+	// ReadOnly is a chain that only reads (OpenReader): it has no
+	// broadcaster and Submit refuses.
+	ReadOnly bool
+
 	mu   sync.Mutex
 	kept map[chainhash.Hash][]byte
 }
@@ -122,7 +126,7 @@ func (c *Chain) check() error {
 		return fmt.Errorf("%w: nil chain", ErrConfig)
 	case isNilTracker(c.Headers):
 		return fmt.Errorf("%w: no header source", ErrConfig)
-	case c.Settler == nil || c.Status == nil:
+	case !c.ReadOnly && (c.Settler == nil || c.Status == nil):
 		return fmt.Errorf("%w: no broadcaster", ErrConfig)
 	case c.Proofs == nil || c.Txs == nil || c.Spends == nil:
 		return fmt.Errorf("%w: no chain view", ErrConfig)
@@ -242,6 +246,26 @@ func (c *Chain) tx(ctx context.Context, id chainhash.Hash) (*transaction.Transac
 	return tx, nil
 }
 
+// SpentBy is the transaction the chain view shows spending op, mined or not,
+// or nil when the view shows the output unspent. A view that cannot say is
+// an error: nil is the view's word that nothing spent it.
+func (c *Chain) SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error) {
+	if err := c.check(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, orDefault(c.ReadTimeout, DefaultReadTimeout))
+	defer cancel()
+	by, err := c.Spends.Spender(ctx, op.Txid.String(), op.Index)
+	if err != nil || by == "" {
+		return nil, err
+	}
+	id, err := chainhash.NewHashFromHex(by)
+	if err != nil || len(by) != 64 {
+		return nil, fmt.Errorf("%w: the chain view named spender %.80q", ErrTx, by)
+	}
+	return c.tx(ctx, *id)
+}
+
 // Submit sends a signed transaction for mining and returns nil only once the
 // network has taken it. It may be called again with the same transaction:
 // the broadcaster is asked first what became of it, so a transaction already
@@ -252,6 +276,9 @@ func (c *Chain) tx(ctx context.Context, id chainhash.Hash) (*transaction.Transac
 func (c *Chain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error) {
 	if err := c.check(); err != nil {
 		return chainhash.Hash{}, err
+	}
+	if c.ReadOnly {
+		return chainhash.Hash{}, fmt.Errorf("%w: this chain only reads", ErrConfig)
 	}
 	if len(raw) > MaxTxBytes {
 		return chainhash.Hash{}, fmt.Errorf("%w: %d bytes", ErrTx, len(raw))

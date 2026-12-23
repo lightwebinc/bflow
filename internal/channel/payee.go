@@ -155,6 +155,13 @@ type payeeLeg struct {
 	// settles it with (its best at the freeze, which Accept can no longer
 	// change), or the leg's own base when it had none.
 	baseAfter uint64
+	// re is the re-anchor of this leg the payee has signed and not yet
+	// completed or given up.
+	re *payeeReanchor
+	// reanchorOf, when not 0, says this leg is output 2 of that leg's
+	// re-anchor settlement: it is funded by CompleteReanchor, never by
+	// funding evidence.
+	reanchorOf uint32
 }
 
 // Payee is the payee's side of one channel: it counter-signs refunds (with a
@@ -177,6 +184,11 @@ type Payee struct {
 	bad     uint32
 	ecdsa   uint64
 	tip     uint32
+	// acked is every funding outpoint whose refund this payee ever
+	// counter-signed, kept for the life of the channel, legs given up
+	// included: a second refund of the same output (another lock time, the
+	// same leg keys) is never counter-signed.
+	acked map[transaction.Outpoint]uint32
 }
 
 // NewPayee starts the payee's side of c. signer may be nil (verify-only);
@@ -261,10 +273,20 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 	case len(o.RefundTx) > MaxRefundTxBytes:
 		return nil, fmt.Errorf("%w: refund is %d bytes", ErrRefund, len(o.RefundTx))
 	}
+	if err := p.checkReanchorOpenLocked(o); err != nil {
+		return nil, err
+	}
 	for _, l := range p.legs {
 		if l.Outpoint == o.FundingOutpoint {
 			return nil, fmt.Errorf("%w: funding outpoint already used by leg %d", ErrOpen, l.Index)
 		}
+	}
+	if was, ok := p.acked[o.FundingOutpoint]; ok {
+		// A leg given up (a re-anchor not completed) left a counter-signed
+		// refund of this output with the payer. A second one, at another
+		// lock time, would let the payer take the deposit back at the
+		// earlier of the two while this side counts on the later.
+		return nil, fmt.Errorf("%w: a refund of this funding outpoint was already counter-signed (leg %d)", ErrOpen, was)
 	}
 	lk, err := keys.PayeeLegKeys(p.signer, p.t.Payer, p.t.Channel, o.Leg)
 	if err != nil {
@@ -299,7 +321,11 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.legs[o.Leg] = &payeeLeg{Leg: leg}
+	p.legs[o.Leg] = &payeeLeg{Leg: leg, reanchorOf: o.ReanchorOf}
+	if p.acked == nil {
+		p.acked = map[transaction.Outpoint]uint32{}
+	}
+	p.acked[o.FundingOutpoint] = o.Leg
 	p.next++
 	p.observeLocked(height)
 	return &OpenAck{Leg: o.Leg, PayeeRefundSig: sig}, nil
@@ -317,7 +343,7 @@ func (p *Payee) Funded(ctx context.Context, f *Funded, tracker chaintracker.Chai
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	l := p.legs[f.Leg]
-	if l == nil || l.funded {
+	if l == nil || l.funded || l.reanchorOf != 0 {
 		return fmt.Errorf("%w: leg %d is not awaiting funding", ErrState, f.Leg)
 	}
 	tx, err := verifyFunding(ctx, &l.Leg, f.AtomicBEEF, tracker, p.t.Depth)

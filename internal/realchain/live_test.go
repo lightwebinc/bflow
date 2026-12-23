@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/station"
 )
 
 // liveKey is a fresh identity key for one live run. With BFLOW_LIVE_KEYS it
@@ -163,4 +164,156 @@ func TestLiveChannel(t *testing.T) {
 		settlement, set.BlockHeight, set.Confirmations, strings.Join(outs, ", "), testDeposit-setOut)
 	t.Logf("wallet asked for %d sat in all; left on chain at keys of this run: %d sat to the payee's close key, %d sat payer settlement change, %d sat payer funding change",
 		w.Asked(), set.Tx.Outputs[0].Satoshis, setOut-set.Tx.Outputs[0].Satoshis, fundOut-fund.Tx.Outputs[0].Satoshis)
+}
+
+// liveRig opens a re-anchoring channel on the real chain the BFLOW_LIVE
+// settings name, funded by the wallet within a budget of one leg.
+func liveRig(t *testing.T, name string) (r *rig, cfg Config, w *Wallet, wait time.Duration, block func()) {
+	t.Helper()
+	if os.Getenv("BFLOW_LIVE") != "1" {
+		t.Skip("set BFLOW_LIVE=1 (and BFLOW_LIVE_HEADERS, _SETTLE, _VIEW, _WALLET) to run on a real chain")
+	}
+	cfg = Config{
+		HeaderSource: os.Getenv("BFLOW_LIVE_HEADERS"), Settle: os.Getenv("BFLOW_LIVE_SETTLE"), View: os.Getenv("BFLOW_LIVE_VIEW"),
+		Regtest: os.Getenv("BFLOW_LIVE_REGTEST") == "1",
+		Note:    func(f string, a ...any) { t.Logf("note: "+f, a...) },
+	}
+	walletURL := os.Getenv("BFLOW_LIVE_WALLET")
+	if cfg.HeaderSource == "" || cfg.Settle == "" || cfg.View == "" || walletURL == "" {
+		t.Fatal("BFLOW_LIVE_HEADERS, BFLOW_LIVE_SETTLE, BFLOW_LIVE_VIEW and BFLOW_LIVE_WALLET are all required")
+	}
+	wait = 12 * time.Minute
+	if s := os.Getenv("BFLOW_LIVE_WAIT"); s != "" {
+		var err error
+		if wait, err = time.ParseDuration(s); err != nil || wait <= 0 {
+			t.Fatalf("BFLOW_LIVE_WAIT: %v", err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*wait+5*time.Minute)
+	t.Cleanup(cancel)
+	payerChain, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payeeChain, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payerD, payeeD := liveKey(t, name+"-payer"), liveKey(t, name+"-payee")
+	if w, err = OpenWallet(walletURL, payerD, testNeed, payerChain, cfg.Note); err != nil {
+		t.Fatal(err)
+	}
+	keep := w.Keep
+	w.Keep = func(tx *transaction.Transaction) {
+		line := "wallet payment " + tx.TxID().String()
+		if f, ok := fee(tx); ok {
+			t.Logf("%s: %d sat to the payer's key, wallet fee %d sat", line, tx.Outputs[0].Satoshis, f)
+		} else {
+			t.Logf("%s: %d sat to the payer's key (wallet fee not known: its inputs' parents are not in its answer)", line, tx.Outputs[0].Satoshis)
+		}
+		keep(tx)
+	}
+	tip, err := payerChain.CurrentHeight(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("header source tip %d; payer %s, payee %s", tip, keys.PubKeyHex(payerD.IdentityKey()), keys.PubKeyHex(payeeD.IdentityKey()))
+	r = newRig(t, ctx, payerD, payeeD, payerChain, payeeChain, w, reanchoring)
+	t.Logf("channel %s", r.c.ChannelID)
+	block = func() {
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return r, cfg, w, wait, block
+}
+
+// TestLiveReanchor runs one prepaid channel on a real chain through two
+// cooperative re-anchors and a close: the wallet funds leg 1 and is not
+// asked again, legs 2 and 3 are output 2 of the settlement before them, and
+// each serves before its settlement is mined. A chain that only reads then
+// audits the channel with no key from each side's state file, one leaf is
+// proven against a mined re-anchor, and the claim, run from the payee's
+// state file on a chain of its own, finds the close settlement mined and
+// does nothing more. It takes the settings TestLiveChannel does, spends the
+// same coin (about 7,100 sat from the wallet, plus the wallet's own fee) and
+// waits for four of the chain's blocks. It mines nothing.
+func TestLiveReanchor(t *testing.T) {
+	r, cfg, w, wait, block := liveRig(t, "reanchor")
+	ctx := r.ctx
+	r.runReanchor(wait, block, true)
+	pi := r.payer.Info()
+	if w.Asked() != testNeed {
+		t.Fatalf("the wallet was asked for %d sat, want %d once", w.Asked(), testNeed)
+	}
+	t.Logf("funding %s: deposit %d sat", pi.Legs[0].FundingTxid, pi.Legs[0].DepositSat)
+
+	// A chain that only reads and never saw the channel audits it.
+	reader, err := OpenReader(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := r.auditChannel(reader, r.payeeState(), "reanchor", "reanchor", "close")
+	r.auditChannel(reader, r.pcfg.StatePath, "reanchor", "reanchor", "close")
+	fees, change := liveSums(t, rep)
+
+	// The claim, from the payee's state file on a chain of its own.
+	claimChain, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, st := r.claim(claimChain, wait, block)
+	if st.Txid != pi.Settlements[2].Txid {
+		t.Fatalf("the claim reports %s, the close is %s", st.Txid, pi.Settlements[2].Txid)
+	}
+	t.Logf("wallet asked for %d sat in all, once; deposit %d sat = %d sat paid to the payee's keys (three outputs) + %d sat settlement fees + %d sat payer change; funding change and fee %d sat",
+		w.Asked(), testDeposit, rep.PaidSat, fees, change, testNeed-testDeposit)
+}
+
+// liveSums checks that the audited settlements account for the whole
+// deposit, and returns the fees and the payer's last change.
+func liveSums(t *testing.T, rep *station.AuditReport) (fees, change uint64) {
+	t.Helper()
+	for _, l := range rep.Settlements {
+		fees += l.FeeSat
+	}
+	last := rep.Settlements[len(rep.Settlements)-1]
+	change = last.InputSat - last.Out0Sat - last.FeeSat
+	if rep.Settlements[0].InputSat != testDeposit || rep.PaidSat+fees+change != testDeposit {
+		t.Fatalf("deposit %d: paid %d, fees %d, change %d", testDeposit, rep.PaidSat, fees, change)
+	}
+	return fees, change
+}
+
+// TestLiveClaim runs the same channel through two cooperative re-anchors,
+// then the payer goes silent on leg 3 and the payee's daemon stops. The
+// claim, from the payee's state file and on a chain of its own that never
+// saw the channel, completes the best commitment held on leg 3, broadcasts
+// it and waits for the block; the audit follows. Same settings and coin as
+// TestLiveReanchor. It mines nothing.
+func TestLiveClaim(t *testing.T) {
+	r, cfg, w, wait, block := liveRig(t, "claim")
+	ctx := r.ctx
+	r.runReanchor(wait, block, false)
+	best := r.payee().Info()
+	claimChain, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, st := r.claim(claimChain, wait, block)
+	if st.Leg != 3 || st.Reason != "claim" || st.Cumulative != best.BestCum {
+		t.Fatalf("claim %+v, best %d", st, best.BestCum)
+	}
+	reader, err := OpenReader(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := r.auditChannel(reader, r.payeeState(), "reanchor", "reanchor", "commitment")
+	fees, change := liveSums(t, rep)
+	if rep.PaidSat != best.BestCum || w.Asked() != testNeed {
+		t.Fatalf("audit paid %d, best %d; wallet asked %d", rep.PaidSat, best.BestCum, w.Asked())
+	}
+	t.Logf("wallet asked for %d sat in all, once; deposit %d sat = %d sat paid to the payee's keys (three outputs) + %d sat settlement fees + %d sat payer change; funding change and fee %d sat",
+		w.Asked(), testDeposit, rep.PaidSat, fees, change, testNeed-testDeposit)
 }

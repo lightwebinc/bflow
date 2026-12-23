@@ -4,10 +4,11 @@ Runnable walkthroughs. Sections 1 to 6 are on loopback and bflow's
 synthetic lab chain: every coin in them is minted by the lab chain's faucet
 (faucet and coinbase: only on the synthetic lab chain, for development and
 tests), and no real coin is involved. Section 7 runs a channel on a real
-chain and spends that chain's coin. Every command in sections 1 to 6 was
-run as written, from the repository root, with the output shown abridged;
-section 7 was run on a private test chain, and is shown here with example
-addresses in place of that chain's.
+chain and spends that chain's coin. Section 8 is on the lab chain again.
+Every command in sections 1 to 6 and 8 was run as written, from the
+repository root, with the output shown abridged; section 7 was run on a
+private test chain, and is shown here with example addresses in place of
+that chain's.
 Run-specific values (channel ids, txids, times) differ on every run. Lab
 state goes under `state/`, which git ignores.
 
@@ -29,7 +30,7 @@ bin/bflow-sim
 One process runs a lab chain with its HTTP API and faucet, a payee server, a
 payer station, a verify-only agent and the funded-state feed, then a second
 channel for the refund path and a sovereign link, on a virtual clock. It
-prints the channel, a per-period table and 30 invariants, and exits non-zero
+prints the channel, a per-period table and 37 invariants, and exits non-zero
 if any fails (about 10 seconds):
 
 ```text
@@ -54,7 +55,7 @@ invariants
   ...
   ok   sovereign link closed              both half-channels closed with a final settlement to each station's derived close key
 
-RESULT: PASS (30 of 30 invariants held)
+RESULT: PASS (37 of 37 invariants held)
 ```
 
 From period 8 the simulation's payer withholds commitments. Once its
@@ -286,7 +287,7 @@ make docker-smoke     # runs bflow-sim in bflow:dev, the image just built
 invariants
   ok   contract propose/reject/accept     first proposal rejected with a counter pinning the payee's schedule; counter accepted
   ...
-RESULT: PASS (30 of 30 invariants held)
+RESULT: PASS (37 of 37 invariants held)
 docker-smoke: PASS (bflow:dev)
 ```
 
@@ -436,10 +437,15 @@ What to expect when a part is missing or wrong:
 | `contract_dead` in the payer's log | no first leg was under way within 30 minutes of the acceptance; propose a new channel |
 | `broadcast ... failed, kept for retry` | the broadcaster or the network did not take a transaction; it is sent again every tick |
 
-**The live test.** `internal/realchain` has one test that runs a whole
-channel on a real chain from fresh keys: a wallet payment, the funding,
-three paid periods, the close, and an audit of the mined settlement by SPV
-from the header source. It is skipped unless asked for:
+**The live tests.** `internal/realchain` has three tests that each run a
+whole channel on a real chain from fresh keys. They are skipped unless asked
+for, and each takes about 7,100 satoshis from the wallet:
+
+| Test | What it runs |
+| --- | --- |
+| `TestLiveChannel` | a wallet payment, the funding, three paid periods, the close, and a check of the mined settlement by SPV from the header source |
+| `TestLiveReanchor` | the funding, two settlements by cooperative re-anchor with the wallet asked once, the close; then the keyless audit of both state files from a chain that only reads, a leaf proven against a mined re-anchor, and a claim that finds nothing left to do |
+| `TestLiveClaim` | the same two re-anchors, then a payer that goes silent: the claim, from the payee's state file on a chain of its own, settles the last leg and waits for the block; the audit follows |
 
 ```sh
 BFLOW_LIVE=1 BFLOW_LIVE_REGTEST=1 \
@@ -451,6 +457,126 @@ BFLOW_LIVE_KEYS=$HOME/bflow-live-keys \
 go test -count=1 -run TestLiveChannel -v ./internal/realchain/
 ```
 
+Name `TestLiveReanchor` or `TestLiveClaim` in `-run` for the others.
 `BFLOW_LIVE_KEYS` keeps the run's two identity keys in that directory
 (mode 0600), which is the only way back to the coin the run leaves at
 their derived keys. Without it the keys are dropped and that coin is gone.
+
+## 8. Re-anchor, claim and audit
+
+The walkthrough of section 2 again, with a payer that settles by cooperative
+re-anchor. Then the payer is killed, the payee's operator claims the open
+leg, and the channel is audited with no key.
+
+```sh
+mkdir -p state/re
+bin/bflow-sim chain 2> state/re/chain.log &
+bin/bflow-payee -lab-key payee -state-dir state/re/payee -meter flow5:link-a-b:7 2> state/re/payee.log &
+bin/bflow-sim contract -schema flow5-v1 -subject link-a-b -interval 5 -in 15s > state/re/proposal.json
+bin/bflow-payer -lab-key payer -contract state/re/proposal.json -state state/re/payer.json \
+    -meter flow5:link-a-b:7 -reanchor -reanchor-cap 100 2> state/re/payer.log &
+sleep 67
+```
+
+`-reanchor-cap 100` lifts the cap on what a re-anchor may carry on, so that
+this short run re-anchors a leg that is still mostly unspent. Leave the cap
+at its default outside a walkthrough: what a re-anchor carries on can be
+held up by the payee
+([protocol.md](protocol.md#what-a-re-anchor-puts-at-risk)).
+
+The wallet (here the lab faucet) pays for leg 1 only. Each time the payee
+asks to settle, the settlement itself carries the next leg. The payer
+broadcasts the settlement itself before it hands its signature to the
+payee:
+
+```sh
+grep " reanchor " state/re/payer.log | head -4
+```
+
+```text
+... payer d8f20c64 reanchor             leg 1: re-anchor proposed at seq 1 (cumulative 7500)
+... payer d8f20c64 reanchor             leg 1: payee's signature verified, settlement 8ac841f2... completed and held; refund of its output 2 (92200 sat, lock time 1146) sent for counter-signature
+... payer d8f20c64 reanchor             leg 1: the refund of output 2 is held; settlement 8ac841f2... is broadcast from this side before its signature is released
+... payer d8f20c64 reanchor             leg 1: settlement 8ac841f2... taken by the chain and released to the payee; commitments continue on leg 2 at once
+```
+
+Now the payer vanishes, and the payee daemon is stopped so that the claim
+owns the state file (while the daemon runs, the claim is refused: the
+daemon holds a lock on its state directory):
+
+```sh
+kill -KILL %3       # the payer
+kill -INT %2        # the payee
+CHANNEL=$(sed -n 's/.*"channel_id":"\([0-9a-f]*\)".*/\1/p' state/re/proposal.json)
+bin/bflow-claim -lab-key payee -state state/re/payee/$CHANNEL.json -lab-mine 2> /dev/null
+```
+
+```text
+leg 4 settled by seq 10 (claim): 4875 sat to the payee key, cumulative 28982 sat, txid c89ac373..., block 1006, 1 confirmations
+```
+
+Run it again and nothing new is broadcast:
+
+```text
+no leg is open; the last settlement on file: leg 4 settled by seq 10 (claim): 4875 sat to the payee key, cumulative 28982 sat, txid c89ac373..., block 1006, 1 confirmations
+```
+
+A payer killed just after a re-anchor has signed no commitment on the new
+leg yet. The claim then says so, and the payer's refund recovers that leg:
+
+```text
+leg 4: no commitment held, nothing is owed on it; the payer's refund recovers its deposit
+```
+
+The audit reads the payee's state file and the chain, and holds no key:
+
+```sh
+bin/bflow-audit -state state/re/payee/$CHANNEL.json
+```
+
+```text
+channel d8f20c64... (payee state file), contract 1ce50886...
+10 periods rebuilt from the signed summaries (0 flagged), metered floor 23498 sat, prepay cap 10000 sat
+leg 1 seq 1 reanchor   8ac841f2... block 1003 (4 conf): input 100000, paid 7500, next leg 92200, fee 300; cumulative 7500 against 0 metered through period 0
+leg 2 seq 4 reanchor   26ae4ccd... block 1004 (3 conf): input 92200, paid 8043, next leg 83857, fee 300; cumulative 15543 against 7304 metered through period 3
+leg 3 seq 8 reanchor   44a24d71... block 1005 (2 conf): input 83857, paid 8564, next leg 74993, fee 300; cumulative 24107 against 16630 metered through period 7
+leg 4 seq 10 commitment c89ac373... block 1006 (1 conf): input 74993, paid 4875, next leg 0, fee 300; cumulative 28982 against 21323 metered through period 9
+ok: 4 settlements on chain to depth 1 pay 28982 sat, as metered
+```
+
+Each leg's input is the amount the settlement before it left in output 2.
+The cumulative runs ahead of the metered floor by the prepaid headroom,
+within the prepay cap. A state file with no settlement yet has nothing to
+prove on chain: the command says that nothing was checked and exits `3`.
+It exits `1` when something does not match, for example a state file whose
+recorded amount was edited:
+
+```text
+FINDING: settlement 1 (leg 1 seq 1, 8ac841f2f9cf): output 0 is 7500 sat on chain, 7400 sat on file
+```
+
+One usage leaf, proven from the state file and then verified with only the
+contract, the proof and the chain:
+
+```sh
+bin/bflow-audit -state state/re/payee/$CHANNEL.json -prove 3:egress -out state/re/leaf.json
+bin/bflow-audit -contract state/re/proposal.json -txid 26ae4ccd... -proof state/re/leaf.json
+```
+
+```text
+leaf proven against the usage root of settlement 26ae4ccd... (seq 4, block 1004, 3 confirmations)
+  usage root 4294ad1f...
+  egress leaf {"bytes_ab":200742,"bytes_ab_cumulative":528454,...,"link":"link-a-b",...,"schema":"flow5-v1",...}
+```
+
+Use the full txid of the settlement the audit printed for that period. A
+proof whose leaf was altered is refused and the command exits `1`.
+
+```sh
+kill -INT %1        # the chain
+```
+
+On a real chain the same commands take `-header-source`, `-settle` and
+`-chain-view` in place of `-chain`, and `bflow-audit` takes no `-settle`
+([configuration.md](configuration.md#bflow-claim)). There the claim is not
+mined on demand: give `-wait` to stay until its block.

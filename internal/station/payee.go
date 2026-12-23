@@ -704,6 +704,10 @@ func (s *Station) handlePayeeLocked(ctx context.Context, e *lane.Envelope, raw [
 		s.onOpenLocked(ctx, e)
 	case channel.TypeFunded:
 		s.onFundedLocked(ctx, e.Body)
+	case channel.TypeReanchorPropose:
+		s.onReanchorProposeLocked(ctx, e.Body)
+	case channel.TypeReanchorComplete:
+		s.onReanchorCompleteLocked(ctx, e.Body)
 	case lane.TypeMeterSummary:
 		s.onPeerSummaryLocked(ctx, e, raw)
 	case channel.TypeClose:
@@ -724,7 +728,9 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 		return
 	}
 	if b, ok := s.snap.Acks[o.Leg]; ok {
-		_ = s.sendLocked(channel.TypeOpenAck, b) // a resend
+		if s.onFileLocked() {
+			_ = s.sendLocked(channel.TypeOpenAck, b) // a resend
+		}
 		return
 	}
 	h, ok := s.heightOKLocked(ctx)
@@ -747,10 +753,27 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 	s.snap.Acks[o.Leg] = b
 	s.snap.Legs[o.Leg] = &legInfo{
 		Index: o.Leg, DepositSat: o.DepositSat, SettleFeeSat: o.SettleFeeSat, RefundLockTime: o.RefundLockTime,
-		FundingTxid: o.FundingOutpoint.Txid.String(), State: "acked", Base: baseAfterPrev(s.snap.Legs, o.Leg),
+		FundingTxid: o.FundingOutpoint.Txid.String(), FundingVout: o.FundingOutpoint.Index, ReanchorOf: o.ReanchorOf,
+		State: "acked", Base: baseAfterPrev(s.snap.Legs, o.Leg),
+	}
+	if o.ReanchorOf != 0 {
+		s.logLocked("refund_countersigned", "leg %d: refund of the re-anchor's output 2 counter-signed before the settlement is released (%d sat carried on, refund lock time %d, tip %d)", o.Leg, o.DepositSat, o.RefundLockTime, h)
+	} else {
+		s.logLocked("refund_countersigned", "leg %d: refund counter-signed before funding (deposit %d, refund lock time %d, tip %d)", o.Leg, o.DepositSat, o.RefundLockTime, h)
+	}
+	// On file before the counter-signature leaves: a payee that forgot it
+	// signed this refund could sign another for the same output. The payer
+	// sends CHANNEL_OPEN again and is answered from the file.
+	if err := s.durableLocked(); err != nil {
+		return
 	}
 	_ = s.sendLocked(channel.TypeOpenAck, b)
-	s.logLocked("refund_countersigned", "leg %d: refund counter-signed before funding (deposit %d, refund lock time %d, tip %d)", o.Leg, o.DepositSat, o.RefundLockTime, h)
+}
+
+// onFileLocked reports whether the station's state is on file, saving it
+// now if the last save failed.
+func (s *Station) onFileLocked() bool {
+	return s.saveErr == nil || s.durableLocked() == nil
 }
 
 func (s *Station) onFundedLocked(ctx context.Context, body []byte) {
@@ -862,7 +885,7 @@ func (s *Station) payeeLegLocked(leg uint32) *channel.Leg {
 		return nil
 	}
 	l := &channel.Leg{Index: leg, Keys: lk, DepositSat: li.DepositSat, SettleFeeSat: li.SettleFeeSat, RefundLockTime: li.RefundLockTime, SettledBase: li.Base}
-	l.Outpoint.Txid, l.Outpoint.Index = *txid, 0
+	l.Outpoint.Txid, l.Outpoint.Index = *txid, li.FundingVout
 	return l
 }
 
@@ -897,6 +920,15 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 	}
 	h := s.heightLocked(ctx)
 	s.payee.SetHeight(h)
+	if w := s.snap.ReanchorWatch; w != nil && w.Held && cm.Leg == w.Next {
+		// The settlement that made this leg is not on chain and the old
+		// leg's refund can be: nothing is counted on it meanwhile.
+		if s.verifyLocked(e) {
+			s.snap.Results[channel.Reason(channel.ErrLegRefundWindow)]++
+			s.replyResultLocked(cm.Seq, channel.ErrLegRefundWindow)
+		}
+		return
+	}
 	sum, period := s.summaryForLocked(cm.Seq, cm.SummaryHash)
 	checked, envOK := false, false
 	envCheck := func() bool {
@@ -1032,8 +1064,8 @@ func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 // leg k+1 with SETTLE_INTENT, and leg k is settled once k+1 is funded.
 func (s *Station) triggerEvalLocked(ctx context.Context, h uint32) {
 	leg := s.payee.ActiveLeg()
-	if leg == 0 {
-		return
+	if leg == 0 || s.snap.Reanchor != nil {
+		return // a leg being re-anchored is settled by the re-anchor, or by the step that gives it up
 	}
 	t, err := s.triggerLocked(leg)
 	if err != nil {
@@ -1101,7 +1133,7 @@ func (s *Station) settleBestLocked(ctx context.Context, leg uint32, best *channe
 		s.logLocked("error", "complete leg %d: %v", leg, err)
 		return
 	}
-	s.publishLocked(ctx, pendingTx{
+	s.publishDurableLocked(ctx, pendingTx{
 		Leg: leg, Seq: best.Commitment.Seq, Raw: hex.EncodeToString(tx.Bytes()), Reason: reason,
 		Cum: best.Commitment.CumulativeSat, Out0: best.Out0Sat(), Period: s.snap.SeqPeriod[best.Commitment.Seq],
 		SummaryHash: hex.EncodeToString(best.Summary.Hash[:]),
@@ -1127,6 +1159,50 @@ func (s *Station) closeSettleLocked(ctx context.Context) {
 	})
 }
 
+// publishDurableLocked puts a completed settlement on file, with the state
+// that fixed its leg, and only then broadcasts it (publishLocked). When the
+// save fails the settlement waits on file-to-be for the next step.
+func (s *Station) publishDurableLocked(ctx context.Context, p pendingTx) {
+	held := false
+	for _, q := range s.snap.Unbroadcast {
+		held = held || q.Raw == p.Raw
+	}
+	if !held {
+		s.snap.Unbroadcast = append(s.snap.Unbroadcast, p)
+	}
+	if err := s.durableLocked(); err != nil {
+		return // logged; broadcast by the step once it is on file
+	}
+	s.publishLocked(ctx, p)
+}
+
+// dropUnbroadcastLocked takes a settlement off the list of those waiting
+// for the chain.
+func (s *Station) dropUnbroadcastLocked(raw string) {
+	kept := s.snap.Unbroadcast[:0]
+	for _, q := range s.snap.Unbroadcast {
+		if q.Raw != raw {
+			kept = append(kept, q)
+		}
+	}
+	s.snap.Unbroadcast = kept
+}
+
+// republishLocked sends again every settlement the chain has not taken, and
+// for one it still refuses looks at what spent the leg instead. Nothing is
+// broadcast while the state is not on file.
+func (s *Station) republishLocked(ctx context.Context) {
+	if len(s.snap.Unbroadcast) == 0 || !s.onFileLocked() {
+		return
+	}
+	for _, p := range append([]pendingTx(nil), s.snap.Unbroadcast...) {
+		s.publishLocked(ctx, p)
+	}
+	for _, p := range append([]pendingTx(nil), s.snap.Unbroadcast...) {
+		s.settledElsewhereLocked(ctx, p)
+	}
+}
+
 // publishLocked broadcasts a completed settlement and, once the chain has
 // it, records it and announces LEG_SETTLED. A broadcast that fails is kept
 // and retried every step: a frozen leg's settlement is never dropped.
@@ -1140,23 +1216,25 @@ func (s *Station) publishLocked(ctx context.Context, p pendingTx) {
 		return
 	}
 	if err := s.broadcastLocked(ctx, tx); err != nil && !strings.Contains(err.Error(), labchain.ErrKnown.Error()) {
+		held := false
 		for _, q := range s.snap.Unbroadcast {
-			if q.Raw == p.Raw {
-				return
-			}
+			held = held || q.Raw == p.Raw
 		}
-		s.snap.Unbroadcast = append(s.snap.Unbroadcast, p)
-		s.logLocked("error", "broadcast of leg %d seq %d failed, kept for retry: %v", p.Leg, p.Seq, err)
+		if !held {
+			s.snap.Unbroadcast = append(s.snap.Unbroadcast, p)
+		}
+		s.logOnceLocked(fmt.Sprintf("broadcast %d %d", p.Leg, p.Seq), "error", "broadcast of leg %d seq %d failed, kept for retry: %v", p.Leg, p.Seq, err)
 		return
 	}
-	kept := s.snap.Unbroadcast[:0]
-	for _, q := range s.snap.Unbroadcast {
-		if q.Raw != p.Raw {
-			kept = append(kept, q)
-		}
-	}
-	s.snap.Unbroadcast = kept
-	txid := tx.TxID()
+	s.forgetLocked(fmt.Sprintf("broadcast %d %d", p.Leg, p.Seq))
+	s.dropUnbroadcastLocked(p.Raw)
+	s.settledLocked(p, *tx.TxID())
+}
+
+// settledLocked records the settlement of p's leg by the transaction txid
+// (p itself, or one that pays the payee the same) and announces LEG_SETTLED.
+func (s *Station) settledLocked(p pendingTx, id chainhash.Hash) {
+	txid := &id
 	s.snap.Settlements = append(s.snap.Settlements, Settlement{
 		Leg: p.Leg, Seq: p.Seq, Txid: txid.String(), Cumulative: p.Cum, Out0Sat: p.Out0, Period: p.Period,
 		SummaryHash: p.SummaryHash, Reason: p.Reason, At: fmtTime(s.now()),
@@ -1215,13 +1293,12 @@ func (s *Station) resendLocked() {
 
 // stepPayeeLocked is the payee's periodic work.
 func (s *Station) stepPayeeLocked(ctx context.Context) {
-	for _, p := range append([]pendingTx(nil), s.snap.Unbroadcast...) {
-		s.publishLocked(ctx, p)
-	}
+	s.republishLocked(ctx)
+	h := s.heightLocked(ctx)
+	s.stepReanchorWatchLocked(ctx, h)
 	if s.snap.Status != StatusAccepted {
 		return
 	}
-	h := s.heightLocked(ctx)
 	s.payee.SetHeight(h)
 	before := s.m.Closed()
 	s.closePeriodsLocked(ctx)
@@ -1238,6 +1315,7 @@ func (s *Station) stepPayeeLocked(ctx context.Context) {
 		}
 		s.onFundedLocked(ctx, body)
 	}
+	s.stepPayeeReanchorLocked(ctx, h)
 	s.evaluateLocked(ctx, h)
 }
 

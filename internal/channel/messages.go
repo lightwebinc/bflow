@@ -32,6 +32,10 @@ type Open struct {
 	RefundTx        []byte // unsigned refund transaction
 	PayerRefundSig  []byte // strict DER over the refund's sighash, no sighash byte
 	SettleFeeSat    uint64
+	// ReanchorOf, when not 0, says the leg is output 2 of that leg's
+	// re-anchor settlement (DESIGN "Settlement and re-anchor"): the funding
+	// outpoint is that settlement's, and no funding transaction is sent.
+	ReanchorOf uint32
 }
 
 // OpenAck is CHANNEL_OPEN_ACK: the payee's refund signature, after which the

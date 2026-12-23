@@ -73,7 +73,27 @@ type Policy struct {
 	// (the HeadroomPolicy seam; default lookahead_periods + 2).
 	HeadroomPeriods uint64
 
+	// Reanchor: the payer answers the payee's SETTLE_INTENT with a
+	// cooperative re-anchor (DESIGN "Settlement and re-anchor"): the
+	// settlement carries the rest of the deposit into the next leg, and no
+	// funding transaction is sent. Off, or when a re-anchor cannot be made
+	// or is given up, the next leg is funded with new coin.
+	Reanchor bool
+	// ReanchorWait is how long either side waits for the other's next
+	// re-anchor message before it gives the re-anchor up (default 30 s).
+	ReanchorWait time.Duration
+	// ReanchorCapPct bounds what a payer carries into a re-anchor: the
+	// settlement's output 2, as a percentage of DepositSat (default 10, at
+	// most 100). That amount sits in a 2-of-2 whose refund the payer holds
+	// only for the settlement it built; a payee that signs its half again
+	// leaves it movable only with the payee's signature. Above the cap the
+	// payer does not re-anchor: the leg is settled and a new leg is funded.
+	ReanchorCapPct uint64
+
 	// Payee.
+	// RefuseReanchor: the payee signs no re-anchor (it answers nothing; the
+	// payer then funds its next leg).
+	RefuseReanchor  bool
 	SafetyBlocks    uint32 // refund-safety margin, trigger and Accept alike (default 1)
 	MinRefundBlocks uint32 // channel.PayeePolicy.MinRefundBlocks (default there)
 	BanBudget       uint32
@@ -101,6 +121,21 @@ type Policy struct {
 	MineOnBroadcast bool          // lab: mine confirmation_depth blocks after each broadcast
 }
 
+// DefaultReanchorCapPct is Policy.ReanchorCapPct's default.
+const DefaultReanchorCapPct = 10
+
+// ReanchorCapSat is the most a re-anchor may carry into its next leg.
+func (p Policy) ReanchorCapSat() uint64 {
+	pct := p.ReanchorCapPct
+	if pct == 0 {
+		pct = DefaultReanchorCapPct
+	}
+	if pct >= 100 {
+		return p.DepositSat
+	}
+	return satMul(p.DepositSat, pct) / 100
+}
+
 func (p *Policy) defaults(c *contract.Contract) {
 	if p.DepositSat == 0 {
 		p.DepositSat = 100_000
@@ -122,6 +157,12 @@ func (p *Policy) defaults(c *contract.Contract) {
 	}
 	if p.SafetyBlocks == 0 {
 		p.SafetyBlocks = 1
+	}
+	if p.ReanchorWait <= 0 {
+		p.ReanchorWait = 30 * time.Second
+	}
+	if p.ReanchorCapPct == 0 {
+		p.ReanchorCapPct = DefaultReanchorCapPct
 	}
 	if p.KeyWindow <= 0 {
 		p.KeyWindow = lane.DefaultKeyWindow
@@ -221,6 +262,9 @@ type Station struct {
 	fundedSent map[uint32]time.Time
 	// sendHook, when set, sees each message type before it is queued (tests).
 	sendHook func(typ string)
+	// sendDrop, when set and true for a message type, loses that message
+	// after it is sealed (tests: a peer that hears nothing).
+	sendDrop func(typ string) bool
 	// saveErr is the last failed save (nil once a save succeeds): while it
 	// is set the station's promises are not durable (Info.SaveFailing).
 	saveErr error
@@ -230,6 +274,11 @@ type Station struct {
 	// pendingSeen: the payer's pending COMMITMENT was already pending at a
 	// step (it is resent from the next step until answered).
 	pendingSeen bool
+	// reSent: payer, when the re-anchor's message on file was last sent.
+	reSent time.Time
+	// watchSent: payee, when the re-anchor settlement being followed to
+	// depth was last sent to the chain.
+	watchSent time.Time
 	// gone: a payee station its server expired; it handles and saves
 	// nothing more.
 	gone bool
@@ -247,6 +296,8 @@ func (cfg *Config) check() error {
 		return fmt.Errorf("%w: no rate schedules", ErrConfig)
 	case cfg.Role != contract.RolePayer && cfg.Role != contract.RolePayee:
 		return fmt.Errorf("%w: role %q", ErrConfig, cfg.Role)
+	case cfg.Policy.ReanchorCapPct > 100:
+		return fmt.Errorf("%w: re-anchor cap %d%% of the deposit", ErrConfig, cfg.Policy.ReanchorCapPct)
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -696,6 +747,50 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 	case opComplete:
 		_, err := s.payee.CompleteBest()
 		return err
+	case opReProp:
+		_, err := s.payer.ProposeReanchor()
+		return err
+	case opReSigned:
+		m, err := channel.DecodeReanchorSigned(o.A)
+		if err != nil {
+			return err
+		}
+		if o.Open == nil {
+			return fmt.Errorf("re-anchor without its numbers")
+		}
+		if _, err = s.payer.HandleReanchorSigned(m, channel.ReanchorParams{SettleFeeSat: o.Open.SettleFee, RefundFeeSat: o.Open.RefundFee, RefundLockTime: o.Open.LockTime}); err != nil {
+			return err
+		}
+		if tx, ok := s.payer.ReanchorTx(m.Leg); ok {
+			s.rememberTxLocked(tx)
+		}
+		return nil
+	case opReRelease:
+		_, err := s.payer.ReleaseReanchor(o.Leg)
+		return err
+	case opReAbandon:
+		return s.payer.AbandonReanchor(o.Leg)
+	case opPReSign:
+		m, err := channel.DecodeReanchorPropose(o.A)
+		if err != nil {
+			return err
+		}
+		_, err = s.payee.SignReanchor(m, o.H)
+		return err
+	case opPReComplete:
+		m, err := channel.DecodeReanchorComplete(o.A)
+		if err != nil {
+			return err
+		}
+		tx, _, err := s.payee.CompleteReanchor(m)
+		if err != nil {
+			return err
+		}
+		s.rememberTxLocked(tx)
+		return nil
+	case opPReAbandon:
+		_, err := s.payee.AbandonReanchor(o.Leg)
+		return err
 	}
 	return fmt.Errorf("unknown journal kind %q", o.K)
 }
@@ -733,6 +828,9 @@ func (s *Station) sendLocked(typ string, body []byte) error {
 	}
 	if s.conn == nil {
 		return ErrNotYet
+	}
+	if s.sendDrop != nil && s.sendDrop(typ) {
+		return nil
 	}
 	if err := s.conn.Send(e); err != nil {
 		return err
@@ -1114,6 +1212,16 @@ func (s *Station) rememberLocked(r *openRec) {
 	}
 }
 
+// rememberTxLocked tells the chain of a transaction this station holds and
+// whose outputs it will spend: a re-anchor settlement, parent of the next
+// leg's commitments and refund, which a chain view may not show before it is
+// mined.
+func (s *Station) rememberTxLocked(tx *transaction.Transaction) {
+	if rm, ok := s.cfg.Chain.(Rememberer); ok && tx != nil {
+		rm.Remember(tx)
+	}
+}
+
 // recordWalletLocked hands a RecordedWallet its record and the way to keep
 // it in this station's state.
 func (s *Station) recordWalletLocked() {
@@ -1296,9 +1404,12 @@ type Info struct {
 	Gate          *enforce.Status
 	Sent, Handled uint64
 	Withhold      bool
-	Floor         uint64
-	Owed          uint64
-	LastErr       string
+	// Reanchor is the state of the re-anchor under way ("" when none):
+	// proposed, signed or released.
+	Reanchor string
+	Floor    uint64
+	Owed     uint64
+	LastErr  string
 	// SaveFailing: the last save of the state file failed; the station
 	// answers no commitment accepted until a save succeeds.
 	SaveFailing bool
@@ -1312,6 +1423,8 @@ type LegView struct {
 	Base           uint64
 	RefundLockTime uint32
 	FundingTxid    string
+	FundingVout    uint32
+	ReanchorOf     uint32 // not 0: the leg is output 2 of that leg's re-anchor settlement
 	SettleTxid     string
 	RefundTxid     string
 }
@@ -1335,7 +1448,11 @@ func (s *Station) infoLocked() Info {
 	}
 	for _, l := range s.sortedLegs() {
 		in.Legs = append(in.Legs, LegView{Index: l.Index, State: l.State, DepositSat: l.DepositSat, Base: l.Base,
-			RefundLockTime: l.RefundLockTime, FundingTxid: l.FundingTxid, SettleTxid: l.SettleTxid, RefundTxid: l.RefundTxid})
+			RefundLockTime: l.RefundLockTime, FundingTxid: l.FundingTxid, FundingVout: l.FundingVout, ReanchorOf: l.ReanchorOf,
+			SettleTxid: l.SettleTxid, RefundTxid: l.RefundTxid})
+	}
+	if r := s.snap.Reanchor; r != nil {
+		in.Reanchor = r.State
 	}
 	if lat, _ := s.latestLocked(); lat != nil {
 		in.Floor, _ = s.rateLocked(lat)
@@ -1347,7 +1464,7 @@ func (s *Station) infoLocked() Info {
 	if s.payer != nil {
 		in.BestSeq, in.BestCum = s.payer.Best()
 		in.ActiveLeg = s.payer.ActiveLeg()
-		in.Pending = len(s.snap.Pending) > 0 || len(s.snap.PendingSettled) > 0 || len(s.snap.PendingFunded) > 0
+		in.Pending = len(s.snap.Pending) > 0 || len(s.snap.PendingSettled) > 0 || len(s.snap.PendingFunded) > 0 || s.snap.Reanchor != nil
 		for _, l := range s.snap.Legs {
 			if l.State == "opened" || l.State == "acked" {
 				in.Pending = true

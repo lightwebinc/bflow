@@ -3,6 +3,7 @@ package labchain
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 )
 
@@ -26,6 +28,7 @@ import (
 //	GET  /v1/root?height=<h>    -> {"height","root"} (root in display hex)
 //	GET  /v1/tx/<txid>/beef     -> Atomic BEEF bytes
 //	GET  /v1/tx/<txid>/status   -> {"known","height","confirmations"}
+//	GET  /v1/tx/<txid>/spender/<vout> -> {"txid","raw"} of the spender, {} when unspent
 
 // MaxMinePerCall bounds POST /v1/mine.
 const MaxMinePerCall = 100
@@ -123,6 +126,21 @@ func (c *Chain) Handler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("GET /v1/tx/{txid}/spender/{vout}", func(w http.ResponseWriter, r *http.Request) {
+		txid, err := chainhash.NewHashFromHex(r.PathValue("txid"))
+		vout, verr := strconv.ParseUint(r.PathValue("vout"), 10, 32)
+		if err != nil || verr != nil || len(r.PathValue("txid")) != 64 {
+			http.Error(w, "bad outpoint", http.StatusBadRequest)
+			return
+		}
+		out := map[string]string{}
+		if by, ok := c.SpentBy(transaction.Outpoint{Txid: *txid, Index: uint32(vout)}); ok {
+			if tx, err := c.Transaction(by); err == nil {
+				out["txid"], out["raw"] = by.String(), hex.EncodeToString(tx.Bytes())
+			}
+		}
+		writeJSON(w, out)
 	})
 	mux.HandleFunc("GET /v1/tx/{txid}/status", func(w http.ResponseWriter, r *http.Request) {
 		txid, err := chainhash.NewHashFromHex(r.PathValue("txid"))
@@ -254,6 +272,37 @@ func (cl *Client) Mine(ctx context.Context, n int) (uint32, error) {
 // AtomicBEEF fetches a transaction as Atomic BEEF.
 func (cl *Client) AtomicBEEF(ctx context.Context, txid chainhash.Hash) ([]byte, error) {
 	return cl.do(ctx, http.MethodGet, "/v1/tx/"+txid.String()+"/beef", nil, maxBEEF)
+}
+
+// SpentBy is the transaction the chain shows spending op, mined or not, or
+// nil when it shows none.
+func (cl *Client) SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error) {
+	b, err := cl.do(ctx, http.MethodGet, "/v1/tx/"+op.Txid.String()+"/spender/"+strconv.FormatUint(uint64(op.Index), 10), nil, 2*MaxTxBytes+4096)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		Txid string `json:"txid"`
+		Raw  string `json:"raw"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return nil, err
+	}
+	if r.Txid == "" {
+		return nil, nil
+	}
+	raw, err := hex.DecodeString(r.Raw)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := transaction.NewTransactionFromBytes(raw)
+	if err != nil {
+		return nil, err
+	}
+	if tx.TxID().String() != r.Txid {
+		return nil, fmt.Errorf("labchain: spender %s answered with another transaction", r.Txid)
+	}
+	return tx, nil
 }
 
 // TxStatus fetches a transaction's status.

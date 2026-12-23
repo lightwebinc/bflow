@@ -54,6 +54,17 @@ type payerLeg struct {
 	// baseAfter is what the successor leg starts from once this leg is
 	// settled.
 	baseAfter uint64
+	// lastSeq, lastCum and lastSum are the last commitment the payer signed
+	// on this leg: what a re-anchor of the leg settles.
+	lastSeq uint32
+	lastCum uint64
+	lastSum Summary
+	// re is the leg's re-anchor, from the proposal until the leg is settled
+	// or the re-anchor given up.
+	re *payerReanchor
+	// reanchorOf, when not 0, says this leg is output 2 of that leg's
+	// re-anchor settlement.
+	reanchorOf uint32
 }
 
 // Payer is the payer's side of one channel: it funds legs, holds refunds,
@@ -119,6 +130,11 @@ func (p *Payer) OpenLeg(o OpenParams) (*Open, error) {
 	defer p.mu.Unlock()
 	if p.closed {
 		return nil, fmt.Errorf("%w: channel closed", ErrState)
+	}
+	if p.reanchorOpenLocked() {
+		// A re-anchor may still be given up, which takes its leg number
+		// back: no other leg is opened beside it.
+		return nil, fmt.Errorf("%w: a re-anchor is under way", ErrState)
 	}
 	if err := o.Check(); err != nil {
 		return nil, err
@@ -204,6 +220,9 @@ func (p *Payer) FundingTx(leg uint32) (*transaction.Transaction, error) {
 	if l == nil || !l.acked {
 		return nil, fmt.Errorf("%w: leg %d has no counter-signed refund", ErrState, leg)
 	}
+	if l.reanchorOf != 0 {
+		return nil, fmt.Errorf("%w: leg %d is funded by a re-anchor, which the payee broadcasts", ErrState, leg)
+	}
 	return l.FundingTx, nil
 }
 
@@ -214,7 +233,7 @@ func (p *Payer) MarkFunded(ctx context.Context, leg uint32, beef []byte, tracker
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	l := p.legs[leg]
-	if l == nil || !l.acked || l.funded {
+	if l == nil || !l.acked || l.funded || l.reanchorOf != 0 {
 		return nil, fmt.Errorf("%w: leg %d is not acked and unfunded", ErrState, leg)
 	}
 	tx, err := verifyFunding(ctx, &l.Leg, beef, tracker, p.t.Depth)
@@ -358,6 +377,11 @@ func (p *Payer) signLocked(seq uint32, cum uint64, s Summary) (*Commitment, erro
 	if l == nil || !l.funded {
 		return nil, fmt.Errorf("%w: no funded leg", ErrState)
 	}
+	if l.re != nil {
+		// The payee may already have signed the re-anchor, after which it
+		// counts nothing more on this leg.
+		return nil, fmt.Errorf("%w: leg %d is being re-anchored", ErrState, l.Index)
+	}
 	if cum < p.bestCum {
 		return nil, fmt.Errorf("%w: %d below best %d", ErrCumulative, cum, p.bestCum)
 	}
@@ -381,6 +405,7 @@ func (p *Payer) signLocked(seq uint32, cum uint64, s Summary) (*Commitment, erro
 	}
 	p.bestSeq, p.bestCum = seq, cum
 	l.signed = true
+	l.lastSeq, l.lastCum, l.lastSum = seq, cum, s
 	if out0 := cum - l.SettledBase; cum > l.SettledBase && out0 > l.maxSignedOut0 {
 		l.maxSignedOut0 = out0
 	}
@@ -422,21 +447,29 @@ func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef []byte, trac
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	l := p.legs[m.Leg]
+	if l != nil && !l.settled && l.re != nil && l.re.released {
+		return p.reanchorSettledLocked(ctx, l, m, beef, tracker)
+	}
 	if l == nil || l.settled || m.Leg != p.active {
 		return fmt.Errorf("%w: leg %d is not the active leg", ErrState, m.Leg)
 	}
-	next := p.legs[m.Leg+1]
 	if m.Seq == 0 && m.Txid != (chainhash.Hash{}) {
 		return fmt.Errorf("%w: seq 0 names a transaction", ErrSettlement)
 	}
 	base := l.SettledBase
 	if m.Seq != 0 {
-		out0, err := p.checkSettlement(ctx, l, m, beef, tracker)
+		out0, _, err := p.checkSettlement(ctx, l, m, beef, tracker)
 		if err != nil {
 			return err
 		}
 		base += out0
 	}
+	if l.re != nil {
+		// The payee settled the leg while a re-anchor of it was not yet
+		// released: the re-anchor ends here, with the leg it had created.
+		p.dropReanchorLocked(l)
+	}
+	next := p.legs[m.Leg+1]
 	l.settled = true
 	l.provisional = m.Seq == 0 && l.signed
 	l.baseAfter = base
@@ -509,7 +542,7 @@ func (p *Payer) ResolveLeg(ctx context.Context, leg uint32, txid chainhash.Hash,
 	if pl.Seq == 0 {
 		return 0, fmt.Errorf("%w: payload seq 0", ErrSettlement)
 	}
-	out0, err := p.checkSettlement(ctx, l, &LegSettled{Leg: leg, Seq: pl.Seq, Txid: txid}, beef, tracker)
+	out0, _, err := p.checkSettlement(ctx, l, &LegSettled{Leg: leg, Seq: pl.Seq, Txid: txid}, beef, tracker)
 	if err != nil {
 		return 0, err
 	}
@@ -527,39 +560,39 @@ func (p *Payer) ResolveLeg(ctx context.Context, leg uint32, txid chainhash.Hash,
 	return out0, nil
 }
 
-func (p *Payer) checkSettlement(ctx context.Context, l *payerLeg, m *LegSettled, beef []byte, tracker chaintracker.ChainTracker) (uint64, error) {
+func (p *Payer) checkSettlement(ctx context.Context, l *payerLeg, m *LegSettled, beef []byte, tracker chaintracker.ChainTracker) (uint64, *transaction.Transaction, error) {
 	proof, err := settle.VerifyAtomicBEEF(ctx, beef, &m.Txid, tracker, p.t.Depth)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %w", ErrSettlement, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrSettlement, err)
 	}
 	tx := proof.Tx
 	if len(tx.Inputs) != 1 || tx.Inputs[0].SourceTXID == nil || *tx.Inputs[0].SourceTXID != l.Outpoint.Txid || tx.Inputs[0].SourceTxOutIndex != l.Outpoint.Index {
-		return 0, fmt.Errorf("%w: does not spend leg %d's funding output", ErrSettlement, l.Index)
+		return 0, nil, fmt.Errorf("%w: does not spend leg %d's funding output", ErrSettlement, l.Index)
 	}
 	if len(tx.Outputs) < 2 || len(tx.Outputs) > 3 || tx.Outputs[0].LockingScript == nil || tx.Outputs[1].LockingScript == nil {
-		return 0, fmt.Errorf("%w: output shape", ErrSettlement)
+		return 0, nil, fmt.Errorf("%w: output shape", ErrSettlement)
 	}
 	pl, err := settle.DecodePayloadScript(*tx.Outputs[1].LockingScript)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %w", ErrSettlement, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrSettlement, err)
 	}
 	if pl.ContractHash != p.t.ContractHash || pl.Seq != m.Seq {
-		return 0, fmt.Errorf("%w: payload names another contract or seq", ErrSettlement)
+		return 0, nil, fmt.Errorf("%w: payload names another contract or seq", ErrSettlement)
 	}
 	key, err := p.payeeKey(m.Seq)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	want, err := settle.P2PKH(key)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if !bytes.Equal(*tx.Outputs[0].LockingScript, *want) {
-		return 0, fmt.Errorf("%w: output 0 does not pay seq %d's key", ErrSettlement, m.Seq)
+		return 0, nil, fmt.Errorf("%w: output 0 does not pay seq %d's key", ErrSettlement, m.Seq)
 	}
 	out0 := tx.Outputs[0].Satoshis
 	if out0 < 1 || out0 > l.maxOut0() {
-		return 0, fmt.Errorf("%w: output 0 %d outside the leg", ErrSettlement, out0)
+		return 0, nil, fmt.Errorf("%w: output 0 %d outside the leg", ErrSettlement, out0)
 	}
-	return out0, nil
+	return out0, tx, nil
 }
