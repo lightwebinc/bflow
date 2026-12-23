@@ -434,48 +434,38 @@ func TestNetSettlementTx(t *testing.T) {
 	}
 	// B checks with its own derivation of its "<channel_id> net <period>" key.
 	bKey, _ := keys.PayeeNetKey(b, a.IdentityKey(), ch, 4)
-	if err := CheckNetTx(tx, bKey, sum.NetSat, payload, 0); err != nil {
+	if err := CheckNetTx(tx, bKey, sum.NetSat, payload); err != nil {
 		t.Fatal(err)
 	}
 	wrong := payload
 	wrong.Seq = 5
-	if err := CheckNetTx(tx, bKey, sum.NetSat, wrong, 0); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(tx, bKey, sum.NetSat, wrong); !errors.Is(err, ErrNet) {
 		t.Fatalf("wrong payload: %v", err)
 	}
 	wrong = payload
 	wrong.SummaryHash = h32("another summary")
-	if err := CheckNetTx(tx, bKey, sum.NetSat, wrong, 0); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(tx, bKey, sum.NetSat, wrong); !errors.Is(err, ErrNet) {
 		t.Fatalf("mismatched summary: %v", err)
 	}
-	if err := CheckNetTx(tx, bKey, sum.NetSat+1, payload, 0); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(tx, bKey, sum.NetSat+1, payload); !errors.Is(err, ErrNet) {
 		t.Fatalf("short payment: %v", err)
 	}
-	if err := CheckNetTx(tx, bKey, sum.NetSat-1, payload, 0); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(tx, bKey, sum.NetSat-1, payload); err != nil {
 		t.Fatalf("overpayment: %v", err)
 	}
 	otherKey, _ := keys.PayeeNetKey(b, a.IdentityKey(), ch, 5)
-	if err := CheckNetTx(tx, otherKey, sum.NetSat, payload, 0); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(tx, otherKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
 		t.Fatalf("wrong key: %v", err)
 	}
 	// A channel settlement key with the same number is another key.
 	setKey, _ := keys.PayeeSettlementKey(b, a.IdentityKey(), ch, 4)
-	if err := CheckNetTx(tx, setKey, sum.NetSat, payload, 0); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(tx, setKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
 		t.Fatalf("settlement key: %v", err)
 	}
-	// Final and fee: a non-final sequence, or a fee rate below the floor,
-	// is refused; the fee needs every input's source output.
-	if err := CheckNetTx(tx, bKey, sum.NetSat, payload, 100); err != nil {
-		t.Fatalf("fee 200 on %d bytes at 100 sat/kB: %v", len(tx.Bytes()), err)
-	}
-	if err := CheckNetTx(tx, bKey, sum.NetSat, payload, 2000); !errors.Is(err, ErrNet) {
-		t.Fatalf("fee below the floor: %v", err)
-	}
-	if bare, _ := transaction.NewTransactionFromBytes(tx.Bytes()); CheckNetTx(bare, bKey, sum.NetSat, payload, 100) == nil {
-		t.Fatal("fee checked without the source outputs")
-	}
+	// A non-final sequence, or outputs past the money supply, are refused.
 	nf, _ := transaction.NewTransactionFromBytes(tx.Bytes())
 	nf.Inputs[0].SequenceNumber = 0xfffffffe
-	if err := CheckNetTx(nf, bKey, sum.NetSat, payload, 0); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(nf, bKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
 		t.Fatalf("non-final sequence: %v", err)
 	}
 	// Shape: a fourth output, or value on the payload output, is refused.
@@ -484,13 +474,16 @@ func TestNetSettlementTx(t *testing.T) {
 			x.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: change})
 		},
 		"valued payload": func(x *transaction.Transaction) { x.Outputs[1].Satoshis = 1 },
+		"outputs overflow": func(x *transaction.Transaction) {
+			x.Outputs[2].Satoshis = ^uint64(0) - x.Outputs[0].Satoshis + 1
+		},
 	} {
 		x, err := transaction.NewTransactionFromBytes(tx.Bytes())
 		if err != nil {
 			t.Fatal(err)
 		}
 		f(x)
-		if err := CheckNetTx(x, bKey, sum.NetSat, payload, 0); !errors.Is(err, ErrNet) {
+		if err := CheckNetTx(x, bKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
@@ -503,6 +496,21 @@ func TestNetSettlementTx(t *testing.T) {
 	beef, _ := c.AtomicBEEF(*tx.TxID())
 	if _, err := VerifyAtomicBEEF(ctx, beef, tx.TxID(), c.Tracker(), 1); err != nil {
 		t.Fatal(err)
+	}
+	// MinedProof: the proof's root against the tracker's header.
+	if got, h, _, err := MinedProof(ctx, beef, tx.TxID(), c.Tracker()); err != nil || h != c.Height() || !got.TxID().Equal(*tx.TxID()) {
+		t.Fatalf("mined proof: %v at %d", err, h)
+	}
+	if _, _, _, err := MinedProof(ctx, beef, &chainhash.Hash{1}, c.Tracker()); !errors.Is(err, ErrSubject) {
+		t.Fatalf("other subject: %v", err)
+	}
+	if _, _, _, err := MinedProof(ctx, beef, tx.TxID(), labchain.NewHeaderStore()); !errors.Is(err, ErrNoVerdict) {
+		t.Fatalf("headers below the block: %v", err)
+	}
+	other, _ := labchain.New(labchain.Options{Seed: 9, StartHeight: c.Height() + 5, GrindBits: 1})
+	_ = other.MineEmpty(1)
+	if _, _, _, err := MinedProof(ctx, beef, tx.TxID(), other.Tracker()); errors.Is(err, ErrNoVerdict) || err == nil {
+		t.Fatalf("another chain's header at the height: %v", err)
 	}
 
 	// Refusals.

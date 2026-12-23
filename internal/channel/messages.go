@@ -19,11 +19,12 @@ const (
 	TypeLegSettled       = "LEG_SETTLED"
 	TypeClose            = "CLOSE"
 	// TypeNetSettlement and TypeNetAck carry a sovereign net settlement
-	// (contract v4 discipline net-settle): the net payer sends its signed
-	// net transaction on its own half-channel's lane, and the net payee
-	// acknowledges the transaction once it has checked it. NET_REFUSED is
-	// the net payee's word that it does not hold a net transaction (yet):
-	// the net payer sends it again, or replaces it.
+	// (contract v4 discipline net-settle): the net payer sends its mined
+	// net transaction with its Merkle proof on its own half-channel's lane,
+	// and the net payee acknowledges it once the proof checks against its
+	// own headers and the period is on file as paid. NET_REFUSED is the net
+	// payee's word that a proof does not check, or no longer does: the net
+	// payer sends the current one.
 	TypeNetSettlement = "NET_SETTLEMENT"
 	TypeNetAck        = "NET_ACK"
 	TypeNetRefused    = "NET_REFUSED"
@@ -97,23 +98,24 @@ type LegSettled struct {
 	Txid chainhash.Hash
 }
 
-// NetSettlement is NET_SETTLEMENT {period, tx}: period's net transaction,
-// signed by the net payer, in raw bytes.
+// NetSettlement is NET_SETTLEMENT {period, beef}: period's net
+// transaction as Atomic BEEF (BRC-95) carrying its Merkle proof.
 type NetSettlement struct {
 	Period uint64
-	Tx     []byte
+	Beef   []byte
 }
 
-// NetAck is NET_ACK {period, txid}: the net payee checked period's net
-// transaction txid.
+// NetAck is NET_ACK {period, txid}: the net payee holds period as paid by
+// the mined net transaction txid.
 type NetAck struct {
 	Period uint64
 	Txid   chainhash.Hash
 }
 
 // NetRefused is NET_REFUSED {period, txid, reason}: the net payee does not
-// hold period's net transaction txid: it refused it, or its chain no longer
-// holds it. A hint only: the chain decides what is paid.
+// hold period as paid by txid: its proof does not check, or the block it
+// named is no longer in the payee's headers. A hint only: only a proof
+// moves the payee toward paid.
 type NetRefused struct {
 	Period uint64
 	Txid   chainhash.Hash

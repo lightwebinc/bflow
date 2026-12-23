@@ -174,6 +174,75 @@ func VerifyTx(ctx context.Context, tx *transaction.Transaction, tracker chaintra
 	return p, nil
 }
 
+// ErrNoVerdict: the header source gave no answer on a Merkle proof yet (it
+// could not be read, or its tip is below the proof's block). Retry later;
+// it is no refusal.
+var ErrNoVerdict = errors.New("settle: the headers give no verdict on the proof yet")
+
+// MinedProof reads Atomic BEEF (BRC-95, within MaxBEEFBytes) whose subject
+// is want (when non-nil) and that carries the subject's own Merkle proof,
+// and checks the proof's root against the tracker's header at the proof's
+// height. It returns the transaction, the height and the root. Evidence
+// that is not Atomic BEEF of want is ErrBEEF or ErrSubject, one without a
+// proof ErrUnmined; a root the tracker's header at a height it holds does
+// not match is ErrSPV; no answer from the tracker is ErrNoVerdict.
+func MinedProof(ctx context.Context, beef []byte, want *chainhash.Hash, tracker chaintracker.ChainTracker) (*transaction.Transaction, uint32, chainhash.Hash, error) {
+	var root chainhash.Hash
+	if isNil(tracker) {
+		return nil, 0, root, ErrNilTracker
+	}
+	if len(beef) > MaxBEEFBytes {
+		return nil, 0, root, fmt.Errorf("%w: %d bytes", ErrTooLarge, len(beef))
+	}
+	if len(beef) < 36 || binary.LittleEndian.Uint32(beef[:4]) != atomicBEEFMagic {
+		return nil, 0, root, ErrBEEF
+	}
+	if want != nil && !bytes.Equal(beef[4:36], want[:]) {
+		return nil, 0, root, ErrSubject
+	}
+	tx, err := transaction.NewTransactionFromBEEF(beef)
+	if err != nil {
+		return nil, 0, root, fmt.Errorf("%w: %v", ErrBEEF, err)
+	}
+	if !bytes.Equal(tx.TxID()[:], beef[4:36]) {
+		return nil, 0, root, ErrSubject
+	}
+	if tx.MerklePath == nil {
+		return nil, 0, root, ErrUnmined
+	}
+	r, err := tx.MerklePath.ComputeRoot(tx.TxID())
+	if err != nil || r == nil {
+		return nil, 0, root, fmt.Errorf("%w: merkle root of the proof: %v", ErrSPV, err)
+	}
+	h := tx.MerklePath.BlockHeight
+	if err := CheckRoot(ctx, tracker, *r, h); err != nil {
+		return nil, 0, root, err
+	}
+	return tx, h, *r, nil
+}
+
+// CheckRoot checks root is the Merkle root of the tracker's block at
+// height: nil when it is, ErrSPV when the tracker holds that height with
+// another root, ErrNoVerdict when it cannot answer or its tip is below
+// height.
+func CheckRoot(ctx context.Context, tracker chaintracker.ChainTracker, root chainhash.Hash, height uint32) error {
+	ok, err := tracker.IsValidRootForHeight(ctx, &root, height)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrNoVerdict, err)
+	}
+	if ok {
+		return nil
+	}
+	tip, err := tracker.CurrentHeight(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: current height: %v", ErrNoVerdict, err)
+	}
+	if tip < height {
+		return fmt.Errorf("%w: tip %d below block %d", ErrNoVerdict, tip, height)
+	}
+	return fmt.Errorf("%w: block %d has another Merkle root", ErrSPV, height)
+}
+
 // isNil also catches a typed nil pointer in the interface, which go-sdk's
 // own nil check would miss and then dereference.
 func isNil(t chaintracker.ChainTracker) bool {

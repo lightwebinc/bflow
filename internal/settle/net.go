@@ -134,20 +134,14 @@ func BuildNetTx(p NetParams) (*transaction.Transaction, error) {
 	return tx, nil
 }
 
-// CheckNetTx is the recipient's shape check of a net settlement before it
-// SPV-verifies it (VerifyTx): output 0 pays exactly netSat to recipientKey
-// (the recipient's own derived "<channel_id> net <period>" key), output 1
-// is exactly the expected payload, and at most one change output follows.
-// Paying less is refused, and so is paying more: both stations must see
-// the same net payments, summing to the reconciled difference.
-//
-// It must also be final and pay a fee: every input's sequence must be
-// final (0xffffffff, the strict standard rule, so nLockTime has no
-// effect), and when minFeePerKB is not 0 the fee (inputs less outputs,
-// which needs every input's source output) must be at least minFeePerKB
-// satoshis per 1000 bytes of the transaction. A transaction that cannot
-// mine yet, or is unlikely to mine, is no payment.
-func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat uint64, want Payload, minFeePerKB uint64) error {
+// CheckNetTx is the recipient's shape check of a net settlement next to
+// its Merkle proof (MinedProof): output 0 pays at least netSat to
+// recipientKey (the recipient's own derived "<channel_id> net <period>"
+// key), output 1 is exactly the expected payload, and at most one change
+// output follows. Paying more is a gift: the ledgers of both stations
+// follow the period's document, not the amount paid. It has at least one input, every input's sequence is final
+// (0xffffffff), and its outputs sum within the money supply.
+func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat uint64, want Payload) error {
 	if tx == nil {
 		return ErrNilTx
 	}
@@ -159,25 +153,15 @@ func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat 
 			return fmt.Errorf("%w: input %d is not final (sequence %#x)", ErrNet, i, in.SequenceNumber)
 		}
 	}
-	if minFeePerKB > 0 {
-		var in, out uint64
-		for i, x := range tx.Inputs {
-			src := x.SourceTxOutput()
-			if src == nil {
-				return fmt.Errorf("%w: input %d without its source output: the fee is unknown", ErrNet, i)
-			}
-			in += src.Satoshis
-		}
-		for _, o := range tx.Outputs {
-			out += o.Satoshis
-		}
-		size := uint64(len(tx.Bytes()))
-		if in < out || (in-out)*1000 < minFeePerKB*size {
-			return fmt.Errorf("%w: fee rate below %d sat per 1000 bytes", ErrNet, minFeePerKB)
-		}
-	}
 	if len(tx.Outputs) < 2 || len(tx.Outputs) > 3 {
 		return fmt.Errorf("%w: %d outputs", ErrNet, len(tx.Outputs))
+	}
+	var sum uint64
+	for _, o := range tx.Outputs {
+		if o.Satoshis > contract.MaxMoneySat-sum {
+			return fmt.Errorf("%w: outputs sum past the money supply", ErrNet)
+		}
+		sum += o.Satoshis
 	}
 	lock, err := P2PKH(recipientKey)
 	if err != nil {
@@ -187,8 +171,8 @@ func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat 
 	if o0.LockingScript == nil || !bytes.Equal(*o0.LockingScript, *lock) {
 		return fmt.Errorf("%w: output 0 does not pay the recipient's derived key", ErrNet)
 	}
-	if o0.Satoshis != netSat {
-		return fmt.Errorf("%w: output 0 pays %d, want %d", ErrNet, o0.Satoshis, netSat)
+	if o0.Satoshis < netSat {
+		return fmt.Errorf("%w: output 0 pays %d, want at least %d", ErrNet, o0.Satoshis, netSat)
 	}
 	o1 := tx.Outputs[1]
 	if o1.LockingScript == nil || o1.Satoshis != 0 {

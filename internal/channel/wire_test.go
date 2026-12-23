@@ -36,7 +36,7 @@ func TestWireRoundTrips(t *testing.T) {
 		decode func([]byte) (any, error)
 	}
 	o, a, f, cm := sampleOpen(), &OpenAck{Leg: 3, PayeeRefundSig: []byte{0x30, 0x06}}, &Funded{Leg: 1, AtomicBEEF: []byte{1, 1, 1, 1, 9}}, sampleCommitment()
-	ns, na := &NetSettlement{Period: 7, Tx: []byte{1, 0, 0, 0}}, &NetAck{Period: 7, Txid: chainhash.Hash(h32("net"))}
+	ns, na := &NetSettlement{Period: 7, Beef: []byte{1, 0, 0, 0}}, &NetAck{Period: 7, Txid: chainhash.Hash(h32("net"))}
 	cn := &Close{Reason: "link_end", FinalPeriod: 12}
 	nr := &NetRefused{Period: 7, Txid: chainhash.Hash(h32("net")), Reason: "the chain refuses it"}
 	r, si, ls, cl := &CommitmentResult{Seq: 17, Reason: ResultAccepted}, &SettleIntent{Leg: 4}, &LegSettled{Leg: 4, Seq: 99, Txid: chainhash.Hash(h32("tx"))}, &Close{Reason: "contract_end"}
@@ -113,13 +113,13 @@ func TestWireRefusals(t *testing.T) {
 		t.Fatalf("seq without txid: %v", err)
 	}
 	for name, n := range map[string]*NetSettlement{
-		"period 0": {Period: 0, Tx: []byte{1}}, "no tx": {Period: 1}, "oversized": {Period: 1, Tx: make([]byte, MaxNetTxBytes+1)},
+		"period 0": {Period: 0, Beef: []byte{1}}, "no beef": {Period: 1}, "oversized": {Period: 1, Beef: make([]byte, MaxNetBEEFBytes+1)},
 	} {
 		if _, err := n.Encode(); !errors.Is(err, ErrWire) {
 			t.Errorf("net settlement %s encoded: %v", name, err)
 		}
 	}
-	if _, err := DecodeNetSettlement([]byte(`{"period":0,"tx":"01"}`)); !errors.Is(err, ErrWire) {
+	if _, err := DecodeNetSettlement([]byte(`{"beef":"01","period":0}`)); !errors.Is(err, ErrWire) {
 		t.Fatalf("net settlement period 0: %v", err)
 	}
 	if _, err := DecodeNetAck([]byte(`{"period":0,"txid":"` + strings.Repeat("00", 32) + `"}`)); !errors.Is(err, ErrWire) {

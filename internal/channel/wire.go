@@ -346,23 +346,23 @@ func DecodeClose(b []byte) (*Close, error) {
 	return &Close{Reason: w.Reason, FinalPeriod: w.FinalPeriod}, nil
 }
 
-// MaxNetTxBytes bounds a NET_SETTLEMENT's transaction (64 wallet inputs fit
-// well within it).
-const MaxNetTxBytes = 32 << 10
+// MaxNetBEEFBytes bounds a NET_SETTLEMENT's Atomic BEEF: the transaction
+// (64 wallet inputs fit well within half of it) and its Merkle proof.
+const MaxNetBEEFBytes = 64 << 10
 
-var netLimits = canon.Limits{MaxBytes: 2*MaxNetTxBytes + 256, MaxDepth: 2, MaxMembers: 8}
+var netLimits = canon.Limits{MaxBytes: 2*MaxNetBEEFBytes + 256, MaxDepth: 2, MaxMembers: 8}
 
 type netSettlementWire struct {
+	Beef   string `json:"beef"`
 	Period uint64 `json:"period"`
-	Tx     string `json:"tx"`
 }
 
 // Encode writes NET_SETTLEMENT's canonical body.
 func (n *NetSettlement) Encode() ([]byte, error) {
-	if n.Period < 1 || len(n.Tx) == 0 || len(n.Tx) > MaxNetTxBytes {
-		return nil, wireErr("net settlement period %d, %d bytes", n.Period, len(n.Tx))
+	if n.Period < 1 || len(n.Beef) == 0 || len(n.Beef) > MaxNetBEEFBytes {
+		return nil, wireErr("net settlement period %d, %d bytes", n.Period, len(n.Beef))
 	}
-	return canon.Marshal(netSettlementWire{Period: n.Period, Tx: hex.EncodeToString(n.Tx)})
+	return canon.Marshal(netSettlementWire{Period: n.Period, Beef: hex.EncodeToString(n.Beef)})
 }
 
 // DecodeNetSettlement reads a canonical NET_SETTLEMENT body.
@@ -374,14 +374,14 @@ func DecodeNetSettlement(b []byte) (*NetSettlement, error) {
 	if w.Period < 1 {
 		return nil, wireErr("net settlement period 0")
 	}
-	tx, err := hexField("tx", w.Tx, -1, MaxNetTxBytes)
+	beef, err := hexField("beef", w.Beef, -1, MaxNetBEEFBytes)
 	if err != nil {
 		return nil, err
 	}
-	if len(tx) == 0 {
-		return nil, wireErr("net settlement without a transaction")
+	if len(beef) == 0 {
+		return nil, wireErr("net settlement without BEEF")
 	}
-	return &NetSettlement{Period: w.Period, Tx: tx}, nil
+	return &NetSettlement{Period: w.Period, Beef: beef}, nil
 }
 
 type netAckWire struct {

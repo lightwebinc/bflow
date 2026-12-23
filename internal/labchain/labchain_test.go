@@ -471,3 +471,64 @@ func TestLoopbackAPI(t *testing.T) {
 		t.Fatalf("spender not yet mined: %v %v", by, err)
 	}
 }
+
+// TestReorgEvict: a reorg undoes blocks (their transactions pending again,
+// their proofs no longer check), and an evicted pending transaction frees
+// its inputs for a replacement.
+func TestReorgEvict(t *testing.T) {
+	c, err := New(Options{GrindBits: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := keys.LabDeriver("reorg")
+	priv, _ := d.DerivePrivateKey("coin", keys.Anyone())
+	pub := priv.PubKey()
+	fund, err := c.FundKey(pub, 10_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spend := func(sats uint64) *transaction.Transaction {
+		t.Helper()
+		lock, _ := P2PKH(pub)
+		tx := transaction.NewTransaction()
+		tx.AddInput(&transaction.TransactionInput{SourceTXID: fund.TxID(), SourceTxOutIndex: 0, SourceTransaction: fund, SequenceNumber: transaction.DefaultSequenceNumber})
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: sats, LockingScript: lock})
+		unlock, _ := p2pkh.Unlock(priv, nil)
+		s, err := unlock.Sign(tx, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.Inputs[0].UnlockingScript = s
+		return tx
+	}
+	a := spend(9_000)
+	if _, err := c.SubmitAndMine(a); err != nil {
+		t.Fatal(err)
+	}
+	h := c.Height()
+	beef, _ := c.AtomicBEEF(*a.TxID())
+	old, _ := transaction.NewTransactionFromBEEF(beef)
+	root, _ := old.MerklePath.ComputeRoot(a.TxID())
+	if err := c.Reorg(1); err != nil {
+		t.Fatal(err)
+	}
+	if st := c.TxStatus(*a.TxID()); !st.Known || st.Height != 0 || c.Height() != h-1 {
+		t.Fatalf("after the reorg: %+v at %d", st, c.Height())
+	}
+	if err := c.Evict(*a.TxID()); err != nil {
+		t.Fatal(err)
+	}
+	b := spend(8_000)
+	if _, err := c.SubmitAndMine(b); err != nil {
+		t.Fatalf("replacement after the evict: %v", err)
+	}
+	if ok, _ := c.Tracker().IsValidRootForHeight(context.Background(), root, h); ok || c.TxStatus(*a.TxID()).Known {
+		t.Fatal("the undone block's proof still checks, or the evicted one is known")
+	}
+	if c.TxStatus(*b.TxID()).Height != h {
+		t.Fatalf("replacement at %d", c.TxStatus(*b.TxID()).Height)
+	}
+	if err := c.Reorg(1000); !errors.Is(err, ErrReorg) {
+		t.Fatalf("deep reorg: %v", err)
+	}
+}
