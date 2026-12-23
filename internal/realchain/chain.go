@@ -246,6 +246,26 @@ func (c *Chain) tx(ctx context.Context, id chainhash.Hash) (*transaction.Transac
 	return tx, nil
 }
 
+// SpentBy is the transaction the chain view shows spending op, mined or not,
+// or nil when the view shows the output unspent. A view that cannot say is
+// an error: nil is the view's word that nothing spent it.
+func (c *Chain) SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error) {
+	if err := c.check(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, orDefault(c.ReadTimeout, DefaultReadTimeout))
+	defer cancel()
+	by, err := c.Spends.Spender(ctx, op.Txid.String(), op.Index)
+	if err != nil || by == "" {
+		return nil, err
+	}
+	id, err := chainhash.NewHashFromHex(by)
+	if err != nil || len(by) != 64 {
+		return nil, fmt.Errorf("%w: the chain view named spender %.80q", ErrTx, by)
+	}
+	return c.tx(ctx, *id)
+}
+
 // Submit sends a signed transaction for mining and returns nil only once the
 // network has taken it. It may be called again with the same transaction:
 // the broadcaster is asked first what became of it, so a transaction already

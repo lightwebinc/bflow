@@ -15,7 +15,7 @@ import (
 func reRig(t *testing.T) (*rig, *countWallet) {
 	t.Helper()
 	r := newRig(t, nil)
-	r.pcfg.Policy.Reanchor = true
+	r.pcfg.Policy.Reanchor, r.pcfg.Policy.ReanchorCapPct = true, 100
 	w := &countWallet{Wallet: r.pcfg.Wallet}
 	r.pcfg.Wallet = w
 	return r, w
@@ -181,7 +181,6 @@ func TestReanchorSilentPeer(t *testing.T) {
 		{"payee signature lost", false, channel.TypeReanchorSigned, reProposed, false},
 		{"refund request lost", true, channel.TypeOpen, reSigned, false},
 		{"refund counter-signature lost", false, channel.TypeOpenAck, reSigned, false},
-		{"release lost", true, channel.TypeReanchorComplete, reReleased, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

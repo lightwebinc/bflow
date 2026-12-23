@@ -82,6 +82,13 @@ type Policy struct {
 	// ReanchorWait is how long either side waits for the other's next
 	// re-anchor message before it gives the re-anchor up (default 30 s).
 	ReanchorWait time.Duration
+	// ReanchorCapPct bounds what a payer carries into a re-anchor: the
+	// settlement's output 2, as a percentage of DepositSat (default 10, at
+	// most 100). That amount sits in a 2-of-2 whose refund the payer holds
+	// only for the settlement it built; a payee that signs its half again
+	// leaves it movable only with the payee's signature. Above the cap the
+	// payer does not re-anchor: the leg is settled and a new leg is funded.
+	ReanchorCapPct uint64
 
 	// Payee.
 	// RefuseReanchor: the payee signs no re-anchor (it answers nothing; the
@@ -114,6 +121,21 @@ type Policy struct {
 	MineOnBroadcast bool          // lab: mine confirmation_depth blocks after each broadcast
 }
 
+// DefaultReanchorCapPct is Policy.ReanchorCapPct's default.
+const DefaultReanchorCapPct = 10
+
+// ReanchorCapSat is the most a re-anchor may carry into its next leg.
+func (p Policy) ReanchorCapSat() uint64 {
+	pct := p.ReanchorCapPct
+	if pct == 0 {
+		pct = DefaultReanchorCapPct
+	}
+	if pct >= 100 {
+		return p.DepositSat
+	}
+	return satMul(p.DepositSat, pct) / 100
+}
+
 func (p *Policy) defaults(c *contract.Contract) {
 	if p.DepositSat == 0 {
 		p.DepositSat = 100_000
@@ -138,6 +160,9 @@ func (p *Policy) defaults(c *contract.Contract) {
 	}
 	if p.ReanchorWait <= 0 {
 		p.ReanchorWait = 30 * time.Second
+	}
+	if p.ReanchorCapPct == 0 {
+		p.ReanchorCapPct = DefaultReanchorCapPct
 	}
 	if p.KeyWindow <= 0 {
 		p.KeyWindow = lane.DefaultKeyWindow
@@ -251,6 +276,9 @@ type Station struct {
 	pendingSeen bool
 	// reSent: payer, when the re-anchor's message on file was last sent.
 	reSent time.Time
+	// watchSent: payee, when the re-anchor settlement being followed to
+	// depth was last sent to the chain.
+	watchSent time.Time
 	// gone: a payee station its server expired; it handles and saves
 	// nothing more.
 	gone bool
@@ -268,6 +296,8 @@ func (cfg *Config) check() error {
 		return fmt.Errorf("%w: no rate schedules", ErrConfig)
 	case cfg.Role != contract.RolePayer && cfg.Role != contract.RolePayee:
 		return fmt.Errorf("%w: role %q", ErrConfig, cfg.Role)
+	case cfg.Policy.ReanchorCapPct > 100:
+		return fmt.Errorf("%w: re-anchor cap %d%% of the deposit", ErrConfig, cfg.Policy.ReanchorCapPct)
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now

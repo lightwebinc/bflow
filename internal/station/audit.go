@@ -102,13 +102,23 @@ type AuditReport struct {
 	// commitment may go.
 	FloorSat     uint64 `json:"floor_sat"`
 	PrepayCapSat uint64 `json:"prepay_cap_sat"`
+	// UnsettledLegs are legs the state file records as ended with nothing
+	// settled, between two settlements: no transaction of theirs is on
+	// file, so the audit follows none (their deposit went back to the payer
+	// by refund, which the audit does not look for).
+	UnsettledLegs []uint32 `json:"unsettled_legs,omitempty"`
 	// Findings is everything that did not check. Empty: the settlements
 	// match what was metered.
 	Findings []string `json:"findings"`
 }
 
-// OK reports an audit with no finding.
+// OK reports an audit with no finding. An audit that found no settlement to
+// check also has none: see Empty.
 func (r *AuditReport) OK() bool { return len(r.Findings) == 0 }
+
+// Empty reports an audit that checked no settlement: the state file records
+// none. Nothing was proven on chain, and that is not a pass.
+func (r *AuditReport) Empty() bool { return len(r.Settlements) == 0 && len(r.Findings) == 0 }
 
 func (r *AuditReport) find(format string, a ...any) {
 	r.Findings = append(r.Findings, fmt.Sprintf(format, a...))
@@ -332,17 +342,35 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		// The input: output 2 of the re-anchor before, or a funding
 		// transaction proven on its own.
 		in := tx.Inputs[0]
-		switch {
-		case prev != nil:
-			if *in.SourceTXID != *prev.TxID() || in.SourceTxOutIndex != channel.ReanchorVout {
-				r.find("%s: does not spend output %d of the re-anchor before it (%.12s)", name, channel.ReanchorVout, prev.TxID().String())
-			} else {
-				line.InputSat = prev.Outputs[channel.ReanchorVout].Satoshis
+		spendsPrev := prev != nil && *in.SourceTXID == *prev.TxID() && in.SourceTxOutIndex == channel.ReanchorVout
+		// The legs between the re-anchor before and this settlement that
+		// the file records as ended with nothing settled: the leg the
+		// re-anchor made was frozen with no commitment on it, and this
+		// settlement is of a leg funded anew.
+		var unsettled []uint32
+		if prev != nil && !spendsPrev {
+			for k := prevLeg + 1; k < st.Leg; k++ {
+				li := a.sf.Snap.Legs[k]
+				if li == nil || li.SettledSeq != 0 || li.SettleTxid != "" || (li.State != "settled" && li.State != "refunded") {
+					unsettled = nil
+					break
+				}
+				unsettled = append(unsettled, k)
 			}
+		}
+		switch {
+		case spendsPrev:
+			line.InputSat = prev.Outputs[channel.ReanchorVout].Satoshis
+			if st.Leg != prevLeg+1 {
+				r.find("%s: leg %d after the re-anchor of leg %d", name, st.Leg, prevLeg)
+			}
+		case prev != nil && len(unsettled) == 0:
+			r.find("%s: does not spend output %d of the re-anchor before it (%.12s)", name, channel.ReanchorVout, prev.TxID().String())
 			if st.Leg != prevLeg+1 {
 				r.find("%s: leg %d after the re-anchor of leg %d", name, st.Leg, prevLeg)
 			}
 		default:
+			r.UnsettledLegs = append(r.UnsettledLegs, unsettled...)
 			fp, err := verified(*in.SourceTXID)
 			switch {
 			case err != nil:

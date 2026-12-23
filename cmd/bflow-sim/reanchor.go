@@ -53,7 +53,7 @@ func (s *sim) reanchorChannel() error {
 	pcfg := s.payerCfg
 	pcfg.Contract = c
 	pcfg.StatePath = filepath.Join(s.opt.Dir, "payer-reanchor.json")
-	pcfg.Policy.Reanchor = true
+	pcfg.Policy.Reanchor, pcfg.Policy.ReanchorCapPct = true, 100 // the cap is lifted: the simulation re-anchors a leg that is mostly unspent
 	pcfg.Wallet = countingWallet{Wallet: pcfg.Wallet, n: &asked}
 	payer, err := station.NewPayer(pcfg)
 	if err != nil {

@@ -50,6 +50,11 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 		return nil, fmt.Errorf("%w: only a payee claims", ErrPolicy)
 	}
 	out := &Claimed{}
+	if re := s.snap.Reanchor; re != nil {
+		// The payer may have broadcast the re-anchor itself: then the leg
+		// is settled by it and the claim is of the leg it made.
+		s.reanchorFromChainLocked(ctx, re.Leg)
+	}
 	leg := s.payee.ActiveLeg()
 	var best *channel.Accepted
 	switch re := s.snap.Reanchor; {
@@ -59,10 +64,7 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 			return nil, err
 		}
 		s.journal(op{K: opPReAbandon, Leg: re.Leg})
-		if nx := s.snap.Legs[re.Leg+1]; nx != nil && nx.ReanchorOf == re.Leg {
-			delete(s.snap.Legs, re.Leg+1)
-			delete(s.snap.Acks, re.Leg+1)
-		}
+		s.forgetReanchorLegLocked(re.Leg)
 		s.snap.Reanchor = nil
 		leg, best = re.Leg, b
 	case leg != 0 && !s.snap.Closed:
@@ -100,9 +102,7 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 			return nil, err // not on file: not broadcast
 		}
 	}
-	for _, p := range append([]pendingTx(nil), s.snap.Unbroadcast...) {
-		s.publishLocked(ctx, p)
-	}
+	s.republishLocked(ctx)
 	if out.Leg == 0 && len(s.snap.Settlements) > 0 {
 		out.Leg = s.snap.Settlements[len(s.snap.Settlements)-1].Leg
 	}
@@ -124,6 +124,12 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 // the contract's confirmation depth. settle.Retryable says an error is only
 // "not yet".
 func (s *Station) VerifySettlement(ctx context.Context, txid string) (*settle.Proof, error) {
+	return s.verifySettlementLocked(ctx, txid)
+}
+
+// verifySettlementLocked is VerifySettlement; it reads nothing the lock
+// guards.
+func (s *Station) verifySettlementLocked(ctx context.Context, txid string) (*settle.Proof, error) {
 	id, err := chainhash.NewHashFromHex(txid)
 	if err != nil {
 		return nil, err

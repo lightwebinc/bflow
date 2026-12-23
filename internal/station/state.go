@@ -228,6 +228,24 @@ type reanchorRec struct {
 	// Body is the message to send again: the payer's REANCHOR_PROPOSE, then
 	// its REANCHOR_COMPLETE; the payee's REANCHOR_SIGNED.
 	Body json.RawMessage `json:"body,omitempty"`
+	// Broadcast: payer, the chain took the completed settlement from this
+	// side. REANCHOR_COMPLETE leaves only after that.
+	Broadcast bool `json:"broadcast,omitempty"`
+}
+
+// reWatch is a payee's record of a re-anchor settlement it completed and
+// that is not yet on chain to the confirmation depth. Until it is, the leg
+// it made rests on a transaction the payer's refund of the old leg can
+// still replace from that leg's refund lock time.
+type reWatch struct {
+	Leg      uint32 `json:"leg"`       // the leg settled
+	Next     uint32 `json:"next"`      // the leg its output 2 carries
+	Txid     string `json:"txid"`      // the settlement
+	Raw      string `json:"raw"`       // sent again until it is mined
+	LockTime uint32 `json:"lock_time"` // the settled leg's refund lock time
+	// Held: the settlement was still not on chain to depth when the old
+	// leg's refund window opened; nothing is counted on Next until it is.
+	Held bool `json:"held,omitempty"`
 }
 
 // sumRef is a channel.Summary as journalled.
@@ -471,6 +489,14 @@ type snapshot struct {
 	PendingSettledNext json.RawMessage `json:"pending_settled_next,omitempty"`
 	// Reanchor is the re-anchor under way.
 	Reanchor *reanchorRec `json:"reanchor,omitempty"`
+	// ReanchorWatch: payee, the re-anchor settlement completed and not yet
+	// on chain to depth.
+	ReanchorWatch *reWatch `json:"reanchor_watch,omitempty"`
+	// ReanchorRefused: payer, the leg whose released re-anchor the payee
+	// answered with a settlement this side refused (the re-anchor under
+	// another txid, say). The leg after it rests on nothing the payer holds
+	// a refund for: no commitment is signed while this is set.
+	ReanchorRefused uint32 `json:"reanchor_refused,omitempty"`
 	// SettleAsked: payer, the leg the payee asked to settle and that is not
 	// answered yet (a commitment was in flight).
 	SettleAsked uint32 `json:"settle_asked,omitempty"`

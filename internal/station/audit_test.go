@@ -427,3 +427,75 @@ func TestClaimNothingHeld(t *testing.T) {
 		t.Fatalf("claim %+v", cl)
 	}
 }
+
+// TestAuditLegEndedWithNothing: the leg a re-anchor made is frozen with no
+// commitment on it, and the channel continues on a leg funded anew. The
+// audit follows the settlements on either side of it, names the leg in
+// between, and finds nothing.
+func TestAuditLegEndedWithNothing(t *testing.T) {
+	r, w := reRig(t)
+	r.start()
+	// The payer signs nothing from its re-anchor proposal on: leg 2 never
+	// carries a commitment. The payee's operator then claims: leg 2 ends
+	// with nothing settled.
+	hook(r.payer, "REANCHOR_PROPOSE", func() { r.payer.snap.Withhold = true })
+	var n uint64
+	r.run(&n, func() bool { return r.payee().Info().ActiveLeg == 2 && len(r.payer.Info().Settlements) == 1 })
+	r.link.Close()
+	r.sv.Close()
+	cfg := r.qcfg
+	cfg.StatePath = r.payeeState()
+	q, err := Restore(r.ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cl, err := q.Claim(r.ctx); err != nil || cl.Leg != 2 || cl.Settlement != nil {
+		t.Fatalf("claim %+v, %v", cl, err)
+	}
+	r.restart()
+	r.payer.SetWithhold(r.ctx, false)
+	r.run(&n, func() bool { return r.payee().Info().ActiveLeg == 3 && r.payer.Info().ActiveLeg == 3 })
+	if w.count() != 2 {
+		t.Fatalf("the wallet was asked %d times", w.count())
+	}
+	r.period(n+1, 2_000_000, 10_000)
+	if err := r.payer.Close(r.ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	r.step()
+	qi := r.payee().Info()
+	if !qi.Closed || len(qi.Settlements) != 2 || qi.Settlements[0].Leg != 1 || qi.Settlements[0].Reason != "reanchor" || qi.Settlements[1].Leg != 3 {
+		t.Fatalf("payee %+v", qi)
+	}
+	for _, path := range []string{r.payeeState(), r.pcfg.StatePath} {
+		rep := r.audit(path)
+		if !rep.OK() || rep.Empty() || len(rep.Settlements) != 2 || rep.Settlements[0].Kind != "reanchor" || rep.Settlements[1].Kind != "close" {
+			t.Fatalf("%s: audit %+v", filepath.Base(path), rep)
+		}
+		if len(rep.UnsettledLegs) != 1 || rep.UnsettledLegs[0] != 2 {
+			t.Fatalf("%s: unsettled legs %v", filepath.Base(path), rep.UnsettledLegs)
+		}
+	}
+	// A leg in between that the file says was settled is still a finding.
+	p := editState(t, r.payeeState(), func(m map[string]any) {
+		m["snap"].(map[string]any)["legs"].(map[string]any)["2"].(map[string]any)["settled_seq"] = 5
+	})
+	if rep := r.audit(p); rep.OK() {
+		t.Fatal("a settled leg left out of the settlements was not found")
+	}
+}
+
+// TestAuditNothingChecked: a state file with no settlement proves nothing.
+// The report says so; it is not a pass.
+func TestAuditNothingChecked(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	rep := r.audit(r.payeeState())
+	if !rep.Empty() || len(rep.Settlements) != 0 {
+		t.Fatalf("audit %+v", rep)
+	}
+	if full := reanchoredChannel(t); full.audit(full.payeeState()).Empty() {
+		t.Fatal("an audit with settlements reported as empty")
+	}
+}

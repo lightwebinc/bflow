@@ -17,7 +17,7 @@ import (
 func reanchoring(c *contract.Contract, payer *station.Policy) {
 	c.Settlement.MaxUnsettledPeriods = 2
 	c.Settlement.IntervalJitterPct = 0
-	payer.Reanchor = true
+	payer.Reanchor, payer.ReanchorCapPct = true, 100
 }
 
 func (r *rig) payeeState() string { return filepath.Join(r.dir, "payee", r.c.ChannelID+".json") }

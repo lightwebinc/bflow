@@ -296,7 +296,7 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 				_ = s.sendLocked(channel.TypeFunded, li.FundedBody)
 			}
 			// Or the release of the re-anchor that made the leg.
-			if re := s.snap.Reanchor; re != nil && re.State == reReleased && len(re.Body) > 0 {
+			if re := s.snap.Reanchor; re != nil && re.State == reReleased && re.Broadcast && len(re.Body) > 0 {
 				s.reSent = s.now()
 				_ = s.sendLocked(channel.TypeReanchorComplete, re.Body)
 			}
@@ -315,7 +315,7 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 			s.settleAskedLocked(ctx)
 		}
 	case channel.TypeReanchorSigned:
-		s.onReanchorSignedLocked(ctx, e.Body)
+		s.onReanchorSignedLocked(ctx, e.Body, raw)
 	case channel.TypeLegSettled:
 		s.onLegSettledLocked(ctx, e.Body)
 	case lane.TypeMeterSummary:
@@ -623,10 +623,21 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		}
 		done()
 		s.logLocked("settlement_refused", "leg %d seq %d: %v", m.Leg, m.Seq, err)
+		if re := s.snap.Reanchor; re != nil && re.Leg == m.Leg && re.State == reReleased && s.snap.ReanchorRefused != m.Leg {
+			// The leg was spent by something that is neither the re-anchor
+			// this side built nor a commitment it signed. The leg the
+			// re-anchor made may rest on an output no refund held here
+			// covers: nothing more is paid into it.
+			s.snap.ReanchorRefused = m.Leg
+			s.logLocked("reanchor_refused", "leg %d: the payee names a settlement that is not the re-anchor released to it (%s); no commitment is signed on leg %d from here. The payee's signed REANCHOR_SIGNED is in the journal", m.Leg, re.Txid, m.Leg+1)
+		}
 		return
 	}
 	s.journal(op{K: opLegSettled, A: body, X: hex.EncodeToString(beef), P: rt.proof()})
 	done()
+	if s.snap.ReanchorRefused == m.Leg {
+		s.snap.ReanchorRefused = 0
+	}
 	li.State, li.SettledSeq = "settled", m.Seq
 	if m.Seq != 0 {
 		li.SettleTxid = m.Txid.String()
@@ -697,8 +708,11 @@ func (s *Station) commitLocked(ctx context.Context, why string) {
 	if s.snap.Withhold || s.snap.Closed || s.snap.Status != StatusAccepted || len(s.snap.Pending) > 0 {
 		return
 	}
-	if re := s.snap.Reanchor; re != nil && re.State != reReleased {
+	if re := s.snap.Reanchor; re != nil && (re.State != reReleased || !re.Broadcast) {
 		return // the leg is being re-anchored: the payee counts nothing more on it
+	}
+	if s.snap.ReanchorRefused != 0 {
+		return // the active leg rests on a settlement this side refused: nothing more is signed
 	}
 	leg := s.payer.ActiveLeg()
 	li := s.snap.Legs[leg]

@@ -12,7 +12,8 @@
 // add up to the cumulative; and the summary each payload hashes must be a
 // period rebuilt from the two signed METER_SUMMARY messages, whose rating
 // the amount paid must cover by no more than the prepay cap. It prints the
-// report (-json for JSON) and exits 0 with no finding, 1 with findings.
+// report (-json for JSON) and exits 0 with no finding, 1 with findings, and
+// 3 when the state file records no settlement: nothing was checked.
 //
 // Prove one usage leaf from a state file, then verify it against the usage
 // root of a mined settlement alone, with the contract and no state file:
@@ -166,15 +167,27 @@ func run(args []string) int {
 			fmt.Printf("leg %d seq %d %-10s %s block %d (%d conf): input %d, paid %d, next leg %d, fee %d; cumulative %d against %d metered through period %d\n",
 				l.Leg, l.Seq, l.Kind, l.Txid, l.BlockHeight, l.Confirmations, l.InputSat, l.Out0Sat, l.NextLegSat, l.FeeSat, l.PaidSat, l.FloorSat, l.Period)
 		}
+		for _, k := range rep.UnsettledLegs {
+			fmt.Printf("leg %d: on file as ended with nothing settled; no transaction of it is followed\n", k)
+		}
 		for _, f := range rep.Findings {
 			fmt.Println("FINDING:", f)
 		}
-		if rep.OK() {
+		switch {
+		case rep.Empty():
+			fmt.Println("nothing checked: the state file records no settlement, so nothing was proven on chain")
+		case rep.OK():
 			fmt.Printf("ok: %d settlements on chain to depth %d pay %d sat, as metered\n", len(rep.Settlements), rep.Depth, rep.PaidSat)
 		}
 	}
-	if !rep.OK() {
+	switch {
+	case !rep.OK():
 		return 1
+	case rep.Empty():
+		if *asJSON {
+			fmt.Fprintln(os.Stderr, "bflow-audit: nothing checked: the state file records no settlement")
+		}
+		return 3
 	}
 	return 0
 }
