@@ -46,7 +46,7 @@ func run(args []string) int {
 	fs := flag.NewFlagSet("bflow-claim", flag.ExitOnError)
 	keyFile := fs.String("key-file", "", "the payee's identity private key, 32 bytes as hex")
 	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
-	statePath := fs.String("state", "", "the payee's state file of the channel (required); bflow-payee must not be running on it")
+	statePath := fs.String("state", "", "the payee's state file of the channel (required); refused while bflow-payee is running on its directory")
 	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API (loopback). Not with -header-source")
 	var schedules station.Strings
 	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labeled example)")
@@ -68,6 +68,13 @@ func run(args []string) int {
 	if *statePath == "" {
 		return fail(2, fmt.Errorf("-state is required"))
 	}
+	// One writer per state file: refused while bflow-payee serves the
+	// directory, or another claim works on the file.
+	unlock, err := station.LockState(*statePath)
+	if err != nil {
+		return fail(2, err)
+	}
+	defer unlock()
 	d, err := station.LoadDeriver(*keyFile, *labKey)
 	if err != nil {
 		return fail(2, err)

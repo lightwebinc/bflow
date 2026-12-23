@@ -117,6 +117,12 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
 		},
 	}
+	unlock, err := station.LockStateDir(*stateDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+		return 2
+	}
+	defer unlock()
 	sv, err := station.NewServer(ctx, cfg, *stateDir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payee:", err)

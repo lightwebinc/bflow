@@ -181,6 +181,31 @@ func TestSubmit(t *testing.T) {
 	}
 }
 
+// TestSpentBy: the chain view's word on what spent an output, as a
+// transaction that hashes to the txid the view named.
+func TestSpentBy(t *testing.T) {
+	ctx := context.Background()
+	n := newNetwork(t, 12)
+	c := chainOver(n, &lagging{t: n.c.Tracker()})
+	tx, _ := spendOf(t, n, "coin 1")
+	op := transaction.Outpoint{Txid: *tx.Inputs[0].SourceTXID, Index: tx.Inputs[0].SourceTxOutIndex}
+	if by, err := c.SpentBy(ctx, op); err != nil || by != nil {
+		t.Fatalf("unspent: %v %v", by, err)
+	}
+	if _, err := c.Submit(ctx, tx.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	by, err := c.SpentBy(ctx, op)
+	if err != nil || by == nil || *by.TxID() != *tx.TxID() {
+		t.Fatalf("spender: %v %v", by, err)
+	}
+	// A view that names something that is not a txid is not believed.
+	n.set(func() { n.spentBy = map[string]string{fmt.Sprintf("%s.%d", op.Txid, op.Index): "not a txid"} })
+	if _, err := c.SpentBy(ctx, op); !errors.Is(err, ErrTx) {
+		t.Fatalf("a bad spender name: %v", err)
+	}
+}
+
 func TestAtomicBEEF(t *testing.T) {
 	ctx := context.Background()
 	n := newNetwork(t, 12)

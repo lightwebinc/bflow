@@ -454,4 +454,20 @@ func TestLoopbackAPI(t *testing.T) {
 	if _, err := cl.AtomicBEEF(ctx, chainhash.Hash{7}); err == nil {
 		t.Fatal("unknown txid served")
 	}
+	// What spent an output: the spender, mined or not; nothing for an
+	// unspent output.
+	by, err := cl.SpentBy(ctx, transaction.Outpoint{Txid: *parent.TxID(), Index: 0})
+	if err != nil || by == nil || *by.TxID() != txid {
+		t.Fatalf("spender of the parent: %v %v", by, err)
+	}
+	if by, err := cl.SpentBy(ctx, transaction.Outpoint{Txid: txid, Index: 0}); err != nil || by != nil {
+		t.Fatalf("spender of an unspent output: %v %v", by, err)
+	}
+	grand := spendP2PKH(t, child, 0, bob, bobLock, 1_000)
+	if _, err := cl.Submit(ctx, grand.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if by, err := cl.SpentBy(ctx, transaction.Outpoint{Txid: txid, Index: 0}); err != nil || by == nil || *by.TxID() != *grand.TxID() {
+		t.Fatalf("spender not yet mined: %v %v", by, err)
+	}
 }

@@ -64,6 +64,7 @@ func run(args []string) int {
 	deposit := fs.Uint64("deposit", 100_000, "LABELED EXAMPLE: deposit per leg (value shaping is a commercial seam)")
 	refundBlocks := fs.Uint("refund-blocks", 144, "LABELED EXAMPLE: refund lock time above the tip, in blocks")
 	reanchor := fs.Bool("reanchor", false, "settle by cooperative re-anchor: when the payee asks to settle, the rest of the leg's deposit becomes the next leg in the settlement itself, with no new coin; a re-anchor the payee does not take falls back to a newly funded leg")
+	reanchorCap := fs.Uint64("reanchor-cap", station.DefaultReanchorCapPct, "with -reanchor: the most a re-anchor may carry into the next leg, as a percentage of -deposit (1 to 100). What is carried can be held up by a payee that signs the settlement twice; above the cap the leg is settled and a new leg is funded")
 	closeAfter := fs.Duration("close-after", 0, "close the channel after this long (0: run until interrupted)")
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
 	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast; coinbase: only on the synthetic lab chain (development and tests)")
@@ -85,6 +86,16 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payer: -state is required")
 		return 2
 	}
+	if *reanchorCap < 1 || *reanchorCap > 100 {
+		fmt.Fprintln(os.Stderr, "bflow-payer: -reanchor-cap is a percentage of the deposit, 1 to 100")
+		return 2
+	}
+	unlock, err := station.LockState(*statePath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+		return 2
+	}
+	defer unlock()
 	d, err := station.LoadDeriver(*keyFile, *labKey)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
@@ -128,7 +139,7 @@ func run(args []string) int {
 	cfg := station.Config{
 		Role: contract.RolePayer, Deriver: d, Schedules: sch, Chain: chain,
 		Wallet: wallet, StatePath: *statePath,
-		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine, Reanchor: *reanchor},
+		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine, Reanchor: *reanchor, ReanchorCapPct: *reanchorCap},
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
 		},
