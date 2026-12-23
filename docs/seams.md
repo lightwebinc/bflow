@@ -338,6 +338,9 @@ Known limits:
   settlement to be mined, and the sender is without new credit until then.
   And a re-anchor that is given up leaves no funded next leg: the payer
   funds one with new coin, which takes a block.
+  The hold is counted from a time kept in memory: a payer that restarts
+  just after its next leg was funded holds nothing, and can sign once more
+  on the old leg.
 - **One re-anchor at a time.** The next re-anchor waits until both sides
   have verified the one before to `confirmation_depth`. A settle request
   that comes sooner is answered then. Commitments are not held up by it.

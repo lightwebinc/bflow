@@ -276,7 +276,18 @@ false: the last commitment pays the payee the most any commitment on leg k
 pays, so whichever of them is mined, leg k+1 never pays any of it a second
 time; and if none is mined, the refund of leg k returns the whole deposit.
 The settlement is still verified by SPV to depth when it is mined, and leg k
-is settled on the payer's books only then.
+is settled on the payer's books only then. If what is mined is an older
+commitment of leg k than the one named, the payer books leg k as settled by
+it once the payee names it and it is proven, with what it paid: the payee
+took less on leg k than it could have, and leg k+1 keeps the base its
+commitments were signed on. The payer makes no such move while a leg before
+leg k is still settled only on the payee's bare word that nothing was
+settled on it (`LEG_SETTLED` with seq 0, on a leg the payer had signed on):
+what that leg paid is then still open.
+
+Several settlements can wait for depth at once when legs roll faster than
+blocks come. The payer keeps one `LEG_SETTLED` per leg, verifies them oldest
+leg first, and keeps at most eight.
 
 To keep the second condition true, the payer signs nothing on leg k for a
 short time after leg k+1 is funded (`Policy.RollHold`, 5 seconds by default,
