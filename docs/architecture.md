@@ -48,8 +48,10 @@ payer's wallet, checked by the net payee against its own net summary
 (`Sovereign.Step`; [protocol.md](protocol.md#net-settlement-sovereign)).
 Net-settle half-channels hold no deposit. A period counts as paid once its
 net transaction is on chain to the confirmation depth; an unpaid period
-lapses the payee half's gate after the stale hold, and a close pays every
-period through the one holding the close time before the halves close.
+lapses the payee half's gate after the stale hold (one accepted and not
+yet mined only throttles), and a close notice names the final period, the
+one holding the close time, which the peer adopts; both pay every period
+through it before the halves close.
 `Sovereign.Step` runs in `bflow-sim` and the tests only: a station refuses a
 net-settle contract unless its configuration says the process runs that
 step (`station.Config.NetSettle`), so `bflow-payer` and `bflow-payee`
