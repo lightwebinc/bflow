@@ -434,33 +434,49 @@ func TestNetSettlementTx(t *testing.T) {
 	}
 	// B checks with its own derivation of its "<channel_id> net <period>" key.
 	bKey, _ := keys.PayeeNetKey(b, a.IdentityKey(), ch, 4)
-	if err := CheckNetTx(tx, bKey, sum.NetSat, payload); err != nil {
+	if err := CheckNetTx(tx, bKey, sum.NetSat, payload, 0); err != nil {
 		t.Fatal(err)
 	}
 	wrong := payload
 	wrong.Seq = 5
-	if err := CheckNetTx(tx, bKey, sum.NetSat, wrong); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(tx, bKey, sum.NetSat, wrong, 0); !errors.Is(err, ErrNet) {
 		t.Fatalf("wrong payload: %v", err)
 	}
 	wrong = payload
 	wrong.SummaryHash = h32("another summary")
-	if err := CheckNetTx(tx, bKey, sum.NetSat, wrong); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(tx, bKey, sum.NetSat, wrong, 0); !errors.Is(err, ErrNet) {
 		t.Fatalf("mismatched summary: %v", err)
 	}
-	if err := CheckNetTx(tx, bKey, sum.NetSat+1, payload); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(tx, bKey, sum.NetSat+1, payload, 0); !errors.Is(err, ErrNet) {
 		t.Fatalf("short payment: %v", err)
 	}
-	if err := CheckNetTx(tx, bKey, sum.NetSat-1, payload); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(tx, bKey, sum.NetSat-1, payload, 0); !errors.Is(err, ErrNet) {
 		t.Fatalf("overpayment: %v", err)
 	}
 	otherKey, _ := keys.PayeeNetKey(b, a.IdentityKey(), ch, 5)
-	if err := CheckNetTx(tx, otherKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(tx, otherKey, sum.NetSat, payload, 0); !errors.Is(err, ErrNet) {
 		t.Fatalf("wrong key: %v", err)
 	}
 	// A channel settlement key with the same number is another key.
 	setKey, _ := keys.PayeeSettlementKey(b, a.IdentityKey(), ch, 4)
-	if err := CheckNetTx(tx, setKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
+	if err := CheckNetTx(tx, setKey, sum.NetSat, payload, 0); !errors.Is(err, ErrNet) {
 		t.Fatalf("settlement key: %v", err)
+	}
+	// Final and fee: a non-final sequence, or a fee rate below the floor,
+	// is refused; the fee needs every input's source output.
+	if err := CheckNetTx(tx, bKey, sum.NetSat, payload, 100); err != nil {
+		t.Fatalf("fee 200 on %d bytes at 100 sat/kB: %v", len(tx.Bytes()), err)
+	}
+	if err := CheckNetTx(tx, bKey, sum.NetSat, payload, 2000); !errors.Is(err, ErrNet) {
+		t.Fatalf("fee below the floor: %v", err)
+	}
+	if bare, _ := transaction.NewTransactionFromBytes(tx.Bytes()); CheckNetTx(bare, bKey, sum.NetSat, payload, 100) == nil {
+		t.Fatal("fee checked without the source outputs")
+	}
+	nf, _ := transaction.NewTransactionFromBytes(tx.Bytes())
+	nf.Inputs[0].SequenceNumber = 0xfffffffe
+	if err := CheckNetTx(nf, bKey, sum.NetSat, payload, 0); !errors.Is(err, ErrNet) {
+		t.Fatalf("non-final sequence: %v", err)
 	}
 	// Shape: a fourth output, or value on the payload output, is refused.
 	for name, f := range map[string]func(x *transaction.Transaction){
@@ -474,7 +490,7 @@ func TestNetSettlementTx(t *testing.T) {
 			t.Fatal(err)
 		}
 		f(x)
-		if err := CheckNetTx(x, bKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
+		if err := CheckNetTx(x, bKey, sum.NetSat, payload, 0); !errors.Is(err, ErrNet) {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}

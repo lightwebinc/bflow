@@ -140,9 +140,41 @@ func BuildNetTx(p NetParams) (*transaction.Transaction, error) {
 // is exactly the expected payload, and at most one change output follows.
 // Paying less is refused, and so is paying more: both stations must see
 // the same net payments, summing to the reconciled difference.
-func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat uint64, want Payload) error {
+//
+// It must also be final and pay a fee: every input's sequence must be
+// final (0xffffffff, the strict standard rule, so nLockTime has no
+// effect), and when minFeePerKB is not 0 the fee (inputs less outputs,
+// which needs every input's source output) must be at least minFeePerKB
+// satoshis per 1000 bytes of the transaction. A transaction that cannot
+// mine yet, or is unlikely to mine, is no payment.
+func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat uint64, want Payload, minFeePerKB uint64) error {
 	if tx == nil {
 		return ErrNilTx
+	}
+	if len(tx.Inputs) == 0 {
+		return fmt.Errorf("%w: no inputs", ErrNet)
+	}
+	for i, in := range tx.Inputs {
+		if in.SequenceNumber != transaction.DefaultSequenceNumber {
+			return fmt.Errorf("%w: input %d is not final (sequence %#x)", ErrNet, i, in.SequenceNumber)
+		}
+	}
+	if minFeePerKB > 0 {
+		var in, out uint64
+		for i, x := range tx.Inputs {
+			src := x.SourceTxOutput()
+			if src == nil {
+				return fmt.Errorf("%w: input %d without its source output: the fee is unknown", ErrNet, i)
+			}
+			in += src.Satoshis
+		}
+		for _, o := range tx.Outputs {
+			out += o.Satoshis
+		}
+		size := uint64(len(tx.Bytes()))
+		if in < out || (in-out)*1000 < minFeePerKB*size {
+			return fmt.Errorf("%w: fee rate below %d sat per 1000 bytes", ErrNet, minFeePerKB)
+		}
 	}
 	if len(tx.Outputs) < 2 || len(tx.Outputs) > 3 {
 		return fmt.Errorf("%w: %d outputs", ErrNet, len(tx.Outputs))
