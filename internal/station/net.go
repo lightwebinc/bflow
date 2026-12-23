@@ -388,12 +388,18 @@ func (s *Station) onNetAckLocked(body []byte) {
 	s.logLocked("net_acked", "period %d: the peer holds net transaction %s as paid", m.Period, short(r.Txid))
 }
 
+// netRefusedMax is the most refusals a period draws a proof for in half a
+// credit window.
+const netRefusedMax = 3
+
 // onNetRefusedLocked takes the peer's NET_REFUSED for this station's mined
 // net transaction (payer half): it is no longer acknowledged, and is sent
 // again at the next step, at most once per half credit window a period
 // (the longest proof backoff): more refusals inside that are counted and
 // ignored, so refusals never draw proofs faster than the backoff. Any
-// other NET_REFUSED is ignored.
+// other NET_REFUSED is ignored. A refusal that follows the peer's own
+// acknowledgment is taken inside the window too, up to netRefusedMax a
+// window, so a payee whose headers leave the block twice is answered.
 func (s *Station) onNetRefusedLocked(body []byte) {
 	m, err := channel.DecodeNetRefused(body)
 	if err != nil {
@@ -406,19 +412,29 @@ func (s *Station) onNetRefusedLocked(body []byte) {
 	}
 	now := s.now()
 	if at, ok := s.netRefusedAt[m.Period]; ok && now.Before(at.Add(enforce.TermsOf(s.c).CreditWindow()/2)) {
-		s.netRefusedIgnored++
-		s.logOnceLocked(fmt.Sprintf("net refused again %d", m.Period), "net_peer_refused", "period %d: more NET_REFUSED for net transaction %s within half a credit window are ignored", m.Period, short(r.Txid))
-		return
-	}
-	if s.netRefusedAt == nil {
-		s.netRefusedAt = map[uint64]time.Time{}
-	}
-	for p := range s.netRefusedAt {
-		if s.netRecAtLocked(p) == nil {
-			delete(s.netRefusedAt, p) // no longer kept: nothing to resend
+		// Inside the window a refusal counts only when the peer had
+		// acknowledged the proof since the last one (its headers left the
+		// block again), and then at most netRefusedMax times.
+		if !r.Acked || s.netRefusedN[m.Period] >= netRefusedMax {
+			s.netRefusedIgnored++
+			s.logOnceLocked(fmt.Sprintf("net refused again %d", m.Period), "net_peer_refused", "period %d: more NET_REFUSED for net transaction %s within half a credit window are ignored", m.Period, short(r.Txid))
+			return
 		}
+		s.netRefusedN[m.Period]++
+	} else {
+		if s.netRefusedAt == nil {
+			s.netRefusedAt = map[uint64]time.Time{}
+			s.netRefusedN = map[uint64]int{}
+		}
+		for p := range s.netRefusedAt {
+			if s.netRecAtLocked(p) == nil {
+				delete(s.netRefusedAt, p) // no longer kept: nothing to resend
+				delete(s.netRefusedN, p)
+			}
+		}
+		s.netRefusedAt[m.Period] = now
+		s.netRefusedN[m.Period] = 1
 	}
-	s.netRefusedAt[m.Period] = now
 	s.logOnceLocked(fmt.Sprintf("net refused by peer %d", m.Period), "net_peer_refused", "period %d: the peer does not hold net transaction %s as paid (%s); it is sent again",
 		m.Period, short(r.Txid), m.Reason)
 	r.Acked = false

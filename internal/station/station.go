@@ -306,6 +306,7 @@ type Station struct {
 	// period's proof go again; netRefusedIgnored counts those ignored
 	// inside the interval.
 	netRefusedAt      map[uint64]time.Time
+	netRefusedN       map[uint64]int
 	netRefusedIgnored uint64
 	// saveFail, when set and true, fails the next save (tests).
 	saveFail func() bool
