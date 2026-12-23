@@ -52,7 +52,7 @@ The daemons run the same code as separate processes on loopback:
 | `internal/reconcile` | two-sided reconciliation on cumulatives | Metering (reconciliation) |
 | `internal/channel` | 2-of-2 legs, refunds, commitments, completion, close | Channels, Commitments, Close |
 | `internal/settle` | PPF payload, triggers, SPV wrapper, net summary | Settlement engine |
-| `internal/lane` | framing, signed envelopes, replay window, loopback connections, descriptors | Identity & session |
+| `internal/lane` | framing, signed envelopes, replay window, loopback connections, BRC-103 sessions, descriptors | Identity & session |
 | `internal/enforce` | funded predicate, gate, escalator seam, funded-state feed | Enforcement |
 | `internal/station` | payer and payee stations, payee server, verify-only agent, sovereign pairing, state files | Modes & architecture |
 | `cmd/bflow-payer`, `cmd/bflow-payee`, `cmd/bflow-agent` | the daemons | Configuration sketch |
@@ -145,13 +145,34 @@ bflow's lane (`internal/lane`):
   SHA-256(`"bflow-lane-v1"` || canonical envelope without sig). Verifiable
   from the identity key alone, so signed summaries and contract signatures
   are dispute evidence.
+- Session: BRC-103 mutual authentication by default (`brc103`), or the
+  bare lane (`plain`); both ends choose the same mode
+  ([configuration.md](configuration.md), `-session`). On `brc103` each
+  frame is one BRC-103 `AuthMessage` in go-sdk's JSON form, and each
+  envelope is the payload of a `general` message, unchanged and still
+  signed. go-sdk's `auth.Peer` runs the handshake, signs and verifies every
+  message, and claims every message nonce once per session. bflow adds:
+  - the dialer (the payer) names the contract's payee key, and a handshake
+    answered by any other key fails before anything is sent;
+  - every identity key on the wire passes the strict key gate before
+    go-sdk parses it;
+  - an envelope whose `sender` is not the session's peer key is refused
+    by the lane and never reaches the station, and the station refuses a
+    session whose peer key is not the contract's counterparty;
+  - certificates are carried, not required: none are asked of a peer, and
+    a peer that asks is answered with the configured set (empty by
+    default);
+  - the frame bound on a session is four times the envelope bound plus
+    4 KiB, since go-sdk writes a payload as a JSON array of numbers.
 - Replay: `lane_seq` from 1 to 2^53-1 (so every JSON implementation signs
   the same bytes), strictly increasing per (channel, sender) by at most
   2^20 per envelope, advanced only once the envelope signature verified
-  (for a `COMMITMENT`, once payer_sig verified on that same message); a
-  bounded window of 1,024 nonces per (channel, sender); and a freshness
-  window on `ts` (default 5 minutes). The window is persisted with the
-  station.
+  (for a `COMMITMENT`, once payer_sig verified on that same message); and a
+  freshness window on `ts` (default 5 minutes). On a BRC-103 session the
+  session's message nonces stop a replayed message; on the plain lane a
+  bounded window of 1,024 envelope nonces per (channel, sender) does. An
+  envelope replayed on a later session is still refused by `lane_seq`. The
+  window is persisted with the station.
 - A `COMMITMENT` defers only its envelope signature, never its sender: an
   envelope that does not name the payer is refused before the channel core
   sees it. An exact resend of a commitment already accepted (the payee
@@ -176,11 +197,14 @@ bflow's lane (`internal/lane`):
   pre-contract replay window evicts its oldest entry when full. These are
   PoC bounds with labeled values; admission control proper is a seam.
 
-**PoC simplification S2 (session).** No BRC-103/104 at the wire (design 3.15:
-bound mode needs none, and go-sdk's auth message parses identity keys
-without the strict gate). `lane.Session` is the seam; with BRC-103 the
-envelope body becomes the general-message payload and BRC-103's nonces
-replace the nonce window.
+**PoC reading S2 (session).** BRC-103 runs over the lane's own frames on a
+loopback TCP connection, one `AuthMessage` per frame. BRC-104 (BRC-103
+over HTTP) is not used: the lane is one long-lived connection, not
+requests. The `plain` mode stays for bound mode, where the consumer's
+tunnel is the session (design 3.15), and for tests that put forged
+envelopes in front of the station's own checks. The envelope's `nonce`
+member stays in the signed envelope on both modes, so the envelope format
+does not depend on the session.
 
 **PoC addition S3.** The `ts` member and its freshness window are not in
 design 3.15; bflow adds them so replay protection covers seq, nonce and
@@ -809,10 +833,10 @@ reconciled period it covers, summary hash) as the input such posting needs.
 | --- | --- |
 | Non-payment | Payment leads service (seq 1 before service; floor plus headroom); the gate lapses when commitments stop covering delivery. |
 | Delivery fraud | Two-sided metering; the lower cumulative settles. |
-| Replay | Lane replay window (seq, nonce, freshness); commitment seq monotonic; `contract_hash + seq` in every payload. |
+| Replay | BRC-103 message nonces per session (plain lane: an envelope nonce window); `lane_seq` and freshness on every envelope; commitment seq monotonic; `contract_hash + seq` in every payload. |
 | Channel-open floods | One unfunded leg at a time per channel; channel id unique per payer; bounded stations and unfunded contracts per server, payer and connection, with expiry of contracts never funded; unfunded channels stay off the feed. `min_deposit`, `max_channels` and admission proper are seams. |
 | Subject squatting | A proposal naming another payer's held subject is refused; bgw-v1 subjects must be the payer's key; the feed merges a subject most restrictive across payers. Ownership records are the broker seam. |
-| Lane hijack by re-wrapped commitments | Sender must be the payer; an exact resend needs a verifying envelope signature; `lane_seq` jumps are bounded. |
+| Lane hijack by re-wrapped commitments | On BRC-103 the envelope sender must be the session's authenticated peer, and that peer the contract's counterparty; on both modes the sender must be the payer, an exact resend needs a verifying envelope signature, and `lane_seq` jumps are bounded. |
 | Invalid-commitment floods | Cheap checks first; the ban budget moves only for refusals whose envelope verifies; others are charged to the connection, which closes after its budget. |
 | Double spend of settlement | SPV to `confirmation_depth` before settled (payer and payee); the lab chain refuses double spends. |
 | Metering manipulation | Tolerance flags, signed summaries and Merkle proofs as dispute evidence. |

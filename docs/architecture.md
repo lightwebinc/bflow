@@ -77,9 +77,15 @@ payee over TCP on loopback.
   over SHA-256(`"bflow-lane-v1"` || the canonical envelope without `sig`).
   Anyone holding the sender's identity key can verify it, so signed
   summaries and contract signatures are dispute evidence.
+- **Session:** BRC-103 mutual authentication by default (go-sdk's
+  `auth.Peer` over the lane's frames, each envelope a general message's
+  payload): the payer accepts only the contract's payee key, and an
+  envelope must come from the session's peer. `-session plain` keeps the
+  bare lane.
 - **Replay:** `lane_seq` strictly increasing per (channel, sender), a
-  bounded window of 1,024 nonces, and a freshness window on `ts` (default
-  5 minutes), all persisted with the station.
+  freshness window on `ts` (default 5 minutes), and BRC-103's message
+  nonces per session (on the plain lane, a bounded window of 1,024 envelope
+  nonces), the window persisted with the station.
 - **Connections:** loopback only; per connection a 10-minute idle deadline,
   a 256-frame outbox, a bad-message budget of 16, and at most 64 connections
   per listener.
@@ -87,8 +93,8 @@ payee over TCP on loopback.
 **Messages:** `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT`, `CONTRACT_REJECT`,
 `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `CHANNEL_FUNDED`, `COMMITMENT`,
 `COMMITMENT_RESULT`, `METER_SUMMARY`, `SETTLE_INTENT`, `LEG_SETTLED` and
-`CLOSE`. There is no BRC-103/104 handshake at the wire; `lane.Session` is
-that seam.
+`CLOSE`. On BRC-103 they ride as general messages; certificate policy for
+inter-domain peers is a seam.
 
 ## Channel lifecycle
 
@@ -398,7 +404,7 @@ questions on the network side ([below](#open-questions)), not bflow work.
 **Commercial seams (named, not built).** Custody, the consumer wallet, value
 shaping, rating and invoicing, pricing, subject ownership, admission,
 incentivization, durable enforcement, disputes, operations, scale,
-BRC-103/104 and net-settle. Broadcast and the consumer wallet are built as
+BRC-103 certificate policy and net-settle. Broadcast and the consumer wallet are built as
 far as [A real chain](#a-real-chain) says; cooperative re-anchor, the claim
 of one channel and the audit are built
 ([protocol.md](protocol.md#cooperative-re-anchor)).

@@ -62,6 +62,7 @@ Three rules hold for every command:
 | `-schedule` | the labeled example | a `bflow-rates-v1` rate-schedule file; repeatable. When given, only the listed schedules are held, so list every schedule the contract pins |
 | `-meter` | `none` | the meter adapter; see [Meter specs](#meter-specs) |
 | `-tick` | `1s` | the step (payee, payer) or follow (agent) interval; must be positive (zero or less panics at start) |
+| `-session` | `brc103` | the payment lane's session, `brc103` or `plain`; payee and payer must match. `brc103` is BRC-103 mutual authentication: the payer accepts only the contract's payee key, the payee binds each connection to the key that authenticated it and refuses envelopes signed by any other, and certificates are carried but never required. `plain` is the bare loopback lane with an envelope nonce window ([protocol.md](protocol.md#identity-and-session)). Not on `bflow-agent` |
 | `-sig-backend` | native when compiled in, else `go` | `native` or `go`. Asking for `native` in a binary built without `-tags bdk` is an error, never a silent fallback |
 
 ## bflow-payee
