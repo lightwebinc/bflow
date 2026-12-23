@@ -196,7 +196,39 @@ const (
 	opIngest      = "ingest"    // meter Ingest
 	opMeterClose  = "m_close"   // meter Close
 	opReconcile   = "reconcile" // reconciler Reconcile
+	// The re-anchor (DESIGN "Settlement and re-anchor").
+	opReProp      = "re_prop"       // payer ProposeReanchor
+	opReSigned    = "re_signed"     // payer HandleReanchorSigned
+	opReRelease   = "re_release"    // payer ReleaseReanchor
+	opReAbandon   = "re_abandon"    // payer AbandonReanchor
+	opPReSign     = "p_re_sign"     // payee SignReanchor
+	opPReComplete = "p_re_complete" // payee CompleteReanchor
+	opPReAbandon  = "p_re_abandon"  // payee AbandonReanchor
 )
+
+// Re-anchor states of a station's record (reanchorRec.State).
+const (
+	reProposed = "proposed" // payer: REANCHOR_PROPOSE sent
+	reSigned   = "signed"   // payer: settlement completed and held, CHANNEL_OPEN sent; payee: its signature is out
+	reReleased = "released" // payer: REANCHOR_COMPLETE sent, commitments run on the new leg
+)
+
+// reanchorRec is a station's record of the re-anchor under way: at most one
+// per channel. The payer keeps it until the settlement is verified on chain
+// or the re-anchor is given up; the payee until it has completed the
+// settlement or given it up.
+type reanchorRec struct {
+	Leg   uint32 `json:"leg"` // the leg being settled
+	Seq   uint32 `json:"seq"`
+	Cum   uint64 `json:"cum,omitempty"`
+	State string `json:"state"`
+	At    string `json:"at"` // when it started: the wait is counted from here
+	// Txid is the completed settlement's (payer, from reSigned on).
+	Txid string `json:"txid,omitempty"`
+	// Body is the message to send again: the payer's REANCHOR_PROPOSE, then
+	// its REANCHOR_COMPLETE; the payee's REANCHOR_SIGNED.
+	Body json.RawMessage `json:"body,omitempty"`
+}
 
 // sumRef is a channel.Summary as journalled.
 type sumRef struct {
@@ -353,8 +385,17 @@ type legInfo struct {
 	RefundLockTime uint32 `json:"refund_locktime"`
 	Base           uint64 `json:"base"`
 	FundingTxid    string `json:"funding_txid"`
-	State          string `json:"state"` // opened, acked, funded, settled, refunded
-	SettledSeq     uint32 `json:"settled_seq,omitempty"`
+	// FundingVout is the funding output's index: 0 for a funded leg, 2 for
+	// the leg a re-anchor settlement carries.
+	FundingVout uint32 `json:"funding_vout,omitempty"`
+	// ReanchorOf, when not 0, says the leg is output 2 of that leg's
+	// re-anchor settlement.
+	ReanchorOf uint32 `json:"reanchor_of,omitempty"`
+	// State: opened, acked, broadcast, funded, settled, refunded; and, on a
+	// payer, reanchored: its re-anchor is released and not yet verified on
+	// chain, so its deposit is either still here or in the next leg.
+	State      string `json:"state"`
+	SettledSeq uint32 `json:"settled_seq,omitempty"`
 	// BaseAfter is the cumulative the leg was settled at: the next leg's
 	// settled base (design 3.9 step 5).
 	BaseAfter  uint64 `json:"base_after,omitempty"`
@@ -424,7 +465,19 @@ type snapshot struct {
 	SeqPeriod      map[uint32]uint64           `json:"seq_period"`                // recent seq -> reconciled period hashed
 	Pending        json.RawMessage             `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
 	PendingSettled json.RawMessage             `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
-	PendingFunded  map[uint32]json.RawMessage  `json:"pending_funded,omitempty"`  // CHANNEL_FUNDED awaiting depth
+	// PendingSettledNext: payer, a LEG_SETTLED of a later leg that arrived
+	// while PendingSettled waits (a re-anchored leg's settlement still short
+	// of depth when the next leg is settled or closed).
+	PendingSettledNext json.RawMessage `json:"pending_settled_next,omitempty"`
+	// Reanchor is the re-anchor under way.
+	Reanchor *reanchorRec `json:"reanchor,omitempty"`
+	// SettleAsked: payer, the leg the payee asked to settle and that is not
+	// answered yet (a commitment was in flight).
+	SettleAsked uint32 `json:"settle_asked,omitempty"`
+	// ReanchorGivenUp: payer, the leg whose re-anchor was given up: it is
+	// settled by a newly funded leg, not tried again.
+	ReanchorGivenUp uint32                     `json:"reanchor_given_up,omitempty"`
+	PendingFunded   map[uint32]json.RawMessage `json:"pending_funded,omitempty"` // CHANNEL_FUNDED awaiting depth
 	// WalletCoin: payer, the coin the wallet handed over for the next leg
 	// (its inputs and change lock; no other field is set), saved before the
 	// leg is built and until the leg is journalled. A leg that could not be

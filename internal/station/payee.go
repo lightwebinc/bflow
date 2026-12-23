@@ -704,6 +704,10 @@ func (s *Station) handlePayeeLocked(ctx context.Context, e *lane.Envelope, raw [
 		s.onOpenLocked(ctx, e)
 	case channel.TypeFunded:
 		s.onFundedLocked(ctx, e.Body)
+	case channel.TypeReanchorPropose:
+		s.onReanchorProposeLocked(ctx, e.Body)
+	case channel.TypeReanchorComplete:
+		s.onReanchorCompleteLocked(ctx, e.Body)
 	case lane.TypeMeterSummary:
 		s.onPeerSummaryLocked(ctx, e, raw)
 	case channel.TypeClose:
@@ -747,9 +751,14 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 	s.snap.Acks[o.Leg] = b
 	s.snap.Legs[o.Leg] = &legInfo{
 		Index: o.Leg, DepositSat: o.DepositSat, SettleFeeSat: o.SettleFeeSat, RefundLockTime: o.RefundLockTime,
-		FundingTxid: o.FundingOutpoint.Txid.String(), State: "acked", Base: baseAfterPrev(s.snap.Legs, o.Leg),
+		FundingTxid: o.FundingOutpoint.Txid.String(), FundingVout: o.FundingOutpoint.Index, ReanchorOf: o.ReanchorOf,
+		State: "acked", Base: baseAfterPrev(s.snap.Legs, o.Leg),
 	}
 	_ = s.sendLocked(channel.TypeOpenAck, b)
+	if o.ReanchorOf != 0 {
+		s.logLocked("refund_countersigned", "leg %d: refund of the re-anchor's output 2 counter-signed before the settlement is released (%d sat carried on, refund lock time %d, tip %d)", o.Leg, o.DepositSat, o.RefundLockTime, h)
+		return
+	}
 	s.logLocked("refund_countersigned", "leg %d: refund counter-signed before funding (deposit %d, refund lock time %d, tip %d)", o.Leg, o.DepositSat, o.RefundLockTime, h)
 }
 
@@ -862,7 +871,7 @@ func (s *Station) payeeLegLocked(leg uint32) *channel.Leg {
 		return nil
 	}
 	l := &channel.Leg{Index: leg, Keys: lk, DepositSat: li.DepositSat, SettleFeeSat: li.SettleFeeSat, RefundLockTime: li.RefundLockTime, SettledBase: li.Base}
-	l.Outpoint.Txid, l.Outpoint.Index = *txid, 0
+	l.Outpoint.Txid, l.Outpoint.Index = *txid, li.FundingVout
 	return l
 }
 
@@ -1032,8 +1041,8 @@ func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 // leg k+1 with SETTLE_INTENT, and leg k is settled once k+1 is funded.
 func (s *Station) triggerEvalLocked(ctx context.Context, h uint32) {
 	leg := s.payee.ActiveLeg()
-	if leg == 0 {
-		return
+	if leg == 0 || s.snap.Reanchor != nil {
+		return // a leg being re-anchored is settled by the re-anchor, or by the step that gives it up
 	}
 	t, err := s.triggerLocked(leg)
 	if err != nil {
@@ -1238,6 +1247,7 @@ func (s *Station) stepPayeeLocked(ctx context.Context) {
 		}
 		s.onFundedLocked(ctx, body)
 	}
+	s.stepPayeeReanchorLocked(ctx, h)
 	s.evaluateLocked(ctx, h)
 }
 

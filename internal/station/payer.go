@@ -268,6 +268,11 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		}
 		s.journal(op{K: opOpenAck, A: e.Body})
 		li.State = "acked"
+		if li.ReanchorOf != 0 {
+			s.logLocked("refund_held", "leg %d: payee's signature on the refund of the re-anchor's output 2 verified", a.Leg)
+			s.releaseReanchorLocked(ctx, a.Leg)
+			return
+		}
 		s.logLocked("refund_held", "leg %d: payee's refund signature verified; funding released", a.Leg)
 		s.fundLocked(ctx, a.Leg)
 	case channel.TypeCommitmentResult:
@@ -290,16 +295,25 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 			if li := s.snap.Legs[s.payer.ActiveLeg()]; li != nil && len(li.FundedBody) > 0 {
 				_ = s.sendLocked(channel.TypeFunded, li.FundedBody)
 			}
+			// Or the release of the re-anchor that made the leg.
+			if re := s.snap.Reanchor; re != nil && re.State == reReleased && len(re.Body) > 0 {
+				s.reSent = s.now()
+				_ = s.sendLocked(channel.TypeReanchorComplete, re.Body)
+			}
 		}
+		s.settleAskedLocked(ctx)
 	case channel.TypeSettleIntent:
 		si, err := channel.DecodeSettleIntent(e.Body)
 		if err != nil {
 			return
 		}
-		if si.Leg == s.payer.ActiveLeg() && s.snap.Legs[si.Leg+1] == nil {
+		if si.Leg == s.payer.ActiveLeg() && s.snap.Legs[si.Leg+1] == nil && s.snap.Reanchor == nil {
 			s.logLocked("settle_intent", "payee asks to settle leg %d", si.Leg)
-			s.openLegLocked(ctx, "settle intent")
+			s.snap.SettleAsked = si.Leg
+			s.settleAskedLocked(ctx)
 		}
+	case channel.TypeReanchorSigned:
+		s.onReanchorSignedLocked(ctx, e.Body)
 	case channel.TypeLegSettled:
 		s.onLegSettledLocked(ctx, e.Body)
 	case lane.TypeMeterSummary:
@@ -326,6 +340,11 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 // a restart, find the coin there and do not ask again.
 func (s *Station) openLegLocked(ctx context.Context, why string) {
 	if s.snap.Closed || s.snap.Status != StatusAccepted {
+		return
+	}
+	if s.snap.Reanchor != nil {
+		// A re-anchor may still be given up, which takes its leg number
+		// back: no leg is opened beside it, and the wallet is not asked.
 		return
 	}
 	for _, l := range s.snap.Legs {
@@ -461,6 +480,12 @@ func (s *Station) fundLocked(ctx context.Context, leg uint32) {
 	if li == nil {
 		return
 	}
+	if li.ReanchorOf != 0 {
+		// Nothing to broadcast: the leg is funded by the re-anchor, which
+		// the payee sends once this side has released it.
+		s.releaseReanchorLocked(ctx, leg)
+		return
+	}
 	if li.State == "acked" {
 		ftx, err := s.payer.FundingTx(leg)
 		if err != nil {
@@ -567,28 +592,58 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	if li == nil || li.State == "settled" {
 		return // a resend
 	}
+	// One settlement waits for depth at a time, the oldest leg's first: a
+	// later leg's (a close on the leg a re-anchor made, say) waits behind it.
+	if len(s.snap.PendingSettled) > 0 {
+		if w, err := channel.DecodeLegSettled(s.snap.PendingSettled); err == nil && w.Leg < m.Leg {
+			s.snap.PendingSettledNext = append(json.RawMessage(nil), body...)
+			return
+		}
+	}
+	keep := func() {
+		s.snap.PendingSettled = append(json.RawMessage(nil), body...)
+	}
+	done := func() {
+		s.snap.PendingSettled, s.snap.PendingSettledNext = s.snap.PendingSettledNext, nil
+	}
 	var beef []byte
 	if m.Seq != 0 {
 		if beef, err = s.cfg.Chain.AtomicBEEF(ctx, m.Txid); err != nil {
-			s.snap.PendingSettled = append(json.RawMessage(nil), body...)
+			keep()
 			return
 		}
 	}
 	rt := s.recTrackerLocked()
 	if err := s.payer.LegSettled(ctx, m, beef, rt); err != nil {
 		if settle.Retryable(err) {
-			s.snap.PendingSettled = append(json.RawMessage(nil), body...)
+			keep()
 			return
 		}
-		s.snap.PendingSettled = nil
+		done()
 		s.logLocked("settlement_refused", "leg %d seq %d: %v", m.Leg, m.Seq, err)
 		return
 	}
 	s.journal(op{K: opLegSettled, A: body, X: hex.EncodeToString(beef), P: rt.proof()})
-	s.snap.PendingSettled = nil
+	done()
 	li.State, li.SettledSeq = "settled", m.Seq
 	if m.Seq != 0 {
 		li.SettleTxid = m.Txid.String()
+	}
+	reason := "leg_settled"
+	if re := s.snap.Reanchor; re != nil && re.Leg == m.Leg {
+		s.snap.Reanchor = nil
+		if re.State == reReleased && m.Txid.String() == re.Txid {
+			reason = "reanchor"
+		} else {
+			// The payee settled the leg with a commitment: the re-anchor is
+			// over and the leg it made never existed.
+			if nx := s.snap.Legs[m.Leg+1]; nx != nil && nx.ReanchorOf == m.Leg {
+				delete(s.snap.Legs, m.Leg+1)
+				delete(s.openSeen, m.Leg+1)
+			}
+			s.snap.ReanchorGivenUp = m.Leg
+			s.logLocked("reanchor_abandoned", "leg %d: the payee settled it with a commitment, not the re-anchor; the next leg is funded with new coin", m.Leg)
+		}
 	}
 	next := s.snap.Legs[m.Leg+1]
 	cum := li.Base
@@ -613,7 +668,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	if m.Seq != 0 {
 		s.snap.Settlements = append(s.snap.Settlements, Settlement{
 			Leg: m.Leg, Seq: m.Seq, Txid: m.Txid.String(), Cumulative: cum, Out0Sat: cum - li.Base,
-			Period: s.snap.SeqPeriod[m.Seq], Reason: "leg_settled", At: fmtTime(s.now()), Verified: true,
+			Period: s.snap.SeqPeriod[m.Seq], Reason: reason, At: fmtTime(s.now()), Verified: true,
 		})
 		s.logLocked("settlement_verified", "leg %d settled by seq %d, txid %s: SPV verified to depth %d", m.Leg, m.Seq, m.Txid, s.c.Settlement.ConfirmationDepth)
 	} else {
@@ -639,6 +694,9 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 func (s *Station) commitLocked(ctx context.Context, why string) {
 	if s.snap.Withhold || s.snap.Closed || s.snap.Status != StatusAccepted || len(s.snap.Pending) > 0 {
 		return
+	}
+	if re := s.snap.Reanchor; re != nil && re.State != reReleased {
+		return // the leg is being re-anchored: the payee counts nothing more on it
 	}
 	leg := s.payer.ActiveLeg()
 	li := s.snap.Legs[leg]
@@ -759,7 +817,10 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 // (the funding never got there, say) is tried again at each step.
 func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {
 	for _, l := range s.sortedLegs() {
-		out := l.State == "funded" || l.State == "broadcast" || (l.State == "acked" && l.FundingTried)
+		// A re-anchored leg counts too: until its settlement is seen on
+		// chain the deposit may still be in it (the refund is refused as a
+		// double spend once the re-anchor is mined).
+		out := l.State == "funded" || l.State == "broadcast" || l.State == "reanchored" || (l.State == "acked" && l.FundingTried && l.ReanchorOf == 0)
 		if !out || h < l.RefundLockTime {
 			continue
 		}
@@ -790,6 +851,7 @@ func (s *Station) resendPayerLocked(ctx context.Context) {
 			_ = s.sendLocked(channel.TypeOpen, l.OpenBody)
 		}
 	}
+	s.resendReanchorLocked(true)
 	if len(s.snap.Pending) > 0 {
 		_ = s.sendLocked(channel.TypeCommitment, s.snap.Pending)
 	}
@@ -821,10 +883,11 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 	// got no verdict, or was never made) is sent at each step until its
 	// refund has matured.
 	for _, l := range s.sortedLegs() {
-		if l.State == "acked" && h < l.RefundLockTime {
+		if l.State == "acked" && (h < l.RefundLockTime || l.ReanchorOf != 0) {
 			s.fundLocked(ctx, l.Index)
 		}
 	}
+	s.stepReanchorLocked(ctx)
 	// The first leg is opened when the contract is accepted. When it could
 	// not be then (no chain tip, a wallet that said no, a leg that could not
 	// be built), it is tried again here, and so is any leg whose wallet
@@ -867,6 +930,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 		_ = s.sendLocked(channel.TypeCommitment, s.snap.Pending)
 	}
 	s.pendingSeen = len(s.snap.Pending) > 0
+	s.settleAskedLocked(ctx)
 	s.commitLocked(ctx, "step")
 }
 
