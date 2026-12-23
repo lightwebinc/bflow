@@ -176,33 +176,79 @@ type Summary struct {
 // close" key when seq is settle.SeqClose (design decision F9: close pays a
 // freshly derived key, never a reused output).
 func BuildCommitmentTx(t *Terms, l *Leg, seq uint32, cumulative uint64, s Summary, payeeKey *ec.PublicKey) (*transaction.Transaction, error) {
-	if cumulative <= l.SettledBase {
-		return nil, fmt.Errorf("%w: cumulative %d, settled base %d", ErrOut0, cumulative, l.SettledBase)
-	}
-	out0 := cumulative - l.SettledBase
-	if l.SettleFeeSat > l.DepositSat || out0 > l.maxOut0() {
-		return nil, fmt.Errorf("%w: output 0 %d, at most %d", ErrAboveDeposit, out0, l.DepositSat-min(l.SettleFeeSat, l.DepositSat))
-	}
-	lock0, err := settle.P2PKH(payeeKey)
+	tx, rest, err := settlementHead(t, l, seq, cumulative, s, payeeKey)
 	if err != nil {
 		return nil, err
 	}
-	in, err := l.spendInput(transaction.DefaultSequenceNumber)
-	if err != nil {
-		return nil, err
-	}
-	tx := transaction.NewTransaction()
-	tx.AddInput(in)
-	tx.AddOutput(&transaction.TransactionOutput{Satoshis: out0, LockingScript: lock0})
-	payload := settle.Payload{ContractHash: t.ContractHash, Seq: seq, UsageRoot: s.UsageRoot, SummaryHash: s.Hash}
-	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 0, LockingScript: payload.Script()})
-	if change := l.maxOut0() - out0; change > 0 {
+	if rest > 0 {
 		lock2, err := settle.P2PKH(l.Keys.PayerChange)
 		if err != nil {
 			return nil, err
 		}
-		tx.AddOutput(&transaction.TransactionOutput{Satoshis: change, LockingScript: lock2})
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: rest, LockingScript: lock2})
 	}
+	return tx, nil
+}
+
+// settlementHead builds what a commitment and a re-anchor settlement share:
+// the input on the leg's funding output and outputs 0 and 1. rest is what
+// output 2 carries: the deposit less output 0 and the settle fee.
+func settlementHead(t *Terms, l *Leg, seq uint32, cumulative uint64, s Summary, payeeKey *ec.PublicKey) (tx *transaction.Transaction, rest uint64, err error) {
+	if cumulative <= l.SettledBase {
+		return nil, 0, fmt.Errorf("%w: cumulative %d, settled base %d", ErrOut0, cumulative, l.SettledBase)
+	}
+	out0 := cumulative - l.SettledBase
+	if l.SettleFeeSat > l.DepositSat || out0 > l.maxOut0() {
+		return nil, 0, fmt.Errorf("%w: output 0 %d, at most %d", ErrAboveDeposit, out0, l.DepositSat-min(l.SettleFeeSat, l.DepositSat))
+	}
+	lock0, err := settle.P2PKH(payeeKey)
+	if err != nil {
+		return nil, 0, err
+	}
+	in, err := l.spendInput(transaction.DefaultSequenceNumber)
+	if err != nil {
+		return nil, 0, err
+	}
+	tx = transaction.NewTransaction()
+	tx.AddInput(in)
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: out0, LockingScript: lock0})
+	payload := settle.Payload{ContractHash: t.ContractHash, Seq: seq, UsageRoot: s.UsageRoot, SummaryHash: s.Hash}
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 0, LockingScript: payload.Script()})
+	return tx, l.maxOut0() - out0, nil
+}
+
+// ReanchorVout is the output of a re-anchor settlement that carries the
+// channel's next 2-of-2 (DESIGN "Settlement and re-anchor").
+const ReanchorVout = 2
+
+// BuildReanchorTx reconstructs a re-anchor settlement deterministically, on
+// either side (DESIGN "Settlement and re-anchor"): the commitment of seq,
+// with output 2 paying the next leg's 2-of-2 in place of the payer's change:
+//
+//	input 0 : leg funding outpoint, nSequence 0xFFFFFFFF, nLockTime 0
+//	out 0   : cumulative - settled_base -> P2PKH(payeeKey)
+//	out 1   : 0 sat, the PPF payload of seq
+//	out 2   : deposit - out0 - settle_fee -> the 2-of-2 of next's funding keys
+//
+// A settlement that would leave nothing for output 2 cannot re-anchor: the
+// channel then needs a newly funded leg. seq is never the close: a close
+// does not re-anchor.
+func BuildReanchorTx(t *Terms, l *Leg, seq uint32, cumulative uint64, s Summary, payeeKey *ec.PublicKey, next keys.LegKeys) (*transaction.Transaction, error) {
+	if seq == 0 || seq > settle.MaxSeq {
+		return nil, fmt.Errorf("%w: seq %d does not re-anchor", ErrReanchor, seq)
+	}
+	tx, rest, err := settlementHead(t, l, seq, cumulative, s, payeeKey)
+	if err != nil {
+		return nil, err
+	}
+	if rest == 0 {
+		return nil, fmt.Errorf("%w: nothing left of the deposit to carry on", ErrReanchor)
+	}
+	lock2, err := FundingLock(next)
+	if err != nil {
+		return nil, err
+	}
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: rest, LockingScript: lock2})
 	return tx, nil
 }
 

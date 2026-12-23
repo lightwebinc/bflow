@@ -155,6 +155,13 @@ type payeeLeg struct {
 	// settles it with (its best at the freeze, which Accept can no longer
 	// change), or the leg's own base when it had none.
 	baseAfter uint64
+	// re is the re-anchor of this leg the payee has signed and not yet
+	// completed or given up.
+	re *payeeReanchor
+	// reanchorOf, when not 0, says this leg is output 2 of that leg's
+	// re-anchor settlement: it is funded by CompleteReanchor, never by
+	// funding evidence.
+	reanchorOf uint32
 }
 
 // Payee is the payee's side of one channel: it counter-signs refunds (with a
@@ -261,6 +268,9 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 	case len(o.RefundTx) > MaxRefundTxBytes:
 		return nil, fmt.Errorf("%w: refund is %d bytes", ErrRefund, len(o.RefundTx))
 	}
+	if err := p.checkReanchorOpenLocked(o); err != nil {
+		return nil, err
+	}
 	for _, l := range p.legs {
 		if l.Outpoint == o.FundingOutpoint {
 			return nil, fmt.Errorf("%w: funding outpoint already used by leg %d", ErrOpen, l.Index)
@@ -299,7 +309,7 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.legs[o.Leg] = &payeeLeg{Leg: leg}
+	p.legs[o.Leg] = &payeeLeg{Leg: leg, reanchorOf: o.ReanchorOf}
 	p.next++
 	p.observeLocked(height)
 	return &OpenAck{Leg: o.Leg, PayeeRefundSig: sig}, nil
@@ -317,7 +327,7 @@ func (p *Payee) Funded(ctx context.Context, f *Funded, tracker chaintracker.Chai
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	l := p.legs[f.Leg]
-	if l == nil || l.funded {
+	if l == nil || l.funded || l.reanchorOf != 0 {
 		return fmt.Errorf("%w: leg %d is not awaiting funding", ErrState, f.Leg)
 	}
 	tx, err := verifyFunding(ctx, &l.Leg, f.AtomicBEEF, tracker, p.t.Depth)

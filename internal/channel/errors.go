@@ -70,6 +70,9 @@ var (
 	ErrState = errors.New("channel: not allowed in this state")
 	// ErrSettlement refuses a LEG_SETTLED the payer cannot verify.
 	ErrSettlement = errors.New("channel: invalid settlement")
+	// ErrReanchor refuses a re-anchor step: a proposal, a signature or a
+	// completion that does not fit the settlement both sides rebuild.
+	ErrReanchor = errors.New("channel: invalid re-anchor")
 	// ErrWire refuses a malformed message body.
 	ErrWire = errors.New("channel: invalid message body")
 )

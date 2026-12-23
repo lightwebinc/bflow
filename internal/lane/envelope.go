@@ -49,6 +49,9 @@ var Types = map[string]bool{
 	channel.TypeSettleIntent:     true,
 	channel.TypeLegSettled:       true,
 	channel.TypeClose:            true,
+	channel.TypeReanchorPropose:  true,
+	channel.TypeReanchorSigned:   true,
+	channel.TypeReanchorComplete: true,
 }
 
 // envelopeOverhead is what the envelope adds around its body at most:
