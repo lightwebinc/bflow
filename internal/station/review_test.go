@@ -102,6 +102,8 @@ type legDeriver struct {
 	mu   sync.Mutex
 	fail bool
 	only string // "" for every leg, or the end of one leg's key id (" fund 2")
+	// onFund runs when a leg's funding key is derived.
+	onFund func()
 }
 
 func (d *legDeriver) match() string {
@@ -115,6 +117,9 @@ func (d *legDeriver) DerivePublicKey(id string, cp wallet.Counterparty, forSelf 
 	d.mu.Lock()
 	fail := d.fail
 	d.mu.Unlock()
+	if d.onFund != nil && strings.Contains(id, " fund ") {
+		d.onFund()
+	}
 	if fail && strings.Contains(id, d.match()) {
 		return nil, errors.New("key holder unreachable (injected)")
 	}
@@ -769,8 +774,16 @@ func TestWalletRecordOutlivesARestart(t *testing.T) {
 	}
 	r.link.Close()
 	r.sv.Close()
+	// The hold is cleared by its key id only: another key id is refused.
 	w3 := &recWallet{Wallet: w.Wallet}
-	r.pcfg.Wallet, r.pcfg.ClearWalletHold = w3, true
+	r.pcfg.Wallet, r.pcfg.ClearWalletHold = w3, "k2"
+	if _, err := Restore(r.ctx, r.pcfg); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), `"k1"`) {
+		t.Fatalf("clearing another hold: %v", err)
+	}
+	if !strings.Contains(onFile(), `"hold":{"key_id":"k1"`) {
+		t.Fatal("a refused clear changed the file")
+	}
+	r.pcfg.ClearWalletHold = "k1"
 	if r.payer, err = Restore(r.ctx, r.pcfg); err != nil {
 		t.Fatal(err)
 	}
@@ -781,6 +794,22 @@ func TestWalletRecordOutlivesARestart(t *testing.T) {
 	r.step()
 	if w3.calls != 1 || w3.rec.AskedSat != 2*need || len(r.payer.Info().Legs) != 1 {
 		t.Fatalf("after the hold is cleared: asked %d times, %d sat counted, legs %d", w3.calls, w3.rec.AskedSat, len(r.payer.Info().Legs))
+	}
+	// With no hold on file the flag is refused: it cannot stay in a unit
+	// file and clear the next hold unseen.
+	r.link.Close()
+	r.sv.Close()
+	if _, err := Restore(r.ctx, r.pcfg); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "holds none") {
+		t.Fatalf("clearing with no hold on file: %v", err)
+	}
+	// A start whose budget no longer covers a leg says so.
+	r.pcfg.ClearWalletHold, r.pcfg.WalletBudgetSat = "", 3*need-1
+	if _, err := Restore(r.ctx, r.pcfg); err != nil || ev.count("payer wallet_budget") != 1 {
+		t.Fatalf("budget nearly spent: %v, said %d times", err, ev.count("payer wallet_budget"))
+	}
+	r.pcfg.WalletBudgetSat = 3 * need
+	if _, err := Restore(r.ctx, r.pcfg); err != nil || ev.count("payer wallet_budget") != 1 {
+		t.Fatalf("budget for one more leg: %v, said %d times", err, ev.count("payer wallet_budget"))
 	}
 }
 
@@ -899,5 +928,227 @@ func TestDeadContractSendsNoFunding(t *testing.T) {
 	}
 	if got := legStateOf(r.payee().Info(), 1); got != "acked" {
 		t.Fatalf("the payee did not counter-sign (leg 1 %q): the test proves nothing", got)
+	}
+}
+
+// fundChain is a payer's chain whose answers to the funding transaction's
+// submission the test sets: refuse it without taking it, or take it and
+// give no verdict.
+type fundChain struct {
+	Chain
+	t         *testing.T
+	statePath string
+	mu        sync.Mutex
+	refuse    int  // refuse this many submissions of the funding, not taking it
+	noVerdict bool // take the funding (once) and answer every submission with no verdict
+	funding   chainhash.Hash
+	took      bool
+	tries     int
+	onFile    int // submissions of the funding made with funding_tried and the ack on file
+}
+
+func (f *fundChain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error) {
+	tx, err := transaction.NewTransactionFromBytes(raw)
+	if err != nil {
+		return chainhash.Hash{}, err
+	}
+	id := *tx.TxID()
+	f.mu.Lock()
+	if f.funding == (chainhash.Hash{}) {
+		f.funding = id // the first thing a payer submits is its first leg's funding
+	}
+	if id != f.funding {
+		f.mu.Unlock()
+		return f.Chain.Submit(ctx, raw)
+	}
+	f.tries++
+	if b, err := os.ReadFile(f.statePath); err == nil && strings.Contains(string(b), `"funding_tried":true`) && strings.Contains(string(b), `"k":"`+opOpenAck+`"`) {
+		f.onFile++
+	}
+	refuse, noVerdict, took := f.refuse > 0, f.noVerdict, f.took
+	if refuse {
+		f.refuse--
+	}
+	f.took = f.took || !refuse
+	f.mu.Unlock()
+	switch {
+	case refuse:
+		return id, errors.New("broadcaster down (injected)")
+	case took && !noVerdict:
+		return id, nil // already taken: the broadcaster says so
+	}
+	if !took {
+		if _, err := f.Chain.Submit(ctx, raw); err != nil {
+			return id, err
+		}
+	}
+	if noVerdict {
+		return id, errors.New("no verdict within the wait (injected)")
+	}
+	return id, nil
+}
+
+func (f *fundChain) counts() (tries, onFile int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tries, f.onFile
+}
+
+func (f *fundChain) set(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn()
+}
+
+// TestFundingSentUntilItIsOut: a counter-signed leg's funding that the chain
+// did not take, or gave no verdict on, is sent again at each step; that a
+// send was attempted, and the payee's counter-signature, are on file before
+// the first attempt.
+func TestFundingSentUntilItIsOut(t *testing.T) {
+	// Refused twice, then taken.
+	r := newRig(t, nil)
+	fc := &fundChain{Chain: r.client, t: t, statePath: r.pcfg.StatePath, refuse: 2}
+	var ev events
+	r.pcfg.Chain, r.pcfg.Log = fc, ev.log
+	r.start()
+	r.step()
+	pi := r.payer.Info()
+	if tries, onFile := fc.counts(); legStateOf(pi, 1) != "funded" || tries != 3 || onFile != 3 || ev.count("payer error") != 1 {
+		t.Fatalf("leg 1 %q after %d tries (%d with the attempt on file), failure said %d times", legStateOf(pi, 1), tries, onFile, ev.count("payer error"))
+	}
+
+	// Taken with no verdict, then a verdict: funded, and sent to the chain
+	// once.
+	r = newRig(t, nil)
+	fc = &fundChain{Chain: r.client, t: t, statePath: r.pcfg.StatePath, noVerdict: true}
+	r.pcfg.Chain = fc
+	r.start()
+	if got := legStateOf(r.payer.Info(), 1); got != "acked" {
+		t.Fatalf("leg 1 with no verdict: %q", got)
+	}
+	fc.set(func() { fc.noVerdict = false })
+	r.step()
+	if got := legStateOf(r.payer.Info(), 1); got != "funded" || legStateOf(r.payee().Info(), 1) != "funded" {
+		t.Fatalf("leg 1 after the verdict: payer %q payee %q", got, legStateOf(r.payee().Info(), 1))
+	}
+}
+
+// TestNoVerdictFundingKeepsTheContractAlive: a funding that may be on chain
+// keeps the contract alive past the first leg's window, and its refund is
+// taken once it matures.
+func TestNoVerdictFundingKeepsTheContractAlive(t *testing.T) {
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 8
+	fc := &fundChain{Chain: r.client, t: t, statePath: r.pcfg.StatePath, noVerdict: true}
+	var ev events
+	r.pcfg.Chain, r.pcfg.Log = fc, ev.log
+	r.start()
+	// Only the payer is stepped from here on: what the payee does with a
+	// contract this old is its own business.
+	r.clock.Set(r.clock.Now().Add(DefaultUnfundedTTL/2 + time.Second))
+	for i := 0; i < 3; i++ {
+		r.payer.Step(r.ctx)
+	}
+	pi := r.payer.Info()
+	if pi.Status != StatusAccepted || legStateOf(pi, 1) != "acked" || ev.count("payer contract_dead") != 0 || ev.count("payer wallet_coin_stranded") != 0 {
+		t.Fatalf("past the window with a funding that may be out: status %s, leg 1 %q, dead said %d times", pi.Status, legStateOf(pi, 1), ev.count("payer contract_dead"))
+	}
+	// The funding is in fact in the chain's hands: it mines, and at the
+	// refund lock time the payer takes the deposit back.
+	lock := pi.Legs[0].RefundLockTime
+	for {
+		h, err := r.client.CurrentHeight(r.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h >= lock {
+			break
+		}
+		if _, err := r.client.Mine(r.ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tries, _ := fc.counts()
+	r.payer.Step(r.ctx)
+	pi = r.payer.Info()
+	if legStateOf(pi, 1) != "refunded" || ev.count("payer refund") != 1 {
+		t.Fatalf("at the refund lock time: leg 1 %q, refunds %d (%+v)", legStateOf(pi, 1), ev.count("payer refund"), pi.Legs)
+	}
+	if after, _ := fc.counts(); after != tries {
+		t.Fatal("the funding was sent again after its refund had matured")
+	}
+}
+
+// TestLiveLegKeepsTheContractAlive: a contract whose leg's funding is out
+// does not die at the first leg's window.
+func TestLiveLegKeepsTheContractAlive(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	r.clock.Set(r.clock.Now().Add(2 * DefaultUnfundedTTL))
+	r.payer.Step(r.ctx)
+	if pi := r.payer.Info(); pi.Status != StatusAccepted || legStateOf(pi, 1) != "funded" {
+		t.Fatalf("funded leg past the window: status %s, leg 1 %q", pi.Status, legStateOf(pi, 1))
+	}
+	// And one that is broadcast and not yet funded.
+	r.payer.mu.Lock()
+	r.payer.snap.Legs[1].State = "broadcast"
+	late := r.payer.firstLegLateLocked()
+	r.payer.snap.Legs[1].State = "funded"
+	r.payer.mu.Unlock()
+	if late {
+		t.Fatal("a contract with a broadcast leg was marked dead")
+	}
+}
+
+// TestNoOpenWhileTheLegIsNotOnFile: when the leg cannot be saved, no
+// CHANNEL_OPEN leaves, at the open or at any later step, until a save
+// succeeds.
+func TestNoOpenWhileTheLegIsNotOnFile(t *testing.T) {
+	r := newRig(t, nil)
+	home := filepath.Join(r.dir, "payer-home")
+	away := home + ".away"
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r.pcfg.StatePath = filepath.Join(home, "payer.json")
+	// The state directory goes away after the coin is saved and before the
+	// leg is: the leg's keys are derived in between.
+	d := &legDeriver{Deriver: r.pcfg.Deriver}
+	moved := false
+	d.onFund = func() {
+		if !moved {
+			moved = true
+			if err := os.Rename(home, away); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	r.pcfg.Deriver = d
+	var err error
+	if r.payer, err = NewPayer(r.pcfg); err != nil {
+		t.Fatal(err)
+	}
+	opens := 0
+	r.payer.sendHook = func(typ string) {
+		if typ == channel.TypeOpen {
+			opens++
+		}
+	}
+	r.start()
+	for i := 0; i < 4; i++ {
+		r.step()
+	}
+	pi := r.payer.Info()
+	if !moved || opens != 0 || !pi.SaveFailing || legStateOf(pi, 1) != "opened" {
+		t.Fatalf("saves failing: moved %v, CHANNEL_OPEN sent %d times, save failing %v, leg 1 %q", moved, opens, pi.SaveFailing, legStateOf(pi, 1))
+	}
+	if err := os.Rename(away, home); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		r.step()
+	}
+	if pi := r.payer.Info(); opens == 0 || pi.SaveFailing || legStateOf(pi, 1) != "funded" {
+		t.Fatalf("saves working again: CHANNEL_OPEN sent %d times, leg 1 %q", opens, legStateOf(pi, 1))
 	}
 }

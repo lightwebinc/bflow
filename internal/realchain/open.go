@@ -169,8 +169,9 @@ type Flags struct {
 	Config
 	WalletURL    string
 	WalletBudget uint64
-	// WalletClearHold drops a wallet hold found in the state file.
-	WalletClearHold bool
+	// WalletClearHold is the key id of the wallet hold to drop from the
+	// state file.
+	WalletClearHold string
 }
 
 // Register adds the flags a role takes: every role the header source, a
@@ -184,7 +185,7 @@ func (f *Flags) Register(fs *flag.FlagSet, submits, pays bool) {
 	}
 	if pays {
 		fs.StringVar(&f.WalletURL, "wallet", "", "with -header-source: the BRC-100 wallet that funds each leg, json+http://127.0.0.1:3321 or http://127.0.0.1:PORT (this host only)")
-		fs.BoolVar(&f.WalletClearHold, "wallet-clear-hold", false, "with -wallet, when resuming a state file: drop the hold left by a payment the wallet may have made and this payer does not hold. Give it once, after looking into that payment (the log names the key id and the amount); what was asked so far stays counted against the budget")
+		fs.StringVar(&f.WalletClearHold, "wallet-clear-hold", "", "with -wallet, when resuming a state file: the key id of the hold to drop, as the wallet_held log line names it. The hold was left by a payment the wallet may have made and this payer does not hold; look into that payment first. Refused when it is not the key id of the hold on file, or when no hold is on file. What was asked so far stays counted against the budget")
 		fs.Uint64Var(&f.WalletBudget, "wallet-budget", 0, "with -wallet: the most satoshis this channel may take from the wallet, counted in its state file across restarts (required; each leg takes the deposit, the funding fee and 1000)")
 	}
 }

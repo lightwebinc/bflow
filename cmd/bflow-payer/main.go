@@ -143,9 +143,16 @@ func run(args []string) int {
 	if _, err := os.Stat(*statePath); err == nil {
 		if st, err = station.Restore(ctx, cfg); err != nil {
 			fmt.Fprintln(os.Stderr, "bflow-payer: resume:", err)
+			if errors.Is(err, station.ErrConfig) {
+				return 2
+			}
 			return 1
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
+		if cfg.ClearWalletHold != "" {
+			fmt.Fprintln(os.Stderr, "bflow-payer: -wallet-clear-hold names a hold in a state file, and there is no state file")
+			return 2
+		}
 		if *contractFile == "" {
 			fmt.Fprintln(os.Stderr, "bflow-payer: no state file and no -contract to propose")
 			return 2

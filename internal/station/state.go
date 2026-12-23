@@ -359,7 +359,11 @@ type legInfo struct {
 	// settled base (design 3.9 step 5).
 	BaseAfter  uint64 `json:"base_after,omitempty"`
 	SettleTxid string `json:"settle_txid,omitempty"`
-	RefundTxid string `json:"refund_txid,omitempty"`
+	// FundingTried: payer, the leg's funding was given to the chain at least
+	// once (written before the first attempt). Whatever the answer was, the
+	// funding may be on chain: such a leg is never treated as unsent.
+	FundingTried bool   `json:"funding_tried,omitempty"`
+	RefundTxid   string `json:"refund_txid,omitempty"`
 	// OpenBody and FundedBody are the payer's CHANNEL_OPEN and
 	// CHANNEL_FUNDED bodies, kept for resends.
 	OpenBody   json.RawMessage `json:"open_body,omitempty"`

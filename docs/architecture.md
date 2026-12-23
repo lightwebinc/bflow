@@ -284,8 +284,12 @@ A payer also needs a wallet (`station.Wallet`).
   each input's parent taken from the copies this process kept or from the
   chain view. Submit succeeds only when the network took the transaction.
   A refusal, or no verdict within the wait, is an error, and the station
-  keeps the transaction and sends it again at its next step, as it does on
-  the lab chain.
+  keeps the transaction and submits it again at each step: a settlement
+  until it is taken, a leg's funding until it is taken or the leg's refund
+  lock time is reached, a refund from its lock time on. A funding submitted
+  even once may be on chain whatever the answer was: the payer writes that
+  to its state file before the first submission, keeps the contract alive
+  for it, and sends the refund at the lock time.
 - **Evidence.** A funding or settlement transaction's evidence is the
   transaction with its merkle path as Atomic BEEF, the same bytes the lab
   chain hands out. The proof comes from the broadcaster for a transaction it

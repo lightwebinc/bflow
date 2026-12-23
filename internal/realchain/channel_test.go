@@ -334,7 +334,7 @@ func TestWalletHoldOutlivesARestart(t *testing.T) {
 	fw.mu.Lock()
 	fw.err = nil // the wallet is fine from here on
 	fw.mu.Unlock()
-	restart := func(clear bool) *Wallet {
+	restart := func(clear string) *Wallet {
 		t.Helper()
 		r.link.Close()
 		nw := &Wallet{D: payerD, W: fw, Budget: 2 * testNeed, Keep: payerChain.Remember}
@@ -351,17 +351,17 @@ func TestWalletHoldOutlivesARestart(t *testing.T) {
 		r.step()
 		return nw
 	}
-	w2 := restart(false)
+	w2 := restart("")
 	if fw.callCount() != 1 || w2.Held() == nil || w2.Held().KeyID != w.Held().KeyID || w2.Asked() != testNeed || len(r.payer.Info().Legs) != 0 {
 		t.Fatalf("after a restart: %d calls, hold %+v, asked %d", fw.callCount(), w2.Held(), w2.Asked())
 	}
-	w3 := restart(true)
+	w3 := restart(w.Held().KeyID)
 	if fw.callCount() != 2 || w3.Held() != nil || w3.Asked() != 2*testNeed || len(r.payer.Info().Legs) != 1 {
 		t.Fatalf("after the hold was cleared: %d calls, hold %+v, asked %d, legs %d", fw.callCount(), w3.Held(), w3.Asked(), len(r.payer.Info().Legs))
 	}
 	// The hold stays cleared, and the budget is spent: a later restart
 	// without the flag asks for nothing.
-	w4 := restart(false)
+	w4 := restart("")
 	if fw.callCount() != 2 || w4.Held() != nil || w4.Asked() != 2*testNeed {
 		t.Fatalf("a restart after that: %d calls, hold %+v, asked %d", fw.callCount(), w4.Held(), w4.Asked())
 	}

@@ -157,10 +157,12 @@ type Config struct {
 	// leg's need (Policy.LegNeedSat) could never fund a leg: the station is
 	// refused at start.
 	WalletBudgetSat uint64
-	// ClearWalletHold drops a wallet hold found in the state file at
-	// Restore (an operator has looked into the payment that may exist). The
-	// amount asked so far stays counted.
-	ClearWalletHold bool
+	// ClearWalletHold, when set, is the key id of the wallet hold in the
+	// state file that Restore is to drop (an operator has looked into the
+	// payment that may exist at that key). Restore refuses a value that is
+	// not the key id of the hold on file, and refuses it when there is no
+	// hold. The amount asked so far stays counted.
+	ClearWalletHold string
 	StatePath       string // "" keeps state in memory only
 	Now             func() time.Time
 	Policy          Policy
@@ -523,13 +525,24 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 			// policy changed under it, say) needs the operator.
 			s.logLocked("wallet_coin", "a wallet coin is on file from an earlier run and the next leg is built from it: %s", coinLine(c))
 		}
-		if h := s.snap.Wallet.Hold; h != nil {
-			if cfg.ClearWalletHold {
+		h := s.snap.Wallet.Hold
+		switch {
+		case cfg.ClearWalletHold == "":
+		case h == nil:
+			return nil, fmt.Errorf("%w: a wallet hold is to be cleared (key id %q) and the state file holds none", ErrConfig, cfg.ClearWalletHold)
+		case h.KeyID != cfg.ClearWalletHold:
+			return nil, fmt.Errorf("%w: the wallet hold to clear is named by key id %q; the hold on file is at key id %q", ErrConfig, cfg.ClearWalletHold, h.KeyID)
+		}
+		if h != nil {
+			if cfg.ClearWalletHold != "" {
 				s.logLocked("wallet_hold_cleared", "hold cleared by the operator: %d sat asked at %s to key id %q (%s); %d sat stay counted against the budget", h.Sat, h.At, h.KeyID, h.Why, s.snap.Wallet.AskedSat)
 				s.snap.Wallet.Hold = nil
 			} else {
 				s.logLocked("wallet_held", "the wallet is not asked for anything: %d sat asked at %s to key id %q may have been paid (%s); look into it, then restart once with the hold cleared", h.Sat, h.At, h.KeyID, h.Why)
 			}
+		}
+		if b, need := cfg.WalletBudgetSat, s.cfg.Policy.LegNeedSat(); b != 0 && (b < s.snap.Wallet.AskedSat || b-s.snap.Wallet.AskedSat < need) {
+			s.logLocked("wallet_budget", "the wallet budget of %d sat has %d sat asked already: what is left does not cover another leg (%d sat); the channel runs on the legs it has", b, s.snap.Wallet.AskedSat, need)
 		}
 		s.recordWalletLocked()
 	}

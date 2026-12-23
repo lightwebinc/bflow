@@ -142,7 +142,7 @@ it with `-header-source`; the lab chain stays the default
 | Part | Flag | What it is | Who checks what |
 | --- | --- | --- | --- |
 | Header source | `-header-source` | this host's own header daemon by its bare loopback URL, or a service on any host that serves header fields (chaintracks, a block-headers-service, an arcade installation) | every proof's root is held to it by SPV (`settle.VerifyTx`). The host's own header daemon is trusted: it serves nothing that can be checked, which is why it must be on loopback. A source that serves header fields has each header hashed and its work checked, at mainnet's floor unless `-regtest` says the chain is a test chain, and has to show the linked headers of every block counted toward `confirmation_depth` |
-| Broadcaster | `-settle` | `arcade:URL` or `arc:URL` | a transaction counts as sent only once the network took it; a refusal, or no verdict yet, is an error and the station sends it again at its next step, asking the broadcaster first what became of it. One the broadcaster holds as taken is still refused when the chain view shows an input of it spent by another transaction |
+| Broadcaster | `-settle` | `arcade:URL` or `arc:URL` | a transaction counts as sent only once the network took it; a refusal, or no verdict yet, is an error and the station gives the transaction to the broadcaster again at each step, asking it first what became of it: a settlement until it is taken, a leg's funding until it is taken or the leg's refund lock time is reached, a refund from its lock time on. A funding that was given to the broadcaster even once may be on chain whatever the answer was, so that leg keeps its contract alive and its refund is sent at the lock time. One the broadcaster holds as taken is still refused when the chain view shows an input of it spent by another transaction |
 | Chain view | `-chain-view` | `asset:URL` for a node's asset API, `woc:main` for a public one | supplies the parents a transaction needs to go out in Extended Format, the counterparty's settlement by txid, and proofs the broadcaster does not hold; every transaction it answers must hash to the txid asked for, and every proof is checked against the header source |
 | Wallet | `-wallet`, `-wallet-budget` | a BRC-100 wallet on the same host (a loopback IP literal; any other is refused) | pays each leg's coin (deposit, funding fee and 1,000 satoshis) to a fresh key of the payer; the payment must be the transaction, output, script and amount asked for |
 
@@ -180,7 +180,8 @@ Rules of this path:
   file (`station.WalletRecord`). The hold is written before the wallet is
   asked, so a payer that dies while the wallet answers comes back held, and
   a restart keeps hold and count. Only an operator lifts a hold, with
-  `-wallet-clear-hold` for one start, after looking into the payment.
+  `-wallet-clear-hold <key id>` for one start, after looking into the
+  payment. The key id must be the one of the hold on file.
 - **The first leg has a window.** It is tried at each step until it opens,
   with the wallet asked only over a live connection to the payee and only
   within `Policy.FirstLegWindow` of the acceptance (30 minutes: half of
@@ -193,7 +194,9 @@ Rules of this path:
   read and the leg's numbers pass their checks. The coin it hands over is
   written to the state file before a leg is built from it and is used again
   after a failed attempt or a restart. The leg itself is on file before
-  `CHANNEL_OPEN` is sent. A coin on file that can never build a leg (the
+  `CHANNEL_OPEN` is sent, and the payee's counter-signature on the leg's
+  refund, with the fact that the funding is about to be sent, is on file
+  before the funding is given to the broadcaster. A coin on file that can never build a leg (the
   policy changed under it) is logged at every start, and when building from it
   fails, with its transaction, output, key id and amount, and needs the
   operator: nothing in bflow spends it.
@@ -224,9 +227,16 @@ Also not built on this path:
 
 Known limits of this path:
 
+- After a restart the payer no longer holds copies of the transactions it
+  sent, so until one is sent again an unmined transaction is not held to the
+  chain view's word on its inputs, and one whose input another transaction
+  spent shows as not mined, not as refused.
+- A payer that restarts with a leg's funding attempted and not known to be
+  taken sends it again at each step. If the payee has dropped the contract
+  in the meantime, the deposit comes back by the refund at its lock time,
+  not sooner.
 - The first leg's window covers asking the wallet and a leg whose funding
-  was never sent. A first leg whose funding is on its way when the payee
-  drops the contract is covered by its refund at the lock time, not sooner.
+  was never given to the broadcaster.
 - The window is counted from the payer's own record of the acceptance and
   assumes the payee's default of one hour. A payee run with a shorter
   unfunded TTL needs a shorter `Policy.FirstLegWindow`, which has no flag.

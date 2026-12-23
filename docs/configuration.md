@@ -150,7 +150,7 @@ applications built on it.
 | `-chain-view` | payee, payer | where transactions and proofs are read by txid: `asset:<url>` for a node's asset API, `woc:main` or `woc:test`, or several separated by commas. Every proof it answers is checked against the header source. **Required** |
 | `-wallet` | payer | the BRC-100 wallet that funds each leg: `json+http://127.0.0.1:3321` for a desktop wallet's JSON interface, `http://127.0.0.1:<port>` for the wallet wire. This host only: the host must be a loopback IP literal, and a wallet on another machine (`auth+https://...`) is refused at start. The wallet may ask its user to approve each payment. **Required** |
 | `-wallet-budget` | payer | the most satoshis this channel may take from the wallet. Each leg takes the deposit, the funding fee and 1,000 satoshis; every settlement needs a new leg. **Required**, no default; a budget below one leg's need is refused at start. What was asked so far is kept in the state file, so the count carries on across restarts; give a larger budget to let more legs roll |
-| `-wallet-clear-hold` | payer | when resuming a state file: drop the hold left by a payment the wallet may have made and the payer does not hold. Give it for one start, after looking into that payment in the wallet (the log line `wallet_held` names the key id, the amount and the time). The amount stays counted against the budget |
+| `-wallet-clear-hold <key id>` | payer | when resuming a state file: drop the hold left by a payment the wallet may have made and the payer does not hold. Its value is the key id of that hold, as the log line `wallet_held` names it (with the amount and the time). Give it for one start, after looking into that payment in the wallet. Refused at start, exit `2`, when the key id is not the one of the hold on file, when no hold is on file, and when there is no state file, so it cannot stay in a service's command line. The amount stays counted against the budget |
 
 Refused at start, exit `2`: any of these flags without `-header-source`;
 `-header-source` together with `-chain` or `-lab-mine=true`; a missing
@@ -197,7 +197,15 @@ What differs from the lab chain while running:
   only when the payment is in hand or plainly denied, so a payer that stops
   while the wallet is answering comes back held. A restart keeps a hold and
   logs it (`wallet_held`). Look in the wallet for a payment of that amount
-  to that key id, then start the payer once with `-wallet-clear-hold`.
+  to that key id, then start the payer once with
+  `-wallet-clear-hold "<that key id>"`.
+- A start at which the budget left does not cover another leg logs
+  `wallet_budget`: the channel runs on the legs it has until a larger
+  `-wallet-budget` is given.
+- A leg's funding the broadcaster did not take, or gave no verdict on, is
+  submitted again every `-tick` until the leg's refund lock time. A funding
+  submitted even once may be on chain, so that leg keeps its contract alive
+  past the 30 minutes below, and its refund is sent at the lock time.
 - The first leg is opened when the payee accepts the contract. If it cannot
   be opened then (no chain tip, a denying wallet, no connection), the payer
   tries again every `-tick`, but it asks the wallet only while it is

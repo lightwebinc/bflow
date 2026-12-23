@@ -429,8 +429,11 @@ func (s *Station) firstLegLateLocked() bool {
 		return false
 	}
 	for _, l := range s.snap.Legs {
-		if l.State != "opened" && l.State != "acked" {
-			return false // a leg's funding went out: its refund covers it
+		if l.State != "opened" && (l.State != "acked" || l.FundingTried) {
+			// A leg's funding went out, or may have (an attempt with no
+			// verdict can be on chain): the contract stays alive so that
+			// the funding is followed up and the refund path runs.
+			return false
 		}
 	}
 	at, err := canon.ParseTime(s.snap.AcceptedAt)
@@ -442,7 +445,8 @@ func (s *Station) firstLegLateLocked() bool {
 	s.strandedLocked(s.snap.WalletCoin, "contract dead")
 	for i := len(s.ops) - 1; i >= 0; i-- {
 		if s.ops[i].K == opOpen {
-			// Its funding was built and never sent.
+			// Its funding was built and never given to the chain (a leg
+			// with a send attempted keeps the contract alive).
 			s.strandedLocked(s.ops[i].Open, "contract dead, funding never sent")
 			break
 		}
@@ -460,13 +464,27 @@ func (s *Station) fundLocked(ctx context.Context, leg uint32) {
 	if li.State == "acked" {
 		ftx, err := s.payer.FundingTx(leg)
 		if err != nil {
-			s.logLocked("error", "funding tx leg %d: %v", leg, err)
+			s.logOnceLocked(fmt.Sprintf("fund %d", leg), "error", "funding tx leg %d: %v", leg, err)
 			return
 		}
+		// That a send is attempted, and the payee's counter-signature on
+		// the refund (journalled with the ack), are on file before the
+		// funding leaves: from here on the funding may be on chain,
+		// whatever the chain answers, and only the refund takes it back.
+		if !li.FundingTried {
+			li.FundingTried = true
+			if err := s.durableLocked(); err != nil {
+				li.FundingTried = false
+				return // logged; nothing is sent that is not on file
+			}
+		}
+		// An attempt that failed, or got no verdict, is made again at each
+		// step: the chain is asked first what became of the transaction.
 		if err := s.broadcastLocked(ctx, ftx); err != nil {
-			s.logLocked("error", "broadcast funding leg %d: %v", leg, err)
+			s.logOnceLocked(fmt.Sprintf("fund %d", leg), "error", "broadcast funding leg %d (tried again at each step; it may be on chain): %v", leg, err)
 			return
 		}
+		s.forgetLocked(fmt.Sprintf("fund %d", leg))
 		li.State = "broadcast"
 		s.snap.PendingFunded[leg] = json.RawMessage(`{}`)
 		s.logLocked("funding", "leg %d funding broadcast, txid %s", leg, ftx.TxID())
@@ -734,6 +752,27 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	return s.sendLocked(channel.TypeCommitment, b)
 }
 
+// refundMaturedLocked takes back the deposit of each leg whose refund has
+// matured unsettled: the payee missed its refund-safety settlement, or
+// vanished. A leg whose funding was attempted counts, sent for sure or
+// not: its deposit may be in the 2-of-2. A refund the chain does not take
+// (the funding never got there, say) is tried again at each step.
+func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {
+	for _, l := range s.sortedLegs() {
+		out := l.State == "funded" || l.State == "broadcast" || (l.State == "acked" && l.FundingTried)
+		if !out || h < l.RefundLockTime {
+			continue
+		}
+		was := l.State
+		if _, err := s.refundLocked(ctx, l.Index); err != nil {
+			s.logOnceLocked(fmt.Sprintf("refund %d", l.Index), "refund_refused", "leg %d: %v", l.Index, err)
+			if was == "funded" {
+				l.State = "refund_failed"
+			}
+		}
+	}
+}
+
 // resendPayerLocked re-sends what the payee may have missed on a new
 // connection.
 func (s *Station) resendPayerLocked(ctx context.Context) {
@@ -762,6 +801,12 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 		s.proposeLocked()
 		return
 	}
+	if s.snap.Status == StatusDead {
+		// Nothing more is paid or sent, but a deposit that may be on chain
+		// is still taken back.
+		s.refundMaturedLocked(ctx, s.heightLocked(ctx))
+		return
+	}
 	if s.snap.Status != StatusAccepted && s.snap.Status != StatusClosed {
 		return
 	}
@@ -771,6 +816,14 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 	}
 	for leg := range s.snap.PendingFunded {
 		s.fundLocked(ctx, leg)
+	}
+	// A counter-signed leg whose funding is not out yet (the send failed,
+	// got no verdict, or was never made) is sent at each step until its
+	// refund has matured.
+	for _, l := range s.sortedLegs() {
+		if l.State == "acked" && h < l.RefundLockTime {
+			s.fundLocked(ctx, l.Index)
+		}
 	}
 	// The first leg is opened when the contract is accepted. When it could
 	// not be then (no chain tip, a wallet that said no, a leg that could not
@@ -807,18 +860,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 	if len(s.snap.PendingSettled) > 0 {
 		s.onLegSettledLocked(ctx, s.snap.PendingSettled)
 	}
-	// A leg whose refund has matured unsettled means the payee missed its
-	// refund-safety settlement (or vanished): take the deposit back.
-	for _, l := range s.sortedLegs() {
-		if (l.State == "funded" || l.State == "broadcast") && h >= l.RefundLockTime {
-			if _, err := s.refundLocked(ctx, l.Index); err != nil {
-				s.logLocked("refund_refused", "leg %d: %v", l.Index, err)
-				if l.State == "funded" {
-					l.State = "refund_failed"
-				}
-			}
-		}
-	}
+	s.refundMaturedLocked(ctx, h)
 	// A COMMITMENT still unanswered a step later is sent again (the payee
 	// answers an exact resend once it holds it durably).
 	if len(s.snap.Pending) > 0 && s.pendingSeen && !s.snap.Closed {
