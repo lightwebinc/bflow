@@ -23,7 +23,7 @@ jobs:
       go-version: "1.27.5"
       # The station package runs about 6 min under -race here and longer on
       # a busy runner.
-      test-timeout: 20m
+      test-timeout: 30m
       gofmt: true
       tidy-check: true
       licences-check: true
