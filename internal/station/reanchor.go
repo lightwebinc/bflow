@@ -54,9 +54,13 @@ func (s *Station) settleAskedLocked(ctx context.Context) {
 		return
 	}
 	li := s.snap.Legs[leg]
-	if s.snap.Closed || s.snap.Status != StatusAccepted || li == nil || leg != s.payer.ActiveLeg() || s.snap.Legs[leg+1] != nil || s.snap.Reanchor != nil {
+	re := s.snap.Reanchor
+	if s.snap.Closed || s.snap.Status != StatusAccepted || li == nil || leg != s.payer.ActiveLeg() || s.snap.Legs[leg+1] != nil || (re != nil && re.Leg == leg) {
 		s.snap.SettleAsked = 0
 		return
+	}
+	if re != nil {
+		return // the re-anchor of the leg before is not verified yet: one at a time
 	}
 	if !s.cfg.Policy.Reanchor || s.snap.ReanchorGivenUp == leg || !s.reanchorWorthLocked(li) {
 		s.snap.SettleAsked = 0

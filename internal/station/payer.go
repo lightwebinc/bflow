@@ -307,7 +307,9 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		if err != nil {
 			return
 		}
-		if si.Leg == s.payer.ActiveLeg() && s.snap.Legs[si.Leg+1] == nil && s.snap.Reanchor == nil {
+		// A request that arrives while the re-anchor before it is still
+		// short of depth is kept and answered once that one is verified.
+		if re := s.snap.Reanchor; si.Leg == s.payer.ActiveLeg() && s.snap.Legs[si.Leg+1] == nil && (re == nil || re.Leg != si.Leg) && s.snap.SettleAsked != si.Leg {
 			s.logLocked("settle_intent", "payee asks to settle leg %d", si.Leg)
 			s.snap.SettleAsked = si.Leg
 			s.settleAskedLocked(ctx)

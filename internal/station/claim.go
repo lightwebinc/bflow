@@ -21,8 +21,11 @@ import (
 
 // Claimed is the outcome of Claim.
 type Claimed struct {
-	// Leg is the leg claimed (0: there was no open leg to claim).
+	// Leg is the leg claimed, or with no open leg the last leg settled (0:
+	// none).
 	Leg uint32
+	// Open says a leg was open and this call ended it.
+	Open bool
 	// Settlement is the claim, or the settlement the leg already had. Nil
 	// when the leg held no commitment: nothing is owed on it and the
 	// payer's refund recovers its deposit.
@@ -73,7 +76,7 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 		leg = 0
 	}
 	if leg != 0 {
-		out.Leg = leg
+		out.Leg, out.Open = leg, true
 		s.snap.IntentLeg = 0
 		if li := s.snap.Legs[leg]; li != nil {
 			li.State = "settled"

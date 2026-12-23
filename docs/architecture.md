@@ -118,10 +118,21 @@ that seam.
    k+1; once k+1 is funded to depth, the payee settles leg k at its best
    commitment and sends `LEG_SETTLED`, which the payer checks by SPV. Service
    does not blink: leg k keeps counting until k+1 is confirmed. The payer
-   also opens k+1 early when leg k nears its deposit. Rolling legs are a
-   lab-only reading (design decision F4): outside the lab the design continues
-   a channel across settlements with a cooperative re-anchor, which bflow
-   names and does not build ([seams.md](seams.md)).
+   also opens k+1 early when leg k nears its deposit. Rolling legs wait for
+   a funding transaction to confirm at every settlement (design decision
+   F4).
+   **Cooperative re-anchor.** A payer started with `-reanchor` answers
+   `SETTLE_INTENT` another way: the settlement of leg k itself carries leg
+   k+1 as its output 2, a new 2-of-2 holding the rest of the deposit. The
+   payee signs the settlement first (`REANCHOR_SIGNED`), the payer completes
+   it and keeps it, gets the refund of output 2 counter-signed
+   (`CHANNEL_OPEN` with `reanchor_of`, `CHANNEL_OPEN_ACK`), and only then
+   releases it (`REANCHOR_COMPLETE`) for the payee to broadcast. Commitments
+   continue on leg k+1 at once; no wallet is asked and no block is waited
+   for. If either side goes silent, both give the re-anchor up after
+   `ReanchorWait`, the payee settles leg k with the commitment it holds, and
+   the payer funds leg k+1 with new coin
+   ([protocol.md](protocol.md#cooperative-re-anchor)).
 5. **Close.** The payer sends `CLOSE {reason}` and a close commitment with
    seq `0xFFFFFFFF` paying the payee's freshly derived BRC-42 key
    `"<channel_id> close"` (design decision F9: addresses are never reused, so
@@ -160,11 +171,13 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   (`max_unsettled_periods`), amount and units, each jittered once per leg
   from a seed drawn from crypto/rand and persisted, so a restarted station
   keeps its thresholds. Refund safety settles the leg at once; any other
-  trigger asks for the next leg.
+  trigger asks for the next leg, which the payer provides by re-anchor or
+  with new coin.
 - **Transaction:** output 0 pays the payee's BRC-42 key `"<channel_id>
   <seq>"` (`"<channel_id> close"` for the close), output 1 is the `PPF`
   OP_RETURN, output 2 is change to the payer's derived change key (omitted
-  when zero). Miner fees come out of the deposit.
+  when zero) or, in a re-anchor, the next leg's 2-of-2. Miner fees come out
+  of the deposit.
 - **`PPF` payload** (104 bytes, design decision F1): `"PPF"`, version `0x02`,
   the contract hash (32), seq (4, big-endian), the usage root (32), the
   summary hash (32).
@@ -175,6 +188,16 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   root alone; the simulation plays that auditor.
 - **Receipts:** every settlement is SPV-verified by the payer; a settlement
   whose broadcast fails is kept and retried every step, never dropped.
+- **Claim:** `bflow-claim` settles a channel's open leg now, from the
+  payee's state file and with the payee key: it completes the best
+  commitment held, records it, broadcasts it and verifies it by SPV. It is
+  for a payer that is gone; a running payee settles by itself at the
+  refund-safety trigger at the latest.
+- **Audit:** `bflow-audit` holds no key. From one side's state file and the
+  chain it verifies every settlement by SPV, follows each leg to the
+  funding or re-anchor it spends, and checks the amounts against the
+  periods rebuilt from the summaries both parties signed
+  ([protocol.md](protocol.md#audit)).
 
 ## Enforcement
 
@@ -367,8 +390,10 @@ questions on the network side ([below](#open-questions)), not bflow work.
 **Commercial seams (named, not built).** Custody, the consumer wallet, value
 shaping, rating and invoicing, pricing, subject ownership, admission,
 incentivization, durable enforcement, disputes, operations, scale,
-BRC-103/104, net-settle and cooperative re-anchor. Broadcast and the
-consumer wallet are built as far as [A real chain](#a-real-chain) says.
+BRC-103/104 and net-settle. Broadcast and the consumer wallet are built as
+far as [A real chain](#a-real-chain) says; cooperative re-anchor, the claim
+of one channel and the audit are built
+([protocol.md](protocol.md#cooperative-re-anchor)).
 Each stand-in and interface is in [seams.md](seams.md).
 
 ## Package map
@@ -381,18 +406,20 @@ Each stand-in and interface is in [seams.md](seams.md).
 | `internal/leaf`, `internal/summary` | usage leaves (usage-v1, flow5-v1, bgw-v1), Merkle trees and proofs, summaries, rating |
 | `internal/meter` | adapter contract; 1BSV usage records, bgateway usage tap, synthetic flow5 |
 | `internal/reconcile` | two-sided reconciliation on cumulatives, tolerance flags, disputes |
-| `internal/channel` | 2-of-2 legs, refunds, commitments, completion, close |
+| `internal/channel` | 2-of-2 legs, refunds, commitments, completion, cooperative re-anchor, close |
 | `internal/settle` | `PPF` payload, jittered triggers, SPV wrapper, net summary |
 | `internal/lane` | payment lane: framing, signed envelopes, replay window, descriptors |
 | `internal/enforce` | funded predicate, gate, escalator seam, funded-state feed |
-| `internal/station` | payer and payee stations, payee server, tee, verify-only agent, sovereign pairing, state files |
+| `internal/station` | payer and payee stations, payee server, tee, verify-only agent, sovereign pairing, state files, the claim and the keyless audit |
 | `internal/labchain` | synthetic chain: UTXOs, scripts, lock times, BUMPs, tracker, loopback API and faucet |
 | `internal/realchain` | the chain seam on a real chain: broadcaster, chain view, header source and BRC-100 wallet, all through bcommon; the daemons' real-chain flags |
 | bcommon `sigbackend` | native (`-tags bdk`, cgo) and pure-Go signature backends, shared with other applications |
 | `internal/seam` | integration proofs against bgateway and the 1BSV listener record shape (tests only) |
 | `cmd/bflow-sim` | the end-to-end simulation; `chain` serves the lab chain, `contract` prints an example proposal |
 | `cmd/bflow-payer`, `cmd/bflow-payee`, `cmd/bflow-agent` | the daemons |
-| `cmd/bflow-lab`, `cmd/bflow-claim`, `cmd/bflow-audit` | not built: stubs that print what replaces them and exit 2 |
+| `cmd/bflow-claim` | claims a channel's open leg for the payee from its state file |
+| `cmd/bflow-audit` | keyless audit of a channel's settlements against the chain and the signed summaries; leaf proofs |
+| `cmd/bflow-lab` | not built: a stub that prints what replaces it and exits 2 |
 
 Only `core/canon`, `core/keys` and `core/contract` are importable; the
 rest of the settlement core lives under `internal/`.
@@ -406,7 +433,7 @@ comments.
 | --- | --- | --- |
 | F1 | the `PPF` payload is 104 bytes (the protocol's field list sums to 104) | `settle.PayloadLen`; a test refuses 105 |
 | F2 | usage-root trees are RFC 6962 before any on-chain anchor | built on bcommon's `commit`; no leaf-count binding in the root ([protocol.md](protocol.md#usage-summary-and-merkle-tree)) |
-| F4 | rolling funding legs are a lab-only reading | built as the lab reading; the cooperative re-anchor used outside the lab is a seam, not built |
+| F4 | rolling funding legs are a lab-only reading | built, and the default; the cooperative re-anchor used outside the lab is built behind the payer's `-reanchor`, with the rolling leg as its fallback |
 | F7 | a stale funded-state feed holds one credit window, then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; an N-credit-window contract term is a possible later upgrade |
 | F8 | an exhausted payee key window throttles after one credit window | the agent reads it as a stale control input and evaluates nothing meanwhile |
 | F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; close pays `"<channel_id> close"`, carried in every key window; contract v3 has no `operator_output` |

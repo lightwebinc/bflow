@@ -105,17 +105,22 @@ func run(args []string) int {
 		return fail(1, err)
 	}
 	deadline := time.Now().Add(*wait)
+	claimed := false
 	for {
 		cl, err := st.Claim(ctx)
 		if err != nil {
 			return fail(1, err)
 		}
+		claimed = claimed || cl.Open
 		switch {
 		case cl.Leg == 0:
 			fmt.Println("nothing to claim: no leg is open and no settlement is on file")
 			return 0
-		case cl.Settlement == nil && !cl.Waiting:
+		case cl.Settlement == nil && !cl.Waiting && claimed:
 			fmt.Printf("leg %d: no commitment held, nothing is owed on it; the payer's refund recovers its deposit\n", cl.Leg)
+			return 0
+		case cl.Settlement == nil && !cl.Waiting:
+			fmt.Println("nothing to claim: no leg is open and no settlement is on file")
 			return 0
 		case cl.Waiting:
 			fmt.Fprintf(os.Stderr, "bflow-claim: leg %d: the chain has not taken the claim yet\n", cl.Leg)
@@ -123,6 +128,9 @@ func run(args []string) int {
 			s := cl.Settlement
 			pr, err := st.VerifySettlement(ctx, s.Txid)
 			if err == nil {
+				if !claimed {
+					fmt.Print("no leg is open; the last settlement on file: ")
+				}
 				fmt.Printf("leg %d settled by seq %d (%s): %d sat to the payee key, cumulative %d sat, txid %s, block %d, %d confirmations\n",
 					s.Leg, s.Seq, s.Reason, s.Out0Sat, s.Cumulative, s.Txid, pr.BlockHeight, pr.Confirmations)
 				return 0

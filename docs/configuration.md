@@ -17,8 +17,8 @@ Release tarballs `bflow_<version>_<os>_<arch>.tar.gz` (linux and darwin,
 amd64 and arm64) on GitHub Releases hold every command plus `LICENSE`,
 `NOTICE`, `LICENSE-THIRD-PARTY` and `README.md`; check them against the
 release's `SHA256SUMS`. The image is described [below](#container-image).
-`bflow-lab`, `bflow-claim` and `bflow-audit` are placeholders
-([Stubs](#stubs)).
+`bflow-claim` and `bflow-audit` are [below](#bflow-claim); `bflow-lab` is a
+placeholder ([Stubs](#stubs)).
 
 ## Networks
 
@@ -78,6 +78,7 @@ feed and the tee. It holds the payee key (the claim and treasury stand-in).
 | `-escalations` | none | append escalation records (the durable-path seam) to this file, one canonical JSON line each |
 | `-throttle-bps` | `8333` | LABELED EXAMPLE: the feed's throttle, bytes per second (the packet rate is fixed at 10 per second) |
 | `-lab-mine` | `true` | LAB ONLY: mine `confirmation_depth` blocks after each broadcast (coinbase: only on the synthetic lab chain, for development and tests). Off on a real chain, where setting it is refused |
+| `-no-reanchor` | off | sign no cooperative re-anchor: every leg is settled once the payer has funded the next one with new coin |
 | `-settle`, `-chain-view` | none | with `-header-source`: see [A real chain](#a-real-chain) |
 
 The payee accepts any valid contract that names it and pins a schedule it
@@ -102,6 +103,7 @@ refunds, closes.
 | `-state` | none, **required** | the payer's state file, written atomically after every step and message. With an existing file the payer resumes |
 | `-deposit` | `100000` | LABELED EXAMPLE: satoshis per leg; `0` means the default (value shaping is a commercial seam) |
 | `-refund-blocks` | `144` | LABELED EXAMPLE: refund lock time above the tip, in blocks; `0` means the default. The payee refuses fewer than the larger of 6 and `confirmation_depth` + 3 |
+| `-reanchor` | off | settle by cooperative re-anchor: when the payee asks to settle, the rest of the leg's deposit becomes the next leg inside the settlement itself, with no new coin and no wait for a block. A re-anchor the payee does not take within 30 seconds, or one that would leave less than a settlement fee plus the roll margin, falls back to a newly funded leg ([protocol.md](protocol.md#cooperative-re-anchor)) |
 | `-close-after` | `0` (never) | close the channel this long after start. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain |
 | `-accept-counter-schedule` | none | take a counter-proposal that only switches to this rate-schedule ref; repeatable. Without it the payer refuses any counter that changes pricing, segments or enforcement, and never takes one that changes the channel, the parties or the arrangement |
 | `-lab-mine` | `true` | LAB ONLY: as on the payee |
@@ -135,6 +137,50 @@ sends nothing and holds no coin.
 The agent builds its meter once the tee has shown it the contract. It keeps
 no state file: it rebuilds from the tee, whose ring holds 4,096 records per
 channel.
+
+## bflow-claim
+
+Claims a channel for the payee: completes the best commitment the payee
+holds on the open leg, writes it to the state file, broadcasts it, and waits
+until the chain proves it to the contract's `confirmation_depth`. Use it when
+a payer is gone and its channel should be settled now. Stop `bflow-payee`
+first: one process at a time owns a state file. Running it again is safe.
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `-state` | none, **required** | the payee's state file of the channel, `<state-dir>/<channel id>.json` |
+| `-key-file`, `-lab-key` | none | the payee's identity key, as `bflow-payee` takes it |
+| `-schedule` | the labeled example | rate schedule file; repeatable |
+| `-chain` | `127.0.0.1:18332` | the lab chain |
+| `-header-source`, `-regtest`, `-settle`, `-chain-view` | none | a real chain, as on the payee ([A real chain](#a-real-chain)) |
+| `-wait` | `0` | how long to wait for the claim to be proven to depth |
+| `-poll` | `5s` | how often to ask the chain while waiting |
+| `-lab-mine` | `false` | LAB ONLY: mine `confirmation_depth` blocks after the broadcast (coinbase: only on the synthetic lab chain, for development and tests) |
+
+Exit status: `0` claimed and proven to depth, or nothing was owed; `3`
+claimed but not proven within `-wait` (run it again); `1` or `2` on an
+error.
+
+## bflow-audit
+
+Checks a channel's settlements against the chain and the summaries both
+parties signed. It holds no key, never writes the state file and never
+submits a transaction ([protocol.md](protocol.md#audit)).
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `-state` | none | a payer's or a payee's state file of the channel. Read, never written |
+| `-schedule` | the labeled example | rate schedule file; repeatable |
+| `-chain` | `127.0.0.1:18332` | the lab chain |
+| `-header-source`, `-regtest`, `-chain-view` | none | a real chain. No broadcaster is taken: the audit only reads |
+| `-json` | off | print the report as JSON |
+| `-prove` | none | with `-state`: write the proof of one leaf, `<period>:<egress\|ingress>`, and stop. No chain is asked |
+| `-out` | standard output | with `-prove`: the file to write |
+| `-contract`, `-txid`, `-proof` | none | verify a leaf proof against the usage root of the mined settlement `-txid`, with the contract and no state file |
+
+Exit status: `0` no finding; `1` findings, or a leaf that does not verify;
+`2` the audit could not run (a bad file, a schedule not held, a signature on
+a summary that does not verify, a chain that does not answer).
 
 ## A real chain
 
@@ -245,7 +291,8 @@ What differs from the lab chain while running:
 ### The simulation
 
 `bflow-sim [flags]` runs a bound channel, a refund channel and a sovereign
-link in one process on a virtual clock and checks 30 invariants.
+link in one process on a virtual clock, then a channel that settles by
+cooperative re-anchor, is claimed and is audited, and checks 37 invariants.
 
 | Flag | Default | Notes |
 | --- | --- | --- |
@@ -282,8 +329,7 @@ by label, the example schedule pinned, a fresh channel id, a 30-day term.
 
 ### Stubs
 
-`bflow-lab`, `bflow-claim` and `bflow-audit` take no flags; each prints what
-replaces it and exits 2.
+`bflow-lab` takes no flags; it prints what replaces it and exits 2.
 
 ## Meter specs
 
@@ -420,7 +466,7 @@ sha256sum rates.json
 
 | File | Written by | Form |
 | --- | --- | --- |
-| payer `-state`, payee `-state-dir/<channel id>.json` | the stations | JSON, rewritten atomically after every step and message; the journal and snapshot a station replays on restart, bounded at 256 MiB. Never delete a payee's file: it holds the best commitment |
+| payer `-state`, payee `-state-dir/<channel id>.json` | the stations | JSON, rewritten atomically after every step and message; the journal and snapshot a station replays on restart, bounded at 256 MiB. Never delete a payee's file: it holds the best commitment, and it is what `bflow-claim` claims from and `bflow-audit` reads |
 | `-feed-file` | payee, agent | the funded-state feed document, canonical JSON `v: 1`, rewritten atomically every tick ([seams.md](seams.md#the-funded-state-feed-for-bgateway-routers-and-a-1bsv-listener)) |
 | `-escalations` | payee, agent | appended, one canonical JSON line per escalation: channel, payer, subjects, predicate inputs, last summary hashes, lapse and delinquency actions |
 

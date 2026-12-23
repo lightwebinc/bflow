@@ -56,8 +56,9 @@ been run end to end on a private test chain with real proof of work. It has
 not been run on mainnet or the public testnet, and several things a real
 deployment needs are still missing: prepaid coin that is left over stays at
 keys derived from the payer's and the payee's identity keys and is not
-swept back to a wallet, every settlement funds a new leg, and the payee
-holds its own key. Use it with coin you can afford to leave behind.
+swept back to a wallet, and the payee holds its own key. A channel settles
+without new coin only when the payer runs with `-reanchor`; otherwise every
+settlement funds a new leg. Use it with coin you can afford to leave behind.
 
 In both cases the payment lane, the feed and the tee refuse an address that
 is not a loopback IP literal (`127.0.0.1`, `[::1]`).
@@ -68,7 +69,7 @@ end to end in both modes and binds to the bgateway router and the 1BSV
 listener's usage record shape; the commercial seams it names and does not
 build (custody, the consumer wallet, value shaping, rating, pricing,
 admission, durable enforcement, disputes, operations, BRC-103/104,
-net-settle, cooperative re-anchor) are in [docs/seams.md](docs/seams.md).
+net-settle) are in [docs/seams.md](docs/seams.md).
 
 ## Install
 
@@ -90,9 +91,10 @@ From a checkout, `make build` puts every command in `bin/`.
 
 ## Example
 
-The end-to-end simulation runs a bound channel, a refund channel and a
-sovereign link in one process on the synthetic lab chain, checks 30
-invariants and exits non-zero if any fails (about 10 seconds):
+The end-to-end simulation runs a bound channel, a refund channel, a channel
+that settles by cooperative re-anchor and a sovereign link in one process on
+the synthetic lab chain, checks 37 invariants and exits non-zero if any
+fails (about 10 seconds):
 
 ```console
 $ bflow-sim
@@ -103,24 +105,27 @@ main channel ebbec36e9812c7b2 (bound mode, usage-v1, prepay; payer 02540319a515c
   ...
   paid 32780 sat in 5 on-chain settlements for a reconciled floor of 26498 sat; prepaid headroom left at close: 6282 sat ...
 ...
-RESULT: PASS (30 of 30 invariants held)
+RESULT: PASS (37 of 37 invariants held)
 ```
 
 [docs/examples.md](docs/examples.md) runs the payee, payer and agent as
 separate processes, reads the funded-state feed, uses a rate schedule of
-your own, runs the bgateway seam test and the container.
+your own, runs the bgateway seam test and the container, and settles a
+channel by cooperative re-anchor, claims it and audits it.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `bflow-sim` | the end-to-end simulation: a bound channel, a refund channel and a sovereign link in one process, 30 invariants checked |
+| `bflow-sim` | the end-to-end simulation: a bound channel, a refund channel and a sovereign link and a re-anchored, claimed and audited channel in one process, 37 invariants checked |
 | `bflow-sim chain` | serves the synthetic lab chain and its faucet on loopback, for the daemons and other projects' tests (coinbase: only on the synthetic lab chain, for development and tests) |
 | `bflow-sim contract` | prints a labeled example contract proposal for `bflow-payer` |
 | `bflow-payee` | the payee: lane listener, one station per channel, the funded-state feed and the tee; holds the payee key (the claim and treasury stand-in). On the lab chain, or on a real chain with `-header-source` |
-| `bflow-payer` | the payer: proposes, funds legs from the lab faucet or, on a real chain, from a BRC-100 wallet, meters, reconciles, commits, verifies settlements, refunds, closes |
+| `bflow-payer` | the payer: proposes, funds legs from the lab faucet or, on a real chain, from a BRC-100 wallet, meters, reconciles, commits, verifies settlements, refunds, closes; with `-reanchor` it settles by cooperative re-anchor, with no new coin per settlement |
 | `bflow-agent` | the verify-only edge agent: follows the tee with public keys only and serves its own feed; its header source is the lab chain's or a real chain's |
-| `bflow-lab`, `bflow-claim`, `bflow-audit` | not built: placeholders that print what replaces them and exit 2 (`bflow-sim`, `bflow-payee`, and the simulation's in-process audit) |
+| `bflow-claim` | claims a channel for the payee: completes and broadcasts the best commitment held on the open leg, from the payee's state file, and verifies it by SPV |
+| `bflow-audit` | holds no key: checks a channel's settlements against the chain and the summaries both parties signed, and verifies single-leaf proofs against a mined usage root |
+| `bflow-lab` | not built: a placeholder that prints what replaces it and exits 2 (`bflow-sim`) |
 
 Every flag is in [docs/configuration.md](docs/configuration.md).
 
@@ -144,7 +149,7 @@ Modules come from the public Go module proxy. `make help` lists the targets.
 | --- | --- |
 | [Architecture](docs/architecture.md) | modes, stations, the lane, the channel lifecycle, metering and reconciliation, settlement, enforcement, the agent, the lab chain, a real chain, the package map, design decisions and open questions |
 | [Configuration](docs/configuration.md) | every flag of every command, the contract and rate-schedule formats, the container image |
-| [Examples](docs/examples.md) | runnable walkthroughs: the simulation, the daemons, the feed, a custom rate schedule, the bgateway seam test, the container, a channel on a real chain |
+| [Examples](docs/examples.md) | runnable walkthroughs: the simulation, the daemons, the feed, a custom rate schedule, the bgateway seam test, the container, a channel on a real chain, re-anchor with claim and audit |
 | [Protocol](docs/protocol.md) | the pay-per-flow protocol as bflow builds it, and every place the proof of concept simplifies it |
 | [Seams](docs/seams.md) | the commercial seams (named, not built) and the integration seams (built) |
 | [Golden files](testdata/README.md) | the frozen fixtures |

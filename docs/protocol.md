@@ -33,7 +33,7 @@ go run -tags bdk ./cmd/bflow-sim -sig-backend native   # with the native signatu
 The simulation runs in one process over loopback: a lab chain with its HTTP
 API and faucet, a payee server, a payer station, a verify-only agent, the
 funded-state feed over HTTP, then a second channel for the refund path and a
-sovereign link. It checks 30 invariants (listed at the end) and prints a
+sovereign link. It checks 37 invariants (listed at the end) and prints a
 per-period table.
 
 The daemons run the same code as separate processes on loopback:
@@ -191,7 +191,10 @@ signature triple is.
 `CONTRACT_REJECT`, `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `COMMITMENT` and
 `METER_SUMMARY`, plus bflow's `CHANNEL_FUNDED`,
 `COMMITMENT_RESULT`, `SETTLE_INTENT`, `LEG_SETTLED` and `CLOSE` (DESIGN's
-signed "close requests", named in design 3.11 and 3.15).
+signed "close requests", named in design 3.11 and 3.15), and the three
+messages of a cooperative re-anchor, `REANCHOR_PROPOSE`, `REANCHOR_SIGNED`
+and `REANCHOR_COMPLETE` (fields under
+[Cooperative re-anchor](#cooperative-re-anchor)).
 `LEG_SETTLED` carries the txid; the payer fetches the Atomic BEEF from its
 own chain source and SPV-verifies it (PoC choice: the body format is the
 channel package's and carries no BEEF).
@@ -251,10 +254,123 @@ opens leg k+1, and once k+1 is funded to depth the payee freezes leg k at
 its best, completes and broadcasts it, and sends `LEG_SETTLED`; the payer
 verifies it with SPV and moves to k+1 from the settled cumulative. Service
 does not blink: leg k keeps counting until k+1 is confirmed. The payer also
-opens k+1 early when leg k nears its deposit. Rolling legs are a lab-only
-reading (design decision F4): outside the lab the design continues
-a channel across settlements with a cooperative re-anchor (lever 8.1), which
-bflow names as a seam and does not build.
+opens k+1 early when leg k nears its deposit. Rolling legs suit a chain that
+confirms on demand (design decision F4): every settlement waits for a new
+funding transaction to confirm. A payer started with `-reanchor` continues
+the channel with a cooperative re-anchor instead (lever 8.1, below), and
+rolls a leg only when a re-anchor is not taken or not worth its fee.
+
+### Cooperative re-anchor
+
+DESIGN "Settlement and re-anchor": the settlement of leg k carries the next
+leg inside itself. Its output 2 is not change to the payer but a new 2-of-2
+funding output under leg k+1's keys, holding what is left of the deposit:
+
+```text
+input 0 : leg k funding outpoint
+out 0   : cumulative - settled_base -> P2PKH(payee key "<channel_id> <seq>")
+out 1   : 0 sat, the PPF payload of the settled commitment
+out 2   : deposit - out0 - settle_fee -> bare 2-of-2 of leg k+1's funding keys
+```
+
+Leg k+1's funding outpoint is `(settlement txid, 2)`. No wallet is asked and
+no funding transaction waits for a block: commitments continue on leg k+1 at
+once, from the settled cumulative. `seq` and `cumulative_sat` stay
+channel-wide.
+
+The order, and who holds what after each step:
+
+| Step | Message | Sender | After it |
+| --- | --- | --- | --- |
+| 0 | `SETTLE_INTENT {leg}` | payee | The payee has asked to settle leg k. It signs a re-anchor only of a leg it asked to settle. |
+| 1 | `REANCHOR_PROPOSE {leg, seq}` | payer | The payer names its latest commitment on leg k and signs nothing more on that leg. Nothing is spendable that was not before. |
+| 2 | `REANCHOR_SIGNED {leg, seq, payee_sig}` | payee | The payee has checked that `seq` is the best commitment it holds, rebuilt the re-anchor of it, and signed its half. From here it counts no commitment on leg k. The payer holds a transaction only it can complete; the payee still holds the best commitment, complete-able by itself alone. |
+| 3 | `CHANNEL_OPEN {leg k+1, reanchor_of k, funding_txid, funding_vout 2, refund...}` | payer | The payer has verified `payee_sig`, added its own signature and kept the completed settlement to itself. Its txid fixes output 2's outpoint, so it sends the refund of that output for counter-signature, as at open. |
+| 4 | `CHANNEL_OPEN_ACK {leg k+1, payee_refund_sig}` | payee | The payee has checked the refund against the re-anchor it signed (outpoint, amount, lock time, destination, fee) and counter-signed it. The payer now holds a refund of the remaining deposit. |
+| 5 | `REANCHOR_COMPLETE {leg, payer_sig}` | payer | The payer's state file records the release first. The payee verifies the signature, checks that the completed txid is the outpoint it counter-signed the refund of, makes leg k+1 active, broadcasts the settlement and sends `LEG_SETTLED`. Only the payee broadcasts a re-anchor. |
+
+The payer never shows its signature on the settlement before it holds the
+continuation refund, so its remaining deposit is recoverable at every step,
+as at open. The settlement counts as settled only at `confirmation_depth`:
+the payer verifies it by SPV exactly as it verifies any `LEG_SETTLED`, and
+the next re-anchor waits for that.
+
+Fields, all in canonical JSON bodies inside the signed lane envelope:
+
+| Message | Field | Meaning |
+| --- | --- | --- |
+| `REANCHOR_PROPOSE` | `leg` | The leg to settle. Must be the leg the payee asked for. |
+| | `seq` | The commitment to settle it at: the payer's latest on that leg. Never 0 and never the close. |
+| `REANCHOR_SIGNED` | `leg`, `seq` | As proposed. |
+| | `payee_sig` | The payee's signature on input 0 of the re-anchor settlement (DER plus the sighash byte, hex), by its funding key of the leg. |
+| `REANCHOR_COMPLETE` | `leg` | The leg settled. |
+| | `payer_sig` | The payer's signature on the same input. |
+| `CHANNEL_OPEN` | `reanchor_of` | New member, always written. 0: a funded leg, as before. k: the leg is output 2 of leg k's re-anchor; then `leg` must be k+1 and `funding_vout` 2, or the message is refused when it is decoded. |
+
+A re-anchor leg is never announced with `CHANNEL_FUNDED`: there is no
+funding transaction to prove. The payee already knows the output, because it
+signed the transaction that makes it. The verify-only agent follows it from
+the leg descriptor, which carries the funding outpoint.
+
+What a re-anchor is refused for (payee, before signing): a leg it did not
+ask to settle, a `seq` that is not its best on the leg, a leg with no
+commitment, a leg in its refund window, a successor leg already open, a
+re-anchor already under way, a settlement that would leave nothing for
+output 2. Before counter-signing: a refund that does not
+spend output 2 of the transaction it signed, for the amount left, with a
+lock time inside the same bounds as any leg. Before broadcasting: a payer
+signature that does not verify, or a completed txid other than the one the
+refund was signed for.
+
+When a re-anchor is abandoned, at any step, nobody is stuck and no coin is
+lost. There is no refusal message: silence is the refusal.
+
+- The payee waits `ReanchorWait` (30 seconds by default) from its signature,
+  or until the leg reaches its refund window, whichever is first. Then it
+  drops the re-anchor and its leg, completes the best commitment it holds on
+  leg k and broadcasts that. This is the ordinary settlement, with the rest
+  paid to the payer's change key.
+- The payer waits the same time, then drops the re-anchor. It signs nothing
+  more on leg k. When `LEG_SETTLED` arrives it verifies the settlement and
+  funds leg k+1 with new coin, the rolling path. It does not try to
+  re-anchor that leg again.
+- A payer that released (step 5) keeps the leg as `reanchored` until the
+  chain shows which transaction spent leg k: the re-anchor (leg k+1 is real)
+  or the plain commitment (leg k+1 never existed; it funds a new one).
+  Commitments it signed on leg k+1 meanwhile spend an output that is then
+  not on chain, so they bind nobody.
+- A re-anchor never mined, or whose input is spent by another transaction,
+  is the same case: SPV shows the other spend, or the refund of leg k
+  matures and the payer takes the deposit back.
+- Every step is in the state file before its message leaves, and a restart
+  at any step sends the pending message again or gives the re-anchor up by
+  the same rules. Replaying the journal rebuilds the same transactions and
+  the same txids.
+
+The payer re-anchors a leg only while that is worth it: the remainder must
+cover another settlement fee and the roll margin (`Policy.RollMarginSat`,
+by default twice `prepay_cap_sat`). Otherwise it funds a new leg. A settle
+request that arrives while the re-anchor before it is still short of depth
+is kept and answered once that one is verified.
+
+Known limits of this implementation:
+
+- The payee can sign its half again with another nonce and broadcast a
+  re-anchor with another txid. The payer's continuation refund then names an
+  outpoint that never exists. The payee gains nothing by it (the amounts are
+  the same, and its own commitments on leg k+1 are void too), but the
+  remaining deposit then needs the payee's signature to move. The payer
+  detects it when it verifies the settlement (the txid is not the one it
+  completed), signs nothing more and reports it. Closing this takes a
+  signature scheme that fixes the txid, or a refund that both parties can
+  re-sign; neither is built.
+- A third party that alters a signature's encoding before the transaction is
+  mined has the same effect. The chain's own rules on signature encoding
+  are what stand against it.
+- The fallback after a payee that gave up assumes the payer does not then
+  broadcast the re-anchor by itself: it cannot, because only the payee holds
+  both signatures on it before step 5, and after step 5 the payee is the one
+  that decides which of its two valid spends it sends.
 
 ### Cardinality
 
@@ -324,7 +440,8 @@ application backlog that drains in period 7.
 from a seed drawn from crypto/rand and persisted with the station (so a
 restarted station keeps its thresholds). Refund safety settles the leg at
 once (`SettleLeg`); any other trigger asks for the next leg with
-`SETTLE_INTENT`.
+`SETTLE_INTENT`, which the payer answers with a re-anchor (`-reanchor`) or
+with a newly funded leg.
 
 ### Usage summary and Merkle tree
 
@@ -382,7 +499,8 @@ are refused (tested).
 ### Transaction structure
 
 DESIGN's outputs: out 0 to the derived payee key, out 1 the PPF OP_RETURN,
-out 2 change to the payer's derived change key (omitted when zero). The
+out 2 change to the payer's derived change key (omitted when zero), or in a
+re-anchor settlement the next leg's 2-of-2 funding output. The
 payload is 104 bytes, DESIGN's field list (design 3.12 R4, design decision
 F1); a 105-byte payload is refused (tested).
 
@@ -424,6 +542,61 @@ refund-safety settlement, or vanished) is refunded by the payer station at
 its next step. The simulation runs a second channel whose payee vanishes
 after funding: the refund is refused before its lock time, accepted after,
 mined, and SPV-verified.
+
+### Claim
+
+DESIGN's treasury "claims" by completing and broadcasting the best
+commitment the payee holds, at close or when a payer does not re-anchor. A
+running `bflow-payee` does this by itself: at close, at the refund-safety
+trigger, and when a re-anchor is given up. `bflow-claim` is the same act
+asked for by an operator, for a channel whose payer is gone and that should
+be settled now. It restores the payee's station from its state file, gives up
+any re-anchor under way, fixes the open leg at its best commitment,
+completes it, writes the completed transaction to the state file, and only
+then broadcasts it. It then reads the transaction back and verifies it by
+SPV to `confirmation_depth`. Running it again changes nothing: a leg already
+claimed is not claimed twice, and a claim the chain has not taken is sent
+again. A leg with no commitment has nothing to claim; the payer's refund
+recovers it. It signs nothing the payee had not already accepted.
+
+Not built: the bound-mode sign service of design 3.8 (an agent that holds no
+key and asks a claim service to sign each payee message), and claim batching
+across channels. `bflow-payee` holds the payee key itself (seams.md).
+
+### Audit
+
+`bflow-audit` holds no key, writes nothing and submits nothing. From one
+side's state file, the rate schedules and the chain it checks that the
+settlements match what was metered:
+
+1. The two signed `METER_SUMMARY` envelopes of every reconciled period are
+   verified under the contract's payer and payee keys, and the periods are
+   reconciled again from them, in order.
+2. Every settlement on file is read from the chain and SPV-verified to
+   `confirmation_depth` (`settle.VerifyTx`).
+3. Its PPF payload must name the contract and the recorded seq, and seqs
+   must rise.
+4. Its input must be output 2 of the re-anchor before it, or a funding
+   transaction that is itself proven to depth. The deposit, the fee and the
+   next leg's amount are read from those transactions.
+5. Output 0, summed over the settlements, must equal the cumulative on file
+   at each step.
+6. The summary hash in the payload must be a reconciled period's summary
+   under that seq (or the empty opening summary), the usage root must be
+   that summary's, and the cumulative paid must lie between that summary's
+   rating and the rating plus `prepay_cap_sat`.
+
+Anything that does not check is a finding; the command exits 1 with
+findings. It also builds a single-leaf proof from a state file
+(`-prove <period>:<direction>`) and verifies such a proof against the usage
+root of a mined settlement alone, given only the contract (design 3.5).
+
+Limits: the audit sees the settlements the state file names. A settlement
+left out of the file shows as a break in the chain of legs only when a later
+one is present; whether the last settlement on file is the last on chain is
+not checked (that takes a spend lookup, which the audit does not do). The
+payee's output keys are BRC-42 keys that only the two parties can derive, so
+the audit checks amounts, not who holds the key of output 0.
 
 ## Enforcement
 
@@ -488,9 +661,11 @@ throttles, never drops (`TestExhaustedKeyWindowHoldsThenThrottles`).
 ## Custody and treasury
 
 **PoC simplification S11.** Keys are `keys.LocalDeriver` over a key file or a
-lab key label. The treasury (key hierarchy, hot caps, claims batching,
-sweeps, governance through BRC-100 wallets, edge authentication to the
-signer) is not built; `keys.Deriver` and `lane.Signer` are the seams.
+lab key label. `bflow-claim` is the one treasury act that is built: an
+operator's claim of one channel ([Claim](#claim)). The rest of the treasury
+(key hierarchy, hot caps, claims batching, sweeps, governance through
+BRC-100 wallets, edge authentication to the signer) is not built;
+`keys.Deriver` and `lane.Signer` are the seams.
 
 ## Accounting integration
 
@@ -513,7 +688,9 @@ reconciled period it covers, summary hash) as the input such posting needs.
 | Metering manipulation | Tolerance flags, signed summaries and Merkle proofs as dispute evidence. |
 | Key compromise | Per-period BRC-42 keys; identity keys never on-chain. |
 | Payee disappearance | Counter-signed refund; the payer refunds a matured unsettled leg. |
-| Payer disappearance | The payee's refund-safety trigger settles before the refund matures. |
+| Payer disappearance | The payee's refund-safety trigger settles before the refund matures; `bflow-claim` settles at once. |
+| Re-anchor abandoned | The payee signs first and keeps its best commitment; the payer releases its signature only once it holds the continuation refund; either side gives up on a timeout and the leg settles the ordinary way. |
+| Re-anchor with wrong amounts, keys, lock time or a reused seq | Both sides rebuild the transaction and the refund from the contract and their own state; a signature over anything else does not verify. |
 | Parser attacks | Every wire and file input is bounded before allocation: frames, envelopes, bodies, descriptors, tee responses, faucet traffic, state files, key and schedule files. |
 | Non-canonical keys | Every external key passes the strict gate (bcommon `guard.ParsePubKey` behind `keys.ParsePubKey`) before go-sdk: envelope senders, contract identities, descriptor keys, feed queries, the agent's pinned key. |
 
@@ -523,7 +700,8 @@ reconciled period it covers, summary hash) as the input such posting needs.
 none. A station therefore journals every mutating call it makes on them
 (with the clock and chain tip those calls read) and, on restart, replays the
 journal into fresh cores, then loads its own snapshot (lane counters, replay
-window, gate, pending messages, trigger seeds, settlements). The whole state
+window, gate, pending messages, trigger seeds, settlements, a re-anchor
+under way with its step). The whole state
 file is rewritten atomically after every step and message, and an accepted
 commitment is answered only once it is on disk. SPV checks are journalled
 with the chain's answers (the tip and the merkle roots it confirmed) and
@@ -560,5 +738,9 @@ agrees with the payee every period; the agent holds and then throttles
 during a control outage and recovers; close with seq 0xFFFFFFFF to the
 payee's derived close key, no settlement output reused; settlements conserve
 the cumulative; the gate closes, and the agent verifies the close; the
-refund path on a second channel; the sovereign net summary agreed by both
+refund path on a second channel; on a third channel two settlements by
+cooperative re-anchor with the wallet asked once and the deposit conserved,
+a leg the payer left claimed by the payee once, the whole channel audited
+with no key, and a leaf proven against a re-anchor; the sovereign net
+summary agreed by both
 stations every period; the sovereign halves funded and closed.

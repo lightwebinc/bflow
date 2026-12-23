@@ -53,11 +53,13 @@ type rig struct {
 	sv    *station.Server
 	payer *station.Station
 	pcfg  station.Config
+	qcfg  station.Config
+	dir   string
 	link  *station.Link
 	cum   map[string]uint64
 }
 
-func newRig(t *testing.T, ctx context.Context, payerD, payeeD keys.Deriver, payerChain, payeeChain station.Chain, w station.Wallet) *rig {
+func newRig(t *testing.T, ctx context.Context, payerD, payeeD keys.Deriver, payerChain, payeeChain station.Chain, w station.Wallet, opts ...func(*contract.Contract, *station.Policy)) *rig {
 	t.Helper()
 	start, _ := canon.ParseTime("2026-09-28T00:00:00Z")
 	r := &rig{t: t, ctx: ctx, clock: &testClock{t: start}, cum: map[string]uint64{}}
@@ -70,11 +72,16 @@ func newRig(t *testing.T, ctx context.Context, payerD, payeeD keys.Deriver, paye
 	r.c.Settlement.PrepayCapSat = 1_000
 	r.c.Settlement.MaxUnsettledPeriods = 1_000 // no settlement by elapsed periods: the close settles
 	pol := station.Policy{DepositSat: testDeposit, SettleFeeSat: 300, RefundFeeSat: 200, FundingFeeSat: 100}
+	ppol := pol
+	for _, o := range opts {
+		o(r.c, &ppol)
+	}
 	dir := t.TempDir()
+	r.dir = dir
 	board := enforce.NewBoard(enforce.Throttle{BytesPerSecond: 1000}, r.clock.Now)
 	logf := func(role contract.Role, _ string, e station.Event) { t.Logf("%s %-20s %s", role, e.Kind, e.Detail) }
 	qcfg := station.Config{Role: contract.RolePayee, Deriver: payeeD, Schedules: sch, Chain: payeeChain, Now: r.clock.Now, Board: board, Policy: pol, Log: logf}
-	pcfg := station.Config{Role: contract.RolePayer, Deriver: payerD, Schedules: sch, Chain: payerChain, Now: r.clock.Now, Policy: pol,
+	pcfg := station.Config{Role: contract.RolePayer, Deriver: payerD, Schedules: sch, Chain: payerChain, Now: r.clock.Now, Policy: ppol,
 		Contract: r.c, StatePath: filepath.Join(dir, "payer.json"), Wallet: w, Log: logf}
 	var err error
 	if r.sv, err = station.NewServer(ctx, qcfg, filepath.Join(dir, "payee")); err != nil {
@@ -84,7 +91,7 @@ func newRig(t *testing.T, ctx context.Context, payerD, payeeD keys.Deriver, paye
 	if err := r.sv.Listen("127.0.0.1:0"); err != nil {
 		t.Fatal(err)
 	}
-	r.pcfg = pcfg
+	r.pcfg, r.qcfg = pcfg, qcfg
 	if r.payer, err = station.NewPayer(pcfg); err != nil {
 		t.Fatal(err)
 	}
