@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/enforce"
@@ -35,7 +36,9 @@ import (
 // document. It is sent over the net payer's half-channel lane
 // (NET_SETTLEMENT); the net payee checks it (settle.CheckNetTx), puts it to
 // its own chain, acknowledges it (NET_ACK) and then SPV-verifies it to the
-// contract's confirmation depth.
+// contract's confirmation depth. A change below minimum_settlement_sat is
+// carried forward to a later period, and always paid in the contract's last
+// period and in the final period of a close.
 //
 // Why the half-channels are not funded: a payee keeps every commitment it
 // accepted, and each stays spendable for as long as the funding output is
@@ -44,13 +47,28 @@ import (
 // transactions already paid. Net-settle is therefore the bounded-window
 // discipline DESIGN describes for it ("Genuinely bidirectional value,
 // trusted counterparty | net-settle (fewer TXs, bounded window both
-// ways)"): the exposure is the credit window plus the stale hold.
+// ways)"): the exposure is a credit window plus the stale hold, plus a
+// change carried below the minimum.
 //
-// The net payee's gate reads the net transactions as its control input: a
-// period's net transaction not seen by the period's end plus the close
-// grace plus one credit window is a stale control input, held
-// enforcement.stale_windows credit windows, then throttled, never dropped
-// or escalated for staleness alone.
+// The net payee's gate reads the net transactions as its control input. A
+// period counts as paid only once the net payee has SPV-verified its net
+// transaction to the contract's confirmation depth. Until then the control
+// input is no fresher than the period's end plus the close grace, so it
+// goes stale one credit window later; a stale control input alone (a period
+// not reconciled, a peer that cannot be reached) is held
+// enforcement.stale_windows credit windows, then throttled, never dropped.
+// Non-payment is not an outage: a period the peer pays is overdue once its
+// end plus grace plus one credit window has passed unpaid, or one credit
+// window after its transaction was seen when it is not on chain to depth by
+// then. Once a period has been overdue for the stale_windows hold, the gate
+// evaluates the overdue amount as owed and lapses with the contract's
+// lapse_action (throttle or drop) like any lapse.
+//
+// Delivery: the net payer sends a period's NET_SETTLEMENT at every step
+// until the net payee acknowledges that very transaction (NET_ACK names its
+// txid), even after its own copy is on chain. The net payee acknowledges
+// only a transaction its own chain holds (taken now, or already known), and
+// only once the period's seen state is on file.
 
 // The states of a net ledger period.
 const (
@@ -59,8 +77,8 @@ const (
 	netSent    = "sent"    // built and sent to the peer; not yet acknowledged
 	netAcked   = "acked"   // the peer acknowledged it
 	netAwait   = "await"   // the peer pays; nothing checked yet
-	netSeen    = "seen"    // the peer's transaction checked here and acknowledged
-	netSettled = "settled" // on chain to the contract's confirmation depth
+	netSeen    = "seen"    // the peer's transaction checked, held by the chain, on file and acknowledged
+	netSettled = "settled" // on chain to the contract's confirmation depth (paid)
 )
 
 // netRec is one period of a sovereign station's net ledger, kept in the
@@ -69,9 +87,14 @@ type netRec struct {
 	Period uint64 `json:"period"`
 	// Pos is the cumulative position A over B through the period: the
 	// reconciled floor A owes B less the one B owes A.
-	Pos   int64  `json:"pos"`
-	Payer string `json:"payer"` // "a", "b" or "none"
-	Sat   uint64 `json:"sat"`
+	Pos int64 `json:"pos"`
+	// PaidPos is the position paid through once this period is paid: Pos,
+	// or the earlier paid position when the period's change is below
+	// pricing.minimum_settlement_sat and is carried forward.
+	PaidPos int64  `json:"paid_pos"`
+	Payer   string `json:"payer"` // "a", "b" or "none"
+	Self    bool   `json:"self,omitempty"`
+	Sat     uint64 `json:"sat"`
 	// Doc is the hash of the period's settle.NetPeriod, the payload's
 	// summary_hash.
 	Doc   string `json:"doc"`
@@ -82,14 +105,28 @@ type netRec struct {
 	Raw   string `json:"raw,omitempty"`
 	// Out: this station's own net transaction was taken by its chain.
 	Out bool `json:"out,omitempty"`
+	// Acked: the peer acknowledged this station's own net transaction.
+	Acked bool `json:"acked,omitempty"`
+	// SeenAt: when the peer's net transaction was checked here.
+	SeenAt string `json:"seen_at,omitempty"`
 }
 
 // netBase is the last period of the ledger that is final (nothing to pay,
-// or settled on chain) together with every one before it; only later
-// periods are kept.
+// or settled on chain and, for this station's own payment, acknowledged)
+// together with every one before it; only later periods are kept.
 type netBase struct {
+	Period  uint64 `json:"period"`
+	Pos     int64  `json:"pos"`
+	PaidPos int64  `json:"paid_pos"`
+}
+
+// netClose is a sovereign close under way: the station's paying half closes
+// once every period through Period (the one holding the close time) is
+// recorded and paid.
+type netClose struct {
+	At     string `json:"at"`
+	Reason string `json:"reason"`
 	Period uint64 `json:"period"`
-	Pos    int64  `json:"pos"`
 }
 
 // maxNetDone bounds the final periods kept for reports.
@@ -97,6 +134,12 @@ const maxNetDone = 64
 
 // maxNetInbox bounds the NET_SETTLEMENT bodies a payee half holds unchecked.
 const maxNetInbox = 64
+
+// netInboxAhead is how far past the ledger's next period (plus
+// lookahead_periods) a NET_SETTLEMENT may be: the peer records a period
+// once both halves reconcile it, which may be a step or two before this
+// station does.
+const netInboxAhead = 2
 
 // NetView is one period of a sovereign station's net ledger, for reports
 // and tests.
@@ -109,6 +152,7 @@ type NetView struct {
 	State  string
 	Txid   string
 	Raw    []byte
+	Acked  bool
 }
 
 // netSettleLocked reports whether the station's contract settles by net
@@ -137,6 +181,9 @@ func (s *Station) reconciledAt(n uint64) (floor uint64, hash, root [32]byte, ok 
 // netClosePayerLocked ends a net-settle half on the payer's side: CLOSE, and
 // nothing to settle on the channel (the net transactions settled it).
 func (s *Station) netClosePayerLocked(reason string) error {
+	if s.snap.NetClose == nil {
+		return fmt.Errorf("%w: a net-settle half closes through Sovereign.Close, which pays every period first", ErrNotYet)
+	}
 	if b, err := (&channel.Close{Reason: reason}).Encode(); err == nil {
 		_ = s.sendLocked(channel.TypeClose, b)
 	}
@@ -146,7 +193,7 @@ func (s *Station) netClosePayerLocked(reason string) error {
 }
 
 // onNetSettlementLocked keeps a NET_SETTLEMENT for the sovereign step to
-// check (payee half).
+// check (payee half). One far past the ledger's next period is refused.
 func (s *Station) onNetSettlementLocked(body []byte) {
 	if !s.netSettleLocked() {
 		s.logLocked("lane_refused", "NET_SETTLEMENT on a channel that does not net-settle")
@@ -155,6 +202,10 @@ func (s *Station) onNetSettlementLocked(body []byte) {
 	m, err := channel.DecodeNetSettlement(body)
 	if err != nil {
 		_ = s.faultLocked("net settlement body")
+		return
+	}
+	if limit := max(s.snap.NetNext, 1) + s.c.Settlement.LookaheadPeriods + netInboxAhead; m.Period > limit {
+		s.logLocked("lane_refused", "net settlement for period %d: past period %d, the furthest this station takes now", m.Period, limit)
 		return
 	}
 	if s.snap.NetInbox == nil {
@@ -168,22 +219,36 @@ func (s *Station) onNetSettlementLocked(body []byte) {
 }
 
 // onNetAckLocked marks this station's own net transaction acknowledged
-// (payer half, which keeps the ledger).
+// (payer half, which keeps the ledger). The ack must name that very
+// transaction.
 func (s *Station) onNetAckLocked(body []byte) {
 	m, err := channel.DecodeNetAck(body)
 	if err != nil {
 		_ = s.faultLocked("net ack body")
 		return
 	}
-	if r := s.snap.Net[m.Period]; r != nil && r.State == netSent && r.Txid == m.Txid.String() {
-		r.State = netAcked
-		s.logLocked("net_acked", "period %d: the peer checked net transaction %s", m.Period, short(r.Txid))
+	r := s.snap.Net[m.Period]
+	if r == nil || !r.Self || r.Txid == "" || r.Acked {
+		return
 	}
+	if r.Txid != m.Txid.String() {
+		s.logLocked("net_ack_refused", "period %d: the peer acknowledged %s, this station's net transaction is %s", m.Period, short(m.Txid.String()), short(r.Txid))
+		return
+	}
+	r.Acked = true
+	if r.State == netSent {
+		r.State = netAcked
+	}
+	s.logLocked("net_acked", "period %d: the peer checked net transaction %s", m.Period, short(r.Txid))
+	s.netPutLocked(r)
 }
 
-// evaluateNetLocked runs a net-settle payee half's gate: owed is the net
-// overdue from the peer, and the control input is as fresh as the sovereign
-// step last found it (NetFresh; the acceptance time before any step).
+// evaluateNetLocked runs a net-settle payee half's gate from the input the
+// sovereign step set: once a period has been overdue past the stale hold
+// (NetLapse) the gate is evaluated with the overdue amount owed, and lapses
+// with the contract's lapse_action; otherwise the control input is as fresh
+// as the sovereign step found it (NetFresh; the acceptance time before any
+// step) and nothing is owed.
 func (s *Station) evaluateNetLocked() {
 	now := s.now()
 	if s.saveErr != nil {
@@ -194,12 +259,16 @@ func (s *Station) evaluateNetLocked() {
 	if err != nil {
 		fresh, _ = canon.ParseTime(s.snap.AcceptedAt)
 	}
-	if fresh.After(now) {
+	if fresh.After(now) || s.snap.NetLapse {
 		fresh = now
+	}
+	in := enforce.Inputs{}
+	if s.snap.NetLapse {
+		in.OwedSat = s.snap.NetOverdue
 	}
 	s.gate.ControlSeen(fresh)
 	before := s.gate.Status()
-	after := s.gate.Evaluate(now, enforce.Inputs{OwedSat: s.snap.NetOverdue})
+	after := s.gate.Evaluate(now, in)
 	if before.State != after.State || before.Action != after.Action {
 		s.logLocked("gate", "%s/%s -> %s/%s (net overdue %d sat, control fresh at %s)", before.State, before.Action, after.State, after.Action,
 			s.snap.NetOverdue, canon.FormatTime(fresh))
@@ -211,6 +280,28 @@ func short(s string) string {
 		return s[:12]
 	}
 	return s
+}
+
+// chainHolds reports whether a broadcast's outcome means the chain holds the
+// transaction: taken now, or already known (in its mempool or mined).
+func chainHolds(err error) bool {
+	if err == nil {
+		return true
+	}
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, labchain.ErrKnown.Error()) || strings.Contains(m, "already known") ||
+		strings.Contains(m, "already in the mempool") || strings.Contains(m, "already in mempool") || strings.Contains(m, "already mined")
+}
+
+// chainRefuses reports whether a broadcast's outcome is a final refusal: an
+// input already spent by another transaction (a conflict), or the network's
+// refusal. A transport error or a pending verdict is neither.
+func chainRefuses(err error) bool {
+	if err == nil || chainHolds(err) {
+		return false
+	}
+	m := err.Error()
+	return strings.Contains(m, labchain.ErrDoubleSpend.Error()) || strings.Contains(m, "the network refused the transaction")
 }
 
 // halves names the two half-channels of the link from side A's view.
@@ -234,8 +325,8 @@ func (sv Sovereign) halves() halves {
 // Step is the sovereign station's net settlement work (contract v4
 // net-settle): it records each period both halves have reconciled, pays
 // what this station owes, checks and acknowledges what the peer paid,
-// verifies both on chain, and feeds the payee half's gate its control
-// input. Call it after the halves' own steps.
+// verifies both on chain, feeds the payee half's gate its control input,
+// and completes a close under way. Call it after the halves' own steps.
 func (sv Sovereign) Step(ctx context.Context) error {
 	if err := sv.Check(); err != nil {
 		return err
@@ -248,15 +339,34 @@ func (sv Sovereign) Step(ctx context.Context) error {
 	sv.receive(ctx)
 	sv.confirm(ctx)
 	sv.control()
+	sv.closeIfPaid(ctx)
 	return nil
 }
 
-// record adds each period both halves have reconciled to the ledger.
+// lastPeriod is the contract's last period: the one holding expires_at.
+func lastPeriod(c *contract.Contract) uint64 {
+	n, _ := summary.PeriodOf(c, c.End())
+	return n
+}
+
+// record adds each period both halves have reconciled to the ledger. A
+// period whose change in the position is below the contract's
+// minimum_settlement_sat pays nothing and carries the change forward,
+// except the contract's last period and the final period of a close, which
+// pay everything still carried.
 func (sv Sovereign) record() {
 	h := sv.halves()
+	c := sv.Pays.Contract()
+	minSat, last := c.Pricing.MinimumSettlementSat, lastPeriod(c)
+	defer func() {
+		sv.Pays.mu.Lock()
+		sv.Pays.snap.NetNext, _, _ = sv.Pays.netNextLocked()
+		sv.Pays.mu.Unlock()
+	}()
 	for {
 		sv.Pays.mu.Lock()
-		next, prev := sv.Pays.netNextLocked()
+		next, _, paidPos := sv.Pays.netNextLocked()
+		final := next >= last || (sv.Pays.snap.NetClose != nil && next >= sv.Pays.snap.NetClose.Period)
 		sv.Pays.mu.Unlock()
 		owedAB, hashAB, rootAB, ok1 := h.aToB.reconciledAt(next)
 		owedBA, hashBA, rootBA, ok2 := h.bToA.reconciledAt(next)
@@ -264,13 +374,18 @@ func (sv Sovereign) record() {
 			return
 		}
 		pos := int64(owedAB) - int64(owedBA) //nolint:gosec // both at most the money supply
-		side, sat := settle.NetDue(prev, pos)
+		side, sat := settle.NetDue(paidPos, pos)
+		rec := &netRec{Period: next, Pos: pos, PaidPos: pos, Sat: sat, State: netNone, Payer: "none"}
+		carried := sat > 0 && sat < minSat && !final
+		if carried {
+			side, sat = settle.SideNone, 0
+			rec.Sat, rec.PaidPos = 0, paidPos
+		}
 		doc := settle.NetPeriod{
 			A: h.aKey, B: h.bKey, Period: next, NetSat: sat, Schema: settle.NetPeriodSchema, Payer: "none",
 			AToB: settle.NetHalf{ChannelID: h.aToB.Channel().String(), OwedSat: owedAB, SummaryHash: hex.EncodeToString(hashAB[:]), UsageRoot: hex.EncodeToString(rootAB[:])},
 			BToA: settle.NetHalf{ChannelID: h.bToA.Channel().String(), OwedSat: owedBA, SummaryHash: hex.EncodeToString(hashBA[:]), UsageRoot: hex.EncodeToString(rootBA[:])},
 		}
-		rec := &netRec{Period: next, Pos: pos, Sat: sat, State: netNone, Payer: "none"}
 		root := [32]byte{}
 		switch side {
 		case settle.SideA:
@@ -283,15 +398,15 @@ func (sv Sovereign) record() {
 			return
 		}
 		rec.Doc, rec.Root = hex.EncodeToString(dh[:]), hex.EncodeToString(root[:])
-		selfPays := (side == settle.SideA && h.selfA) || (side == settle.SideB && !h.selfA)
+		rec.Self = (side == settle.SideA && h.selfA) || (side == settle.SideB && !h.selfA)
 		switch {
 		case side == settle.SideNone:
-		case selfPays:
+		case rec.Self:
 			rec.State = netOwe
 		default:
 			rec.State = netAwait
 		}
-		_, end, err := summary.PeriodBounds(sv.Pays.Contract(), next)
+		_, end, err := summary.PeriodBounds(c, next)
 		if err != nil {
 			return
 		}
@@ -299,26 +414,37 @@ func (sv Sovereign) record() {
 		sv.Pays.mu.Lock()
 		sv.Pays.netPutLocked(rec)
 		who := map[string]string{"none": "nobody pays", "a": "A pays", "b": "B pays"}[rec.Payer]
-		sv.Pays.logLocked("net_summary", "period %d: A owes B %d sat, B owes A %d sat (reconciled, cumulative); %s %d sat; summary %s",
-			next, owedAB, owedBA, who, sat, short(rec.Doc))
+		note := ""
+		if carried {
+			note = fmt.Sprintf(" (a change of %d sat, below the %d sat minimum, is carried forward)", pos-paidPos, minSat)
+		}
+		sv.Pays.logLocked("net_summary", "period %d: A owes B %d sat, B owes A %d sat (reconciled, cumulative); %s %d sat%s; summary %s",
+			next, owedAB, owedBA, who, sat, note, short(rec.Doc))
 		sv.Pays.finishLocked()
 		sv.Pays.mu.Unlock()
 	}
 }
 
-// netNextLocked is the next period to record and the position before it.
-func (s *Station) netNextLocked() (uint64, int64) {
+// netNextLocked is the next period to record, the position before it and
+// the position paid through before it.
+func (s *Station) netNextLocked() (next uint64, pos, paidPos int64) {
 	var last uint64
-	var pos int64
 	if b := s.snap.NetBase; b != nil {
-		last, pos = b.Period, b.Pos
+		last, pos, paidPos = b.Period, b.Pos, b.PaidPos
 	}
 	for p, r := range s.snap.Net {
 		if p > last {
-			last, pos = p, r.Pos
+			last, pos, paidPos = p, r.Pos, r.PaidPos
 		}
 	}
-	return last + 1, pos
+	return last + 1, pos, paidPos
+}
+
+// netFinal reports whether a ledger period needs nothing more: nothing to
+// pay, or settled on chain and, when this station paid it, acknowledged by
+// the peer (until then this station keeps sending it).
+func netFinal(r *netRec) bool {
+	return r.State == netNone || (r.State == netSettled && (!r.Self || r.Acked))
 }
 
 // netPutLocked stores rec and moves the base past every final period.
@@ -333,10 +459,10 @@ func (s *Station) netPutLocked(rec *netRec) {
 			base = *s.snap.NetBase
 		}
 		r := s.snap.Net[base.Period+1]
-		if r == nil || (r.State != netNone && r.State != netSettled) {
+		if r == nil || !netFinal(r) {
 			return
 		}
-		s.snap.NetBase = &netBase{Period: r.Period, Pos: r.Pos}
+		s.snap.NetBase = &netBase{Period: r.Period, Pos: r.Pos, PaidPos: r.PaidPos}
 		delete(s.snap.Net, r.Period)
 		s.snap.NetDone = append(s.snap.NetDone, r)
 		if len(s.snap.NetDone) > maxNetDone {
@@ -382,24 +508,22 @@ func hash32Hex(s string) ([32]byte, error) {
 }
 
 // pay builds, broadcasts and sends this station's net transactions, and
-// sends again what the peer has not acknowledged.
+// sends again what the peer has not acknowledged, also after the paying
+// half has closed.
 func (sv Sovereign) pay(ctx context.Context) {
 	s := sv.Pays
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.finishLocked()
-	if s.snap.Closed {
-		return
-	}
 	for _, rec := range s.netRecsLocked() {
-		switch rec.State {
-		case netOwe:
+		switch {
+		case rec.State == netOwe:
 			if s.snap.Withhold {
 				s.logOnceLocked("net withhold", "withhold", "net payment for period %d withheld (lab lapse injection)", rec.Period)
 				continue
 			}
 			s.buildNetLocked(ctx, rec)
-		case netSent:
+		case rec.Self && rec.Txid != "":
 			s.sendNetLocked(ctx, s.snap.Net[rec.Period])
 		}
 	}
@@ -469,58 +593,98 @@ func (s *Station) sendNetLocked(ctx context.Context, r *netRec) {
 		if err != nil {
 			return
 		}
-		if err := s.broadcastLocked(ctx, tx); err != nil && !strings.Contains(err.Error(), labchain.ErrKnown.Error()) {
+		if err := s.broadcastLocked(ctx, tx); !chainHolds(err) {
 			s.logOnceLocked("net broadcast "+r.Txid, "error", "broadcast net transaction %s (sent again next step): %v", short(r.Txid), err)
 		} else {
 			r.Out = true
 		}
 	}
-	if b, err := (&channel.NetSettlement{Period: r.Period, Tx: raw}).Encode(); err == nil {
-		_ = s.sendLocked(channel.TypeNetSettlement, b)
+	if !r.Acked {
+		if b, err := (&channel.NetSettlement{Period: r.Period, Tx: raw}).Encode(); err == nil {
+			_ = s.sendLocked(channel.TypeNetSettlement, b)
+		}
 	}
 }
 
 // receive checks the net transactions the peer sent for the periods it
-// pays, puts each to this station's chain and acknowledges it.
+// pays and puts each to this station's chain. A transaction the chain
+// holds is recorded as seen, the ledger is saved, and only then is it
+// acknowledged. A NET_SETTLEMENT for a period already seen or final here
+// with the same transaction is acknowledged again (the peer missed the
+// first NET_ACK).
 func (sv Sovereign) receive(ctx context.Context) {
 	sv.Pays.mu.Lock()
 	recs := map[uint64]netRec{}
 	for _, r := range sv.Pays.netRecsLocked() {
 		recs[r.Period] = r
 	}
+	done := map[uint64]string{}
+	for _, r := range sv.Pays.snap.NetDone {
+		if !r.Self && r.Txid != "" {
+			done[r.Period] = r.Txid
+		}
+	}
+	basePeriod := uint64(0)
+	if b := sv.Pays.snap.NetBase; b != nil {
+		basePeriod = b.Period
+	}
 	sv.Pays.mu.Unlock()
 
-	q := sv.Paid
-	type seen struct {
+	type checked struct {
 		period    uint64
 		txid, raw string
 		why       string
+		again     bool // acknowledged before: acknowledge again
 	}
-	var out []seen
-	basePeriod := sv.netBasePeriod()
+	var out []checked
+	q := sv.Paid
 	q.mu.Lock()
 	for p, txHex := range q.snap.NetInbox {
 		rec, ok := recs[p]
 		if !ok {
 			if p <= basePeriod {
 				delete(q.snap.NetInbox, p) // already final here
+				if id := txidOfHex(txHex); id != "" && id == done[p] {
+					out = append(out, checked{period: p, txid: id, again: true})
+				}
 			}
 			continue // not reconciled here yet: kept
 		}
 		delete(q.snap.NetInbox, p)
-		if rec.State != netAwait {
+		switch rec.State {
+		case netAwait:
+		case netSeen, netSettled:
+			if !rec.Self && rec.Txid != "" && txidOfHex(txHex) == rec.Txid {
+				out = append(out, checked{period: p, txid: rec.Txid, again: true})
+			}
+			continue
+		default:
 			continue
 		}
 		why, txid := q.checkNetLocked(ctx, rec, txHex)
-		out = append(out, seen{period: p, txid: txid, raw: txHex, why: why})
+		out = append(out, checked{period: p, txid: txid, raw: txHex, why: why})
 	}
 	q.finishLocked()
 	q.mu.Unlock()
+	if len(out) == 0 {
+		return
+	}
 
+	// The seen state on file before any acknowledgment leaves: a payee
+	// that crashed between the two would otherwise have acknowledged a
+	// period it no longer knows was paid, and the payer stops sending it.
+	type ack struct {
+		period uint64
+		txid   string
+	}
+	var acks []ack
 	sv.Pays.mu.Lock()
-	defer sv.Pays.mu.Unlock()
-	defer sv.Pays.finishLocked()
+	now := canon.FormatTime(sv.Pays.now())
 	for _, o := range out {
+		if o.again {
+			acks = append(acks, ack{o.period, o.txid})
+			continue
+		}
 		r := sv.Pays.snap.Net[o.period]
 		if r == nil || r.State != netAwait {
 			continue
@@ -529,24 +693,48 @@ func (sv Sovereign) receive(ctx context.Context) {
 			sv.Pays.logLocked("net_refused", "period %d: the peer's net transaction is refused: %s", o.period, o.why)
 			continue
 		}
-		r.State, r.Txid, r.Raw = netSeen, o.txid, o.raw
+		r.State, r.Txid, r.Raw, r.SeenAt = netSeen, o.txid, o.raw, now
 		sv.Pays.logLocked("net_seen", "period %d: the peer's net transaction %s pays %d sat to this station's key %q", o.period, short(o.txid), r.Sat, keys.NetKeyID(sv.Paid.ch, o.period))
+		acks = append(acks, ack{o.period, o.txid})
+	}
+	err := sv.Pays.durableLocked()
+	sv.Pays.signalLocked()
+	sv.Pays.mu.Unlock()
+	if err != nil || len(acks) == 0 {
+		return // nothing acknowledged: the peer sends again
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer q.finishLocked()
+	for _, a := range acks {
+		id, err := chainhash.NewHashFromHex(a.txid)
+		if err != nil {
+			continue
+		}
+		if b, err := (&channel.NetAck{Period: a.period, Txid: *id}).Encode(); err == nil {
+			_ = q.sendLocked(channel.TypeNetAck, b)
+		}
 	}
 }
 
-func (sv Sovereign) netBasePeriod() uint64 {
-	sv.Pays.mu.Lock()
-	defer sv.Pays.mu.Unlock()
-	if b := sv.Pays.snap.NetBase; b != nil {
-		return b.Period
+// txidOfHex is the txid of a transaction in hex, or "".
+func txidOfHex(txHex string) string {
+	raw, err := hex.DecodeString(txHex)
+	if err != nil {
+		return ""
 	}
-	return 0
+	tx, err := transaction.NewTransactionFromBytes(raw)
+	if err != nil || !bytes.Equal(tx.Bytes(), raw) {
+		return ""
+	}
+	return tx.TxID().String()
 }
 
 // checkNetLocked checks the peer's net transaction of period rec on this
-// payee half (the half the peer pays on), puts it to the chain and
-// acknowledges it. It returns why it was refused ("" when it checks) and
-// its txid.
+// payee half (the half the peer pays on) and puts it to the chain. It
+// returns why it was refused ("" when it checks and the chain holds it) and
+// its txid. It acknowledges nothing (receive does, once the seen state is
+// on file).
 func (s *Station) checkNetLocked(ctx context.Context, rec netRec, txHex string) (why, txid string) {
 	raw, err := hex.DecodeString(txHex)
 	if err != nil {
@@ -554,7 +742,7 @@ func (s *Station) checkNetLocked(ctx context.Context, rec netRec, txHex string) 
 	}
 	tx, err := transaction.NewTransactionFromBytes(raw)
 	if err != nil || !bytes.Equal(tx.Bytes(), raw) {
-		return "not a transaction", ""
+		return "not a transaction in canonical bytes", ""
 	}
 	txid = tx.TxID().String()
 	key, err := keys.PayeeNetKey(s.cfg.Deriver, s.peer, s.ch, rec.Period)
@@ -569,18 +757,18 @@ func (s *Station) checkNetLocked(ctx context.Context, rec netRec, txHex string) 
 		return err.Error(), txid
 	}
 	// This side puts it to its own chain too: what the peer only sent here
-	// would not settle anything.
-	if err := s.broadcastLocked(ctx, tx); err != nil && !strings.Contains(err.Error(), labchain.ErrKnown.Error()) {
-		s.logLocked("net_broadcast", "period %d: net transaction %s not taken by this side's chain yet: %v", rec.Period, short(txid), err)
-	}
-	if b, err := (&channel.NetAck{Period: rec.Period, Txid: *tx.TxID()}).Encode(); err == nil {
-		_ = s.sendLocked(channel.TypeNetAck, b)
+	// would not settle anything. A transaction the chain does not hold is
+	// not acknowledged; the peer sends it again.
+	if err := s.broadcastLocked(ctx, tx); !chainHolds(err) {
+		return fmt.Sprintf("this side's chain does not take it: %v", err), txid
 	}
 	return "", txid
 }
 
 // confirm SPV-verifies to the contract's confirmation depth each net
-// transaction this station sent or checked.
+// transaction this station sent or checked. A checked transaction that
+// does not verify, or that the chain refuses for good (a conflict) while
+// it is not yet mined, returns its period to awaiting.
 func (sv Sovereign) confirm(ctx context.Context) {
 	s := sv.Pays
 	s.mu.Lock()
@@ -588,19 +776,30 @@ func (sv Sovereign) confirm(ctx context.Context) {
 	defer s.finishLocked()
 	depth := uint32(s.c.Settlement.ConfirmationDepth)
 	for _, rec := range s.netRecsLocked() {
-		if rec.State != netSent && rec.State != netAcked && rec.State != netSeen {
-			continue
-		}
-		if rec.State != netSeen && !rec.Out {
+		switch {
+		case rec.State == netSeen:
+		case rec.Self && (rec.State == netSent || rec.State == netAcked) && rec.Out:
+		default:
 			continue
 		}
 		id, err := chainhash.NewHashFromHex(rec.Txid)
 		if err != nil {
 			continue
 		}
+		r := s.snap.Net[rec.Period]
 		beef, err := s.cfg.Chain.AtomicBEEF(ctx, *id)
 		if err != nil {
-			continue // not served yet
+			// Not served yet. A seen transaction the chain now refuses
+			// (its inputs spent by another) will never be.
+			if rec.State == netSeen {
+				if raw, derr := hex.DecodeString(rec.Raw); derr == nil {
+					if _, serr := s.cfg.Chain.Submit(ctx, raw); chainRefuses(serr) {
+						s.logLocked("net_conflict", "period %d: the peer's net transaction %s is refused by the chain: %v; awaiting payment again", rec.Period, short(rec.Txid), serr)
+						r.State, r.Txid, r.Raw, r.SeenAt = netAwait, "", "", ""
+					}
+				}
+			}
+			continue
 		}
 		p, err := settle.VerifyAtomicBEEF(ctx, beef, id, s.cfg.Chain, depth)
 		switch {
@@ -609,26 +808,29 @@ func (sv Sovereign) confirm(ctx context.Context) {
 		case err != nil:
 			s.logOnceLocked("net spv "+rec.Txid, "error", "period %d: net transaction %s does not verify: %v", rec.Period, short(rec.Txid), err)
 			if rec.State == netSeen {
-				r := s.snap.Net[rec.Period]
-				r.State, r.Txid, r.Raw = netAwait, "", ""
+				r.State, r.Txid, r.Raw, r.SeenAt = netAwait, "", "", ""
 			}
 			continue
 		}
-		r := s.snap.Net[rec.Period]
-		r.State = netSettled
+		r.State, r.Out = netSettled, true
 		s.logLocked("net_settled", "period %d: net transaction %s at height %d, %d confirmation(s), verified by SPV", rec.Period, short(rec.Txid), p.BlockHeight, p.Confirmations)
 		s.netPutLocked(r)
 	}
 }
 
-// control sets the payee half's gate input: the net overdue from the peer,
-// and the time its control input was last fresh, which is never later than
-// the end plus grace of the oldest closed period the peer has not yet been
-// seen to settle.
+// control sets the payee half's gate input. The control input is fresh no
+// later than the end plus grace of the oldest closed period the peer pays
+// (or not yet recorded) that is not yet settled on chain. A period the
+// peer pays is overdue once its due time passes unpaid, or one credit
+// window after its transaction was seen if that is not on chain to depth by
+// then; past the stale hold from the first overdue moment the gate lapses
+// on the overdue amount.
 func (sv Sovereign) control() {
 	now := sv.Paid.now()
 	c := sv.Paid.Contract()
 	grace := sv.Paid.cfg.Policy.Grace
+	terms := enforce.TermsOf(c)
+	window, hold := terms.CreditWindow(), terms.StaleHold()
 	sv.Pays.mu.Lock()
 	base := uint64(0)
 	if b := sv.Pays.snap.NetBase; b != nil {
@@ -638,8 +840,10 @@ func (sv Sovereign) control() {
 	for _, r := range sv.Pays.netRecsLocked() {
 		recs[r.Period] = r
 	}
+	next, _, _ := sv.Pays.netNextLocked()
 	sv.Pays.mu.Unlock()
 	fresh, overdue := now, uint64(0)
+	var since time.Time
 	capped := false
 	for m := base + 1; ; m++ {
 		_, end, err := summary.PeriodBounds(c, m)
@@ -647,15 +851,26 @@ func (sv Sovereign) control() {
 			break
 		}
 		r, ok := recs[m]
-		if ok && r.State != netAwait {
+		if ok && r.State != netAwait && r.State != netSeen {
 			continue
 		}
 		if !capped {
 			fresh, capped = end.Add(grace), true
 		}
-		if ok {
-			if due, err := canon.ParseTime(r.Due); err == nil && now.After(due) {
-				overdue += r.Sat
+		if !ok {
+			continue
+		}
+		at, err := canon.ParseTime(r.Due)
+		if err != nil {
+			continue
+		}
+		if seen, err := canon.ParseTime(r.SeenAt); r.State == netSeen && err == nil && seen.Add(window).Before(at) {
+			at = seen.Add(window)
+		}
+		if now.After(at) {
+			overdue += r.Sat
+			if since.IsZero() || at.Before(since) {
+				since = at
 			}
 		}
 	}
@@ -663,7 +878,8 @@ func (sv Sovereign) control() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer q.finishLocked()
-	q.snap.NetFresh, q.snap.NetOverdue = canon.FormatTime(fresh), overdue
+	q.snap.NetFresh, q.snap.NetOverdue, q.snap.NetNext = canon.FormatTime(fresh), overdue, next
+	q.snap.NetLapse = overdue > 0 && now.After(since.Add(hold))
 	if !q.snap.Closed && q.snap.Status == StatusAccepted {
 		q.evaluateNetLocked()
 		q.boardLocked()
@@ -683,7 +899,7 @@ func (sv Sovereign) Ledger() []NetView {
 	}
 	for _, r := range append(recs, sv.Pays.netRecsLocked()...) {
 		raw, _ := hex.DecodeString(r.Raw)
-		out = append(out, NetView{Period: r.Period, Pos: r.Pos, Payer: r.Payer, Sat: r.Sat, Doc: r.Doc, State: r.State, Txid: r.Txid, Raw: raw})
+		out = append(out, NetView{Period: r.Period, Pos: r.Pos, Payer: r.Payer, Sat: r.Sat, Doc: r.Doc, State: r.State, Txid: r.Txid, Raw: raw, Acked: r.Acked})
 	}
 	return out
 }
@@ -702,12 +918,75 @@ func (sv Sovereign) NetThrough() (uint64, int64) {
 // SideA reports whether this station is side A of the link.
 func (sv Sovereign) SideA() bool { return sv.halves().selfA }
 
-// Close ends this station's paying half (its peer ends the other). Net
-// settlement of the closed periods should be final first (NetThrough):
-// a closed half handles no more net messages.
+// Close ends this station's paying half (its peer ends the other). Under
+// net-settle the close is a process: the final period is the one holding
+// the close time; once every period through it is reconciled on both
+// halves, recorded and paid (the final one pays whatever change is still
+// carried below the minimum), the paying half closes. Until then the
+// halves stay open and later Steps carry the close on (Closing reports
+// it). A closed paying half still sends its net transactions until the
+// peer acknowledges each.
 func (sv Sovereign) Close(ctx context.Context, reason string) error {
 	if err := sv.Check(); err != nil {
 		return err
 	}
-	return sv.Pays.Close(ctx, reason)
+	if !sv.Pays.Contract().NetSettle() {
+		return sv.Pays.Close(ctx, reason)
+	}
+	s := sv.Pays
+	s.mu.Lock()
+	if s.snap.Closed || s.snap.Status != StatusAccepted {
+		st := s.snap.Status
+		s.mu.Unlock()
+		return fmt.Errorf("%w: channel is %s", ErrNotYet, st)
+	}
+	if s.snap.NetClose == nil {
+		now := s.now()
+		n, ok := summary.PeriodOf(s.c, now)
+		if !ok {
+			n = 0
+		}
+		n = min(n, lastPeriod(s.c))
+		s.snap.NetClose = &netClose{At: canon.FormatTime(now), Reason: reason, Period: n}
+		s.logLocked("net_close", "closing (%s): the half closes once every period through %d is recorded and paid", reason, n)
+	}
+	s.finishLocked()
+	s.mu.Unlock()
+	return sv.Step(ctx)
+}
+
+// Closing reports whether a sovereign close is under way and not yet
+// done, and its final period.
+func (sv Sovereign) Closing() (bool, uint64) {
+	sv.Pays.mu.Lock()
+	defer sv.Pays.mu.Unlock()
+	if cl := sv.Pays.snap.NetClose; cl != nil && !sv.Pays.snap.Closed {
+		return true, cl.Period
+	}
+	return false, 0
+}
+
+// closeIfPaid closes the paying half once a close under way has every
+// period through its final one recorded and paid (built and sent).
+func (sv Sovereign) closeIfPaid(ctx context.Context) {
+	s := sv.Pays
+	s.mu.Lock()
+	cl := s.snap.NetClose
+	if cl == nil || s.snap.Closed {
+		s.mu.Unlock()
+		return
+	}
+	next, _, _ := s.netNextLocked()
+	pending := next <= cl.Period
+	for _, r := range s.snap.Net {
+		if r.State == netOwe {
+			pending = true
+		}
+	}
+	reason := cl.Reason
+	s.mu.Unlock()
+	if pending {
+		return
+	}
+	_ = s.Close(ctx, reason)
 }

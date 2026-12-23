@@ -93,9 +93,9 @@ func newNetLink(t *testing.T, mutate func(*contract.Contract)) *netLink {
 			mutate(c)
 		}
 		qcfg := Config{Role: contract.RolePayee, Deriver: to, Schedules: sch, Chain: client, Now: l.clock.Now, Policy: pol,
-			Board: enforce.NewBoard(enforce.Throttle{BytesPerSecond: 1000}, l.clock.Now)}
+			Board: enforce.NewBoard(enforce.Throttle{BytesPerSecond: 1000}, l.clock.Now), NetSettle: true}
 		pcfg := Config{Role: contract.RolePayer, Deriver: from, Schedules: sch, Chain: client, Now: l.clock.Now, Policy: pol,
-			Contract: c, StatePath: filepath.Join(dir, label+"-payer.json"), Wallet: &LabWallet{D: from, F: faucet}}
+			Contract: c, StatePath: filepath.Join(dir, label+"-payer.json"), Wallet: &LabWallet{D: from, F: faucet}, NetSettle: true}
 		h := &netHalf{c: c}
 		var err error
 		if h.sv, err = NewServer(ctx, qcfg, filepath.Join(dir, label+"-payee")); err != nil {
@@ -232,7 +232,7 @@ func TestNetSettle(t *testing.T) {
 	l.next(900_000, 300_000) // A pays
 	l.next(100_000, 100_000) // the net position is unchanged: nothing to pay
 	l.next(0, 900_000)       // reversal: B pays
-	l.next(500_000, 0)       // A pays again
+	l.next(700_000, 0)       // A pays again
 	want := []string{"A", "none", "B", "A"}
 	var signed int64
 	keysSeen := map[string]bool{}
@@ -291,14 +291,18 @@ func TestNetSettle(t *testing.T) {
 			t.Fatalf("gate %+v", g)
 		}
 	}
-	// Close: each station ends its paying half; the peer's payee half
-	// closes its gate.
+	// Close: each station ends its paying half once the period holding the
+	// close time is reconciled, recorded and paid; the peer's payee half
+	// then closes its gate.
 	for _, s := range []Sovereign{l.stA, l.stB} {
 		if err := s.Close(l.ctx, "link_end"); err != nil {
 			t.Fatal(err)
 		}
+		if closing, final := s.Closing(); !closing || final != 5 || s.Pays.Info().Closed {
+			t.Fatalf("closing %v through %d", closing, final)
+		}
 	}
-	l.step()
+	l.next(0, 0)
 	for _, s := range []Sovereign{l.stA, l.stB} {
 		if !s.Pays.Info().Closed || !s.Paid.Info().Closed || s.Paid.Gate().Status().State != enforce.StateClosed {
 			t.Fatalf("not closed: %+v", s.Paid.Info())
@@ -386,55 +390,112 @@ func (s *Station) reconciledRoot(n uint64) ([32]byte, [32]byte, bool) {
 	return r, h, ok
 }
 
-// TestNetSettleStale: a net payer that does not pay leaves the net payee's
+// TestNetSettleUnpaid: a net payer that does not pay leaves the net payee's
 // control input stale at the period's end plus grace plus one credit
-// window; the gate holds stale_windows credit windows, then throttles, and
-// never drops or escalates; the payment restores funded at once.
-func TestNetSettleStale(t *testing.T) {
+// window, which is also when the period is overdue. The gate holds
+// stale_windows credit windows, then lapses on the overdue amount with the
+// contract's lapse_action (drop here): non-payment is not an outage. The
+// payment restores funded at once. Run with lookahead_periods 1 and 2 (a
+// credit window of one and of two periods).
+func TestNetSettleUnpaid(t *testing.T) {
+	for _, lookahead := range []uint64{1, 2} {
+		t.Run(fmt.Sprintf("lookahead %d", lookahead), func(t *testing.T) {
+			const windows = 2
+			l := newNetLink(t, func(c *contract.Contract) {
+				c.Enforcement.StaleWindows = windows
+				c.Enforcement.LapseAction = contract.LapseDrop
+				c.Settlement.LookaheadPeriods = lookahead
+			})
+			if !l.stA.SideA() {
+				t.Skip("lab keys: station a sorts second")
+			}
+			l.stA.Pays.SetWithhold(l.ctx, true)
+			l.next(900_000, 300_000) // A owes
+			gate := l.stB.Paid.Gate()
+			c := l.ab.c
+			_, end, _ := summary.PeriodBounds(c, 1)
+			grace := l.stB.Paid.cfg.Policy.Grace
+			window := enforce.TermsOf(c).CreditWindow()
+			if window != time.Duration(lookahead)*c.Period() {
+				t.Fatalf("credit window %s", window)
+			}
+			due := end.Add(grace + window)
+			at := func(t0 time.Time) enforce.Status {
+				l.clock.Set(t0)
+				l.step()
+				return gate.Status()
+			}
+			if st := at(due.Add(-time.Second)); st.Stale || st.Action != enforce.ActionFunded {
+				t.Fatalf("before the net is due: %+v", st)
+			}
+			if st := at(due.Add(time.Second)); !st.Stale || st.Action != enforce.ActionFunded {
+				t.Fatalf("stale, within the hold: %+v", st)
+			}
+			if st := at(due.Add(windows*window - time.Second)); !st.Stale || st.Action != enforce.ActionFunded {
+				t.Fatalf("end of the hold: %+v", st)
+			}
+			st := at(due.Add(windows*window + time.Second))
+			if st.State != enforce.StateLapsed || st.Action != enforce.ActionDropped || st.Reason != enforce.ReasonLapse || st.Inputs.OwedSat != l.view(l.stB, 1).Sat {
+				t.Fatalf("past the hold, unpaid: %+v", st)
+			}
+			// The payer pays (and the periods since net to nothing): funded at once.
+			l.stA.Pays.SetWithhold(l.ctx, false)
+			l.step()
+			if st := gate.Status(); st.Action != enforce.ActionFunded {
+				t.Fatalf("after the payment: %+v", st)
+			}
+		})
+	}
+}
+
+// TestNetSettleStaleOnly: the peer cannot be reached, so no period is
+// reconciled and nothing is overdue. The net payee's gate holds
+// stale_windows credit windows, then throttles, and never drops or
+// escalates, even under lapse_action drop.
+func TestNetSettleStaleOnly(t *testing.T) {
 	const windows = 2
 	l := newNetLink(t, func(c *contract.Contract) {
 		c.Enforcement.StaleWindows = windows
 		c.Enforcement.LapseAction = contract.LapseDrop
 	})
-	if !l.stA.SideA() {
-		t.Skip("lab keys: station a sorts second")
-	}
-	l.stA.Pays.SetWithhold(l.ctx, true)
-	l.next(900_000, 300_000) // A owes
 	gate := l.stB.Paid.Gate()
 	c := l.ab.c
 	_, end, _ := summary.PeriodBounds(c, 1)
 	grace := l.stB.Paid.cfg.Policy.Grace
 	window := enforce.TermsOf(c).CreditWindow()
-	due := end.Add(grace + window)
+	stale := end.Add(grace + window)
+	// Only station B runs: A's payer, A's payee server and A's sovereign
+	// step are down.
 	at := func(t0 time.Time) enforce.Status {
 		l.clock.Set(t0)
-		l.step()
+		for i := 0; i < 2; i++ {
+			l.ab.sv.Step(l.ctx)
+			l.ba.payer.Step(l.ctx)
+			l.quiesce()
+			if err := l.stB.Step(l.ctx); err != nil {
+				t.Fatal(err)
+			}
+			l.quiesce()
+		}
 		return gate.Status()
 	}
-	if st := at(due.Add(-time.Second)); st.Stale || st.Action != enforce.ActionFunded {
-		t.Fatalf("before the net is due: %+v", st)
+	if st := at(stale.Add(-time.Second)); st.Stale || st.Action != enforce.ActionFunded {
+		t.Fatalf("before stale: %+v", st)
 	}
-	if st := at(due.Add(time.Second)); !st.Stale || st.Action != enforce.ActionFunded {
-		t.Fatalf("stale, within the hold: %+v", st)
-	}
-	if st := at(due.Add(windows*window - time.Second)); !st.Stale || st.Action != enforce.ActionFunded {
+	if st := at(stale.Add(windows*window - time.Second)); !st.Stale || st.Action != enforce.ActionFunded {
 		t.Fatalf("end of the hold: %+v", st)
 	}
-	st := at(due.Add(windows*window + time.Second))
-	if st.Action != enforce.ActionThrottled || st.Reason != enforce.ReasonControlStale || st.Inputs.OwedSat != l.view(l.stB, 1).Sat {
+	st := at(stale.Add(windows*window + time.Second))
+	if st.Action != enforce.ActionThrottled || st.Reason != enforce.ReasonControlStale || st.Inputs.OwedSat != 0 {
 		t.Fatalf("past the hold: %+v", st)
 	}
 	for i := 0; i < 10; i++ {
-		if st = at(l.clock.Now().Add(window)); st.Action == enforce.ActionDropped || st.State == enforce.StateDelinquent {
-			t.Fatalf("staleness dropped or escalated: %+v", st)
+		if st = at(l.clock.Now().Add(window)); st.Action != enforce.ActionThrottled || st.State != enforce.StateFunded {
+			t.Fatalf("staleness dropped, lapsed or escalated: %+v", st)
 		}
 	}
-	// The payer pays (and the periods since net to nothing): funded at once.
-	l.stA.Pays.SetWithhold(l.ctx, false)
-	l.step()
-	if st := gate.Status(); st.Action != enforce.ActionFunded {
-		t.Fatalf("after the payment: %+v", st)
+	if len(l.stB.Ledger()) != 0 {
+		t.Fatalf("a period was recorded with the peer down: %+v", l.stB.Ledger())
 	}
 }
 

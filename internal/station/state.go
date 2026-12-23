@@ -546,12 +546,19 @@ type snapshot struct {
 	Net     map[uint64]*netRec `json:"net,omitempty"`
 	NetBase *netBase           `json:"net_base,omitempty"`
 	NetDone []*netRec          `json:"net_done,omitempty"` // the recent final periods, for reports
+	// NetClose: the sovereign close under way (net.go).
+	NetClose *netClose `json:"net_close,omitempty"`
+	// NetNext: both halves of a net-settle link, the ledger's next period
+	// to record (set by the sovereign step). Reconciled results from it on
+	// are never pruned, and a NET_SETTLEMENT far past it is refused.
+	NetNext uint64 `json:"net_next,omitempty"`
 	// NetInbox: a net-settle payee half, NET_SETTLEMENT transactions (hex)
-	// by period, not yet checked. NetFresh and NetOverdue are its gate's
-	// net control input, set by the sovereign step.
+	// by period, not yet checked. NetFresh, NetOverdue and NetLapse are its
+	// gate's net control input, set by the sovereign step.
 	NetInbox   map[uint64]string `json:"net_inbox,omitempty"`
 	NetFresh   string            `json:"net_fresh,omitempty"`
 	NetOverdue uint64            `json:"net_overdue,omitempty"`
+	NetLapse   bool              `json:"net_lapse,omitempty"`
 }
 
 func newSnapshot() snapshot {

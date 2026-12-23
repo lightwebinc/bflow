@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"sort"
 	"strings"
@@ -37,6 +38,10 @@ var (
 	ErrNotYet  = errors.New("station: not in a state that allows this")
 	ErrPolicy  = errors.New("station: refused by policy")
 	ErrWaiting = errors.New("station: condition not reached")
+	// ErrNetSettleDaemon refuses a net-settle contract in a process that
+	// runs no Sovereign step (Config.NetSettle), such as bflow-payer and
+	// bflow-payee.
+	ErrNetSettleDaemon = errors.New("a net-settle contract needs a sovereign station that runs the net settlement step; bflow-payer and bflow-payee do not, so it is refused")
 )
 
 // Status values.
@@ -234,6 +239,12 @@ type Config struct {
 	Freshness time.Duration // lane freshness window (default lane.DefaultFreshness)
 	// Log receives report events as they happen (optional).
 	Log func(role contract.Role, channel string, e Event)
+	// NetSettle declares that the process runs a Sovereign step for each
+	// net-settle channel (contract v4 discipline net-settle). A net-settle
+	// half has no legs and no commitments: without the sovereign step
+	// nothing pays it and its gate has no control input, so a station
+	// without NetSettle refuses a net-settle contract (ErrConfig).
+	NetSettle bool
 }
 
 // Station is one side of one channel: a payer (consumer, publisher, or a
@@ -376,6 +387,9 @@ func newStation(cfg Config, c *contract.Contract) (*Station, error) {
 	}
 	if role != cfg.Role {
 		return nil, fmt.Errorf("%w: deriver is the contract's %s, configured as %s", ErrConfig, role, cfg.Role)
+	}
+	if c.NetSettle() && !cfg.NetSettle {
+		return nil, fmt.Errorf("%w: %w", ErrConfig, ErrNetSettleDaemon)
 	}
 	s := &Station{cfg: cfg, role: role, trig: map[uint32]*settle.Trigger{}, results: map[uint64]*reconcile.Result{},
 		changed: make(chan struct{}), snap: newSnapshot(), openSeen: map[uint32]bool{}}
@@ -624,6 +638,13 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 	s.replaying, s.replayAt = false, time.Time{}
 	s.ops = sf.Ops
 	s.snap = sf.Snap
+	if s.c.NetSettle() {
+		var latest uint64
+		for k := range s.results {
+			latest = max(latest, k)
+		}
+		s.pruneResults(latest)
+	}
 	// A chain that sends a transaction with its parents attached is told
 	// again of every wallet coin on file, so that a funding transaction
 	// still to be sent does not depend on the chain view for its parent.
@@ -989,7 +1010,11 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 	s.inConn = conn
 	defer func() { s.inConn = nil }()
 	s.handled++
-	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled) {
+	// A closed channel still takes LEG_SETTLED, and a closed net-settle half
+	// still takes the net messages: the payer sends each net transaction
+	// until the payee acknowledges it, close or no close.
+	netMsg := e.Type == channel.TypeNetSettlement || e.Type == channel.TypeNetAck
+	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && !(netMsg && s.netSettleLocked())) {
 		return
 	}
 	if s.role == contract.RolePayer {
@@ -1188,8 +1213,25 @@ func (s *Station) reconcileLocked(ctx context.Context) {
 
 func (s *Station) keepResult(res *reconcile.Result) {
 	s.results[res.Period] = res
+	s.pruneResults(res.Period)
+}
+
+// pruneResults drops the results more than maxResults periods before
+// latest. A net-settle half keeps every result from its ledger's next
+// period on (NetNext): the net ledger records a period only once both
+// halves have reconciled it, and one half may lag the other by any number
+// of periods. While a journal replays the ledger is not known yet, so
+// nothing is pruned until Restore has the snapshot.
+func (s *Station) pruneResults(latest uint64) {
+	keepFrom := uint64(math.MaxUint64)
+	if s.c.NetSettle() {
+		if s.replaying {
+			return
+		}
+		keepFrom = max(s.snap.NetNext, 1)
+	}
 	for k := range s.results {
-		if k+maxResults <= res.Period {
+		if k+maxResults <= latest && k < keepFrom {
 			delete(s.results, k)
 		}
 	}
