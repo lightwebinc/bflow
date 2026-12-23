@@ -38,6 +38,7 @@ func TestWireRoundTrips(t *testing.T) {
 	o, a, f, cm := sampleOpen(), &OpenAck{Leg: 3, PayeeRefundSig: []byte{0x30, 0x06}}, &Funded{Leg: 1, AtomicBEEF: []byte{1, 1, 1, 1, 9}}, sampleCommitment()
 	ns, na := &NetSettlement{Period: 7, Tx: []byte{1, 0, 0, 0}}, &NetAck{Period: 7, Txid: chainhash.Hash(h32("net"))}
 	cn := &Close{Reason: "link_end", FinalPeriod: 12}
+	nr := &NetRefused{Period: 7, Txid: chainhash.Hash(h32("net")), Reason: "the chain refuses it"}
 	r, si, ls, cl := &CommitmentResult{Seq: 17, Reason: ResultAccepted}, &SettleIntent{Leg: 4}, &LegSettled{Leg: 4, Seq: 99, Txid: chainhash.Hash(h32("tx"))}, &Close{Reason: "contract_end"}
 	for name, c := range map[string]codec{
 		"open":       {o, o.Encode, func(b []byte) (any, error) { return DecodeOpen(b) }},
@@ -51,6 +52,7 @@ func TestWireRoundTrips(t *testing.T) {
 		"close note": {cn, cn.Encode, func(b []byte) (any, error) { return DecodeClose(b) }},
 		"net":        {ns, ns.Encode, func(b []byte) (any, error) { return DecodeNetSettlement(b) }},
 		"net ack":    {na, na.Encode, func(b []byte) (any, error) { return DecodeNetAck(b) }},
+		"net refuse": {nr, nr.Encode, func(b []byte) (any, error) { return DecodeNetRefused(b) }},
 	} {
 		b, err := c.encode()
 		if err != nil {
@@ -122,6 +124,14 @@ func TestWireRefusals(t *testing.T) {
 	}
 	if _, err := DecodeNetAck([]byte(`{"period":0,"txid":"` + strings.Repeat("00", 32) + `"}`)); !errors.Is(err, ErrWire) {
 		t.Fatalf("net ack period 0: %v", err)
+	}
+	if _, err := DecodeNetRefused([]byte(`{"period":0,"reason":"","txid":"` + strings.Repeat("00", 32) + `"}`)); !errors.Is(err, ErrWire) {
+		t.Fatalf("net refused period 0: %v", err)
+	}
+	if b, err := (&NetRefused{Period: 1, Reason: strings.Repeat("x", 300)}).Encode(); err != nil {
+		t.Fatal(err)
+	} else if m, err := DecodeNetRefused(b); err != nil || len(m.Reason) != MaxNetRefusedReason {
+		t.Fatalf("long reason: %v %d", err, len(m.Reason))
 	}
 	if _, err := (&Close{Reason: "Bad Reason"}).Encode(); !errors.Is(err, ErrWire) {
 		t.Fatalf("close reason: %v", err)

@@ -3,6 +3,8 @@ package channel
 import (
 	"encoding/hex"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -406,4 +408,45 @@ func DecodeNetAck(b []byte) (*NetAck, error) {
 		return nil, wireErr("net ack period 0")
 	}
 	return &NetAck{Period: w.Period, Txid: txid}, nil
+}
+
+// MaxNetRefusedReason bounds NET_REFUSED's reason (UTF-8 bytes).
+const MaxNetRefusedReason = 256
+
+type netRefusedWire struct {
+	Period uint64 `json:"period"`
+	Reason string `json:"reason"`
+	Txid   string `json:"txid"`
+}
+
+// Encode writes NET_REFUSED's canonical body; a reason past
+// MaxNetRefusedReason bytes is cut there.
+func (n *NetRefused) Encode() ([]byte, error) {
+	if n.Period < 1 {
+		return nil, wireErr("net refused period 0")
+	}
+	r := n.Reason
+	if len(r) > MaxNetRefusedReason {
+		r = strings.ToValidUTF8(r[:MaxNetRefusedReason], "")
+	}
+	return canon.Marshal(netRefusedWire{Period: n.Period, Reason: r, Txid: n.Txid.String()})
+}
+
+// DecodeNetRefused reads a canonical NET_REFUSED body.
+func DecodeNetRefused(b []byte) (*NetRefused, error) {
+	var w netRefusedWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("net refused: %v", err)
+	}
+	txid, err := txidField("txid", w.Txid)
+	if err != nil {
+		return nil, err
+	}
+	if w.Period < 1 {
+		return nil, wireErr("net refused period 0")
+	}
+	if len(w.Reason) > MaxNetRefusedReason || !utf8.ValidString(w.Reason) {
+		return nil, wireErr("net refused reason")
+	}
+	return &NetRefused{Period: w.Period, Txid: txid, Reason: w.Reason}, nil
 }

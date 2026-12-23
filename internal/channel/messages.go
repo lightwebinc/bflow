@@ -21,9 +21,12 @@ const (
 	// TypeNetSettlement and TypeNetAck carry a sovereign net settlement
 	// (contract v4 discipline net-settle): the net payer sends its signed
 	// net transaction on its own half-channel's lane, and the net payee
-	// acknowledges the transaction once it has checked it.
+	// acknowledges the transaction once it has checked it. NET_REFUSED is
+	// the net payee's word that it does not hold a net transaction (yet):
+	// the net payer sends it again, or replaces it.
 	TypeNetSettlement = "NET_SETTLEMENT"
 	TypeNetAck        = "NET_ACK"
+	TypeNetRefused    = "NET_REFUSED"
 )
 
 // Open is CHANNEL_OPEN (DESIGN, plus leg and settle_fee_sat, design 3.3
@@ -106,6 +109,15 @@ type NetSettlement struct {
 type NetAck struct {
 	Period uint64
 	Txid   chainhash.Hash
+}
+
+// NetRefused is NET_REFUSED {period, txid, reason}: the net payee does not
+// hold period's net transaction txid: it refused it, or its chain no longer
+// holds it. A hint only: the chain decides what is paid.
+type NetRefused struct {
+	Period uint64
+	Txid   chainhash.Hash
+	Reason string
 }
 
 // Close is CLOSE {reason} (design 3.11). On a net-settle half-channel a
