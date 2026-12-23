@@ -32,6 +32,7 @@ type netHalf struct {
 	c     *contract.Contract
 	sv    *Server
 	payer *Station
+	pcfg  Config
 	link  *Link
 	cum   uint64
 }
@@ -96,7 +97,7 @@ func newNetLink(t *testing.T, mutate func(*contract.Contract)) *netLink {
 			Board: enforce.NewBoard(enforce.Throttle{BytesPerSecond: 1000}, l.clock.Now), NetSettle: true}
 		pcfg := Config{Role: contract.RolePayer, Deriver: from, Schedules: sch, Chain: client, Now: l.clock.Now, Policy: pol,
 			Contract: c, StatePath: filepath.Join(dir, label+"-payer.json"), Wallet: &LabWallet{D: from, F: faucet}, NetSettle: true}
-		h := &netHalf{c: c}
+		h := &netHalf{c: c, pcfg: pcfg}
 		var err error
 		if h.sv, err = NewServer(ctx, qcfg, filepath.Join(dir, label+"-payee")); err != nil {
 			t.Fatal(err)
@@ -225,6 +226,7 @@ func (l *netLink) payerOf(v NetView) string {
 // for byte on every net transaction, each is settled on chain to a fresh
 // key, and the payments sum to the reconciled difference.
 func TestNetSettle(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, nil)
 	if in := l.ab.payer.Info(); len(in.Legs) != 0 || in.Status != StatusAccepted {
 		t.Fatalf("a net-settle half opened a leg: %+v", in)
@@ -315,6 +317,7 @@ func TestNetSettle(t *testing.T) {
 // transaction at all, is refused by the net payee (CheckNetTx) and never
 // acknowledged; the honest one then settles.
 func TestNetSettleRefusals(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, nil)
 	// A withholds so that only forged transactions arrive first.
 	payerA := l.stA.Pays
@@ -398,6 +401,7 @@ func (s *Station) reconciledRoot(n uint64) ([32]byte, [32]byte, bool) {
 // payment restores funded at once. Run with lookahead_periods 1 and 2 (a
 // credit window of one and of two periods).
 func TestNetSettleUnpaid(t *testing.T) {
+	t.Parallel()
 	for _, lookahead := range []uint64{1, 2} {
 		t.Run(fmt.Sprintf("lookahead %d", lookahead), func(t *testing.T) {
 			const windows = 2
@@ -453,6 +457,7 @@ func TestNetSettleUnpaid(t *testing.T) {
 // stale_windows credit windows, then throttles, and never drops or
 // escalates, even under lapse_action drop.
 func TestNetSettleStaleOnly(t *testing.T) {
+	t.Parallel()
 	const windows = 2
 	l := newNetLink(t, func(c *contract.Contract) {
 		c.Enforcement.StaleWindows = windows
@@ -502,6 +507,7 @@ func TestNetSettleStaleOnly(t *testing.T) {
 // TestNetSettleV3Unchanged: a version 3 sovereign prepay link opens legs
 // as before; Sovereign.Step refuses it.
 func TestNetSettleV3Unchanged(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.start()
 	if r.c.Version != contract.Version3 || len(r.payer.Info().Legs) == 0 {
