@@ -79,8 +79,9 @@ payee over TCP on loopback.
   summaries and contract signatures are dispute evidence.
 - **Session:** BRC-103 mutual authentication by default (go-sdk's
   `auth.Peer` over the lane's frames, each envelope a general message's
-  payload): the payer accepts only the contract's payee key, and an
-  envelope must come from the session's peer. `-session plain` keeps the
+  payload): the payer accepts only the contract's payee key, the payee
+  takes the payer's key as proven only once its first signed message
+  verifies, and an envelope must come from the session's peer. `-session plain` keeps the
   bare lane.
 - **Replay:** `lane_seq` strictly increasing per (channel, sender), a
   freshness window on `ts` (default 5 minutes), and BRC-103's message
