@@ -463,15 +463,16 @@ What to expect when a part is missing or wrong:
 | `contract_dead` in the payer's log | no first leg was under way within 30 minutes of the acceptance; propose a new channel |
 | `broadcast ... failed, kept for retry` | the broadcaster or the network did not take a transaction; it is sent again every tick |
 
-**The live tests.** `internal/realchain` has three tests that each run a
-whole channel on a real chain from fresh keys. They are skipped unless asked
-for, and each takes about 7,100 satoshis from the wallet:
+**The live tests.** `internal/realchain` has tests that each run a whole
+channel or link on a real chain from fresh keys. They are skipped unless
+asked for. Each channel test takes about 7,100 satoshis from the wallet:
 
 | Test | What it runs |
 | --- | --- |
 | `TestLiveChannel` | a wallet payment, the funding, three paid periods, the close, and a check of the mined settlement by SPV from the header source |
 | `TestLiveReanchor` | the funding, two settlements by cooperative re-anchor with the wallet asked once, the close; then the keyless audit of both state files from a chain that only reads, a leaf proven against a mined re-anchor, and a claim that finds nothing left to do |
 | `TestLiveClaim` | the same two re-anchors, then a payer that goes silent: the claim, from the payee's state file on a chain of its own, settles the last leg and waits for the block; the audit follows |
+| `TestLiveNet` | a sovereign link that net-settles: station A pays the net of period 1 and station B the reversal of period 2, each in one transaction from its own wallet payment (about 2,000 satoshis in all); both stations hold the same bytes, both verify each by SPV, and a chain that only reads audits them |
 
 ```sh
 BFLOW_LIVE=1 BFLOW_LIVE_REGTEST=1 \
@@ -483,7 +484,8 @@ BFLOW_LIVE_KEYS=$HOME/bflow-live-keys \
 go test -count=1 -run TestLiveChannel -v ./internal/realchain/
 ```
 
-Name `TestLiveReanchor` or `TestLiveClaim` in `-run` for the others.
+Name `TestLiveReanchor`, `TestLiveClaim` or `TestLiveNet` in `-run` for the
+others.
 `BFLOW_LIVE_KEYS` keeps the run's two identity keys in that directory
 (mode 0600), which is the only way back to the coin the run leaves at
 their derived keys. Without it the keys are dropped and that coin is gone.
