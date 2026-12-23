@@ -29,6 +29,7 @@ type pickyChain struct {
 	refuse  func(tx *transaction.Transaction) bool // Submit fails for these
 	hide    map[string]bool                        // AtomicBEEF fails for these txids
 	blind   bool                                   // SpentBy shows nothing spent
+	fake    *transaction.Transaction               // SpentBy names this as the spender of anything
 	submits map[string]int
 }
 
@@ -62,8 +63,11 @@ func (p *pickyChain) AtomicBEEF(ctx context.Context, txid chainhash.Hash) ([]byt
 
 func (p *pickyChain) SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error) {
 	p.mu.Lock()
-	blind := p.blind
+	blind, fake := p.blind, p.fake
 	p.mu.Unlock()
+	if fake != nil {
+		return fake, nil
+	}
 	if blind {
 		return nil, nil
 	}
@@ -173,6 +177,13 @@ func TestReanchorPayerBroadcastsFirst(t *testing.T) {
 	r.step()
 	if got := r.count(sent, r.payer); got != 0 {
 		t.Fatalf("REANCHOR_COMPLETE sent %d times before the chain took the settlement", got)
+	}
+	// Nor on a new connection, which sends again what is on file.
+	r.payer.mu.Lock()
+	r.payer.resendReanchorLocked(true)
+	r.payer.mu.Unlock()
+	if got := r.count(sent, r.payer); got != 0 {
+		t.Fatalf("REANCHOR_COMPLETE sent %d times on a new connection, before the chain took the settlement", got)
 	}
 	pi, qi := r.payer.Info(), r.payee().Info()
 	if qi.Reanchor != reSigned || len(qi.Settlements) != 0 || countEvents(r.payer, "error", "its signature is not released meanwhile") != 1 {
@@ -470,6 +481,57 @@ func TestReanchorOnFileFirst(t *testing.T) {
 		r.step()
 		if r.count(sent, r.payer) == 0 || len(r.payee().Info().Settlements) != 1 {
 			t.Fatalf("after the save: sent %d, payee %+v", r.count(sent, r.payer), r.payee().Info())
+		}
+	})
+	t.Run("the payee's signature on the settlement", func(t *testing.T) {
+		r, _ := reRig(t)
+		r.start()
+		dir := filepath.Join(r.dir, "payee")
+		hook(r.payer, channel.TypeReanchorPropose, lockDir(t, dir))
+		sent := hook(r.payee(), channel.TypeReanchorSigned, nil)
+		var n uint64
+		r.run(&n, func() bool { return r.payee().Info().Reanchor == reSigned })
+		r.step()
+		if got := r.count(sent, r.payee()); got != 0 || !r.payee().Info().SaveFailing || r.payer.Info().Reanchor != reProposed {
+			t.Fatalf("signature sent %d times while it was not on file (failing %v, payer %q)", got, r.payee().Info().SaveFailing, r.payer.Info().Reanchor)
+		}
+		r.payer.mu.Lock()
+		r.payer.sendHook = nil
+		r.payer.mu.Unlock()
+		_ = os.Chmod(dir, 0o700)
+		for i := 0; i < 4 && len(r.payee().Info().Settlements) == 0; i++ {
+			r.wait(time.Second)
+		}
+		if r.count(sent, r.payee()) == 0 || len(r.payee().Info().Settlements) != 1 || r.payee().Info().ActiveLeg != 2 {
+			t.Fatalf("after the save: sent %d, payee %+v", r.count(sent, r.payee()), r.payee().Info())
+		}
+	})
+	t.Run("the payer's broadcast", func(t *testing.T) {
+		r, _ := reRig(t)
+		pc := &pickyChain{Chain: r.client, refuse: isReanchor}
+		r.pcfg.Chain = pc
+		r.start()
+		var n uint64
+		r.run(&n, func() bool { return r.payer.Info().Reanchor == reReleased })
+		r.payer.mu.Lock()
+		txid := r.payer.snap.Reanchor.Txid
+		r.payer.mu.Unlock()
+		// The chain would take the settlement now, and the payer cannot save.
+		tried := pc.sent(txid)
+		lockDir(t, r.dir)()
+		pc.set(func() { pc.refuse = nil })
+		r.payer.Step(r.ctx)
+		r.payer.Step(r.ctx)
+		if got := pc.sent(txid) - tried; got != 0 || !r.payer.Info().SaveFailing {
+			t.Fatalf("the payer broadcast the settlement %d times while its state was not on file (failing %v)", got, r.payer.Info().SaveFailing)
+		}
+		if st := r.chain.TxStatus(*txHash(t, txid)); st.Known {
+			t.Fatal("the settlement reached the chain")
+		}
+		_ = os.Chmod(r.dir, 0o700)
+		r.step()
+		if pc.sent(txid) == tried || len(r.payee().Info().Settlements) != 1 || r.payer.Info().ActiveLeg != 2 {
+			t.Fatalf("after the save: sent %d, payer %+v", pc.sent(txid)-tried, r.payer.Info())
 		}
 	})
 	t.Run("the payee's refund counter-signature", func(t *testing.T) {

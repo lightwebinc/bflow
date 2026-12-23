@@ -233,13 +233,14 @@ type reanchorRec struct {
 	Broadcast bool `json:"broadcast,omitempty"`
 }
 
-// reWatch is a payee's record of a re-anchor settlement it completed and
-// that is not yet on chain to the confirmation depth. Until it is, the leg
+// reWatch is a payee's record of a re-anchor settlement it completed, or
+// that the payer broadcast and this side took as a leg's settlement (Next
+// 0), and that is not yet on chain to the confirmation depth. Until it is, the leg
 // it made rests on a transaction the payer's refund of the old leg can
 // still replace from that leg's refund lock time.
 type reWatch struct {
 	Leg      uint32 `json:"leg"`       // the leg settled
-	Next     uint32 `json:"next"`      // the leg its output 2 carries
+	Next     uint32 `json:"next"`      // the leg its output 2 carries (0: none here)
 	Txid     string `json:"txid"`      // the settlement
 	Raw      string `json:"raw"`       // sent again until it is mined
 	LockTime uint32 `json:"lock_time"` // the settled leg's refund lock time

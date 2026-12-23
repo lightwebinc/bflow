@@ -433,14 +433,19 @@ type SpendView interface {
 	SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error)
 }
 
-// reanchorFromChainLocked looks at what spent the leg being re-anchored,
-// and reports whether that ended the re-anchor. When the spender is the
-// settlement this payee signed, the payer completed and broadcast it
-// without sending REANCHOR_COMPLETE: the payer's signature is read from the
-// chain and the re-anchor is completed as if the message had come. That
-// needs the leg's refund counter-signed (CHANNEL_OPEN_ACK): a payer that
-// broadcast before that holds no refund of output 2, and the payee then
-// records the settlement and opens no leg on it.
+// reanchorFromChainLocked looks at what the chain view says spent the leg
+// being re-anchored, and reports whether that ended the re-anchor. The view
+// is not believed on its word: the spender counts only when it is the
+// settlement this payee signed and both signatures on it verify
+// (ReanchorOnChain). Then the payer completed and broadcast it without
+// sending REANCHOR_COMPLETE: the payer's signature is read from the spender
+// and the re-anchor is completed as if the message had come. That needs the
+// leg's refund counter-signed (CHANNEL_OPEN_ACK): a payer that broadcast
+// before that holds no refund of output 2, and the payee then takes the
+// spender as the leg's settlement and opens no leg on it. Either way the
+// payee keeps the spender, sends it to the chain itself and follows it to
+// the confirmation depth. With anything else the payee's commitment stays
+// and is broadcast (stepPayeeReanchorLocked).
 func (s *Station) reanchorFromChainLocked(ctx context.Context, leg uint32) bool {
 	sv, ok := s.cfg.Chain.(SpendView)
 	l := s.payeeLegLocked(leg)
@@ -453,6 +458,7 @@ func (s *Station) reanchorFromChainLocked(ctx context.Context, leg uint32) bool 
 	}
 	m, ok := s.payee.ReanchorOnChain(leg, tx)
 	if !ok {
+		s.logOnceLocked(fmt.Sprintf("spender %d", leg), "reanchor", "leg %d: the chain view names %s as the spender of the leg; it is not the re-anchor signed here with both signatures, and is not taken as the leg's settlement", leg, tx.TxID())
 		return false
 	}
 	body, err := m.Encode()
@@ -463,11 +469,12 @@ func (s *Station) reanchorFromChainLocked(ctx context.Context, leg uint32) bool 
 	if s.completeReanchorLocked(ctx, m, body, "found on chain") {
 		return true
 	}
-	// The re-anchor is mined or will be, and it cannot be completed here:
-	// the refund of its output 2 was never counter-signed (the payer
-	// broadcast before asking), or was counter-signed for another txid. The
-	// leg is settled by it all the same, and it pays this side what the
-	// commitment would have. No leg follows from it.
+	// The re-anchor carries both signatures, so the chain has it or takes
+	// it, and it cannot be completed here: the refund of its output 2 was
+	// never counter-signed (the payer broadcast before asking), or was
+	// counter-signed for another txid. The leg is settled by it all the
+	// same, and it pays this side what the commitment would have. No leg
+	// follows from it.
 	best, err := s.payee.AbandonReanchor(leg)
 	if err != nil || best == nil {
 		s.logLocked("error", "give up re-anchor of leg %d: %v", leg, err)
@@ -476,25 +483,49 @@ func (s *Station) reanchorFromChainLocked(ctx context.Context, leg uint32) bool 
 	s.journal(op{K: opPReAbandon, Leg: leg})
 	s.forgetReanchorLegLocked(leg)
 	s.snap.Reanchor, s.snap.IntentLeg = nil, 0
+	if li := s.snap.Legs[leg]; li != nil {
+		li.State = "settled"
+	}
 	s.logLocked("reanchor", "leg %d: the payer broadcast a re-anchor of seq %d (%s) whose output 2 has no refund counter-signed here; it pays this side the same %d sat and is taken as the leg's settlement", leg, best.Commitment.Seq, tx.TxID(), best.Out0Sat())
-	s.settledLocked(pendingTx{
-		Leg: leg, Seq: best.Commitment.Seq, Reason: "reanchor_by_payer",
+	s.byPayerLocked(ctx, pendingTx{
+		Leg: leg, Seq: best.Commitment.Seq,
 		Cum: best.Commitment.CumulativeSat, Out0: best.Out0Sat(), Period: s.snap.SeqPeriod[best.Commitment.Seq],
 		SummaryHash: hex.EncodeToString(best.Summary.Hash[:]),
-	}, *tx.TxID())
+	}, tx)
 	return true
 }
 
-// settledElsewhereLocked looks at what spent the input of a settlement the
-// chain will not take. When the spender pays the payee exactly what this
-// settlement pays (the same output 0 and the same payload output), the leg
-// is settled and the payee is whole: it is a re-anchor of the same
-// commitment that the payer broadcast, and it is recorded as the leg's
-// settlement. Anything else (the payer's refund, say) is said once and the
-// settlement stays on file.
+// byPayerLocked takes a spender of p's leg whose two signatures have
+// verified as that leg's settlement (reason "reanchor_by_payer"). The
+// spender itself is put on file and sent to the chain from this side until
+// the chain has it, like any settlement of the payee's own, and is followed
+// to the confirmation depth: a view that showed it does not make it mined.
+func (s *Station) byPayerLocked(ctx context.Context, p pendingTx, by *transaction.Transaction) {
+	p.Reason, p.Raw = "reanchor_by_payer", hex.EncodeToString(by.Bytes())
+	if s.snap.ReanchorWatch == nil {
+		w := &reWatch{Leg: p.Leg, Txid: by.TxID().String(), Raw: p.Raw}
+		if li := s.snap.Legs[p.Leg]; li != nil {
+			w.LockTime = li.RefundLockTime
+		}
+		s.snap.ReanchorWatch = w
+	}
+	s.rememberTxLocked(by)
+	s.publishDurableLocked(ctx, p)
+}
+
+// settledElsewhereLocked looks at what the chain view says spent the input
+// of a settlement the chain will not take. When the spender pays the payee
+// exactly what this settlement pays (the same output 0 and the same payload
+// output) and carries both signatures of the leg's 2-of-2 (so the chain has
+// it or takes it), the leg is settled by it and the payee is whole: it is a
+// re-anchor of the same commitment that the payer broadcast. It takes the
+// place of the payee's settlement on file, and is sent to the chain and
+// followed from this side. Anything else (the payer's refund, say, or a
+// transaction the view made up) is said once and the payee's settlement
+// stays on file and is broadcast again at each step.
 func (s *Station) settledElsewhereLocked(ctx context.Context, p pendingTx) {
 	sv, ok := s.cfg.Chain.(SpendView)
-	if !ok || p.Close {
+	if !ok || p.Close || p.Reason == "reanchor_by_payer" {
 		return
 	}
 	raw, err := hex.DecodeString(p.Raw)
@@ -518,10 +549,13 @@ func (s *Station) settledElsewhereLocked(ctx context.Context, p pendingTx) {
 		s.logOnceLocked(fmt.Sprintf("spent %d", p.Leg), "settlement_lost", "leg %d: its funding output was spent by %s, which does not pay what the settlement of seq %d pays; the settlement stays on file", p.Leg, by.TxID(), p.Seq)
 		return
 	}
+	if _, err := channel.SpendSigned(s.payeeLegLocked(p.Leg), by); err != nil {
+		s.logOnceLocked(fmt.Sprintf("spender %d", p.Leg), "settlement_lost", "leg %d: the chain view names %s as the spender of the leg, and the leg's two signatures do not verify on it; the settlement of seq %d stays on file and is broadcast again: %v", p.Leg, by.TxID(), p.Seq, err)
+		return
+	}
 	s.dropUnbroadcastLocked(p.Raw)
-	p.Reason = "reanchor_by_payer"
 	s.logLocked("reanchor", "leg %d: the payer broadcast a re-anchor of seq %d (%s) that pays this side the same %d sat; it is taken as the leg's settlement", p.Leg, p.Seq, by.TxID(), p.Out0)
-	s.settledLocked(p, *by.TxID())
+	s.byPayerLocked(ctx, p, by)
 }
 
 // stepPayeeReanchorLocked ends a re-anchor the payer did not complete:
@@ -601,9 +635,12 @@ func (s *Station) stepReanchorWatchLocked(ctx context.Context, h uint32) {
 		return
 	}
 	if _, err := s.verifySettlementLocked(ctx, w.Txid); err == nil {
-		if w.Held {
+		switch {
+		case w.Next == 0:
+			s.logLocked("reanchor_verified", "leg %d: the payer's settlement %s SPV verified to depth %d", w.Leg, w.Txid, s.c.Settlement.ConfirmationDepth)
+		case w.Held:
 			s.logLocked("reanchor", "leg %d: settlement %s is on chain to depth; leg %d counts again", w.Leg, w.Txid, w.Next)
-		} else {
+		default:
 			s.logLocked("reanchor_verified", "leg %d: settlement %s SPV verified to depth %d", w.Leg, w.Txid, s.c.Settlement.ConfirmationDepth)
 		}
 		s.snap.ReanchorWatch = nil
@@ -621,6 +658,10 @@ func (s *Station) stepReanchorWatchLocked(ctx context.Context, h uint32) {
 	}
 	if !w.Held && h != 0 && uint64(h)+1+uint64(s.cfg.Policy.SafetyBlocks) >= uint64(w.LockTime) {
 		w.Held = true
+		if w.Next == 0 {
+			s.logLocked("reanchor_unmined", "leg %d: settlement %s is not on chain to depth and the leg's refund can be mined from height %d (tip %d)", w.Leg, w.Txid, w.LockTime, h)
+			return
+		}
 		s.logLocked("reanchor_unmined", "leg %d: settlement %s is not on chain to depth and the leg's refund can be mined from height %d (tip %d); nothing more is counted on leg %d until the settlement is there", w.Leg, w.Txid, w.LockTime, h, w.Next)
 	}
 }

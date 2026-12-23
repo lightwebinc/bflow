@@ -1,11 +1,17 @@
 package channel
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
 	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/settle"
 )
 
 // openAt builds a CHANNEL_OPEN the payer's real keys sign for leg idx at an
@@ -321,5 +327,95 @@ func TestReanchorSettledChecks(t *testing.T) {
 	}
 	if err := l.settled(1, cm.Seq, *re.TxID()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestSpendSigned: a transaction named as the spender of a leg counts only
+// with the leg's two signatures over it, in the leg's form. ReanchorOnChain
+// takes nothing else for the re-anchor.
+func TestSpendSigned(t *testing.T) {
+	l := newLab(t, 1)
+	l.open(40)
+	l.commit(5_000, emptySummary())
+	leg := l.reanchorTo(40)
+	tx, _ := l.payer.ReanchorTx(leg)
+	pl := &l.payee.legs[leg].Leg
+	sig, err := SpendSigned(pl, tx)
+	if err != nil {
+		t.Fatalf("the completed re-anchor: %v", err)
+	}
+	if err := verifyFund(pl.Keys.PayerFund, tx, sig); err != nil {
+		t.Fatalf("the signature returned is not the payer's: %v", err)
+	}
+	chunks, err := tx.Inputs[0].UnlockingScript.Chunks()
+	if err != nil || len(chunks) != 3 {
+		t.Fatal("unlocking script")
+	}
+	payer, payee := chunks[1].Data, chunks[2].Data
+	junk := bytes.Repeat([]byte{7}, 71)
+	// A real signature of each key, over another transaction.
+	tm, _ := TermsOf(l.c)
+	other := tx.ShallowClone()
+	other.Outputs[0].Satoshis--
+	payerOther, err := signFund(l.payerD, tm.Payee, tm.Channel, leg, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payeeOther, err := signFund(l.payeeD, tm.Payer, tm.Channel, leg, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := byte(settle.SigHash)
+	with := func(f func(c *transaction.Transaction), pushes ...[]byte) *transaction.Transaction {
+		c := tx.ShallowClone()
+		u := &script.Script{}
+		_ = u.AppendOpcodes(script.Op0)
+		for _, p := range pushes {
+			_ = u.AppendPushData(p)
+		}
+		c.Inputs[0].UnlockingScript = u
+		if f != nil {
+			f(c)
+		}
+		return c
+	}
+	elsewhere := chainhash.Hash{1}
+	for name, bad := range map[string]*transaction.Transaction{
+		"junk signatures":                    with(nil, junk, junk),
+		"junk payer signature":               with(nil, junk, payee),
+		"junk payee signature":               with(nil, payer, junk),
+		"payer signature over another tx":    with(nil, append(payerOther, all), payee),
+		"payee signature over another tx":    with(nil, payer, append(payeeOther, all)),
+		"signatures out of key order":        with(nil, payee, payer),
+		"the payer's signature twice":        with(nil, payer, payer),
+		"one signature":                      with(nil, payer),
+		"another sighash type":               with(nil, append(append([]byte(nil), payer[:len(payer)-1]...), 0x43), payee),
+		"another output spent":               with(func(c *transaction.Transaction) { c.Inputs[0].SourceTxOutIndex++ }, payer, payee),
+		"another transaction's output spent": with(func(c *transaction.Transaction) { c.Inputs[0].SourceTXID = &elsewhere }, payer, payee),
+		"an output changed":                  with(func(c *transaction.Transaction) { c.Outputs[0].Satoshis-- }, payer, payee),
+		"a second input": with(func(c *transaction.Transaction) {
+			c.Inputs = append(c.Inputs, &transaction.TransactionInput{SourceTXID: &elsewhere, UnlockingScript: &script.Script{}})
+		}, payer, payee),
+	} {
+		if _, err := SpendSigned(pl, bad); !errors.Is(err, ErrSettlement) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// The re-anchor with a signature that does not verify is not the
+	// re-anchor, whatever its other bytes say.
+	for name, bad := range map[string]*transaction.Transaction{
+		"junk signatures":      with(nil, junk, junk),
+		"junk payer signature": with(nil, junk, payee),
+		"junk payee signature": with(nil, payer, junk),
+	} {
+		if _, ok := l.payee.ReanchorOnChain(leg, bad); ok {
+			t.Errorf("%s: taken for the re-anchor", name)
+		}
+	}
+	if l.payee.Reanchoring() != leg {
+		t.Fatal("a refused spender moved the payee")
+	}
+	if _, ok := l.payee.ReanchorOnChain(leg, tx); !ok {
+		t.Fatal("the re-anchor itself was not recognised")
 	}
 }

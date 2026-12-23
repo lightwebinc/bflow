@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 
@@ -407,9 +409,50 @@ func (p *Payee) reanchorMarginLocked() uint32 {
 	return p.pol.MinRefundBlocks
 }
 
-// ReanchorOnChain looks at a transaction that spent the funding output of
-// the leg being re-anchored. When it is the re-anchor settlement this payee
-// signed (the same transaction but for its unlocking script), it returns the
+// SpendSigned checks that tx is a spend of leg l's funding output that the
+// chain can take: one input, on that output, unlocked by the payer's and the
+// payee's signatures over tx in the leg's 2-of-2 form. It returns the
+// payer's signature (strict DER, no sighash byte). A chain view's word that
+// a transaction spent the leg is worth nothing without this: only a
+// transaction both keys signed can settle the leg.
+func SpendSigned(l *Leg, tx *transaction.Transaction) ([]byte, error) {
+	if l == nil || tx == nil || len(tx.Inputs) != 1 || tx.Inputs[0].SourceTXID == nil || tx.Inputs[0].UnlockingScript == nil {
+		return nil, fmt.Errorf("%w: not a spend of one funding output", ErrSettlement)
+	}
+	if *tx.Inputs[0].SourceTXID != l.Outpoint.Txid || tx.Inputs[0].SourceTxOutIndex != l.Outpoint.Index {
+		return nil, fmt.Errorf("%w: does not spend leg %d's funding output", ErrSettlement, l.Index)
+	}
+	chunks, err := tx.Inputs[0].UnlockingScript.Chunks()
+	if err != nil || len(chunks) != 3 || chunks[0].Op != script.Op0 {
+		return nil, fmt.Errorf("%w: unlocking script is not the leg's 2-of-2 form", ErrSettlement)
+	}
+	lock, err := FundingLock(l.Keys)
+	if err != nil {
+		return nil, err
+	}
+	// The digest is counted here, over the leg's own output: nothing the
+	// transaction says about the coin it spends is taken.
+	c := tx.ShallowClone()
+	c.Inputs[0].SourceTransaction = nil
+	c.Inputs[0].SetSourceTxOutput(&transaction.TransactionOutput{Satoshis: l.DepositSat, LockingScript: lock})
+	var sigs [2][]byte
+	for i, key := range []*ec.PublicKey{l.Keys.PayerFund, l.Keys.PayeeFund} {
+		d := chunks[i+1].Data
+		if len(d) < 2 || len(d) > MaxSigBytes+1 || d[len(d)-1] != byte(settle.SigHash) {
+			return nil, fmt.Errorf("%w: signature %d is not in the leg's form", ErrSettlement, i+1)
+		}
+		sigs[i] = d[:len(d)-1]
+		if err := verifyFund(key, c, sigs[i]); err != nil {
+			return nil, fmt.Errorf("%w: signature %d: %w", ErrSettlement, i+1, err)
+		}
+	}
+	return append([]byte(nil), sigs[0]...), nil
+}
+
+// ReanchorOnChain looks at a transaction said to have spent the funding
+// output of the leg being re-anchored. When it is the re-anchor settlement
+// this payee signed (the same transaction but for its unlocking script) and
+// both signatures on it verify (SpendSigned), it returns the
 // REANCHOR_COMPLETE the payer never sent, read from the chain: the payer
 // completed and broadcast the settlement itself, which it can do from the
 // moment it holds the payee's signature. Anything else is not the re-anchor.
@@ -427,12 +470,11 @@ func (p *Payee) ReanchorOnChain(leg uint32, spender *transaction.Transaction) (*
 	if !bytes.Equal(bare.Bytes(), want.Bytes()) {
 		return nil, false
 	}
-	chunks, err := spender.Inputs[0].UnlockingScript.Chunks()
-	if err != nil || len(chunks) != 3 || len(chunks[1].Data) < 2 || len(chunks[1].Data) > MaxSigBytes+1 {
+	sig, err := SpendSigned(&l.Leg, spender)
+	if err != nil {
 		return nil, false
 	}
-	sig := chunks[1].Data
-	return &ReanchorComplete{Leg: leg, PayerSig: append([]byte(nil), sig[:len(sig)-1]...)}, true
+	return &ReanchorComplete{Leg: leg, PayerSig: sig}, true
 }
 
 // checkReanchorOpenLocked holds a CHANNEL_OPEN to the re-anchor the payee
