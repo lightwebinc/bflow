@@ -134,14 +134,26 @@ commitments for the gross amounts next to net payments made outside the
 channel would let a payee take from the deposit what the net transactions
 already paid. Net-settle is therefore DESIGN's bounded-window discipline
 ("Genuinely bidirectional value, trusted counterparty | `net-settle` (fewer
-TXs, bounded window both ways)"). Each station's exposure is what it carries
-from a period's end until its own headers are `settle_blocks` blocks
-further on (the gate throttles) and then `settle_blocks * stale_windows`
-more (the gate lapses), plus a change below `minimum_settlement_sat`
-carried forward (at most the minimum less one satoshi). A period counts as
-paid only once the payee holds the net transaction with a Merkle proof that
-checks against its own headers; it is final once buried 6 blocks. A link
-that wants a deposit both ways uses `prepay`. The sovereign meter is synthetic flow5-v1
+TXs, bounded window both ways)"). What bounds each station's exposure as
+a payee:
+
+- the peer's use it carries from the end of the last period the peer paid
+  (or whose summary the peer sent) until its own header tip is
+  `settle_blocks * (1 + stale_windows)` blocks further on, throttled from
+  `settle_blocks` blocks, lapsed after. Nothing is late while its tip
+  does not move: a stalled header source carries the peer on;
+- what the peer under-reports within `reconciliation_tolerance_bp` of the
+  station's own meter: past it the gate lapses as soon as the period
+  reconciles (the lower meter sets what is settled, so the tolerance is
+  given away);
+- a change below `minimum_settlement_sat` carried forward (at most the
+  minimum less one satoshi).
+
+A header source that is behind shortens these distances, and the period
+must be long against the block time. A period counts as paid only once the
+payee holds the net transaction with a Merkle proof that checks against its
+own headers; it is final once buried 6 blocks. A link that wants a deposit
+both ways uses `prepay`. The sovereign meter is synthetic flow5-v1
 (`meter.Flow5Synth`) or a bgateway site gateway's link meter
 (`-meter flow5-tap:<url>`); eBPF/XDP is lever 8.7.
 
@@ -716,15 +728,28 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
    payer checks the proof again; once it is buried 6 blocks in its own
    headers the period is final for the payer, acknowledged or not (the
    transaction's bytes and coin are dropped, its txid and height kept), and
-   still sent while unacknowledged. A proof whose block left its headers
-   returns the period to following the chain.
-8. Resend bound: `stale_windows` plus one credit windows after the end of
-   the final period (the contract's last, or the close's), or after the
+   still sent while unacknowledged, also after the final period and after
+   the close (at most 8 a step, with the backoff above). The payer checks
+   each BEEF against its own headers before it leaves and sends none that
+   carries no proof: the payee keeps only the newest message of a period,
+   so a BEEF the chain hands back unmined would push out a good proof. A proof whose
+   block left its headers returns the period to following the chain, and
+   one mined again is sent at once.
+8. Giving up, by blocks only. From its first step at or after the end of
+   the final period (the contract's last, or the close's) with every period
+   through it recorded, the payer counts the steps that find its own header
+   tip higher than any it read before (`NetEnd`; at most one block a step,
+   so a header source that was behind and catches up at once counts one
+   block). A period of its own whose transaction is not mined once that
+   count reaches `settle_blocks * (1 + stale_windows) + 6` is recorded
+   final but unsettled (event `net_unsettled`) on the payer only, which
+   puts nothing of it to the chain again. One its chain shows mined is
+   never given up. A tip that does not move gives nothing up, whatever the
+   clock says. Close notices are sent until the resend bound: `stale_windows`
+   plus one credit window after the end of the final period, or after the
    time a close records its final period at the latest (two credit windows
-   after it was set), whichever is later. Past it the payer sends nothing
-   more, and a period of its own not mined by then is recorded final but
-   unsettled (event `net_unsettled`) on the payer only, which puts nothing
-   of it to the chain again.
+   after it was set), whichever is later. A close naming the contract's
+   last period needs no agreement, so it does not move the bound.
 9. The net payee: a period is paid only when the payee holds the payer's
    transaction with a Merkle proof that checks against its own block
    headers (`settle.MinedProof`). Nothing else moves it toward paid: the
@@ -742,8 +767,9 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
      ledger is saved, then the message leaves the inbox, then `NET_ACK`
      goes. One that does not is answered `NET_REFUSED` and dropped.
    - the headers give no verdict yet (they cannot be read, or their tip is
-     below the proof's block): the message stays for the next step. That
-     is no refusal and no lapse trigger.
+     below the proof's block by at most 144 blocks): the message stays for
+     the next step. That is no refusal and no lapse trigger. A proof whose
+     block is more than 144 above the tip is refused.
    - no proof (an unmined transaction): dropped without a word.
    - a proof that does not check, or evidence that is no Atomic BEEF of
      the named transaction: answered `NET_REFUSED` (garbage without a
@@ -756,18 +782,27 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
     final again against its headers: buried 6 blocks it is final (txid and
     height kept). One whose block left its headers returns the period to
     awaiting payment, its deadline restarted from the current tip, and
-    `NET_REFUSED` tells the payer. A header source error changes nothing.
-    `NET_REFUSED {period, txid, reason}` makes the payer clear the
-    acknowledgment of its mined transaction and send it again at once.
+    `NET_REFUSED` tells the payer. The refusal may be lost, so the payee
+    repeats it for a period it once held paid and holds awaiting again, with
+    the proofs' backoff and at most 8 a step, until a proof checks again. A
+    header source error changes nothing. `NET_REFUSED {period, txid,
+    reason}` makes the payer clear the acknowledgment of its mined (or
+    final) transaction and send it again at once.
 11. The net payee's deadline is counted in blocks of its own headers. For
     each period it records `h_p`, its header tip at its first step at or
     after the period's end. A period not paid by tip
     `h_p + settle_blocks` is stale: the gate throttles. A recorded period
     not paid by tip `h_p + settle_blocks * (1 + stale_windows)` lapses: the
     gate is evaluated with the owed amount and lapses with the contract's
-    `lapse_action`, and a lapse that lasts escalates as any lapse does. A
-    period not recorded yet (the peer's summary has not reconciled) only
-    throttles. The proof restores `funded`. There is no clock deadline: a
+    `lapse_action`, and a lapse that lasts escalates as any lapse does.
+    `h_p` is recorded for every ended period, reconciled or not: a period
+    not recorded because the peer's `METER_SUMMARY` is missing on either
+    half (this station holds its own summary of the first period it has
+    not reconciled) lapses at the same tip, as an unpaid one does; one not
+    recorded for any other reason only throttles. Periods reconcile in
+    order on each half, so none after a missing summary is recorded until
+    it arrives. The proof, or the summary, restores `funded`. There is no
+    clock deadline: a
     header tip that does not move (its header source down or stalled)
     makes nothing late. A period below the minimum is carried forward and
     is never owed. An owed period stays owed until it is proven: neither a
@@ -776,13 +811,24 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
     fresh as the last sovereign step: a station whose step stops goes
     stale, held `stale_windows` credit windows, then throttled. While its
     state file cannot be saved the gate only tightens.
+    Apart from the blocks, the payee applies prepay's funded predicate to
+    its own meter: at each period's close it rates its own meter of the
+    peer's use (without the period in progress), and once the period is
+    reconciled it compares that with what the reconciled summary bills
+    (both cumulative). Billed plus `reconciliation_tolerance_bp` of its own
+    meter below its own meter lapses the gate with `lapse_action`, as
+    under prepay; the lower meter still sets what is settled. So a peer
+    that reports low use stays funded only while what it under-reports is
+    within the tolerance.
 12. The net periods are the whole periods of the contract: the last is the
     last period whose end is at or before `expires_at`. A partial period
     after it is never a net period.
 13. Close (`Sovereign.Close`). A close notice the peer has sent already is
-    adopted first; otherwise the final period is the one holding the close
-    time (or the next period not recorded, if later), at most the
-    contract's last period. The closing station sends a close notice,
+    adopted first; the station's own close then names its own final
+    period, the one holding the close time (or the next period not
+    recorded, if later, at most the contract's last period), when that is
+    earlier than the adopted one and fits, and the rule below settles the
+    two. The closing station sends a close notice,
     `CLOSE {reason, final_period}` on its paying half's lane, once the
     close is on its state file, at every step up to the resend bound,
     after its close has completed too. A `CLOSE` without `final_period` on
@@ -808,8 +854,8 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
     and its own payments built (the final one paying any change still
     carried); until then each step carries the close on
     (`Sovereign.Closing`). A closed paying half still sends its proofs
-    until each is acknowledged, up to the resend bound, and a closed payee
-    half still takes proofs. A net-settle half cannot be closed except
+    until each is acknowledged, and a closed payee half still takes proofs
+    for the periods it is owed, its gate closed (the books converge). A net-settle half cannot be closed except
     this way. A peer that runs a version without close notices refuses the
     notice body (strict canonical decoding).
 

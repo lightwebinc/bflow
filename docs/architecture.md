@@ -50,10 +50,13 @@ Net-settle half-channels hold no deposit. A period counts as paid only once
 the payee holds its net transaction with a Merkle proof that checks against
 the payee's own headers; the lane messages are hints. The payer's
 replacements spend the coin of its first transaction, so at most one mines.
-Deadlines count blocks on the payee's own headers: an unproven period
-throttles the payee half's gate `settle_blocks` blocks after its end and
-lapses it `settle_blocks * stale_windows` blocks later; a stalled tip
-lapses nothing. Close notices settle one final period on both stations;
+Deadlines count blocks on the payee's own headers: an unproven period, or
+one whose peer's summary is missing, throttles the payee half's gate
+`settle_blocks` blocks after its end and lapses it `settle_blocks *
+stale_windows` blocks later; a stalled tip lapses nothing. The payee also
+applies prepay's funded predicate to its own meter: billed use short of it
+beyond `reconciliation_tolerance_bp` lapses the gate. The payer gives up an
+unmined period by its own block count only. Close notices settle one final period on both stations;
 both pay every period through it before the halves close.
 `Sovereign.Step` runs in `bflow-sim` and the tests only: a station refuses a
 net-settle contract unless its configuration says the process runs that
