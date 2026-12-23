@@ -329,6 +329,15 @@ Known limits:
   output 2 at that leg's lock time. The channel does not continue, the
   payee's record names a transaction that is not on chain, and the audit
   reports it. An operator opens a new channel.
+- **A rolled leg can still cost the sender its credit, in two cases.** The
+  payer moves to the next leg on the payee's `LEG_SETTLED` only when that
+  names the last commitment it signed on the old leg
+  ([protocol.md](protocol.md#legs-a-reading)). If the payee's message comes
+  later than the payer's hold (5 seconds, `Policy.RollHold`, no flag) and
+  the payer has signed on the old leg meanwhile, the payer waits for the
+  settlement to be mined, and the sender is without new credit until then.
+  And a re-anchor that is given up leaves no funded next leg: the payer
+  funds one with new coin, which takes a block.
 - **One re-anchor at a time.** The next re-anchor waits until both sides
   have verified the one before to `confirmation_depth`. A settle request
   that comes sooner is answered then. Commitments are not held up by it.
