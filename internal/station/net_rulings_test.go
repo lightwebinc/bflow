@@ -74,6 +74,20 @@ func (c refuseChain) AtomicBEEF(ctx context.Context, txid chainhash.Hash) ([]byt
 	return c.Chain.AtomicBEEF(ctx, txid)
 }
 
+// refuseSubmit is a chain whose broadcaster refuses every transaction as a
+// double spend while on is set; it serves everything else.
+type refuseSubmit struct {
+	Chain
+	on *atomic.Bool
+}
+
+func (c refuseSubmit) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error) {
+	if c.on.Load() {
+		return chainhash.Hash{}, fmt.Errorf("lab chain: %w", labchain.ErrDoubleSpend)
+	}
+	return c.Chain.Submit(ctx, raw)
+}
+
 // setChain swaps a station's chain and returns the one it had.
 func setChain(st *Station, wrap func(Chain) Chain) Chain {
 	st.mu.Lock()
@@ -251,7 +265,9 @@ func TestNetConflictReturnsAwait(t *testing.T) {
 	if err := l.stB.Step(l.ctx); err != nil {
 		t.Fatal(err)
 	}
-	if v := l.view(l.stB, 1); v.State != netAwait || v.Txid != "" || countEvents(l.stB.Pays, "net_conflict", "") != 1 {
+	// The transaction is kept (it may still mine) and put to the chain
+	// again every step.
+	if v := l.view(l.stB, 1); v.State != netAwait || v.Txid != vb.Txid || v.Vers != 1 || countEvents(l.stB.Pays, "net_conflict", "") != 1 {
 		t.Fatalf("after the conflict: %+v", v)
 	}
 }
@@ -268,7 +284,10 @@ func TestNetPayeeChainRefusesNoAck(t *testing.T) {
 	}
 	var on atomic.Bool
 	on.Store(true)
-	setChain(l.stB.Paid, func(c Chain) Chain { return refuseChain{c, "", &on} })
+	noMining(l.stA.Pays, l.stB.Pays)
+	for _, st := range []*Station{l.stB.Paid, l.stB.Pays} {
+		setChain(st, func(c Chain) Chain { return refuseSubmit{c, &on} })
+	}
 	l.next(900_000, 300_000)
 	va, vb := l.view(l.stA, 1), l.view(l.stB, 1)
 	if va.Txid == "" || va.Acked || vb.State != netAwait || vb.Txid != "" {
@@ -279,61 +298,56 @@ func TestNetPayeeChainRefusesNoAck(t *testing.T) {
 	}
 }
 
-// TestNetPayerReplacesRefused: the payer's own net transaction, already
-// seen and acknowledged, is refused by the chain (its coin spent
-// elsewhere). The payer builds a replacement from a fresh wallet coin (same
-// period, amount and key id, new txid), the payee takes it once its own
-// view has dropped the first, and the period settles. A different
-// transaction for a period already seen is refused.
+// TestNetPayerReplacesRefused: the coin of the payer's net transaction is
+// spent on chain by another transaction before the net transaction lands
+// (both broadcasts fail with no verdict meanwhile). Once the chains answer
+// again they say it conflicts, and it is the period's only version: the
+// payer builds a replacement from a fresh wallet coin (same period, amount
+// and key id, new txid), the payee takes it, and the period settles with
+// one payment.
 func TestNetPayerReplacesRefused(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
 		t.Skip("lab keys")
 	}
-	noMining(l.stA.Pays, l.stB.Paid)
-	// A lab wallet coin mines a block: take one for the second transaction
-	// before the first is in the mempool.
-	payerA := l.stA.Pays
-	ins, change, err := payerA.cfg.Wallet.Inputs(l.ctx, 10_000)
-	if err != nil {
-		t.Fatal(err)
+	noMining(l.stA.Pays, l.stB.Pays)
+	var fail atomic.Bool
+	fail.Store(true)
+	for _, st := range []*Station{l.stA.Pays, l.stB.Pays} {
+		setChain(st, func(c Chain) Chain { return flakySubmit{c, &fail} })
 	}
 	l.next(900_000, 300_000)
 	va, vb := l.view(l.stA, 1), l.view(l.stB, 1)
-	if vb.State != netSeen || !va.Acked || va.Txid != vb.Txid {
+	if va.Txid == "" || va.Acked || vb.State != netAwait || vb.Vers != 1 {
 		t.Fatalf("setup A %+v B %+v", va, vb)
 	}
 	first, err := transaction.NewTransactionFromBytes(va.Raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Another valid transaction for the period, already seen: refused.
-	doc, _ := hash32Hex(va.Doc)
-	root, _, _ := l.ab.payer.reconciledRoot(1)
-	other, err := settle.BuildNetTx(settle.NetParams{Payer: payerA.cfg.Deriver, Recipient: payerA.peer, Channel: payerA.ch, Period: 1,
-		Payload: settle.Payload{ContractHash: payerA.hash, Seq: 1, UsageRoot: root, SummaryHash: doc},
-		NetSat:  va.Sat, FeeSat: 300, Inputs: ins, ChangeLock: change})
+	// The coin goes elsewhere on chain.
+	payerA := l.stA.Pays
+	payerA.mu.Lock()
+	coin, err := payerA.snap.Net[1].Coin.params()
+	payerA.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := (&channel.NetSettlement{Period: 1, Tx: other.Bytes()}).Encode()
-	payerA.mu.Lock()
-	_ = payerA.sendLocked(channel.TypeNetSettlement, body)
-	payerA.mu.Unlock()
-	l.step()
-	if v := l.view(l.stB, 1); v.State != netSeen || v.Txid != vb.Txid || countEvents(l.stB.Pays, "net_refused", "") != 1 {
-		t.Fatalf("a second transaction for a seen period: %+v", v)
+	spend := transaction.NewTransaction()
+	in, pubs, err := settle.AddWalletInputs(spend, payerA.cfg.Deriver, coin.Inputs)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// The chain now refuses the first transaction everywhere.
-	var on atomic.Bool
-	on.Store(true)
-	for _, st := range []*Station{l.stA.Pays, l.stB.Pays, l.stB.Paid} {
-		setChain(st, func(c Chain) Chain { return refuseChain{c, va.Txid, &on} })
+	spend.AddOutput(&transaction.TransactionOutput{Satoshis: in - 300, LockingScript: coin.ChangeLock})
+	if err := settle.SignWalletInputs(spend, payerA.cfg.Deriver, coin.Inputs, pubs); err != nil {
+		t.Fatal(err)
 	}
-	for i := 0; i < 3; i++ {
+	if _, err := l.chain.Submit(spend); err != nil {
+		t.Fatal(err)
+	}
+	fail.Store(false)
+	for i := 0; i < 2; i++ {
 		l.step()
 	}
 	if _, err := l.chain.Mine(); err != nil {
@@ -352,10 +366,55 @@ func TestNetPayerReplacesRefused(t *testing.T) {
 		t.Fatal("the replacement pays another key or amount")
 	}
 	if second.Inputs[0].SourceTXID.Equal(*first.Inputs[0].SourceTXID) {
-		t.Fatal("the replacement spends the refused coin")
+		t.Fatal("the replacement spends the spent coin")
 	}
-	if countEvents(l.stA.Pays, "net_replaced", "") != 1 {
-		t.Fatalf("%d replacements logged", countEvents(l.stA.Pays, "net_replaced", ""))
+	if st := l.chain.TxStatus(*first.TxID()); st.Known {
+		t.Fatalf("the first transaction is on chain: %+v", st)
+	}
+	if n := countEvents(l.stA.Pays, "net_replaced", "fresh wallet coin"); n != 1 {
+		t.Fatalf("%d fresh replacements logged", n)
+	}
+}
+
+// TestNetSeenKeepsOtherUnpushed: another valid net transaction (on another
+// coin) for a period whose transaction the payee's chain holds is refused
+// and kept, never acknowledged, and not put to the chain: that would pay
+// the period twice.
+func TestNetSeenKeepsOtherUnpushed(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	if !l.stA.SideA() {
+		t.Skip("lab keys")
+	}
+	noMining(l.stA.Pays, l.stB.Pays)
+	payerA := l.stA.Pays
+	ins, change, err := payerA.cfg.Wallet.Inputs(l.ctx, 10_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.next(900_000, 300_000)
+	va, vb := l.view(l.stA, 1), l.view(l.stB, 1)
+	if vb.State != netSeen || !va.Acked || va.Txid != vb.Txid {
+		t.Fatalf("setup A %+v B %+v", va, vb)
+	}
+	doc, _ := hash32Hex(va.Doc)
+	root, _, _ := l.ab.payer.reconciledRoot(1)
+	other, err := settle.BuildNetTx(settle.NetParams{Payer: payerA.cfg.Deriver, Recipient: payerA.peer, Channel: payerA.ch, Period: 1,
+		Payload: settle.Payload{ContractHash: payerA.hash, Seq: 1, UsageRoot: root, SummaryHash: doc},
+		NetSat:  va.Sat, FeeSat: 300, Inputs: ins, ChangeLock: change})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := (&channel.NetSettlement{Period: 1, Tx: other.Bytes()}).Encode()
+	payerA.mu.Lock()
+	_ = payerA.sendLocked(channel.TypeNetSettlement, body)
+	payerA.mu.Unlock()
+	l.step()
+	if v := l.view(l.stB, 1); v.State != netSeen || v.Txid != vb.Txid || v.Vers != 2 || countEvents(l.stB.Pays, "net_refused", "held as") != 1 {
+		t.Fatalf("a second transaction for a seen period: %+v", v)
+	}
+	if st := l.chain.TxStatus(*other.TxID()); st.Known {
+		t.Fatalf("the other transaction was put to the chain: %+v", st)
 	}
 }
 
@@ -518,20 +577,24 @@ func TestNetTransientBroadcastsLand(t *testing.T) {
 	failA.Store(true)
 	failB.Store(true)
 	setChain(l.stA.Pays, func(c Chain) Chain { return flakySubmit{c, &failA} })
-	setChain(l.stB.Paid, func(c Chain) Chain { return flakySubmit{c, &failB} })
+	for _, st := range []*Station{l.stB.Paid, l.stB.Pays} {
+		setChain(st, func(c Chain) Chain { return flakySubmit{c, &failB} })
+	}
 	l.next(900_000, 300_000)
 	q := l.stB.Paid
-	q.mu.Lock()
-	_, kept := q.snap.NetInbox[1]
-	q.mu.Unlock()
-	if va, vb := l.view(l.stA, 1), l.view(l.stB, 1); va.Acked || vb.State != netAwait || !kept {
+	vb0 := l.view(l.stB, 1)
+	kept := vb0.Vers == 1
+	if va, vb := l.view(l.stA, 1), vb0; va.Acked || vb.State != netAwait || !kept {
 		t.Fatalf("both failing: A %+v B %+v, kept %v", va, vb, kept)
 	}
 	failB.Store(false)
 	l.step()
 	a := l.stA.Pays
 	a.mu.Lock()
-	out := a.snap.Net[1].Out
+	out := false // A's own broadcast has not landed (or the period is final already)
+	if r := a.snap.Net[1]; r != nil {
+		out = r.Out
+	}
 	a.mu.Unlock()
 	if va, vb := l.view(l.stA, 1), l.view(l.stB, 1); !va.Acked || out || (vb.State != netSeen && vb.State != netSettled) || vb.Txid != va.Txid {
 		t.Fatalf("payee's chain back: A %+v (out %v) B %+v", va, out, vb)
@@ -540,7 +603,10 @@ func TestNetTransientBroadcastsLand(t *testing.T) {
 	l.step()
 	va, vb := l.view(l.stA, 1), l.view(l.stB, 1)
 	if va.State != netSettled || vb.State != netSettled || va.Txid != vb.Txid {
-		t.Fatalf("both back: A %+v B %+v", va, vb)
+		for _, e := range l.stA.Pays.Events() {
+			t.Log(e.Kind, e.Detail)
+		}
+		t.Fatalf("both back: A %+v B %+v", va.State, vb.State)
 	}
 	if st := q.Gate().Status(); st.Action != enforce.ActionFunded {
 		t.Fatalf("gate %+v", st)

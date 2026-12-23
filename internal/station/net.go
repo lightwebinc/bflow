@@ -35,11 +35,12 @@ import (
 // own wallet, to the net payee's "<channel_id> net <period>" key on the net
 // payer's own half-channel, the PPF payload in output 1 committing to the
 // document. It is sent over the net payer's half-channel lane
-// (NET_SETTLEMENT); the net payee checks it (settle.CheckNetTx), puts it to
-// its own chain, acknowledges it (NET_ACK) and then SPV-verifies it to the
-// contract's confirmation depth. A change below minimum_settlement_sat is
-// carried forward to a later period, and always paid in the contract's last
-// period and in the final period of a close.
+// (NET_SETTLEMENT); the net payee checks it (settle.CheckNetTx: shape,
+// finality, fee rate), puts it to its own chain, acknowledges it (NET_ACK)
+// and then SPV-verifies it to the contract's confirmation depth. A change
+// below minimum_settlement_sat is carried forward to a later period, and
+// always paid in the contract's last period and in the final period of a
+// close.
 //
 // Why the half-channels are not funded: a payee keeps every commitment it
 // accepted, and each stays spendable for as long as the funding output is
@@ -51,47 +52,73 @@ import (
 // ways)"): the exposure is a credit window plus the stale hold, plus a
 // change carried below the minimum.
 //
-// The net payee's gate reads the net transactions as its control input. A
-// period counts as paid only once the net payee has SPV-verified its net
-// transaction to the contract's confirmation depth. Until then the control
-// input is no fresher than the period's end plus the close grace, so it
-// goes stale one credit window later; a stale control input is held
-// enforcement.stale_windows credit windows, then throttled, never dropped.
-// Mining is not a payment deadline: a period whose transaction this
-// station's chain accepted but has not mined to depth is only stale. A
-// period is owed only when no accepted transaction exists for it past its
-// due time (its end plus grace plus one credit window): nothing received,
-// or received and refused. Once a period has been owed for the
-// stale_windows hold, the gate evaluates the owed amount and lapses with
-// the contract's lapse_action (throttle or drop) like any lapse.
+// The chain alone decides what is paid; the lane messages are hints. A
+// period is paid once one of its net transactions is SPV-verified to the
+// contract's confirmation depth. Each station keeps every net transaction
+// of a period it built or checked (Vers) until the period is final, and
+// every step verifies each of them, so a transaction that mines settles
+// the period whatever was said about it before.
 //
-// The chain's answers: only a definite verdict on the transaction (a
-// conflict, a permanent refusal) changes a period. A transport, header
-// source or chain view error is retried at the next step with the state
-// kept: the payee keeps the transaction and submits and verifies it again
-// on its own every step until it settles. A net payer whose own
-// transaction is refused builds a replacement from a fresh wallet coin
-// (same period, amount and key id, new txid).
+// The net payee's gate reads the net transactions as its control input.
+// Until a period is paid the control input is no fresher than the period's
+// end plus the close grace, so it goes stale one credit window later; a
+// stale control input is held enforcement.stale_windows credit windows,
+// then throttled, never dropped. Mining is not a payment deadline: a period
+// one of whose transactions this station's chain holds (seen) is only
+// stale. A period is owed only when no transaction for it is held past its
+// due time (its end plus grace plus one credit window; for a period that
+// went back to awaiting, the moment it did plus one credit window). Once a
+// period has been owed for the stale_windows hold, the gate evaluates the
+// owed amount and lapses with the contract's lapse_action like any lapse.
+//
+// The chain's answers: only a definite verdict (a conflict, a permanent
+// refusal) changes a period; a transport, header source or chain view error
+// is retried at the next step with the state kept. The net payer's
+// replacements all spend the coin of its first transaction of the period
+// (kept on file with its key, Coin), so its versions conflict and at most
+// one mines: a transaction its chain refuses is replaced by one on the same
+// coin with a higher fee (at most netMaxBumps times). Only when the chain
+// says that every version conflicts (the coin is spent by a transaction
+// that is none of them) is a replacement built from a fresh wallet coin.
 //
 // Delivery: the net payer sends a period's NET_SETTLEMENT at every step
 // until the net payee acknowledges that very transaction (NET_ACK names its
 // txid), even after its own copy is on chain, and at most until the
 // contract's last period (or the close's final period) ended stale_windows
-// plus one credit windows ago: past that the period is final but
-// unacknowledged. The net payee acknowledges only a transaction its own
-// chain holds (taken now, or already known), and only once the period's
-// seen state is on file.
+// plus one credit windows ago (the resend bound). The net payee
+// acknowledges only a transaction its own chain holds, and only once that
+// is on file. It answers NET_REFUSED {period, txid, reason} for a
+// transaction it refuses, and when a period goes back to awaiting; the
+// payer then sends again, and replaces what its own chain refuses. Past the
+// resend bound neither station polls a period any more: one not settled by
+// then is final but unsettled (net_unsettled).
 
 // The states of a net ledger period.
 const (
-	netNone    = "none"    // nothing to pay
-	netOwe     = "owe"     // this station pays; not yet built
-	netSent    = "sent"    // built and sent to the peer; not yet acknowledged
-	netAcked   = "acked"   // the peer acknowledged it
-	netAwait   = "await"   // the peer pays; nothing checked yet
-	netSeen    = "seen"    // the peer's transaction checked, held by the chain, on file and acknowledged
-	netSettled = "settled" // on chain to the contract's confirmation depth (paid)
+	netNone      = "none"      // nothing to pay
+	netOwe       = "owe"       // this station pays; the next version is not built yet
+	netSent      = "sent"      // built and sent to the peer; not yet acknowledged
+	netAcked     = "acked"     // the peer acknowledged it
+	netAwait     = "await"     // the peer pays; no transaction of it is held
+	netSeen      = "seen"      // the peer pays; one of its transactions is held, on file and acknowledged
+	netSettled   = "settled"   // on chain to the contract's confirmation depth (paid)
+	netUnsettled = "unsettled" // past the resend bound and not settled: final, no longer polled
 )
+
+// netMaxBumps bounds the replacements of one net transaction on the same
+// coin with a higher fee; the wallet is asked for this many fees more than
+// the first transaction needs, so a replacement needs no further coin.
+const netMaxBumps = 2
+
+// maxNetVers bounds the net transactions kept for one period: the payer's
+// versions, or the peer's that checked on the payee.
+const maxNetVers = 8
+
+// netTx is one net transaction of a period.
+type netTx struct {
+	Txid string `json:"txid"`
+	Raw  string `json:"raw"`
+}
 
 // netRec is one period of a sovereign station's net ledger, kept in the
 // state file of its payer half.
@@ -111,25 +138,76 @@ type netRec struct {
 	// summary_hash.
 	Doc   string `json:"doc"`
 	Root  string `json:"root"` // the paying half's reconciled usage root
-	Due   string `json:"due"`  // the period's end plus grace plus a credit window
+	Due   string `json:"due"`  // when the period is owed if nothing of it is held
 	State string `json:"state"`
-	Txid  string `json:"txid,omitempty"`
-	Raw   string `json:"raw,omitempty"`
-	// Out: this station's own net transaction was taken by its chain.
+	// Txid and Raw: the current transaction (this station's latest version,
+	// or the peer's one the chain holds), or the one that settled.
+	Txid string `json:"txid,omitempty"`
+	Raw  string `json:"raw,omitempty"`
+	// Vers: every net transaction of the period this station built, or
+	// (payee) checked, oldest first; each is verified every step.
+	Vers []netTx `json:"vers,omitempty"`
+	// Coin (payer): the wallet coin every version spends, with its key ids.
+	Coin *openRec `json:"coin,omitempty"`
+	// Fee and Bumps (payer): the current version's fee, and how many times
+	// it was raised for a replacement on the same coin.
+	Fee   uint64 `json:"fee,omitempty"`
+	Bumps int    `json:"bumps,omitempty"`
+	// Out: this station's own current transaction was taken by its chain.
 	Out bool `json:"out,omitempty"`
-	// Acked: the peer acknowledged this station's own net transaction.
+	// Acked: the peer acknowledged this station's own current transaction.
 	Acked bool `json:"acked,omitempty"`
 	// Unacked: this station's own net transaction was not acknowledged by
-	// the resend bound (netResendBound); it is no longer sent, and the
-	// period is final once settled on chain.
+	// the resend bound; it is no longer sent, and the period is final once
+	// settled on chain.
 	Unacked bool `json:"unacked,omitempty"`
-	// SeenAt: when the peer's net transaction was checked here.
+	// SeenAt: when the peer's net transaction was held here.
 	SeenAt string `json:"seen_at,omitempty"`
 }
 
+// hasVer reports whether txid is one of the period's transactions.
+func (r *netRec) hasVer(txid string) bool {
+	for _, v := range r.Vers {
+		if v.Txid == txid {
+			return true
+		}
+	}
+	return false
+}
+
+// ordered is the period's transactions with the current one first.
+func (r *netRec) ordered() []netTx {
+	out := make([]netTx, 0, len(r.Vers))
+	for _, v := range r.Vers {
+		if v.Txid == r.Txid {
+			out = append(out, v)
+		}
+	}
+	for _, v := range r.Vers {
+		if v.Txid != r.Txid {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// addVer keeps a transaction of the period (once); false when the bound is
+// reached.
+func (r *netRec) addVer(txid, raw string) bool {
+	if r.hasVer(txid) {
+		return true
+	}
+	if len(r.Vers) >= maxNetVers {
+		return false
+	}
+	r.Vers = append(r.Vers, netTx{Txid: txid, Raw: raw})
+	return true
+}
+
 // netBase is the last period of the ledger that is final (nothing to pay,
-// or settled on chain and, for this station's own payment, acknowledged)
-// together with every one before it; only later periods are kept.
+// settled on chain and, for this station's own payment, acknowledged, or
+// past the resend bound) together with every one before it; only later
+// periods are kept.
 type netBase struct {
 	Period  uint64 `json:"period"`
 	Pos     int64  `json:"pos"`
@@ -138,7 +216,7 @@ type netBase struct {
 
 // netClose is a sovereign close under way: the station's paying half closes
 // once every period through Period (the one holding the close time) is
-// recorded and paid.
+// recorded and paid. At is when Period was last set.
 type netClose struct {
 	At     string `json:"at"`
 	Reason string `json:"reason"`
@@ -169,6 +247,7 @@ type NetView struct {
 	Txid   string
 	Raw    []byte
 	Acked  bool
+	Vers   int
 }
 
 // netSettleLocked reports whether the station's contract settles by net
@@ -179,6 +258,9 @@ func (s *Station) netSettleLocked() bool { return s.c.NetSettle() }
 func (s *Station) reconciledAt(n uint64) (floor uint64, hash, root [32]byte, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.netReconciled != nil {
+		return s.netReconciled(n)
+	}
 	res := s.results[n]
 	if res == nil {
 		return 0, hash, root, false
@@ -221,22 +303,22 @@ func (s *Station) onNetSettlementLocked(body []byte) {
 		return
 	}
 	if limit := max(s.snap.NetNext, 1) + s.c.Settlement.LookaheadPeriods + netInboxAhead; m.Period > limit {
-		s.logLocked("lane_refused", "net settlement for period %d: past period %d, the furthest this station takes now", m.Period, limit)
+		s.logOnceLocked("net inbox ahead", "lane_refused", "net settlement for period %d: past period %d, the furthest this station takes now", m.Period, limit)
 		return
 	}
 	if s.snap.NetInbox == nil {
 		s.snap.NetInbox = map[uint64]string{}
 	}
 	if _, ok := s.snap.NetInbox[m.Period]; !ok && len(s.snap.NetInbox) >= maxNetInbox {
-		s.logLocked("lane_refused", "net settlement for period %d: %d wait already", m.Period, maxNetInbox)
+		s.logOnceLocked("net inbox full", "lane_refused", "net settlement for period %d: %d wait already", m.Period, maxNetInbox)
 		return
 	}
 	s.snap.NetInbox[m.Period] = hex.EncodeToString(m.Tx)
 }
 
-// onNetAckLocked marks this station's own net transaction acknowledged
-// (payer half, which keeps the ledger). The ack must name that very
-// transaction.
+// onNetAckLocked marks this station's own current net transaction
+// acknowledged (payer half, which keeps the ledger). The ack must name
+// that very transaction.
 func (s *Station) onNetAckLocked(body []byte) {
 	m, err := channel.DecodeNetAck(body)
 	if err != nil {
@@ -248,7 +330,7 @@ func (s *Station) onNetAckLocked(body []byte) {
 		return
 	}
 	if r.Txid != m.Txid.String() {
-		s.logLocked("net_ack_refused", "period %d: the peer acknowledged %s, this station's net transaction is %s", m.Period, short(m.Txid.String()), short(r.Txid))
+		s.logOnceLocked(fmt.Sprintf("net ack %d", m.Period), "net_ack_refused", "period %d: the peer acknowledged %s, this station's net transaction is %s", m.Period, short(m.Txid.String()), short(r.Txid))
 		return
 	}
 	r.Acked = true
@@ -256,6 +338,33 @@ func (s *Station) onNetAckLocked(body []byte) {
 		r.State = netAcked
 	}
 	s.logLocked("net_acked", "period %d: the peer checked net transaction %s", m.Period, short(r.Txid))
+	s.netPutLocked(r)
+}
+
+// onNetRefusedLocked takes the peer's NET_REFUSED for this station's own
+// current net transaction (payer half): it is no longer acknowledged, and
+// the next step puts it to this station's chain again and sends it again
+// (a chain that refuses it too has it replaced). A NET_REFUSED for another
+// transaction, or for a period not paid here, is ignored.
+func (s *Station) onNetRefusedLocked(body []byte) {
+	m, err := channel.DecodeNetRefused(body)
+	if err != nil {
+		_ = s.faultLocked("net refused body")
+		return
+	}
+	r := s.snap.Net[m.Period]
+	if r == nil || !r.Self || r.Txid == "" || r.Txid != m.Txid.String() {
+		return
+	}
+	s.logOnceLocked(fmt.Sprintf("net refused by peer %d", m.Period), "net_peer_refused", "period %d: the peer does not hold net transaction %s (%s); it is put to the chain and sent again",
+		m.Period, short(r.Txid), m.Reason)
+	r.Acked = false
+	if r.State == netAcked {
+		r.State = netSent
+	}
+	if r.State != netSettled {
+		r.Out = false
+	}
 	s.netPutLocked(r)
 }
 
@@ -306,13 +415,18 @@ var heldPhrases = []string{
 	"already in the mempool", "already in mempool", "already mined", "transaction already in block chain",
 }
 
-// refusedPhrases are a chain's answers, lower case, that are a definite
-// verdict against a transaction: an input already spent by another (a
-// conflict), or the network's refusal (realchain.ErrRefused; station
-// cannot import realchain, which imports station).
+// conflictPhrases are a chain's answers, lower case, that say an input is
+// already spent by another transaction.
+var conflictPhrases = []string{
+	strings.ToLower(labchain.ErrDoubleSpend.Error()), "txn-mempool-conflict", "txn-double-spend-detected", "double spend detected",
+}
+
+// refusedPhrases are a chain's other answers, lower case, that are a
+// definite verdict against a transaction: an input the chain does not know
+// (its funding never mined), or the network's refusal (realchain.ErrRefused;
+// station cannot import realchain, which imports station).
 var refusedPhrases = []string{
-	strings.ToLower(labchain.ErrDoubleSpend.Error()), strings.ToLower(labchain.ErrMissingInput.Error()), "the network refused the transaction",
-	"txn-mempool-conflict", "txn-double-spend-detected", "double spend detected",
+	strings.ToLower(labchain.ErrMissingInput.Error()), "the network refused the transaction",
 }
 
 // chainHolds reports whether a broadcast's outcome means the chain holds the
@@ -324,6 +438,15 @@ func chainHolds(err error) bool {
 	return containsAny(strings.ToLower(err.Error()), heldPhrases)
 }
 
+// chainConflicts reports whether a broadcast's outcome says an input of the
+// transaction is spent by another transaction.
+func chainConflicts(err error) bool {
+	if err == nil || chainHolds(err) {
+		return false
+	}
+	return errors.Is(err, labchain.ErrDoubleSpend) || containsAny(strings.ToLower(err.Error()), conflictPhrases)
+}
+
 // chainRefuses reports whether a broadcast's outcome is a definite verdict
 // against the transaction: a conflict, or the network's permanent refusal.
 // A transport, header source or chain view error, or a pending verdict,
@@ -332,7 +455,7 @@ func chainRefuses(err error) bool {
 	if err == nil || chainHolds(err) {
 		return false
 	}
-	if errors.Is(err, labchain.ErrDoubleSpend) || errors.Is(err, labchain.ErrMissingInput) {
+	if chainConflicts(err) || errors.Is(err, labchain.ErrMissingInput) {
 		return true
 	}
 	return containsAny(strings.ToLower(err.Error()), refusedPhrases)
@@ -406,11 +529,19 @@ func lastPeriod(c *contract.Contract) uint64 {
 // period whose change in the position is below the contract's
 // minimum_settlement_sat pays nothing and carries the change forward,
 // except the contract's last period and the final period of a close, which
-// pay everything still carried.
+// pay everything still carried. The final period of a close is recorded
+// only once the peer's close notice names it too, so both stations make it
+// final or neither does.
 func (sv Sovereign) record() {
 	h := sv.halves()
 	c := sv.Pays.Contract()
 	minSat, last := c.Pricing.MinimumSettlementSat, lastPeriod(c)
+	var notice uint64
+	sv.Paid.mu.Lock()
+	if n := sv.Paid.snap.NetCloseNotice; n != nil {
+		notice = n.Period
+	}
+	sv.Paid.mu.Unlock()
 	defer func() {
 		sv.Pays.mu.Lock()
 		sv.Pays.snap.NetNext, _, _ = sv.Pays.netNextLocked()
@@ -422,8 +553,12 @@ func (sv Sovereign) record() {
 		cl := sv.Pays.snap.NetClose
 		final := next >= last || (cl != nil && next >= cl.Period)
 		past := next > last || (cl != nil && next > cl.Period)
+		agreed := cl == nil || next != cl.Period || next >= last || notice == cl.Period
+		if !past && !agreed {
+			sv.Pays.logOnceLocked("net close agree", "net_close", "period %d is this close's final period: it is recorded once the peer's close notice names it too", next)
+		}
 		sv.Pays.mu.Unlock()
-		if past {
+		if past || !agreed {
 			return // past the contract's last period or the close's final one
 		}
 		owedAB, hashAB, rootAB, ok1 := h.aToB.reconciledAt(next)
@@ -471,6 +606,7 @@ func (sv Sovereign) record() {
 		rec.Due = canon.FormatTime(end.Add(sv.Paid.cfg.Policy.Grace + enforce.TermsOf(sv.Paid.Contract()).CreditWindow()))
 		sv.Pays.mu.Lock()
 		sv.Pays.netPutLocked(rec)
+		sv.Pays.forgetLocked("net close agree")
 		who := map[string]string{"none": "nobody pays", "a": "A pays", "b": "B pays"}[rec.Payer]
 		note := ""
 		if carried {
@@ -499,11 +635,11 @@ func (s *Station) netNextLocked() (next uint64, pos, paidPos int64) {
 }
 
 // netFinal reports whether a ledger period needs nothing more: nothing to
-// pay, or settled on chain and, when this station paid it, acknowledged by
+// pay; settled on chain and, when this station paid it, acknowledged by
 // the peer or past the resend bound (until then this station keeps
-// sending it).
+// sending it); or past the resend bound unsettled.
 func netFinal(r *netRec) bool {
-	return r.State == netNone || (r.State == netSettled && (!r.Self || r.Acked || r.Unacked))
+	return r.State == netNone || r.State == netUnsettled || (r.State == netSettled && (!r.Self || r.Acked || r.Unacked))
 }
 
 // netPutLocked stores rec and moves the base past every final period.
@@ -523,6 +659,7 @@ func (s *Station) netPutLocked(rec *netRec) {
 		}
 		s.snap.NetBase = &netBase{Period: r.Period, Pos: r.Pos, PaidPos: r.PaidPos}
 		delete(s.snap.Net, r.Period)
+		r.Vers, r.Coin = nil, nil // nothing more is done with them
 		s.snap.NetDone = append(s.snap.NetDone, r)
 		if len(s.snap.NetDone) > maxNetDone {
 			s.snap.NetDone = s.snap.NetDone[len(s.snap.NetDone)-maxNetDone:]
@@ -538,6 +675,20 @@ func (s *Station) netRecsLocked() []netRec {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Period < out[j].Period })
 	return out
+}
+
+// netRecAtLocked is period p's record: in the ledger, or among the recent
+// final periods.
+func (s *Station) netRecAtLocked(p uint64) *netRec {
+	if r := s.snap.Net[p]; r != nil {
+		return r
+	}
+	for i := len(s.snap.NetDone) - 1; i >= 0; i-- {
+		if r := s.snap.NetDone[i]; r.Period == p {
+			return r
+		}
+	}
+	return nil
 }
 
 // netPayload is the PPF payload of period rec on the paying half st.
@@ -576,10 +727,13 @@ func (sv Sovereign) pay(ctx context.Context) {
 	defer s.finishLocked()
 	bound, hasBound := s.netResendBoundLocked()
 	for _, rec := range s.netRecsLocked() {
-		if rec.Self && rec.Txid != "" && !rec.Acked && !rec.Unacked && hasBound && s.now().After(bound) {
+		if !rec.Self || rec.State == netUnsettled || s.snap.Net[rec.Period] == nil {
+			continue
+		}
+		if rec.Txid != "" && !rec.Acked && !rec.Unacked && hasBound && s.now().After(bound) {
 			r := s.snap.Net[rec.Period]
 			r.Unacked = true
-			s.logLocked("net_unacked", "period %d: net transaction %s was not acknowledged by %s; it is final but unacknowledged and no longer sent",
+			s.logLocked("net_unacked", "period %d: net transaction %s was not acknowledged by %s; it is final once settled, unacknowledged, and no longer sent",
 				rec.Period, short(rec.Txid), canon.FormatTime(bound))
 			s.netPutLocked(r)
 			continue
@@ -590,59 +744,69 @@ func (sv Sovereign) pay(ctx context.Context) {
 				s.logOnceLocked("net withhold", "withhold", "net payment for period %d withheld (lab lapse injection)", rec.Period)
 				continue
 			}
-			s.buildNetLocked(ctx, rec)
-		case rec.Self && rec.Txid != "":
+			s.buildNetLocked(ctx, rec.Period)
+		case rec.Txid != "":
 			s.sendNetLocked(ctx, s.snap.Net[rec.Period])
 		}
 	}
 }
 
-// buildNetLocked asks the wallet for the coin of period rec (kept on file
-// as WalletCoin until the transaction is), builds and signs the net
-// transaction, puts it on file, then broadcasts and sends it.
-func (s *Station) buildNetLocked(ctx context.Context, rec netRec) {
+// buildNetLocked builds the next version of this station's net transaction
+// of period p: the first asks the wallet for a coin (net plus fees for
+// every replacement on it) and keeps it on file as the period's Coin before
+// anything spends it; every later version spends the same coin with the
+// fee on file (a replacement on a fresh coin has the Coin cleared first).
+// The version is put on file before it leaves: a restart sends this very
+// transaction again (signing is deterministic) and never builds another.
+func (s *Station) buildNetLocked(ctx context.Context, p uint64) {
+	r := s.snap.Net[p]
 	fee := s.cfg.Policy.SettleFeeSat
-	if s.snap.WalletCoin == nil {
+	if r.Coin == nil {
 		if s.cfg.Wallet == nil {
 			s.logOnceLocked("net wallet", "error", "net payment: no wallet")
 			return
 		}
-		ins, change, err := s.cfg.Wallet.Inputs(ctx, rec.Sat+fee)
+		ins, change, err := s.cfg.Wallet.Inputs(ctx, r.Sat+fee*(1+netMaxBumps))
 		if err != nil {
 			s.logOnceLocked("net wallet", "error", "wallet: %v", err)
 			return
 		}
-		s.snap.WalletCoin = openRecOf(channel.OpenParams{Inputs: ins, ChangeLock: change})
-		s.logLocked("wallet_coin", "the wallet handed over a coin for the net payment of period %d (key id %q)", rec.Period, coinKeyID(ins))
+		r.Coin, r.Fee, r.Bumps = openRecOf(channel.OpenParams{Inputs: ins, ChangeLock: change}), fee, 0
+		s.rememberLocked(r.Coin)
+		s.logLocked("wallet_coin", "the wallet handed over a coin for the net payment of period %d (key id %q); every version of it spends this coin", p, coinKeyID(ins))
+		if err := s.durableLocked(); err != nil {
+			return
+		}
 	}
-	if err := s.durableLocked(); err != nil {
-		return
+	if r.Fee == 0 {
+		r.Fee = fee
 	}
-	coin, err := s.snap.WalletCoin.params()
+	coin, err := r.Coin.params()
 	if err != nil {
-		s.logOnceLocked("net coin", "error", "wallet coin on file: %v", err)
+		s.logOnceLocked("net coin", "error", "net coin on file: %v", err)
 		return
 	}
-	payload, err := netPayload(s, rec)
+	payload, err := netPayload(s, *r)
 	if err != nil {
 		s.logOnceLocked("net build", "error", "net payload: %v", err)
 		return
 	}
 	tx, err := settle.BuildNetTx(settle.NetParams{
-		Payer: s.cfg.Deriver, Recipient: s.peer, Channel: s.ch, Period: rec.Period, Payload: payload,
-		NetSat: rec.Sat, FeeSat: fee, Inputs: coin.Inputs, ChangeLock: coin.ChangeLock,
+		Payer: s.cfg.Deriver, Recipient: s.peer, Channel: s.ch, Period: p, Payload: payload,
+		NetSat: r.Sat, FeeSat: r.Fee, Inputs: coin.Inputs, ChangeLock: coin.ChangeLock,
 	})
 	if err != nil {
-		s.logOnceLocked("net build", "error", "net transaction of period %d (the wallet's coin is kept for the next attempt): %v", rec.Period, err)
+		s.logOnceLocked("net build", "error", "net transaction of period %d (the coin is kept for the next attempt): %v", p, err)
 		return
 	}
-	r := s.snap.Net[rec.Period]
-	r.Raw, r.Txid, r.State = hex.EncodeToString(tx.Bytes()), tx.TxID().String(), netSent
-	s.snap.WalletCoin = nil
+	id, raw := tx.TxID().String(), hex.EncodeToString(tx.Bytes())
+	if !r.addVer(id, raw) {
+		s.logOnceLocked("net build", "error", "net transaction of period %d: %d versions already", p, maxNetVers)
+		return
+	}
+	r.Txid, r.Raw, r.State, r.Out, r.Acked, r.Unacked = id, raw, netSent, false, false, false
 	s.forgetLocked("net ")
-	s.logLocked("net_paid", "period %d: net transaction %s pays %d sat to the peer's key %q", rec.Period, short(r.Txid), rec.Sat, keys.NetKeyID(s.ch, rec.Period))
-	// On file before it leaves: a restart sends this transaction again and
-	// never builds a second one for the period.
+	s.logLocked("net_paid", "period %d: net transaction %s (version %d, fee %d sat) pays %d sat to the peer's key %q", p, short(id), len(r.Vers), r.Fee, r.Sat, keys.NetKeyID(s.ch, p))
 	if err := s.durableLocked(); err != nil {
 		return
 	}
@@ -650,9 +814,10 @@ func (s *Station) buildNetLocked(ctx context.Context, rec netRec) {
 }
 
 // netResendBoundLocked is when this station stops sending its own
-// unacknowledged net transactions: the end of the contract's last period
-// (or of the close's final period, if earlier) plus stale_windows plus one
-// credit windows. ok is false when there is no such period.
+// unacknowledged net transactions and stops polling the chain for any
+// period: the end of the contract's last period (or of the close's final
+// period, if earlier) plus stale_windows plus one credit windows. ok is
+// false when there is no such period.
 func (s *Station) netResendBoundLocked() (time.Time, bool) {
 	n := lastPeriod(s.c)
 	if cl := s.snap.NetClose; cl != nil && cl.Period < n {
@@ -669,10 +834,10 @@ func (s *Station) netResendBoundLocked() (time.Time, bool) {
 	return end.Add(terms.StaleHold() + terms.CreditWindow()), true
 }
 
-// sendNetLocked broadcasts the station's own net transaction until its
-// chain takes it, and sends NET_SETTLEMENT until the peer acknowledges it
-// or the resend bound passes. A transaction the chain refuses for good is
-// replaced (netReplaceLocked).
+// sendNetLocked broadcasts the station's own current net transaction until
+// its chain takes it, and sends NET_SETTLEMENT until the peer acknowledges
+// it or the resend bound passes. One the chain refuses for good is handled
+// by netOwnRefusedLocked.
 func (s *Station) sendNetLocked(ctx context.Context, r *netRec) {
 	raw, err := hex.DecodeString(r.Raw)
 	if err != nil {
@@ -686,8 +851,9 @@ func (s *Station) sendNetLocked(ctx context.Context, r *netRec) {
 		switch err := s.broadcastLocked(ctx, tx); {
 		case chainHolds(err):
 			r.Out = true
+			s.forgetLocked("net broadcast " + r.Txid)
 		case chainRefuses(err):
-			s.netReplaceLocked(r, err)
+			s.netOwnRefusedLocked(ctx, r, err)
 			return
 		default:
 			s.logOnceLocked("net broadcast "+r.Txid, "error", "broadcast net transaction %s (sent again next step): %v", short(r.Txid), err)
@@ -700,28 +866,134 @@ func (s *Station) sendNetLocked(ctx context.Context, r *netRec) {
 	}
 }
 
-// netReplaceLocked gives up this station's own net transaction of period r
-// that the chain refused for good (its coin spent elsewhere, or its funding
-// never mined): the period is owed again, and the next step builds a
-// replacement from a fresh wallet coin, the same amount to the same key id
-// with a new txid, on file before it leaves.
-func (s *Station) netReplaceLocked(r *netRec, why error) {
-	s.logLocked("net_replaced", "period %d: the chain refuses net transaction %s (%v); a replacement is built from a fresh wallet coin",
-		r.Period, short(r.Txid), why)
-	r.State, r.Txid, r.Raw, r.Out, r.Acked = netOwe, "", "", false, false
-	s.forgetLocked("net ")
+// netOwnRefusedLocked handles this station's chain refusing its own current
+// net transaction of period r for good (H1: at most one version mines).
+//
+// A conflict (an input spent by another transaction): when another version
+// of the period is held by the chain, that one becomes current; when the
+// chain says every version conflicts, the coin is spent by a transaction
+// that is none of them, and the next step builds a replacement from a fresh
+// wallet coin; otherwise (some version without a verdict, or refused for
+// another reason) nothing is replaced: a version may still be the spender.
+//
+// Any other refusal: the next step builds a replacement on the same coin
+// with the fee raised by settle_fee_sat (at most netMaxBumps times), which
+// conflicts with every earlier version.
+func (s *Station) netOwnRefusedLocked(ctx context.Context, r *netRec, why error) {
+	reset := func() {
+		r.State, r.Txid, r.Raw, r.Out, r.Acked, r.Unacked = netOwe, "", "", false, false, false
+		s.forgetLocked("net ")
+	}
+	if chainConflicts(why) {
+		all := true
+		for _, v := range r.Vers {
+			if v.Txid == r.Txid {
+				continue
+			}
+			raw, err := hex.DecodeString(v.Raw)
+			if err != nil {
+				all = false
+				continue
+			}
+			err = s.submitNetLocked(ctx, raw)
+			if chainHolds(err) {
+				s.logLocked("net_adopted", "period %d: the chain refuses net transaction %s (%v) and holds the earlier version %s: that one is current",
+					r.Period, short(r.Txid), why, short(v.Txid))
+				r.Txid, r.Raw, r.Out, r.Acked, r.Unacked, r.State = v.Txid, v.Raw, true, false, false, netSent
+				_ = s.durableLocked()
+				return
+			}
+			if !chainConflicts(err) {
+				all = false
+			}
+		}
+		if !all {
+			s.logOnceLocked(fmt.Sprintf("net conflict %d", r.Period), "net_conflict", "period %d: the chain says net transaction %s conflicts (%v); another version of it may be the spender, so nothing is replaced",
+				r.Period, short(r.Txid), why)
+			return
+		}
+		s.logLocked("net_replaced", "period %d: the chain says every version of the net transaction conflicts (%v): the coin is spent elsewhere, and a replacement is built from a fresh wallet coin",
+			r.Period, why)
+		r.Coin, r.Fee, r.Bumps = nil, 0, 0
+		reset()
+		_ = s.durableLocked()
+		return
+	}
+	if r.Bumps >= netMaxBumps {
+		s.logOnceLocked(fmt.Sprintf("net bumps %d", r.Period), "net_conflict", "period %d: the chain refuses net transaction %s (%v); its fee was raised %d times already, so it is sent as it is",
+			r.Period, short(r.Txid), why, r.Bumps)
+		return
+	}
+	r.Bumps++
+	r.Fee += s.cfg.Policy.SettleFeeSat
+	s.logLocked("net_replaced", "period %d: the chain refuses net transaction %s (%v); a replacement on the same coin with a fee of %d sat is built",
+		r.Period, short(r.Txid), why, r.Fee)
+	reset()
 	_ = s.durableLocked()
 }
 
+// submitNetLocked puts a net transaction in raw bytes to this station's
+// chain (in the lab, mining as broadcastLocked does when it is taken now).
+func (s *Station) submitNetLocked(ctx context.Context, raw []byte) error {
+	if _, err := s.cfg.Chain.Submit(ctx, raw); err != nil {
+		return err
+	}
+	if s.cfg.Policy.MineOnBroadcast {
+		_, _ = s.cfg.Chain.Mine(ctx, int(max(s.c.Settlement.ConfirmationDepth, 1)))
+	}
+	return nil
+}
+
+// peerMsg is a message for the peer on this station's payee half's lane.
+type peerMsg struct {
+	typ  string
+	body []byte
+}
+
+func netAckMsg(p uint64, txid string) (peerMsg, bool) {
+	id, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return peerMsg{}, false
+	}
+	b, err := (&channel.NetAck{Period: p, Txid: *id}).Encode()
+	return peerMsg{channel.TypeNetAck, b}, err == nil
+}
+
+func netRefusedMsg(p uint64, txid, reason string) (peerMsg, bool) {
+	id, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return peerMsg{}, false
+	}
+	b, err := (&channel.NetRefused{Period: p, Txid: *id, Reason: reason}).Encode()
+	return peerMsg{channel.TypeNetRefused, b}, err == nil
+}
+
+// tellPeer sends msgs on the payee half's lane.
+func (sv Sovereign) tellPeer(msgs []peerMsg) {
+	if len(msgs) == 0 {
+		return
+	}
+	q := sv.Paid
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer q.finishLocked()
+	for _, m := range msgs {
+		_ = q.sendLocked(m.typ, m.body)
+	}
+}
+
 // receive checks the net transactions the peer sent for the periods it
-// pays and puts each to this station's chain. A transaction the chain
-// holds is recorded as seen, the ledger is saved, and only then is it
-// acknowledged. One the chain gives no verdict on yet (a transport or
-// chain view error) is kept and tried again at the next step; one that
-// does not check or that the chain refuses is dropped. A NET_SETTLEMENT
-// for a period already seen or final here with the same transaction is
-// acknowledged again (the peer missed the first NET_ACK); one with
-// another transaction is refused.
+// pays. One that checks (shape, finality, fee rate) is kept with the
+// period's transactions for good and put to this station's chain; one the
+// chain holds makes the period seen, the ledger is saved, and only then is
+// it acknowledged. One that does not check, or that the chain refuses, is
+// answered NET_REFUSED (it stays kept, and is put to the chain again every
+// step: it may still mine). One whose fee cannot be learned yet (a parent
+// the chain does not serve now) stays in the inbox for the next step. A
+// NET_SETTLEMENT for a period settled here with the same transaction, or
+// for a seen period with the transaction held, is acknowledged again (the
+// peer missed the first NET_ACK); one with another transaction for a
+// settled period is refused.
 func (sv Sovereign) receive(ctx context.Context) {
 	sv.Pays.mu.Lock()
 	recs := map[uint64]netRec{}
@@ -730,7 +1002,7 @@ func (sv Sovereign) receive(ctx context.Context) {
 	}
 	done := map[uint64]string{}
 	for _, r := range sv.Pays.snap.NetDone {
-		if !r.Self && r.Txid != "" {
+		if !r.Self && r.Txid != "" && r.State == netSettled {
 			done[r.Period] = r.Txid
 		}
 	}
@@ -740,106 +1012,138 @@ func (sv Sovereign) receive(ctx context.Context) {
 	}
 	sv.Pays.mu.Unlock()
 
-	type checked struct {
+	type cand struct {
 		period    uint64
 		txid, raw string
-		why       string
-		again     bool // acknowledged before: acknowledge again
-		other     bool // another transaction for a period paid already
 	}
-	var out []checked
+	type refusal struct {
+		period    uint64
+		txid, why string
+	}
+	var msgs []peerMsg
+	var cands []cand
+	var refusals []refusal
 	q := sv.Paid
 	q.mu.Lock()
+	refuse := func(p uint64, txid, why string) { refusals = append(refusals, refusal{p, txid, why}) }
+	ack := func(p uint64, txid string) {
+		if m, ok := netAckMsg(p, txid); ok {
+			msgs = append(msgs, m)
+		}
+	}
 	for p, txHex := range q.snap.NetInbox {
+		id := txidOfHex(txHex)
 		rec, ok := recs[p]
-		if !ok {
-			if p <= basePeriod {
-				delete(q.snap.NetInbox, p) // already final here
-				if id := txidOfHex(txHex); id != "" && id == done[p] {
-					out = append(out, checked{period: p, txid: id, again: true})
-				}
-			}
-			continue // not reconciled here yet: kept
-		}
-		switch rec.State {
-		case netAwait:
-		case netSeen, netSettled:
+		switch {
+		case !ok && p > basePeriod:
+			continue // not recorded here yet: kept
+		case !ok:
 			delete(q.snap.NetInbox, p)
-			switch id := txidOfHex(txHex); {
-			case rec.Self || rec.Txid == "":
-			case id == rec.Txid:
-				out = append(out, checked{period: p, txid: rec.Txid, again: true})
-			default:
-				out = append(out, checked{period: p, txid: id, why: fmt.Sprintf("period %d is paid by %s already", p, short(rec.Txid)), other: true})
+			if paid := done[p]; paid != "" && id == paid {
+				ack(p, id)
+			} else if paid != "" && id != "" {
+				refuse(p, id, fmt.Sprintf("period %d is paid by %s already", p, short(paid)))
 			}
 			continue
-		default:
+		case rec.Self || rec.State == netNone || rec.State == netUnsettled:
 			delete(q.snap.NetInbox, p)
 			continue
+		case rec.State == netSettled:
+			delete(q.snap.NetInbox, p)
+			if id == rec.Txid {
+				ack(p, id)
+			} else if id != "" {
+				refuse(p, id, fmt.Sprintf("period %d is paid by %s already", p, short(rec.Txid)))
+			}
+			continue
+		case id != "" && rec.hasVer(id):
+			delete(q.snap.NetInbox, p)
+			if rec.State == netSeen && id == rec.Txid {
+				ack(p, id) // held and on file already
+			}
+			continue // put to the chain again by confirm
 		}
-		why, txid, retry := q.checkNetLocked(ctx, rec, txHex)
+		why, retry := q.checkNetLocked(ctx, rec, txHex)
 		if retry {
-			q.logOnceLocked(fmt.Sprintf("net check %d", p), "error", "period %d: net transaction %s: %s (tried again next step)", p, short(txid), why)
+			q.logOnceLocked(fmt.Sprintf("net check %d", p), "error", "period %d: net transaction %s: %s (tried again next step)", p, short(id), why)
 			continue // kept in the inbox
 		}
 		delete(q.snap.NetInbox, p)
-		out = append(out, checked{period: p, txid: txid, raw: txHex, why: why})
+		if why != "" {
+			refuse(p, id, why)
+			continue
+		}
+		cands = append(cands, cand{p, id, txHex})
 	}
 	q.finishLocked()
 	q.mu.Unlock()
-	if len(out) == 0 {
-		return
-	}
 
-	// The seen state on file before any acknowledgment leaves: a payee
-	// that crashed between the two would otherwise have acknowledged a
-	// period it no longer knows was paid, and the payer stops sending it.
-	type ack struct {
-		period uint64
-		txid   string
+	// Every candidate on file, and the seen state with it, before any
+	// acknowledgment leaves: a payee that crashed between the two would
+	// otherwise have acknowledged a period it no longer knows was paid.
+	s := sv.Pays
+	s.mu.Lock()
+	now := canon.FormatTime(s.now())
+	for _, f := range refusals {
+		s.logOnceLocked(fmt.Sprintf("net refused %d", f.period), "net_refused", "period %d: the peer's net transaction %s is refused: %s", f.period, short(f.txid), f.why)
+		if m, ok := netRefusedMsg(f.period, f.txid, f.why); ok {
+			msgs = append(msgs, m)
+		}
 	}
-	var acks []ack
-	sv.Pays.mu.Lock()
-	now := canon.FormatTime(sv.Pays.now())
-	for _, o := range out {
-		if o.again {
-			acks = append(acks, ack{o.period, o.txid})
+	for _, c := range cands {
+		r := s.snap.Net[c.period]
+		if r == nil || (r.State != netAwait && r.State != netSeen) {
 			continue
 		}
-		if o.other {
-			sv.Pays.logLocked("net_refused", "period %d: the peer's net transaction %s is refused: %s", o.period, short(o.txid), o.why)
+		if !r.addVer(c.txid, c.raw) {
+			s.logOnceLocked(fmt.Sprintf("net refused %d", c.period), "net_refused", "period %d: the peer's net transaction %s is refused: %d kept already", c.period, short(c.txid), maxNetVers)
+			if m, ok := netRefusedMsg(c.period, c.txid, "too many transactions for the period"); ok {
+				msgs = append(msgs, m)
+			}
 			continue
 		}
-		r := sv.Pays.snap.Net[o.period]
-		if r == nil || r.State != netAwait {
+		if r.State == netSeen && c.txid != r.Txid {
+			// Kept, not put to the chain while another one is held: that
+			// would pay the period twice if the payer's coins differ.
+			why := fmt.Sprintf("period %d is held as %s already", c.period, short(r.Txid))
+			s.logOnceLocked(fmt.Sprintf("net refused %d", c.period), "net_refused", "period %d: the peer's net transaction %s is refused: %s (kept)", c.period, short(c.txid), why)
+			if m, ok := netRefusedMsg(c.period, c.txid, why); ok {
+				msgs = append(msgs, m)
+			}
 			continue
 		}
-		if o.why != "" {
-			sv.Pays.logLocked("net_refused", "period %d: the peer's net transaction is refused: %s", o.period, o.why)
-			continue
-		}
-		r.State, r.Txid, r.Raw, r.SeenAt = netSeen, o.txid, o.raw, now
-		sv.Pays.logLocked("net_seen", "period %d: the peer's net transaction %s pays %d sat to this station's key %q", o.period, short(o.txid), r.Sat, keys.NetKeyID(sv.Paid.ch, o.period))
-		acks = append(acks, ack{o.period, o.txid})
-	}
-	err := sv.Pays.durableLocked()
-	sv.Pays.signalLocked()
-	sv.Pays.mu.Unlock()
-	if err != nil || len(acks) == 0 {
-		return // nothing acknowledged: the peer sends again
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	defer q.finishLocked()
-	for _, a := range acks {
-		id, err := chainhash.NewHashFromHex(a.txid)
+		raw, _ := hex.DecodeString(c.raw)
+		tx, err := transaction.NewTransactionFromBytes(raw)
 		if err != nil {
 			continue
 		}
-		if b, err := (&channel.NetAck{Period: a.period, Txid: *id}).Encode(); err == nil {
-			_ = q.sendLocked(channel.TypeNetAck, b)
+		// This side puts it to its own chain too: what the peer only sent
+		// here would not settle anything.
+		switch err := s.broadcastLocked(ctx, tx); {
+		case chainHolds(err):
+			if r.State == netAwait {
+				r.State, r.Txid, r.Raw, r.SeenAt = netSeen, c.txid, c.raw, now
+				s.logLocked("net_seen", "period %d: the peer's net transaction %s pays %d sat to this station's key %q", c.period, short(c.txid), r.Sat, keys.NetKeyID(sv.Paid.ch, c.period))
+			}
+			if m, ok := netAckMsg(c.period, c.txid); ok {
+				msgs = append(msgs, m)
+			}
+		case chainRefuses(err):
+			s.logOnceLocked(fmt.Sprintf("net refused %d", c.period), "net_refused", "period %d: this side's chain does not take the peer's net transaction %s: %v (kept, and put to the chain again)", c.period, short(c.txid), err)
+			if m, ok := netRefusedMsg(c.period, c.txid, "this side's chain refuses it: "+err.Error()); ok {
+				msgs = append(msgs, m)
+			}
+		default:
+			s.logOnceLocked(fmt.Sprintf("net check %d", c.period), "error", "period %d: net transaction %s: %v (kept, put to the chain again next step)", c.period, short(c.txid), err)
 		}
 	}
+	err := s.durableLocked()
+	s.signalLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return // nothing acknowledged: the peer sends again
+	}
+	sv.tellPeer(msgs)
 }
 
 // txidOfHex is the txid of a transaction in hex, or "".
@@ -856,104 +1160,191 @@ func txidOfHex(txHex string) string {
 }
 
 // checkNetLocked checks the peer's net transaction of period rec on this
-// payee half (the half the peer pays on) and puts it to the chain. It
-// returns why it was refused ("" when it checks and the chain holds it),
-// its txid, and whether the refusal is no verdict (retry: the chain could
-// not be asked; the transaction is tried again). It acknowledges nothing
-// (receive does, once the seen state is on file).
-func (s *Station) checkNetLocked(ctx context.Context, rec netRec, txHex string) (why, txid string, retry bool) {
+// payee half (the half the peer pays on): settle.CheckNetTx with the fee
+// floor Policy.NetMinFeePerKB, the fee read from each input's parent as
+// this station's chain serves it. It returns why it was refused ("" when
+// it checks) and whether that is no verdict (retry: a parent could not be
+// fetched now). It puts nothing to the chain and acknowledges nothing.
+func (s *Station) checkNetLocked(ctx context.Context, rec netRec, txHex string) (why string, retry bool) {
 	raw, err := hex.DecodeString(txHex)
 	if err != nil {
-		return "not hex", "", false
+		return "not hex", false
 	}
 	tx, err := transaction.NewTransactionFromBytes(raw)
 	if err != nil || !bytes.Equal(tx.Bytes(), raw) {
-		return "not a transaction in canonical bytes", "", false
+		return "not a transaction in canonical bytes", false
 	}
-	txid = tx.TxID().String()
 	key, err := keys.PayeeNetKey(s.cfg.Deriver, s.peer, s.ch, rec.Period)
 	if err != nil {
-		return err.Error(), txid, false
+		return err.Error(), false
 	}
 	payload, err := netPayload(s, rec)
 	if err != nil {
-		return err.Error(), txid, false
+		return err.Error(), false
 	}
-	if err := settle.CheckNetTx(tx, key, rec.Sat, payload); err != nil {
-		return err.Error(), txid, false
+	if err := settle.CheckNetTx(tx, key, rec.Sat, payload, 0); err != nil {
+		return err.Error(), false
 	}
-	// This side puts it to its own chain too: what the peer only sent here
-	// would not settle anything. A transaction the chain does not hold is
-	// not acknowledged; one the chain gave no verdict on is tried again.
-	if err := s.broadcastLocked(ctx, tx); !chainHolds(err) {
-		return fmt.Sprintf("this side's chain does not take it: %v", err), txid, !chainRefuses(err)
+	rate := s.cfg.Policy.NetMinFeePerKB
+	if rate == 0 {
+		return "", false
 	}
-	return "", txid, false
+	for i, in := range tx.Inputs {
+		beef, err := s.cfg.Chain.AtomicBEEF(ctx, *in.SourceTXID)
+		if err != nil {
+			return fmt.Sprintf("parent of input %d: %v", i, err), true
+		}
+		parent, err := transaction.NewTransactionFromBEEF(beef)
+		if err != nil || !parent.TxID().Equal(*in.SourceTXID) {
+			return fmt.Sprintf("parent of input %d is not served", i), true
+		}
+		in.SourceTransaction = parent
+	}
+	if err := settle.CheckNetTx(tx, key, rec.Sat, payload, rate); err != nil {
+		return err.Error(), false
+	}
+	return "", false
 }
 
-// confirm submits again and SPV-verifies to the contract's confirmation
-// depth each net transaction this station sent or checked, every step
-// until it settles. Only a definite verdict of the chain against the
-// transaction changes a period: the peer's seen transaction refused (a
-// conflict) returns its period to awaiting, and this station's own is
-// replaced (netReplaceLocked). Any other failure, an SPV failure from a
-// header source or chain view included, keeps the state and is tried
-// again at the next step.
+// verifyNetLocked SPV-verifies one net transaction to the contract's
+// confirmation depth on this station's chain.
+func (s *Station) verifyNetLocked(ctx context.Context, p uint64, txid string) (*settle.Proof, bool) {
+	id, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return nil, false
+	}
+	beef, err := s.cfg.Chain.AtomicBEEF(ctx, *id)
+	if err != nil {
+		return nil, false // not served yet
+	}
+	proof, err := settle.VerifyAtomicBEEF(ctx, beef, id, s.cfg.Chain, uint32(s.c.Settlement.ConfirmationDepth))
+	if err != nil {
+		if !settle.Retryable(err) {
+			s.logOnceLocked("net spv "+txid, "error", "period %d: net transaction %s does not verify yet (tried again next step): %v", p, short(txid), err)
+		}
+		return nil, false
+	}
+	s.forgetLocked("net spv " + txid)
+	return proof, true
+}
+
+// confirm SPV-verifies to the contract's confirmation depth every net
+// transaction kept for each period not yet final, every step, and settles a
+// period with the first that verifies (for this station's own, that one
+// becomes current, and is sent until acknowledged). Only a definite verdict
+// of the chain changes anything else: this station's own current
+// transaction refused is handled by netOwnRefusedLocked; for a period the
+// peer pays, every kept transaction is put to the chain again, one held
+// makes the period seen (and is acknowledged), and a seen period none of
+// whose transactions is held any more goes back to awaiting: owed one
+// credit window from then, and NET_REFUSED tells the peer. Past the resend
+// bound a period not settled is final as unsettled and polled no more.
 func (sv Sovereign) confirm(ctx context.Context) {
 	s := sv.Pays
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	defer s.finishLocked()
-	depth := uint32(s.c.Settlement.ConfirmationDepth)
+	now := s.now()
+	bound, hasBound := s.netResendBoundLocked()
+	cw := enforce.TermsOf(s.c).CreditWindow()
+	var msgs []peerMsg
 	for _, rec := range s.netRecsLocked() {
-		switch {
-		case rec.State == netSeen:
-		case rec.Self && (rec.State == netSent || rec.State == netAcked) && rec.Out:
-		default:
-			continue
-		}
-		id, err := chainhash.NewHashFromHex(rec.Txid)
-		if err != nil {
-			continue
-		}
 		r := s.snap.Net[rec.Period]
-		if raw, derr := hex.DecodeString(rec.Raw); derr == nil {
-			if _, serr := s.cfg.Chain.Submit(ctx, raw); chainRefuses(serr) {
-				if rec.Self {
-					s.netReplaceLocked(r, serr)
-					continue
-				}
-				s.logLocked("net_conflict", "period %d: the peer's net transaction %s is refused by the chain: %v; awaiting payment again", rec.Period, short(rec.Txid), serr)
-				r.State, r.Txid, r.Raw, r.SeenAt = netAwait, "", "", ""
+		switch {
+		case r == nil:
+			continue // final since
+		case r.State == netNone || r.State == netSettled || r.State == netUnsettled:
+			continue
+		case hasBound && now.After(bound):
+			s.logLocked("net_unsettled", "period %d: not settled by %s (%s, %d transaction(s) kept); it is final but unsettled and no longer polled",
+				r.Period, canon.FormatTime(bound), r.State, len(r.Vers))
+			r.State = netUnsettled
+			s.netPutLocked(r)
+			continue
+		}
+		settled := false
+		for _, v := range r.Vers {
+			proof, ok := s.verifyNetLocked(ctx, r.Period, v.Txid)
+			if !ok {
 				continue
 			}
+			if r.Self && v.Txid != r.Txid {
+				r.Acked, r.Unacked = false, false
+			}
+			r.State, r.Txid, r.Raw, r.Out, settled = netSettled, v.Txid, v.Raw, true, true
+			s.logLocked("net_settled", "period %d: net transaction %s at height %d, %d confirmation(s), verified by SPV", r.Period, short(v.Txid), proof.BlockHeight, proof.Confirmations)
+			s.netPutLocked(r)
+			break
 		}
-		beef, err := s.cfg.Chain.AtomicBEEF(ctx, *id)
-		if err != nil {
-			continue // not served yet
+		if settled {
+			continue
 		}
-		p, err := settle.VerifyAtomicBEEF(ctx, beef, id, s.cfg.Chain, depth)
-		if err != nil {
-			if !settle.Retryable(err) {
-				s.logOnceLocked("net spv "+rec.Txid, "error", "period %d: net transaction %s does not verify yet (tried again next step): %v", rec.Period, short(rec.Txid), err)
+		if r.Self {
+			if r.Out && r.Raw != "" {
+				raw, _ := hex.DecodeString(r.Raw)
+				if err := s.submitNetLocked(ctx, raw); chainRefuses(err) {
+					s.netOwnRefusedLocked(ctx, r, err)
+				}
 			}
 			continue
 		}
-		r.State, r.Out = netSettled, true
-		s.forgetLocked("net spv " + rec.Txid)
-		s.logLocked("net_settled", "period %d: net transaction %s at height %d, %d confirmation(s), verified by SPV", rec.Period, short(rec.Txid), p.BlockHeight, p.Confirmations)
-		s.netPutLocked(r)
+		// The current one first; the others are put to the chain only
+		// while none is held and the current one is refused for good:
+		// pushing another next to one held would pay the period twice if
+		// the payer's coins differ.
+		held, sure := "", true
+		for _, v := range r.ordered() {
+			raw, _ := hex.DecodeString(v.Raw)
+			err := s.submitNetLocked(ctx, raw)
+			if chainHolds(err) {
+				held = v.Txid
+				break
+			}
+			if !chainRefuses(err) {
+				sure = false
+				if r.State == netSeen && v.Txid == r.Txid {
+					break
+				}
+			}
+		}
+		switch {
+		case held != "" && (r.State == netAwait || held != r.Txid):
+			for _, v := range r.Vers {
+				if v.Txid == held {
+					r.Txid, r.Raw = v.Txid, v.Raw
+				}
+			}
+			r.State, r.SeenAt = netSeen, canon.FormatTime(now)
+			s.logLocked("net_seen", "period %d: the peer's net transaction %s is held by the chain", r.Period, short(held))
+			if m, ok := netAckMsg(r.Period, held); ok {
+				msgs = append(msgs, m)
+			}
+		case held == "" && sure && r.State == netSeen && len(r.Vers) > 0:
+			due := now.Add(cw)
+			if at, err := canon.ParseTime(r.Due); err == nil && at.After(due) {
+				due = at
+			}
+			r.State, r.SeenAt, r.Due = netAwait, "", canon.FormatTime(due)
+			s.logLocked("net_conflict", "period %d: the chain holds none of the peer's net transactions any more; awaiting payment again, owed from %s (the transactions are kept and put to the chain again)",
+				r.Period, r.Due)
+			if m, ok := netRefusedMsg(r.Period, r.Txid, "this side's chain no longer holds it"); ok {
+				msgs = append(msgs, m)
+			}
+		}
+	}
+	err := s.durableLocked()
+	s.signalLocked()
+	s.mu.Unlock()
+	if err == nil {
+		sv.tellPeer(msgs)
 	}
 }
 
 // control sets the payee half's gate input. The control input is fresh no
 // later than the end plus grace of the oldest closed period the peer pays
 // (or not yet recorded) that is not yet settled on chain. A period the
-// peer pays is owed once its due time passes with no transaction this
-// station's chain accepted (awaiting: nothing received, or refused); one
-// whose transaction was accepted and is not yet mined to depth (seen) is
-// only stale, never owed. Past the stale hold from the first owed moment
-// the gate lapses on the owed amount.
+// peer pays is owed once its due time passes with no transaction held
+// (awaiting: nothing received, or refused); one with a transaction held
+// and not yet mined to depth (seen) is only stale, never owed. Past the
+// stale hold from the first owed moment the gate lapses on the owed amount.
 func (sv Sovereign) control() {
 	now := sv.Paid.now()
 	c := sv.Paid.Contract()
@@ -988,7 +1379,7 @@ func (sv Sovereign) control() {
 			fresh, capped = end.Add(grace), true
 		}
 		if !ok || r.State != netAwait {
-			continue // not recorded yet, or accepted and not yet mined: stale only
+			continue // not recorded yet, or held and not yet mined: stale only
 		}
 		at, err := canon.ParseTime(r.Due)
 		if err != nil {
@@ -1026,7 +1417,7 @@ func (sv Sovereign) Ledger() []NetView {
 	}
 	for _, r := range append(recs, sv.Pays.netRecsLocked()...) {
 		raw, _ := hex.DecodeString(r.Raw)
-		out = append(out, NetView{Period: r.Period, Pos: r.Pos, Payer: r.Payer, Sat: r.Sat, Doc: r.Doc, State: r.State, Txid: r.Txid, Raw: raw, Acked: r.Acked})
+		out = append(out, NetView{Period: r.Period, Pos: r.Pos, Payer: r.Payer, Sat: r.Sat, Doc: r.Doc, State: r.State, Txid: r.Txid, Raw: raw, Acked: r.Acked, Vers: len(r.Vers)})
 	}
 	return out
 }
@@ -1046,17 +1437,19 @@ func (sv Sovereign) NetThrough() (uint64, int64) {
 func (sv Sovereign) SideA() bool { return sv.halves().selfA }
 
 // Close ends this station's paying half (its peer ends the other). Under
-// net-settle the close is a process: the final period is the one holding
-// the close time (at most the contract's last period); the station sends
-// the peer a close notice naming it (CLOSE with final_period) at every
-// step until its paying half closes, and the peer adopts it, so both
-// stations compute the same document for every period through it. Once
-// every period through it is reconciled on both halves, recorded and paid
-// (the final one pays whatever change is still carried below the minimum),
-// the paying half closes. Until then the halves stay open and later Steps
-// carry the close on (Closing reports it). A closed paying half still
-// sends its net transactions until the peer acknowledges each (up to the
-// resend bound).
+// net-settle the close is a process. A close notice the peer sent already
+// is adopted first (adoptClose); otherwise the final period is the one
+// holding the close time (at most the contract's last period). The station
+// sends the peer a close notice naming its final period (CLOSE with
+// final_period) at every step until its paying half closes, and the peer
+// adopts it, so both stations compute the same document for every period
+// through it; the final period is recorded only once both notices name it.
+// Once every period through it is reconciled on both halves, recorded and
+// paid (the final one pays whatever change is still carried below the
+// minimum), the paying half closes. Until then the halves stay open and
+// later Steps carry the close on (Closing reports it). A closed paying half
+// still sends its net transactions until the peer acknowledges each (up to
+// the resend bound).
 func (sv Sovereign) Close(ctx context.Context, reason string) error {
 	if err := sv.Check(); err != nil {
 		return err
@@ -1064,6 +1457,7 @@ func (sv Sovereign) Close(ctx context.Context, reason string) error {
 	if !sv.Pays.Contract().NetSettle() {
 		return sv.Pays.Close(ctx, reason)
 	}
+	sv.adoptClose()
 	s := sv.Pays
 	s.mu.Lock()
 	if s.snap.Closed || s.snap.Status != StatusAccepted {
@@ -1074,7 +1468,8 @@ func (sv Sovereign) Close(ctx context.Context, reason string) error {
 	if s.snap.NetClose == nil {
 		now := s.now()
 		n, _ := summary.PeriodOf(s.c, now) // 0 before effective_from
-		n = min(n, lastPeriod(s.c))
+		next, _, _ := s.netNextLocked()
+		n = min(max(n, next), lastPeriod(s.c))
 		s.snap.NetClose = &netClose{At: canon.FormatTime(now), Reason: reason, Period: n}
 		s.logLocked("net_close", "closing (%s): the half closes once every period through %d is recorded and paid", reason, n)
 	}
@@ -1083,13 +1478,54 @@ func (sv Sovereign) Close(ctx context.Context, reason string) error {
 	return sv.Step(ctx)
 }
 
-// adoptClose adopts the peer's close notice (kept by the payee half): the
-// notice's final period becomes this station's, so both stations make the
-// same period final. It is adopted when no later period than it is
-// recorded here and its document would not change by being final (the
-// last recorded period may be it only if that carried nothing), and it is
-// within the contract. When both stations close at once, each takes the
-// later of the two final periods, while its own is not recorded yet.
+// closeFitsLocked reports whether period p can become the final period of
+// a close on this station: within the contract, and not recorded yet, or
+// the last period recorded with a document that being final would not
+// change (it carried no change below the minimum).
+func (s *Station) closeFitsLocked(p uint64) bool {
+	if p == 0 || p > lastPeriod(s.c) {
+		return false
+	}
+	next, pos, paidPos := s.netNextLocked()
+	switch {
+	case p >= next:
+		return true
+	case p+1 != next:
+		return false
+	}
+	return pos == paidPos
+}
+
+// closeMovableLocked reports whether this station's final period p can
+// give way to a later one: not recorded yet, or recorded with a document
+// that a period that is not final has too (its change is zero or at least
+// the minimum, or it is the contract's last period).
+func (s *Station) closeMovableLocked(p uint64) bool {
+	next, _, _ := s.netNextLocked()
+	if p >= next {
+		return true
+	}
+	if p+1 != next {
+		return false
+	}
+	r := s.netRecAtLocked(p)
+	if r == nil {
+		return false
+	}
+	return p == lastPeriod(s.c) || r.Sat == 0 || r.Sat >= s.c.Pricing.MinimumSettlementSat
+}
+
+// adoptClose settles the final period of a close with the peer's close
+// notice (kept by the payee half), so both stations make the same period
+// final. The earlier final period wins while both stations can honor it:
+// a notice earlier than this station's own final period is adopted if it
+// fits here (closeFitsLocked). A later notice is adopted only once this
+// station's own notice has had a credit window to reach the peer and the
+// peer still names the later one (it cannot honor the earlier), and only
+// if this station's own final period can give way (closeMovableLocked).
+// With no close of its own, the station adopts the notice's period, or,
+// when that one no longer fits here, the next period it has not recorded,
+// which the peer then adopts as the later one.
 func (sv Sovereign) adoptClose() {
 	q := sv.Paid
 	q.mu.Lock()
@@ -1108,21 +1544,42 @@ func (sv Sovereign) adoptClose() {
 	if s.snap.Closed || (cl != nil && cl.Period == n.Period) {
 		return
 	}
-	next, pos, paidPos := s.netNextLocked()
-	open := func(p uint64) bool { return p >= next || (p+1 == next && pos == paidPos) }
+	now := s.now()
+	last := lastPeriod(s.c)
 	switch {
-	case n.Period > lastPeriod(s.c) || !open(n.Period):
-		s.logOnceLocked("net close notice", "net_close_refused", "the peer's close notice names period %d: past the contract's last period %d or already recorded here (next %d)",
-			n.Period, lastPeriod(s.c), next)
+	case n.Period > last:
+		s.logOnceLocked("net close notice", "net_close_refused", "the peer's close notice names period %d, past the contract's last period %d", n.Period, last)
 		return
 	case cl == nil:
-		s.snap.NetClose = &netClose{At: canon.FormatTime(s.now()), Reason: n.Reason, Period: n.Period}
-		s.logLocked("net_close", "the peer closes (%s): this half closes once every period through %d is recorded and paid", n.Reason, n.Period)
-	case n.Period > cl.Period && open(cl.Period):
-		s.logLocked("net_close", "the peer's close names period %d, after this station's %d: both close through %d", n.Period, cl.Period, n.Period)
-		cl.Period = n.Period
+		p := n.Period
+		if !s.closeFitsLocked(p) {
+			next, _, _ := s.netNextLocked()
+			p = max(next, p)
+			if p > last {
+				s.logOnceLocked("net close notice", "net_close_refused", "the peer's close notice names period %d, recorded here already, and no later period is left", n.Period)
+				return
+			}
+		}
+		s.snap.NetClose = &netClose{At: canon.FormatTime(now), Reason: n.Reason, Period: p}
+		s.logLocked("net_close", "the peer closes (%s, final period %d): this half closes once every period through %d is recorded and paid", n.Reason, n.Period, p)
+	case n.Period < cl.Period:
+		if !s.closeFitsLocked(n.Period) {
+			s.logOnceLocked("net close notice", "net_close", "the peer's close names period %d, before this station's %d, which is recorded here already: both close through %d", n.Period, cl.Period, cl.Period)
+			return
+		}
+		s.logLocked("net_close", "the peer's close names period %d, before this station's %d: both close through %d", n.Period, cl.Period, n.Period)
+		cl.Period, cl.At = n.Period, canon.FormatTime(now)
 	default:
-		return // this station's own final period is the later one: the peer adopts it
+		at, err := canon.ParseTime(cl.At)
+		if err == nil && !now.After(at.Add(enforce.TermsOf(s.c).CreditWindow())) {
+			return // the peer may not have this station's notice yet
+		}
+		if !s.closeMovableLocked(cl.Period) {
+			s.logOnceLocked("net close notice", "net_close_refused", "the peer's close names period %d, after this station's %d, which is recorded here as final already", n.Period, cl.Period)
+			return
+		}
+		s.logLocked("net_close", "the peer's close names period %d, after this station's %d, and the peer cannot honor the earlier one: both close through %d", n.Period, cl.Period, n.Period)
+		cl.Period, cl.At = n.Period, canon.FormatTime(now)
 	}
 	s.finishLocked()
 }

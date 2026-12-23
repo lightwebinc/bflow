@@ -131,9 +131,19 @@ type Policy struct {
 	SubjectAllowed func(c *contract.Contract, subject string) bool
 
 	// Both.
+	// NetMinFeePerKB: a net payee refuses a peer's net transaction whose
+	// fee rate is below this, in satoshis per 1000 bytes (default
+	// DefaultNetMinFeePerKB). The contract has no fee rate term: this is
+	// the station's own floor.
+	NetMinFeePerKB uint64
+
 	Grace           time.Duration // a period closes at its end plus Grace (default 2s)
 	MineOnBroadcast bool          // lab: mine confirmation_depth blocks after each broadcast
 }
+
+// DefaultNetMinFeePerKB is Policy.NetMinFeePerKB's default, in satoshis
+// per 1000 bytes.
+const DefaultNetMinFeePerKB = 50
 
 // DefaultReanchorCapPct is Policy.ReanchorCapPct's default.
 const DefaultReanchorCapPct = 10
@@ -156,6 +166,9 @@ func (p *Policy) defaults(c *contract.Contract) {
 	}
 	if p.SettleFeeSat == 0 {
 		p.SettleFeeSat = 300
+	}
+	if p.NetMinFeePerKB == 0 {
+		p.NetMinFeePerKB = DefaultNetMinFeePerKB
 	}
 	if p.RefundFeeSat == 0 {
 		p.RefundFeeSat = 200
@@ -296,6 +309,14 @@ type Station struct {
 	// sendDrop, when set and true for a message type, loses that message
 	// after it is sealed (tests: a peer that hears nothing).
 	sendDrop func(typ string) bool
+	// sendTap, when set, takes each message instead of the lane (tests: a
+	// model lane); true means it was taken.
+	sendTap func(typ string, body []byte) bool
+	// saveFail, when set and true, fails the next save (tests).
+	saveFail func() bool
+	// netReconciled, when set, stands in for the reconciled periods of a
+	// net-settle half (tests: a model link without METER_SUMMARY).
+	netReconciled func(n uint64) (floor uint64, hash, root [32]byte, ok bool)
 	// saveErr is the last failed save (nil once a save succeeds): while it
 	// is set the station's promises are not durable (Info.SaveFailing).
 	saveErr error
@@ -563,6 +584,9 @@ func (s *Station) saveLocked() error {
 	if s.cfg.StatePath == "" || s.replaying || s.gone {
 		return nil
 	}
+	if s.saveFail != nil && s.saveFail() {
+		return fmt.Errorf("%w: save failed (injected)", ErrState)
+	}
 	s.snap.Replay = s.replay.State()
 	if s.gate != nil {
 		g := s.gate.Snapshot()
@@ -654,6 +678,9 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 		}
 	}
 	s.rememberLocked(s.snap.WalletCoin)
+	for _, r := range s.snap.Net {
+		s.rememberLocked(r.Coin)
+	}
 	if s.role == contract.RolePayer {
 		if s.snap.AcceptedAt == "" && s.snap.Status == StatusAccepted {
 			s.snap.AcceptedAt = fmtTime(s.now())
@@ -919,6 +946,10 @@ func (s *Station) sendLocked(typ string, body []byte) error {
 			s.teeLocked(teeEnv, raw)
 		}
 	}
+	if s.sendTap != nil && s.sendTap(typ, body) {
+		s.sent++
+		return nil
+	}
 	if s.conn == nil {
 		return ErrNotYet
 	}
@@ -1013,7 +1044,7 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 	// A closed channel still takes LEG_SETTLED, and a closed net-settle half
 	// still takes the net messages: the payer sends each net transaction
 	// until the payee acknowledges it, close or no close.
-	netMsg := e.Type == channel.TypeNetSettlement || e.Type == channel.TypeNetAck
+	netMsg := e.Type == channel.TypeNetSettlement || e.Type == channel.TypeNetAck || e.Type == channel.TypeNetRefused
 	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && !(netMsg && s.netSettleLocked())) {
 		return
 	}
