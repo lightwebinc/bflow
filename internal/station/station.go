@@ -82,6 +82,14 @@ type Policy struct {
 	// ReanchorWait is how long either side waits for the other's next
 	// re-anchor message before it gives the re-anchor up (default 30 s).
 	ReanchorWait time.Duration
+	// RollHold: a payer whose next leg has just been funded signs nothing
+	// on the leg before it for this long (default 5 s), waiting for the
+	// payee's LEG_SETTLED: the payee settles that leg, and counts nothing
+	// more on it, as soon as it has verified the new leg's funding. A
+	// commitment signed on the old leg in between would be refused, and
+	// would keep the payer from moving to the new leg before the
+	// settlement is mined (channel.Payer.LeaveLeg).
+	RollHold time.Duration
 	// ReanchorCapPct bounds what a payer carries into a re-anchor: the
 	// settlement's output 2, as a percentage of DepositSat (default 10, at
 	// most 100). That amount sits in a 2-of-2 whose refund the payer holds
@@ -160,6 +168,9 @@ func (p *Policy) defaults(c *contract.Contract) {
 	}
 	if p.ReanchorWait <= 0 {
 		p.ReanchorWait = 30 * time.Second
+	}
+	if p.RollHold <= 0 {
+		p.RollHold = 5 * time.Second
 	}
 	if p.ReanchorCapPct == 0 {
 		p.ReanchorCapPct = DefaultReanchorCapPct
@@ -258,6 +269,8 @@ type Station struct {
 	changed       chan struct{}
 	lastErr       error
 	said          map[string]string // logOnceLocked: the last line per site
+	// fundedAt: payer, when a leg was seen funded to depth (this run only).
+	fundedAt map[uint32]time.Time
 	// fundedSent: payer, when CHANNEL_FUNDED of a leg was last sent.
 	fundedSent map[uint32]time.Time
 	// sendHook, when set, sees each message type before it is queued (tests).
@@ -695,6 +708,12 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 			_, err = s.payer.Close(o.Cum, sum)
 		}
 		return err
+	case opLegLeft:
+		m, err := channel.DecodeLegSettled(o.A)
+		if err != nil {
+			return err
+		}
+		return s.payer.LeaveLeg(m)
 	case opLegSettled:
 		m, err := channel.DecodeLegSettled(o.A)
 		if err != nil {

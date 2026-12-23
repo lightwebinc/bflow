@@ -51,6 +51,11 @@ type payerLeg struct {
 	// provisional: the leg was settled on a bare "nothing settled" (seq 0)
 	// although the payer signed on it; ResolveLeg ends it.
 	provisional bool
+	// left: the payee announced the leg settled by the last commitment the
+	// payer signed on it, and commitments moved to the funded successor
+	// before the settlement was verified on chain (LeaveLeg); LegSettled
+	// ends it.
+	left bool
 	// baseAfter is what the successor leg starts from once this leg is
 	// settled.
 	baseAfter uint64
@@ -450,6 +455,27 @@ func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef []byte, trac
 	if l != nil && !l.settled && l.re != nil && l.re.released {
 		return p.reanchorSettledLocked(ctx, l, m, beef, tracker)
 	}
+	if l != nil && l.left && !l.settled {
+		// Commitments already moved on (LeaveLeg), on the word that the
+		// last commitment signed settled the leg: the chain now has to
+		// show a settlement of the leg. It may be an older commitment than
+		// the one named (the payee's word was wrong, to its own cost: an
+		// older commitment pays it less, and the successor's base, which
+		// its commitments were signed on, stays). baseAfter is what the
+		// chain shows was paid.
+		if m.Seq == 0 || m.Seq > l.lastSeq {
+			return fmt.Errorf("%w: leg %d was announced settled by seq %d, not %d", ErrSettlement, m.Leg, l.lastSeq, m.Seq)
+		}
+		out0, _, err := p.checkSettlement(ctx, l, m, beef, tracker)
+		if err != nil {
+			return err
+		}
+		if l.SettledBase+out0 > l.lastCum || (m.Seq == l.lastSeq && l.SettledBase+out0 != l.lastCum) {
+			return fmt.Errorf("%w: seq %d pays %d on leg %d, the last commitment signed pays %d", ErrSettlement, m.Seq, out0, m.Leg, l.lastCum-l.SettledBase)
+		}
+		l.settled, l.left, l.baseAfter = true, false, l.SettledBase+out0
+		return nil
+	}
 	if l == nil || l.settled || m.Leg != p.active {
 		return fmt.Errorf("%w: leg %d is not the active leg", ErrState, m.Leg)
 	}
@@ -485,6 +511,68 @@ func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef []byte, trac
 	next.SettledBase = base
 	p.active = m.Leg + 1
 	return nil
+}
+
+// LeaveLeg moves commitments from the active leg to its funded successor on
+// the payee's word (LEG_SETTLED) that it settled the leg, before the
+// settlement is verified on chain: the payee counts nothing more on a leg it
+// has settled, so a payer that waits for the settlement to be mined pays
+// nothing meanwhile and its sender runs out of credit.
+//
+// It is taken only when it costs the payer nothing if the word is false: the
+// commitment named must be the last one the payer signed on the leg. That
+// one pays the payee the most any commitment on the leg pays, so the
+// successor, which starts from its cumulative, can never pay any of it a
+// second time, whichever commitment of the leg is mined in the end, or none
+// (the leg's refund then returns the whole deposit). The successor is funded
+// to depth and its refund is held, as for any leg the payer signs on. A
+// payee that names an older commitment gets no early move: the payer then
+// waits for the chain (LegSettled), as before.
+//
+// It is not taken while a leg before this one is settled only provisionally
+// (ResolveLeg has a base to raise on the leg after it).
+//
+// LegSettled still has to follow, with the settlement SPV-verified to depth:
+// until then the leg is not settled.
+func (p *Payer) LeaveLeg(m *LegSettled) error {
+	if m == nil {
+		return fmt.Errorf("%w: nil message", ErrSettlement)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l, next := p.legs[m.Leg], p.legs[m.Leg+1]
+	switch {
+	case p.closed || l == nil || l.settled || l.left || m.Leg != p.active:
+		return fmt.Errorf("%w: leg %d is not the active leg", ErrState, m.Leg)
+	case l.re != nil:
+		return fmt.Errorf("%w: leg %d is being re-anchored", ErrState, m.Leg)
+	case p.provisionalBeforeLocked(m.Leg):
+		// ResolveLeg raises the base of the leg after a provisional one by
+		// what that leg turns out to have paid; a leg already left could not
+		// pass that on to the leg signed on now.
+		return fmt.Errorf("%w: a leg before leg %d is settled only provisionally", ErrState, m.Leg)
+	case next == nil || !next.funded || next.reanchorOf != 0:
+		return fmt.Errorf("%w: leg %d is not funded", ErrState, m.Leg+1)
+	case m.Seq == 0 || m.Seq > settle.MaxSeq || m.Txid == (chainhash.Hash{}):
+		return fmt.Errorf("%w: leg %d: no commitment named", ErrSettlement, m.Leg)
+	case m.Seq != l.lastSeq || l.lastCum != p.bestCum || l.lastCum <= l.SettledBase || l.lastCum-l.SettledBase < l.maxSignedOut0:
+		return fmt.Errorf("%w: seq %d is not the last commitment signed on leg %d (seq %d)", ErrSettlement, m.Seq, m.Leg, l.lastSeq)
+	}
+	l.left = true
+	next.SettledBase = l.lastCum
+	p.active = m.Leg + 1
+	return nil
+}
+
+// provisionalBeforeLocked reports whether a leg before leg is settled only
+// provisionally (LegSettled seq 0, not yet ended by ResolveLeg).
+func (p *Payer) provisionalBeforeLocked(leg uint32) bool {
+	for _, l := range p.legs {
+		if l.provisional && l.Index < leg {
+			return true
+		}
+	}
+	return false
 }
 
 // Provisional reports whether leg was settled on a bare seq 0 although the

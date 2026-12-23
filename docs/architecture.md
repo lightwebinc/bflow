@@ -116,7 +116,10 @@ that seam.
 4. **Legs.** A commitment spends the funding output, so a settlement ends
    its leg. The payee's trigger sends `SETTLE_INTENT`; the payer opens leg
    k+1; once k+1 is funded to depth, the payee settles leg k at its best
-   commitment and sends `LEG_SETTLED`, which the payer checks by SPV. Service
+   commitment and sends `LEG_SETTLED`. The payer moves to k+1 on that
+   message, when it names the last commitment signed on leg k, and checks
+   the settlement by SPV once it is mined
+   ([protocol.md](protocol.md#legs-a-reading)). Service
    does not blink: leg k keeps counting until k+1 is confirmed. The payer
    also opens k+1 early when leg k nears its deposit. Rolling legs wait for
    a funding transaction to confirm at every settlement (design decision

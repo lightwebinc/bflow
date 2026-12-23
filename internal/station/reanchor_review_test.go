@@ -28,6 +28,7 @@ type pickyChain struct {
 	mu      sync.Mutex
 	refuse  func(tx *transaction.Transaction) bool // Submit fails for these
 	hide    map[string]bool                        // AtomicBEEF fails for these txids
+	hideIf  func(txid string) bool                 // and for these
 	blind   bool                                   // SpentBy shows nothing spent
 	fake    *transaction.Transaction               // SpentBy names this as the spender of anything
 	submits map[string]int
@@ -53,8 +54,9 @@ func (p *pickyChain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, er
 
 func (p *pickyChain) AtomicBEEF(ctx context.Context, txid chainhash.Hash) ([]byte, error) {
 	p.mu.Lock()
-	hidden := p.hide[txid.String()]
+	hidden, hideIf := p.hide[txid.String()], p.hideIf
 	p.mu.Unlock()
+	hidden = hidden || (hideIf != nil && hideIf(txid.String()))
 	if hidden {
 		return nil, errors.New("lab: not known (injected)")
 	}

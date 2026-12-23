@@ -251,14 +251,53 @@ shaping sampler. Miner fees come out of the deposit (`settle_fee_sat`, design
 A Spillman commitment spends the funding output, so a settlement ends its
 leg (design 3.12 R1). The payee's trigger sends `SETTLE_INTENT`, the payer
 opens leg k+1, and once k+1 is funded to depth the payee freezes leg k at
-its best, completes and broadcasts it, and sends `LEG_SETTLED`; the payer
-verifies it with SPV and moves to k+1 from the settled cumulative. Service
-does not blink: leg k keeps counting until k+1 is confirmed. The payer also
-opens k+1 early when leg k nears its deposit. Rolling legs suit a chain that
+its best, completes and broadcasts it, and sends `LEG_SETTLED`. Service
+does not blink: leg k keeps counting until k+1 is confirmed, and the payer
+moves to k+1 without waiting for the settlement to be mined (below). The
+payer also opens k+1 early when leg k nears its deposit. Rolling legs suit a chain that
 confirms on demand (design decision F4): every settlement waits for a new
 funding transaction to confirm. A payer started with `-reanchor` continues
 the channel with a cooperative re-anchor instead (lever 8.1, below), and
 rolls a leg only when a re-anchor is not taken or not worth its fee.
+
+**The payer's move to leg k+1.** From the moment the payee settles leg k it
+counts nothing more on it (`leg_frozen`), so a payer that kept signing on
+leg k until the settlement was mined would pay nothing for a block or more,
+and its sender would run out of prepaid credit. The payer therefore moves on
+the payee's `LEG_SETTLED` itself, before the settlement is on chain, when
+all of this holds:
+
+- leg k+1 is funded to `confirmation_depth` and the payer holds its refund;
+- `LEG_SETTLED` names the last commitment the payer signed on leg k.
+
+Leg k+1 then starts from that commitment's cumulative, the same base the
+payee uses. The move cannot cost the payer anything if the payee's word is
+false: the last commitment pays the payee the most any commitment on leg k
+pays, so whichever of them is mined, leg k+1 never pays any of it a second
+time; and if none is mined, the refund of leg k returns the whole deposit.
+The settlement is still verified by SPV to depth when it is mined, and leg k
+is settled on the payer's books only then. If what is mined is an older
+commitment of leg k than the one named, the payer books leg k as settled by
+it once the payee names it and it is proven, with what it paid: the payee
+took less on leg k than it could have, and leg k+1 keeps the base its
+commitments were signed on. The payer makes no such move while a leg before
+leg k is still settled only on the payee's bare word that nothing was
+settled on it (`LEG_SETTLED` with seq 0, on a leg the payer had signed on):
+what that leg paid is then still open.
+
+Several settlements can wait for depth at once when legs roll faster than
+blocks come. The payer keeps one `LEG_SETTLED` per leg, verifies them oldest
+leg first, and keeps at most eight.
+
+To keep the second condition true, the payer signs nothing on leg k for a
+short time after leg k+1 is funded (`Policy.RollHold`, 5 seconds by default,
+no flag): the payee settles leg k as soon as it has verified that funding,
+and its `LEG_SETTLED` follows at once. If that message does not come within
+the hold, the payer signs on leg k again. A commitment signed on leg k after
+the payee settled it is refused, and `LEG_SETTLED` then names an older
+commitment than the last one signed: the payer does not move on it and
+waits for the settlement on chain, which costs the sender its credit for
+that time and the payer nothing.
 
 ### Cooperative re-anchor
 

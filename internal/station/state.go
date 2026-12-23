@@ -186,6 +186,7 @@ const (
 	opCommit      = "commit"    // payer Commit
 	opCloseCommit = "close"     // payer Close
 	opLegSettled  = "settled"   // payer LegSettled
+	opLegLeft     = "left"      // payer LeaveLeg
 	opAckOpen     = "ack_open"  // payee AckOpen
 	opFunded      = "p_funded"  // payee Funded
 	opAccept      = "accept"    // payee Accept (accepted only)
@@ -419,6 +420,10 @@ type legInfo struct {
 	// settled base (design 3.9 step 5).
 	BaseAfter  uint64 `json:"base_after,omitempty"`
 	SettleTxid string `json:"settle_txid,omitempty"`
+	// Left: payer, the payee announced the leg settled and commitments
+	// moved to the next leg; the settlement is not yet verified on chain
+	// (the leg stays "funded" until it is).
+	Left bool `json:"left,omitempty"`
 	// FundingTried: payer, the leg's funding was given to the chain at least
 	// once (written before the first attempt). Whatever the answer was, the
 	// funding may be on chain: such a leg is never treated as unsent.
@@ -488,6 +493,9 @@ type snapshot struct {
 	// while PendingSettled waits (a re-anchored leg's settlement still short
 	// of depth when the next leg is settled or closed).
 	PendingSettledNext json.RawMessage `json:"pending_settled_next,omitempty"`
+	// PendingSettledLater: payer, those of the legs after that, in leg
+	// order (at most maxPendingSettled wait in all).
+	PendingSettledLater []json.RawMessage `json:"pending_settled_later,omitempty"`
 	// Reanchor is the re-anchor under way.
 	Reanchor *reanchorRec `json:"reanchor,omitempty"`
 	// ReanchorWatch: payee, the re-anchor settlement completed and not yet
