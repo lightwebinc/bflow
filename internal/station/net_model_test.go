@@ -1271,8 +1271,16 @@ func (m *model) safety() error {
 	for _, v := range m.a.sv().Ledger() {
 		docs[v.Period] = v.Doc
 	}
+	// A silent peer's notices may never arrive: each station then records
+	// its own final period, and the document of a final period says so.
+	skip := map[uint64]bool{}
+	for _, p := range []*mProc{m.a, m.b} {
+		if p.hostile != nil && p.hostile.silent {
+			skip[m.finalOf(m.a)], skip[m.finalOf(m.b)] = true, true
+		}
+	}
 	for _, v := range m.b.sv().Ledger() {
-		if d, ok := docs[v.Period]; ok && d != v.Doc {
+		if d, ok := docs[v.Period]; ok && d != v.Doc && !skip[v.Period] {
 			return m.fail("DIVERGENT documents for period %d", v.Period)
 		}
 	}
