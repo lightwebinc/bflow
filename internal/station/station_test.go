@@ -103,6 +103,12 @@ func newRig(t *testing.T, mutate func(*contract.Contract)) *rig {
 	return r
 }
 
+// plain puts both stations on the plain lane, where the station's own
+// checks are the only ones a forged envelope meets.
+func (r *rig) plain() {
+	r.qcfg.Session, r.pcfg.Session = lane.SessionPlain, lane.SessionPlain
+}
+
 func (r *rig) start() {
 	r.t.Helper()
 	var err error
@@ -251,8 +257,12 @@ func TestContractRejected(t *testing.T) {
 // but is signed by someone else, carrying a bad payer_sig, is refused
 // against the connection, never against the channel's ban budget, and gets
 // no reply; the honest payer carries on.
+//
+// It runs on the plain lane: on BRC-103 the lane refuses such an envelope
+// before the station sees it (TestSessionForgeryStopsAtLane).
 func TestUnattributableRefusal(t *testing.T) {
 	r := newRig(t, nil)
+	r.plain()
 	r.start()
 	q := r.payee()
 	ch := q.Channel()

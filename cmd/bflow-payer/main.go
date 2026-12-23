@@ -42,6 +42,7 @@ import (
 	"github.com/lightwebinc/bcommon/sigbackend"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/lane"
 	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/realchain"
 	"github.com/lightwebinc/bflow/internal/station"
@@ -55,6 +56,7 @@ func run(args []string) int {
 	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
 	contractFile := fs.String("contract", "", "the proposal: a canonical contract v3 file (channel_id of 64 zeros draws a fresh one)")
 	payeeAddr := fs.String("payee", "127.0.0.1:9600", "the payee's payment lane (loopback)")
+	session := fs.String("session", lane.SessionBRC103, "payment lane session: brc103 (BRC-103 mutual authentication, the peer key must be the contract's counterparty) or plain")
 	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API and faucet (loopback); the faucet mints each deposit; coinbase: only on the synthetic lab chain (development and tests). Not with -header-source")
 	statePath := fs.String("state", "", "state file (required: the payer's deposits depend on it)")
 	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
@@ -79,6 +81,10 @@ func run(args []string) int {
 		return 2
 	}
 	if err := real.Check(fs, true, true, *labKey); err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+		return 2
+	}
+	if _, err := lane.CheckSession(*session); err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
 		return 2
 	}
@@ -138,7 +144,7 @@ func run(args []string) int {
 	}
 	cfg := station.Config{
 		Role: contract.RolePayer, Deriver: d, Schedules: sch, Chain: chain,
-		Wallet: wallet, StatePath: *statePath,
+		Wallet: wallet, StatePath: *statePath, Session: *session,
 		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine, Reanchor: *reanchor, ReanchorCapPct: *reanchorCap},
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)

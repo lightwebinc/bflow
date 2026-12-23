@@ -36,6 +36,7 @@ import (
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/lane"
 	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/realchain"
 	"github.com/lightwebinc/bflow/internal/station"
@@ -49,6 +50,7 @@ func run(args []string) int {
 	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
 	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API (loopback). Not with -header-source")
 	listen := fs.String("listen", "127.0.0.1:9600", "payment lane (loopback)")
+	session := fs.String("session", lane.SessionBRC103, "payment lane session: brc103 (BRC-103 mutual authentication, the peer key must be the contract's counterparty) or plain")
 	httpAddr := fs.String("http", "127.0.0.1:9601", "funded-state feed and tee, GET /v1/funded and /v1/tee (loopback; empty disables)")
 	feedFile := fs.String("feed-file", "", "also write the funded-state feed atomically to this file every tick")
 	stateDir := fs.String("state-dir", "", "one state file per channel; resumed on restart (empty: memory only)")
@@ -71,6 +73,10 @@ func run(args []string) int {
 		return 2
 	}
 	if err := real.Check(fs, true, false, *labKey); err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+		return 2
+	}
+	if _, err := lane.CheckSession(*session); err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 		return 2
 	}
@@ -110,7 +116,7 @@ func run(args []string) int {
 	// unfunded.
 	board.Hold()
 	cfg := station.Config{
-		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board,
+		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board, Session: *session,
 		Escalator: &enforce.RecordEscalator{Path: *escalations},
 		Policy:    station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor},
 		Log: func(role contract.Role, ch string, e station.Event) {
