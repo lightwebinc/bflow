@@ -204,7 +204,10 @@ func TestRev5WithheldSummaryLapses(t *testing.T) {
 // owes nothing on the net ledger (the lower meter settles), but what the
 // reconciled summaries bill falls short of the payee's own meter beyond
 // reconciliation_tolerance_bp: the payee's gate takes lapse_action (drop),
-// as under prepay. A report short within tolerance stays funded.
+// as under prepay, once the shortfall has stood the lapse distance of an
+// unpaid period (settle_blocks*(1+stale_windows) blocks from the tip it
+// was first seen at), never at once. A report short within tolerance stays
+// funded.
 func TestRev5ShortSummaryLapses(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -255,12 +258,19 @@ func TestRev5ShortSummaryLapses(t *testing.T) {
 				l.clock.Set(end.Add(3 * time.Second))
 				l.period = n
 				l.step()
-				l.mine(1)
 				st := l.stB.Paid.Gate().Status()
-				lapsed := st.State == enforce.StateLapsed && st.Action == enforce.ActionDropped
-				if lapsed != tc.lapsed {
-					t.Fatalf("period %d: gate %+v, ledger %+v", n, st, l.view(l.stB, n))
+				if n == 1 && st.Action == enforce.ActionDropped {
+					t.Fatalf("dropped at once: %+v", st)
 				}
+				l.mine(1)
+			}
+			for i := 0; i < 2*(2*(1+1)); i++ { // twice the lapse distance
+				l.mine(1)
+			}
+			st := l.stB.Paid.Gate().Status()
+			lapsed := st.State == enforce.StateLapsed && st.Action == enforce.ActionDropped
+			if lapsed != tc.lapsed {
+				t.Fatalf("gate %+v, ledger %+v", st, l.view(l.stB, 3))
 			}
 		})
 	}
