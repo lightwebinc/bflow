@@ -44,9 +44,27 @@ type PayerEntry struct {
 	State    Action   `json:"state"`
 }
 
+// ChannelEntry is one channel's own state: its payer, its gate and the
+// action. A consumer that admits a payer on one named channel (a door that
+// takes the channel id as its proof) reads this, never the payer's
+// aggregate, which a second open channel would lift.
+type ChannelEntry struct {
+	Gate  State  `json:"gate"`
+	Payer string `json:"payer"`
+	Since string `json:"since"`
+	State Action `json:"state"`
+}
+
+// DefaultClosedGrace is how long a closed channel stays listed in the feed
+// (channels, and its payer's channels list) before it is left out, so a
+// long-lived payer's list stays bounded. A consumer reads a channel the
+// feed does not list as not funded.
+const DefaultClosedGrace = time.Hour
+
 // Feed is the funded-state feed document (design 5.1), canonical JSON:
 //
-//	{"credit_window_ms":n,"generated_at":"...","payers":{<key>:{...}},
+//	{"channels":{<channel id>:{"gate":"...","payer":<key>,"since":"...","state":"..."}},
+//	 "credit_window_ms":n,"generated_at":"...","payers":{<key>:{...}},
 //	 "publishers":{<33-byte hex>:{"since":"...","state":"funded|throttled|dropped"}},
 //	 "subjects":{<id>:{...}},"throttle":{...},"v":1}
 //
@@ -63,13 +81,14 @@ type PayerEntry struct {
 // lift another payer's throttle or drop (subject ownership is the broker
 // record seam; the payee server also refuses such a contract).
 type Feed struct {
-	CreditWindowMS uint64                `json:"credit_window_ms"`
-	GeneratedAt    string                `json:"generated_at"`
-	Payers         map[string]PayerEntry `json:"payers"`
-	Publishers     map[string]Entry      `json:"publishers"`
-	Subjects       map[string]Entry      `json:"subjects"`
-	Throttle       Throttle              `json:"throttle"`
-	V              uint64                `json:"v"`
+	Channels       map[string]ChannelEntry `json:"channels"`
+	CreditWindowMS uint64                  `json:"credit_window_ms"`
+	GeneratedAt    string                  `json:"generated_at"`
+	Payers         map[string]PayerEntry   `json:"payers"`
+	Publishers     map[string]Entry        `json:"publishers"`
+	Subjects       map[string]Entry        `json:"subjects"`
+	Throttle       Throttle                `json:"throttle"`
+	V              uint64                  `json:"v"`
 }
 
 // FeedLimits bounds a feed document a consumer reads.
@@ -95,16 +114,22 @@ func DecodeFeed(b []byte) (*Feed, error) {
 			return nil, fmt.Errorf("enforce: feed payer: %w", err)
 		}
 	}
+	for id, e := range f.Channels {
+		if _, err := keys.ParsePubKeyHex(e.Payer); err != nil {
+			return nil, fmt.Errorf("enforce: feed channel %.70s payer: %w", id, err)
+		}
+	}
 	return &f, nil
 }
 
 // Board collects the gates a process runs and publishes their feed. Safe for
 // concurrent use.
 type Board struct {
-	mu       sync.Mutex
-	gates    map[string]*Gate
-	throttle Throttle
-	now      func() time.Time
+	mu          sync.Mutex
+	gates       map[string]*Gate
+	throttle    Throttle
+	now         func() time.Time
+	closedGrace time.Duration
 }
 
 // NewBoard returns an empty board.
@@ -112,7 +137,31 @@ func NewBoard(th Throttle, now func() time.Time) *Board {
 	if now == nil {
 		now = time.Now
 	}
-	return &Board{gates: map[string]*Gate{}, throttle: th, now: now}
+	return &Board{gates: map[string]*Gate{}, throttle: th, now: now, closedGrace: DefaultClosedGrace}
+}
+
+// SetClosedGrace sets how long a closed channel stays listed in the feed;
+// 0 or less is DefaultClosedGrace.
+func (b *Board) SetClosedGrace(d time.Duration) {
+	if d <= 0 {
+		d = DefaultClosedGrace
+	}
+	b.mu.Lock()
+	b.closedGrace = d
+	b.mu.Unlock()
+}
+
+// listed reports whether a channel is listed in the feed at now: every
+// channel that is not closed, and a closed one within the grace.
+func (b *Board) listed(st Status, now time.Time) bool {
+	if st.State != StateClosed {
+		return true
+	}
+	b.mu.Lock()
+	grace := b.closedGrace
+	b.mu.Unlock()
+	since, err := canon.ParseTime(st.Since)
+	return err == nil && now.Sub(since) < grace
 }
 
 // Add registers a gate under its channel id (replacing any before it).
@@ -156,8 +205,10 @@ func (b *Board) statuses() ([]Status, []Terms) {
 // Feed builds the feed document now.
 func (b *Board) Feed() *Feed {
 	sts, terms := b.statuses()
+	now := b.now()
 	f := &Feed{
-		GeneratedAt: canon.FormatTime(b.now()), Payers: map[string]PayerEntry{},
+		Channels:    map[string]ChannelEntry{},
+		GeneratedAt: canon.FormatTime(now), Payers: map[string]PayerEntry{},
 		Publishers: map[string]Entry{}, Subjects: map[string]Entry{}, Throttle: b.throttle, V: FeedVersion,
 	}
 	for i, t := range terms {
@@ -213,7 +264,13 @@ func (b *Board) Feed() *Feed {
 		if counts(st) && (!ok || pe.State == "" || st.Action.rank() > pe.State.rank()) {
 			pe.State, pe.Gate, pe.Since = st.Action, st.State, st.Since
 		}
-		pe.Channels = append(pe.Channels, st.Channel)
+		if b.listed(st, now) {
+			pe.Channels = append(pe.Channels, st.Channel)
+			f.Channels[st.Channel] = ChannelEntry{Gate: st.State, Payer: st.Payer, Since: st.Since, State: st.Action}
+		}
+		if pe.Channels == nil {
+			pe.Channels = []string{}
+		}
 		f.Payers[st.Payer] = pe
 	}
 	return f

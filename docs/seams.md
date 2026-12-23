@@ -48,14 +48,22 @@ GET /v1/funded?subject=<id>      one subject's entry
 The document is canonical JSON, `v: 1`:
 
 ```json
-{"credit_window_ms":60000,"generated_at":"2026-09-28T00:00:00Z",
+{"channels":{"<channel id>":{"gate":"funded","payer":"<key>","since":"...","state":"funded"}},
+ "credit_window_ms":60000,"generated_at":"2026-09-28T00:00:00Z",
  "payers":{"<key>":{"channels":["<channel id>"],"gate":"funded","since":"...","state":"funded"}},
  "publishers":{"<publisher key>":{"since":"...","state":"throttled"}},
  "subjects":{"<consumer or link id>":{"since":"...","state":"funded"}},
  "throttle":{"bytes_per_second":8333,"packets_per_second":10},"v":1}
 ```
 
-(values above are labeled examples). The golden is
+(values above are labeled examples). `channels` carries each channel's
+own state and payer: a consumer that admits a payer on one named channel
+(a door taking the channel id as its proof) reads it, never the payer's
+aggregate in `payers`, which an open second channel lifts. A closed channel
+stays listed for a grace (`Board.SetClosedGrace`, default one hour, a
+labeled example), then is left out of `channels` and of its payer's list,
+so a long-lived payer's list stays bounded; a consumer reads a channel the
+feed does not list as not funded. The golden is
 `internal/enforce/testdata/feed-v1.json`; a consumer decodes it with the
 same bounds and key gate as `enforce.DecodeFeed`.
 

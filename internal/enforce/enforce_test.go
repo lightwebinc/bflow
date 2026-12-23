@@ -391,3 +391,69 @@ func TestFeedRollover(t *testing.T) {
 		t.Fatalf("subject with every channel closed %s", got)
 	}
 }
+
+// TestFeedChannelStates: each channel carries its own state, so a closed
+// channel reads closed even while its payer pays on another; a closed
+// channel is left out of the feed once the grace has passed.
+func TestFeedChannelStates(t *testing.T) {
+	c := &clock{t: t0}
+	tm := terms(contract.LapseThrottle, "suspend")
+	payer := keys.PubKeyHex(keys.LabKey("payer").PubKey())
+	old := newGate(c, tm, nil)
+	nw := NewGate(GateConfig{Channel: strings.Repeat("cd", 32), Payer: payer, Schema: contract.SchemaUsageV1,
+		Subjects: []string{"cu_lab000000001"}, Terms: tm, Now: c.now})
+	b := NewBoard(Throttle{}, c.now)
+	b.SetClosedGrace(10 * time.Minute)
+	b.Add(old)
+	b.Add(nw)
+	nw.Evaluate(c.t, Inputs{BestSat: 5000, OwedSat: 1000})
+	old.Close(c.t)
+	oldID := old.Config().Channel
+	f := b.Feed()
+	if f.Payers[payer].State != ActionFunded {
+		t.Fatalf("payer %+v", f.Payers[payer])
+	}
+	if e := f.Channels[oldID]; e.State != ActionDropped || e.Gate != StateClosed || e.Payer != payer {
+		t.Fatalf("closed channel %+v", e)
+	}
+	if e := f.Channels[nw.Config().Channel]; e.State != ActionFunded || e.Gate != StateFunded {
+		t.Fatalf("open channel %+v", e)
+	}
+	if len(f.Payers[payer].Channels) != 2 {
+		t.Fatalf("payer channels %v", f.Payers[payer].Channels)
+	}
+	doc, err := f.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeFeed(doc); err != nil {
+		t.Fatal(err)
+	}
+	// Past the grace the closed channel is left out.
+	c.add(10 * time.Minute)
+	f = b.Feed()
+	if _, ok := f.Channels[oldID]; ok {
+		t.Fatal("a closed channel listed past the grace")
+	}
+	if ch := f.Payers[payer].Channels; len(ch) != 1 || ch[0] != nw.Config().Channel {
+		t.Fatalf("payer channels past the grace %v", ch)
+	}
+	// Every channel closed and past the grace: the payer is listed with none.
+	nw.Close(c.t)
+	c.add(10 * time.Minute)
+	f = b.Feed()
+	if len(f.Channels) != 0 || f.Payers[payer].State != ActionDropped || len(f.Payers[payer].Channels) != 0 {
+		t.Fatalf("all closed past the grace: %+v %+v", f.Channels, f.Payers[payer])
+	}
+	if doc, err = f.Encode(); err != nil || !bytes.Contains(doc, []byte(`"channels":[]`)) {
+		t.Fatalf("encode %s %v", doc, err)
+	}
+}
+
+// TestDecodeFeedChannelPayer: a channel's payer key passes the strict gate.
+func TestDecodeFeedChannelPayer(t *testing.T) {
+	doc := `{"channels":{"ab":{"gate":"funded","payer":"02zz","since":"2026-09-28T00:00:00Z","state":"funded"}},"credit_window_ms":0,"generated_at":"2026-09-28T00:00:00Z","payers":{},"publishers":{},"subjects":{},"throttle":{"bytes_per_second":0,"packets_per_second":0},"v":1}`
+	if _, err := DecodeFeed([]byte(doc)); err == nil {
+		t.Fatal("a bad channel payer key accepted")
+	}
+}
