@@ -462,6 +462,22 @@ func TestNetSettlementTx(t *testing.T) {
 	if err := CheckNetTx(tx, setKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
 		t.Fatalf("settlement key: %v", err)
 	}
+	// Shape: a fourth output, or value on the payload output, is refused.
+	for name, f := range map[string]func(x *transaction.Transaction){
+		"four outputs": func(x *transaction.Transaction) {
+			x.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: change})
+		},
+		"valued payload": func(x *transaction.Transaction) { x.Outputs[1].Satoshis = 1 },
+	} {
+		x, err := transaction.NewTransactionFromBytes(tx.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		f(x)
+		if err := CheckNetTx(x, bKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
 	if _, err := (ChainBroadcaster{Chain: c}).Broadcast(ctx, tx); err != nil {
 		t.Fatal(err)
 	}
@@ -512,6 +528,20 @@ func TestNetPeriod(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(b), `{"a":"02aa","a_to_b":{"channel_id":"ab","owed_sat":10,`) {
 		t.Fatalf("not canonical: %s", b)
+	}
+	// Golden: every member, both channel ids included, in canonical order.
+	full := NetPeriod{A: "02aa", B: "03bb", Period: 3, Payer: "a", NetSat: 7, Schema: NetPeriodSchema,
+		AToB: NetHalf{ChannelID: "ab01", OwedSat: 10, SummaryHash: "11", UsageRoot: "22"},
+		BToA: NetHalf{ChannelID: "ba02", OwedSat: 3, SummaryHash: "33", UsageRoot: "44"}}
+	fb, err := full.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const golden = `{"a":"02aa","a_to_b":{"channel_id":"ab01","owed_sat":10,"summary_hash":"11","usage_root":"22"},` +
+		`"b":"03bb","b_to_a":{"channel_id":"ba02","owed_sat":3,"summary_hash":"33","usage_root":"44"},` +
+		`"net_sat":7,"payer":"a","period":3,"schema":"bflow-net-v1"}`
+	if string(fb) != golden {
+		t.Fatalf("net period bytes:\n%s\nwant\n%s", fb, golden)
 	}
 	h1, _ := doc.Hash()
 	doc.NetSat = 8
