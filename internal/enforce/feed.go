@@ -44,15 +44,35 @@ type PayerEntry struct {
 	State    Action   `json:"state"`
 }
 
-// ChannelEntry is one channel's own state: its payer, its gate and the
-// action. A consumer that admits a payer on one named channel (a door that
-// takes the channel id as its proof) reads this, never the payer's
-// aggregate, which a second open channel would lift.
+// ChannelEntry is one channel's own state: its payer, its leaf schema and
+// subjects, its gate and the action. A consumer that admits a payer on one
+// named channel (a door that takes the channel id as its proof) reads this,
+// never the payer's aggregate, which a second open channel would lift, and
+// checks the schema is the one it meters (a bgw-v1 channel for a router).
 type ChannelEntry struct {
-	Gate  State  `json:"gate"`
-	Payer string `json:"payer"`
-	Since string `json:"since"`
-	State Action `json:"state"`
+	Gate     State    `json:"gate"`
+	Payer    string   `json:"payer"`
+	Schema   string   `json:"schema"`
+	Since    string   `json:"since"`
+	State    Action   `json:"state"`
+	Subjects []string `json:"subjects"`
+}
+
+// validState and validAction: the feed's vocabularies.
+func validState(s State) bool {
+	switch s {
+	case StateFunded, StateLapsed, StateDelinquent, StateClosed:
+		return true
+	}
+	return false
+}
+
+func validAction(a Action) bool {
+	switch a {
+	case ActionFunded, ActionThrottled, ActionDropped:
+		return true
+	}
+	return false
 }
 
 // DefaultClosedGrace is how long a closed channel stays listed in the feed
@@ -115,8 +135,14 @@ func DecodeFeed(b []byte) (*Feed, error) {
 		}
 	}
 	for id, e := range f.Channels {
+		if _, err := keys.ParseChannelID(id); err != nil {
+			return nil, fmt.Errorf("enforce: feed channel %.70q: %w", id, err)
+		}
 		if _, err := keys.ParsePubKeyHex(e.Payer); err != nil {
 			return nil, fmt.Errorf("enforce: feed channel %.70s payer: %w", id, err)
+		}
+		if !validState(e.Gate) || !validAction(e.State) {
+			return nil, fmt.Errorf("enforce: feed channel %.70s: gate %.20q state %.20q", id, e.Gate, e.State)
 		}
 	}
 	return &f, nil
@@ -130,6 +156,33 @@ type Board struct {
 	throttle    Throttle
 	now         func() time.Time
 	closedGrace time.Duration
+	held        bool // Hold: no feed served or written until Ready
+}
+
+// ErrNotReady is a feed asked for while the board is held (Hold): the
+// process has not yet restored or caught up with its channels, and an
+// empty or partial feed would read as every channel unfunded.
+var ErrNotReady = errors.New("enforce: the feed is not ready (channels not yet restored)")
+
+// Hold stops the board serving and writing its feed until Ready: a process
+// calls it before it restores its channels after a restart.
+func (b *Board) Hold() {
+	b.mu.Lock()
+	b.held = true
+	b.mu.Unlock()
+}
+
+// Ready lets the board serve and write its feed.
+func (b *Board) Ready() {
+	b.mu.Lock()
+	b.held = false
+	b.mu.Unlock()
+}
+
+func (b *Board) isHeld() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.held
 }
 
 // NewBoard returns an empty board.
@@ -266,7 +319,9 @@ func (b *Board) Feed() *Feed {
 		}
 		if b.listed(st, now) {
 			pe.Channels = append(pe.Channels, st.Channel)
-			f.Channels[st.Channel] = ChannelEntry{Gate: st.State, Payer: st.Payer, Since: st.Since, State: st.Action}
+			subjects := append([]string{}, st.Subjects...)
+			f.Channels[st.Channel] = ChannelEntry{Gate: st.State, Payer: st.Payer, Schema: st.Schema, Since: st.Since,
+				State: st.Action, Subjects: subjects}
 		}
 		if pe.Channels == nil {
 			pe.Channels = []string{}
@@ -307,12 +362,15 @@ func (b *Board) Payer(hexKey string) (*PayerStatus, error) {
 		return nil, ErrUnknownPayer
 	}
 	sts, _ := b.statuses()
+	now := b.now()
 	ps := &PayerStatus{
 		Action: pe.State, Gate: pe.Gate, Since: pe.Since, Payer: want, V: FeedVersion,
 		GeneratedAt: f.GeneratedAt, CreditWindowMS: f.CreditWindowMS,
 	}
 	for _, st := range sts {
-		if st.Payer == want {
+		// The same channels the feed lists: a closed one only within the
+		// grace.
+		if st.Payer == want && b.listed(st, now) {
 			ps.Channels = append(ps.Channels, st)
 		}
 	}
@@ -327,6 +385,8 @@ const maxQuery = 256
 //	GET /v1/funded                 the whole feed
 //	GET /v1/funded?payer=<key>     one payer (400 for a key the strict gate refuses, 404 when unknown)
 //	GET /v1/funded?subject=<id>    one subject's entry (404 when unknown)
+//
+// While the board is held (Hold) every request is answered 503.
 func (b *Board) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/funded", func(w http.ResponseWriter, r *http.Request) {
@@ -337,6 +397,11 @@ func (b *Board) Handler() http.Handler {
 		}
 		if len(r.URL.RawQuery) > maxQuery {
 			writeErr(w, http.StatusBadRequest, "query too long")
+			return
+		}
+		if b.isHeld() {
+			w.Header().Set("Retry-After", "1")
+			writeErr(w, http.StatusServiceUnavailable, "not ready")
 			return
 		}
 		q := r.URL.Query()
@@ -393,7 +458,13 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 
 // WriteFile writes the feed atomically to path (for a consumer that polls a
 // file instead of HTTP).
+//
+// While the board is held (Hold) it writes nothing and returns ErrNotReady,
+// so a consumer keeps the last file, which goes stale on its own.
 func (b *Board) WriteFile(path string) error {
+	if b.isHeld() {
+		return ErrNotReady
+	}
 	doc, err := b.Feed().Encode()
 	if err != nil {
 		return err

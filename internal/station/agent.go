@@ -150,6 +150,16 @@ type Agent struct {
 	events    []Event
 	keyGap    bool
 	wrapped   bool
+	caughtUp  bool // a Follow has read the tee to its end
+}
+
+// CaughtUp reports whether a Follow has read the tee to its end without an
+// error: until then the agent's board holds less than the payee knows, and
+// a process holds its feed (enforce.Board.Hold) rather than serve it.
+func (a *Agent) CaughtUp() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.caughtUp
 }
 
 // NewAgent returns an agent for one channel.
@@ -236,6 +246,11 @@ func (a *Agent) Follow(ctx context.Context) error {
 		since = a.since
 		a.mu.Unlock()
 		if err != nil || len(resp.Records) < defaultTeeMax {
+			if err == nil {
+				a.mu.Lock()
+				a.caughtUp = true
+				a.mu.Unlock()
+			}
 			break // a short page is the end of the tee
 		}
 	}

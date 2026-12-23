@@ -545,3 +545,37 @@ func TestRefundSafetySettlesAndChannelContinues(t *testing.T) {
 		t.Fatal("refund of a settled leg accepted")
 	}
 }
+
+type downTee struct{}
+
+func (downTee) Tee(context.Context, string, uint64) (*TeeResponse, error) {
+	return nil, errors.New("down")
+}
+
+// TestAgentCaughtUp: an agent is caught up only once a Follow has read the
+// tee to its end; until then its process holds the feed.
+func TestAgentCaughtUp(t *testing.T) {
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	var ch keys.ChannelID
+	ch[0] = 1
+	down, err := NewAgent(AgentConfig{Payee: keys.LabKey("payee").PubKey(), Channel: ch,
+		Schedules: map[string]*summary.Schedule{ref: ex}, Tee: downTee{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := down.Follow(context.Background()); err == nil || down.CaughtUp() {
+		t.Fatalf("a tee that is down: caught up %v", down.CaughtUp())
+	}
+	up, err := NewAgent(AgentConfig{Payee: keys.LabKey("payee").PubKey(), Channel: ch,
+		Schedules: map[string]*summary.Schedule{ref: ex}, Tee: &fakeTee{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up.CaughtUp() {
+		t.Fatal("caught up before any Follow")
+	}
+	if err := up.Follow(context.Background()); err != nil || !up.CaughtUp() {
+		t.Fatalf("follow: %v, caught up %v", err, up.CaughtUp())
+	}
+}

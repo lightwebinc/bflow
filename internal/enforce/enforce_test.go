@@ -3,6 +3,7 @@ package enforce
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"io"
 	"net/http"
@@ -455,5 +456,103 @@ func TestDecodeFeedChannelPayer(t *testing.T) {
 	doc := `{"channels":{"ab":{"gate":"funded","payer":"02zz","since":"2026-09-28T00:00:00Z","state":"funded"}},"credit_window_ms":0,"generated_at":"2026-09-28T00:00:00Z","payers":{},"publishers":{},"subjects":{},"throttle":{"bytes_per_second":0,"packets_per_second":0},"v":1}`
 	if _, err := DecodeFeed([]byte(doc)); err == nil {
 		t.Fatal("a bad channel payer key accepted")
+	}
+}
+
+// TestFeedChannelSchema: a channel entry names its schema and subjects;
+// DecodeFeed refuses a channel id, gate or state outside the vocabulary.
+func TestFeedChannelSchema(t *testing.T) {
+	b, _ := boardFixture()
+	f := b.Feed()
+	pub := keys.PubKeyHex(keys.LabKey("publisher").PubKey())
+	e := f.Channels[strings.Repeat("cd", 32)]
+	if e.Schema != contract.SchemaBgwV1 || len(e.Subjects) != 1 || e.Subjects[0] != pub {
+		t.Fatalf("bgw-v1 channel %+v", e)
+	}
+	for id, e := range f.Channels {
+		if id != strings.Repeat("cd", 32) && (e.Schema == "" || e.Schema == contract.SchemaBgwV1) {
+			t.Fatalf("other channel %s %+v", id, e)
+		}
+	}
+	doc, err := f.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("cd", 32)
+	for name, bad := range map[string]string{
+		"channel id": strings.Replace(string(doc), `"`+id+`":{"gate"`, `"`+id[:62]+`":{"gate"`, 1),
+		"gate":       strings.Replace(string(doc), `"gate":"lapsed","payer"`, `"gate":"open","payer"`, 1),
+		"state":      strings.Replace(string(doc), `"since":"2026-09-28T00:00:00Z","state":"throttled","subjects"`, `"since":"2026-09-28T00:00:00Z","state":"slow","subjects"`, 1),
+	} {
+		if bad == string(doc) {
+			t.Fatalf("%s: nothing replaced", name)
+		}
+		if _, err := DecodeFeed([]byte(bad)); err == nil {
+			t.Errorf("%s: a bad channel entry decoded", name)
+		}
+	}
+}
+
+// TestBoardHold: a held board serves 503 and writes no file until Ready.
+func TestBoardHold(t *testing.T) {
+	b, _ := boardFixture()
+	b.Hold()
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+	get := func() int {
+		resp, err := http.Get(srv.URL + "/v1/funded")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := get(); code != http.StatusServiceUnavailable {
+		t.Fatalf("held: %d", code)
+	}
+	path := filepath.Join(t.TempDir(), "feed.json")
+	if err := b.WriteFile(path); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("held write: %v", err)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("a held board wrote its feed")
+	}
+	b.Ready()
+	if code := get(); code != http.StatusOK {
+		t.Fatalf("ready: %d", code)
+	}
+	if err := b.WriteFile(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestClosedGraceDefault: a grace of zero takes the default (one hour), and
+// ?payer= leaves out the closed channels the feed leaves out.
+func TestClosedGraceDefault(t *testing.T) {
+	c := &clock{t: t0}
+	tm := terms(contract.LapseThrottle, "suspend")
+	payer := keys.PubKeyHex(keys.LabKey("payer").PubKey())
+	old := newGate(c, tm, nil)
+	nw := NewGate(GateConfig{Channel: strings.Repeat("cd", 32), Payer: payer, Schema: contract.SchemaUsageV1,
+		Subjects: []string{"cu_lab000000001"}, Terms: tm, Now: c.now})
+	b := NewBoard(Throttle{}, c.now)
+	b.SetClosedGrace(0)
+	b.Add(old)
+	b.Add(nw)
+	old.Close(c.t)
+	c.add(DefaultClosedGrace - time.Second)
+	if _, ok := b.Feed().Channels[old.Config().Channel]; !ok {
+		t.Fatal("closed channel left out within the default grace")
+	}
+	if ps, _ := b.Payer(payer); len(ps.Channels) != 2 {
+		t.Fatalf("payer within the grace: %d channels", len(ps.Channels))
+	}
+	c.add(time.Second)
+	if _, ok := b.Feed().Channels[old.Config().Channel]; ok {
+		t.Fatal("closed channel listed past the default grace")
+	}
+	ps, err := b.Payer(payer)
+	if err != nil || len(ps.Channels) != 1 || ps.Channels[0].Channel != nw.Config().Channel {
+		t.Fatalf("payer past the grace: %+v %v", ps, err)
 	}
 }
