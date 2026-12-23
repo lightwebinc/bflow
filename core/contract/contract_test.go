@@ -501,7 +501,9 @@ func TestVersion4SettleBlocks(t *testing.T) {
 		t.Fatalf("v4 default: %v", err)
 	}
 	for name, f := range map[string]func(c *Contract){
-		"v4 settle_blocks 145":  func(c *Contract) { c.Version, c.Enforcement.StaleWindows, c.Enforcement.SettleBlocks = Version4, 1, 145 },
+		"v4 settle_blocks 145": func(c *Contract) {
+			c.Version, c.Enforcement.StaleWindows, c.Enforcement.SettleBlocks = Version4, 1, 145
+		},
 		"v3 with settle_blocks": func(c *Contract) { c.Enforcement.SettleBlocks = 6 },
 	} {
 		if _, err := Decode(mutate(t, f)); err == nil {
