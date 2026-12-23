@@ -138,14 +138,19 @@ TXs, bounded window both ways)"). What bounds each station's exposure as
 a payee:
 
 - the peer's use it carries from the end of the last period the peer paid
-  (or whose summary the peer sent) until its own header tip is
-  `settle_blocks * (1 + stale_windows)` blocks further on, throttled from
-  `settle_blocks` blocks, lapsed after. Nothing is late while its tip
-  does not move: a stalled header source carries the peer on;
+  until its own header tip is `settle_blocks * (1 + stale_windows)` blocks
+  further on, throttled from `settle_blocks` blocks, lapsed after. That
+  holds for a period recorded and unpaid and, fail closed, for one not
+  recorded at all once the meter is closed through it, whatever keeps it
+  unrecorded (the peer's summary missing, this side's own summary
+  unbuildable, anything else). Nothing is late while its tip does not
+  move: a stalled header source carries the peer on;
 - what the peer under-reports within `reconciliation_tolerance_bp` of the
-  station's own meter: past it the gate lapses as soon as the period
-  reconciles (the lower meter sets what is settled, so the tolerance is
-  given away);
+  station's own meter, for good (the lower meter sets what is settled, so
+  the tolerance is given away); and beyond it, the peer's use until the
+  shortfall has stood the same distance from the tip it was first seen
+  at: throttled `settle_blocks` blocks on, lapsed
+  `settle_blocks * (1 + stale_windows)` blocks on;
 - a change below `minimum_settlement_sat` carried forward (at most the
   minimum less one satoshi).
 
@@ -736,16 +741,19 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
    block left its headers returns the period to following the chain, and
    one mined again is sent at once.
 8. Giving up, by blocks only. From its first step at or after the end of
-   the final period (the contract's last, or the close's) with every period
-   through it recorded, the payer counts the steps that find its own header
-   tip higher than any it read before (`NetEnd`; at most one block a step,
-   so a header source that was behind and catches up at once counts one
-   block). A period of its own whose transaction is not mined once that
-   count reaches `settle_blocks * (1 + stale_windows) + 6` is recorded
-   final but unsettled (event `net_unsettled`) on the payer only, which
-   puts nothing of it to the chain again. One its chain shows mined is
-   never given up. A tip that does not move gives nothing up, whatever the
-   clock says. Close notices are sent until the resend bound: `stale_windows`
+   the final period (the contract's last, or the close's) by the clock, in
+   which it reads its own header tip, recorded or not, the payer counts
+   the steps that find that tip higher than any it read before (`NetEnd`;
+   at most one block a step, so a header source that was behind and
+   catches up at once counts one block; a tip that drops counts nothing
+   and resets nothing). Each period's own count starts there, or when it
+   is recorded or leaves mined, if later. A period of its own whose
+   transaction is not mined once its count reaches
+   `settle_blocks * (1 + stale_windows) + 6` is recorded final but
+   unsettled (event `net_unsettled`) on the payer only, which puts nothing
+   of it to the chain again. One its chain shows mined, or holds (took the
+   current version), is never given up. A tip that does not move gives
+   nothing up, whatever the clock says. Close notices are sent until the resend bound: `stale_windows`
    plus one credit window after the end of the final period, or after the
    time a close records its final period at the latest (two credit windows
    after it was set), whichever is later. A close naming the contract's
@@ -787,7 +795,9 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
     the proofs' backoff and at most 8 a step, until a proof checks again. A
     header source error changes nothing. `NET_REFUSED {period, txid,
     reason}` makes the payer clear the acknowledgment of its mined (or
-    final) transaction and send it again at once.
+    final) transaction and send it again at once, at most once per half
+    credit window a period: more refusals inside that are counted and
+    ignored, so refusals never draw proofs faster than the backoff.
 11. The net payee's deadline is counted in blocks of its own headers. For
     each period it records `h_p`, its header tip at its first step at or
     after the period's end. A period not paid by tip
@@ -795,13 +805,14 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
     not paid by tip `h_p + settle_blocks * (1 + stale_windows)` lapses: the
     gate is evaluated with the owed amount and lapses with the contract's
     `lapse_action`, and a lapse that lasts escalates as any lapse does.
-    `h_p` is recorded for every ended period, reconciled or not: a period
-    not recorded because the peer's `METER_SUMMARY` is missing on either
-    half (this station holds its own summary of the first period it has
-    not reconciled) lapses at the same tip, as an unpaid one does; one not
-    recorded for any other reason only throttles. Periods reconcile in
-    order on each half, so none after a missing summary is recorded until
-    it arrives. The proof, or the summary, restores `funded`. There is no
+    `h_p` is recorded for every ended period, reconciled or not. Fail
+    closed: a period not recorded lapses at the same tip as an unpaid one
+    once the meter of either half is closed through it, whatever the cause
+    (the peer's `METER_SUMMARY` missing; this side's own summary that
+    cannot be built, said once by event `summary_failed`; anything else).
+    Periods reconcile in order on each half, so none after a missing
+    summary is recorded until it arrives. The proof, or the summary,
+    restores `funded`. There is no
     clock deadline: a
     header tip that does not move (its header source down or stalled)
     makes nothing late. A period below the minimum is carried forward and
@@ -816,10 +827,16 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
     peer's use (without the period in progress), and once the period is
     reconciled it compares that with what the reconciled summary bills
     (both cumulative). Billed plus `reconciliation_tolerance_bp` of its own
-    meter below its own meter lapses the gate with `lapse_action`, as
-    under prepay; the lower meter still sets what is settled. So a peer
-    that reports low use stays funded only while what it under-reports is
-    within the tolerance.
+    meter below its own meter is a shortfall (event `net_short`), held to
+    the distance of an unpaid period from the tip it was first seen at:
+    stale `settle_blocks` blocks on, lapsed with `lapse_action` (as under
+    prepay) `settle_blocks * (1 + stale_windows)` blocks on. Cured, the
+    mark clears; a new shortfall counts again. A period whose own meter
+    cannot be rated is logged and throttles until a later period rates.
+    The lower meter still sets what is settled. So a peer that reports low
+    use stays funded only while what it under-reports is within the
+    tolerance, or for the lapse distance (a boundary skew that the next
+    period cures never lapses).
 12. The net periods are the whole periods of the contract: the last is the
     last period whose end is at or before `expires_at`. A partial period
     after it is never a net period.
