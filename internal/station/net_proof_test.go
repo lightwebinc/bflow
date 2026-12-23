@@ -302,10 +302,40 @@ func TestNetOneSidedRefusalPaysOnce(t *testing.T) {
 	}
 }
 
+// payerGive is how many blocks above the tip the payer read at the final
+// period's end it waits before an unmined period of its own is final
+// unsettled.
+func payerGive(c *contract.Contract) int {
+	return int(contract.SettleBlocksOf(c)*(1+contract.StaleWindowsOf(c)) + netBury)
+}
+
+// mineToGive mines a block a step until the payer has counted less blocks
+// since the final period's end than payerGive.
+func (l *netLink) mineToGive(less int) {
+	l.t.Helper()
+	for {
+		l.stA.Pays.mu.Lock()
+		e := l.stA.Pays.snap.NetEnd
+		var seen int
+		if e != nil {
+			seen = int(e.Seen) //nolint:gosec // a test count
+		}
+		l.stA.Pays.mu.Unlock()
+		if e == nil {
+			l.t.Fatal("no NetEnd")
+		}
+		if seen >= payerGive(l.ab.c)-less {
+			return
+		}
+		l.mine(1)
+	}
+}
+
 // TestNetConflictStaysPending: the payer's chain says every version
 // conflicts and none is mined. The payer never asks for another coin and
-// builds no replacement: the period stays pending (logged), and is final
-// unsettled on the payer past the resend bound.
+// builds no replacement: the period stays pending (logged). The clock alone
+// never gives it up; it is final unsettled on the payer once its own tip is
+// payerGive blocks above the tip at the final period's end.
 func TestNetConflictStaysPending(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.ExpiresAt = "2026-09-28T00:01:00Z" })
@@ -327,9 +357,16 @@ func TestNetConflictStaysPending(t *testing.T) {
 	if countEvents(l.stA.Pays, "net_conflict", "stays pending") != 1 {
 		t.Fatal("not logged once")
 	}
-	bound, _ := l.stA.Pays.netResendBoundLocked()
-	l.clock.Set(bound.Add(time.Second))
+	l.clock.Set(l.clock.Now().Add(24 * time.Hour)) // long past the final period, no block
 	l.step()
+	if r := netRecOf(t, l.stA, 1); r.State != netSent {
+		t.Fatalf("given up by the clock: %+v", r)
+	}
+	l.mineToGive(1)
+	if r := netRecOf(t, l.stA, 1); r.State != netSent {
+		t.Fatalf("one block early: %+v", r)
+	}
+	l.mine(1)
 	if r := netRecOf(t, l.stA, 1); r.State != netUnsettled || countEvents(l.stA.Pays, "wallet_coin", "") != 1 {
 		t.Fatalf("past the bound: %+v", r)
 	}
@@ -449,10 +486,10 @@ func TestNetNoPayWhileSaveFails(t *testing.T) {
 }
 
 // TestNetUnsettledPastBound: a period the payer never pays is final but
-// unsettled on the payer once the resend bound passes, and it sends and
-// submits nothing for it any more. The payee holds it owed: it is never
-// final there, and its gate is closed (the contract has ended), not
-// funded.
+// unsettled on the payer once its own tip is payerGive blocks above the tip
+// at the final period's end (never by the clock), and it sends and submits
+// nothing for it any more. The payee holds it owed: it is never final
+// there, and its gate is closed (the contract has ended), not funded.
 func TestNetUnsettledPastBound(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.ExpiresAt = "2026-09-28T00:02:00Z" })
@@ -462,16 +499,17 @@ func TestNetUnsettledPastBound(t *testing.T) {
 	l.stA.Pays.SetWithhold(l.ctx, true)
 	l.next(900_000, 300_000)
 	l.next(0, 0)
-	terms := enforce.TermsOf(l.ab.c)
 	_, end, _ := summary.PeriodBounds(l.ab.c, 2)
-	bound := end.Add(terms.StaleHold() + terms.CreditWindow())
-	l.clock.Set(bound.Add(-time.Second))
+	l.clock.Set(end.Add(time.Hour))
 	l.step()
 	if v := l.view(l.stA, 1); v.State != netOwe {
 		t.Fatalf("before the bound: %+v", v)
 	}
-	l.clock.Set(bound.Add(time.Second))
-	l.step()
+	l.mineToGive(1)
+	if v := l.view(l.stA, 1); v.State != netOwe {
+		t.Fatalf("one block before the bound: %+v", v)
+	}
+	l.mine(1)
 	if v := l.view(l.stA, 1); v.State != netUnsettled || countEvents(l.stA.Pays, "net_unsettled", "") != 1 {
 		t.Fatalf("past the bound: %+v", v)
 	}
@@ -489,8 +527,7 @@ func TestNetUnsettledPastBound(t *testing.T) {
 		setChain(st, func(c Chain) Chain { return onSubmit{c, func([]byte) { submits.Add(1) }} })
 	}
 	l.stA.Pays.SetWithhold(l.ctx, false)
-	l.clock.Set(bound.Add(time.Minute))
-	l.step()
+	l.mine(1)
 	if n := submits.Load(); n != 0 {
 		t.Fatalf("%d submits past the bound", n)
 	}
@@ -499,10 +536,40 @@ func TestNetUnsettledPastBound(t *testing.T) {
 	}
 }
 
+// TestRev5PayerTipJumpCountsOne: the payer's header source was behind at
+// the final period's end and catches up all at once, far more blocks than
+// payerGive. That counts one block: the payer keeps its period pending and
+// gives it up only after payerGive steps that each found a higher tip.
+func TestRev5PayerTipJumpCountsOne(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, func(c *contract.Contract) { c.ExpiresAt = "2026-09-28T00:02:00Z" })
+	if !l.stA.SideA() {
+		t.Skip("lab keys")
+	}
+	l.stA.Pays.SetWithhold(l.ctx, true)
+	l.next(900_000, 300_000)
+	l.next(0, 0)
+	_, end, _ := summary.PeriodBounds(l.ab.c, 2)
+	l.clock.Set(end.Add(time.Hour))
+	l.step()
+	l.mine(3 * payerGive(l.ab.c)) // one step: the tip jumps
+	if v := l.view(l.stA, 1); v.State != netOwe {
+		t.Fatalf("after the jump: %+v", v)
+	}
+	l.mineToGive(1)
+	if v := l.view(l.stA, 1); v.State != netOwe {
+		t.Fatalf("one block before the bound: %+v", v)
+	}
+	l.mine(1)
+	if v := l.view(l.stA, 1); v.State != netUnsettled {
+		t.Fatalf("past the bound: %+v", v)
+	}
+}
+
 // TestR4GateAfterUnsettled: a peer that never pays is never forgiven on
-// the payee: before the payer's resend bound the payee's gate has lapsed
-// on the period (block deadline), and past it the period is still owed and
-// the gate is never funded again.
+// the payee: before the payer gives the period up the payee's gate has
+// lapsed on it (block deadline), and past that the period is still owed
+// and the gate is never funded again.
 func TestR4GateAfterUnsettled(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) {
@@ -522,12 +589,13 @@ func TestR4GateAfterUnsettled(t *testing.T) {
 	}
 	l.next(0, 0)
 	l.next(0, 0)
-	bound, _ := l.stA.Pays.netResendBoundLocked()
-	for _, d := range []time.Duration{-time.Second, time.Second, time.Minute, time.Hour} {
-		l.clock.Set(bound.Add(d))
+	_, end, _ := summary.PeriodBounds(l.ab.c, lastPeriod(l.ab.c))
+	l.clock.Set(end.Add(time.Minute))
+	for i := 0; i < payerGive(l.ab.c)+2; i++ {
+		l.clock.Set(l.clock.Now().Add(time.Minute))
 		l.mine(1)
 		if st := l.stB.Paid.Gate().Status(); st.Action == enforce.ActionFunded {
-			t.Fatalf("%s from the bound: funded %+v", d, st)
+			t.Fatalf("%d blocks on: funded %+v", i, st)
 		}
 		if v := l.view(l.stB, 1); v.State != netAwait {
 			t.Fatalf("payee period 1: %+v", v)

@@ -520,12 +520,14 @@ func TestNetSettleUnpaid(t *testing.T) {
 	}
 }
 
-// TestNetSettleStaleOnly: the peer cannot be reached, so no period is
-// reconciled and nothing is owed. The net payee's gate throttles once its
-// headers are settle_blocks past h_p, and never drops or escalates, even
-// under lapse_action drop and however many blocks go by.
-func TestNetSettleStaleOnly(t *testing.T) {
+// TestNetSettleUnreconciledLapses: the peer cannot be reached, so no
+// period is reconciled (its METER_SUMMARY is missing on both halves). The
+// net payee's gate throttles once its headers are settle_blocks past h_p
+// and takes lapse_action (drop) at settle_blocks*(1+stale_windows), as for
+// an unpaid period, with the period still unrecorded.
+func TestNetSettleUnreconciledLapses(t *testing.T) {
 	t.Parallel()
+	const sb = contract.DefaultSettleBlocks
 	l := newNetLink(t, func(c *contract.Contract) {
 		c.Enforcement.StaleWindows = 1
 		c.Enforcement.LapseAction = contract.LapseDrop
@@ -550,17 +552,22 @@ func TestNetSettleStaleOnly(t *testing.T) {
 	if st := stepB(); st.Action != enforce.ActionFunded {
 		t.Fatalf("at the period's end: %+v", st)
 	}
-	_ = l.chain.MineEmpty(contract.DefaultSettleBlocks)
+	_ = l.chain.MineEmpty(sb - 1)
+	if st := stepB(); st.Action != enforce.ActionFunded {
+		t.Fatalf("one block before settle_blocks: %+v", st)
+	}
+	_ = l.chain.MineEmpty(1)
 	st := stepB()
-	if st.Action != enforce.ActionThrottled || st.Reason != enforce.ReasonControlStale || st.Inputs.OwedSat != 0 {
+	if st.Action != enforce.ActionThrottled || st.Reason != enforce.ReasonControlStale {
 		t.Fatalf("settle_blocks later: %+v", st)
 	}
-	for i := 0; i < 10; i++ {
-		_ = l.chain.MineEmpty(contract.DefaultSettleBlocks)
-		l.clock.Set(l.clock.Now().Add(time.Minute))
-		if st = stepB(); st.Action != enforce.ActionThrottled || st.State != enforce.StateFunded {
-			t.Fatalf("an unreconciled period dropped, lapsed or escalated: %+v", st)
-		}
+	_ = l.chain.MineEmpty(sb - 1)
+	if st = stepB(); st.Action != enforce.ActionThrottled || st.State != enforce.StateFunded {
+		t.Fatalf("one block before the lapse: %+v", st)
+	}
+	_ = l.chain.MineEmpty(1)
+	if st = stepB(); st.State != enforce.StateLapsed || st.Action != enforce.ActionDropped {
+		t.Fatalf("an unreconciled period past the lapse distance: %+v", st)
 	}
 	if len(l.stB.Ledger()) != 0 {
 		t.Fatalf("a period was recorded with the peer down: %+v", l.stB.Ledger())
