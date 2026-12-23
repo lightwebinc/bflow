@@ -16,6 +16,7 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
@@ -223,6 +224,12 @@ type Config struct {
 	Board     *enforce.Board
 	Escalator enforce.Escalator
 	Lane      lane.Limits
+	// Session is the lane's session mode: lane.SessionBRC103 (the default
+	// for "") carries every envelope on a BRC-103 mutually authenticated
+	// session whose peer key must be the contract's counterparty;
+	// lane.SessionPlain is the bare loopback lane. BRC-103 needs a deriver
+	// with a session wallet (keys.LocalDeriver.SessionWallet).
+	Session   string
 	Limits    Limits        // payee server admission bounds (defaults in Limits)
 	Freshness time.Duration // lane freshness window (default lane.DefaultFreshness)
 	// Log receives report events as they happen (optional).
@@ -312,10 +319,47 @@ func (cfg *Config) check() error {
 	case cfg.Policy.ReanchorCapPct > 100:
 		return fmt.Errorf("%w: re-anchor cap %d%% of the deposit", ErrConfig, cfg.Policy.ReanchorCapPct)
 	}
+	mode, err := lane.CheckSession(cfg.Session)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrConfig, err)
+	}
+	cfg.Session = mode
+	if mode == lane.SessionBRC103 {
+		if _, ok := cfg.Deriver.(SessionWalleter); !ok {
+			return fmt.Errorf("%w: session %s needs a deriver with a session wallet (or session %s)", ErrConfig, lane.SessionBRC103, lane.SessionPlain)
+		}
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
 	return nil
+}
+
+// SessionWalleter is a deriver that also holds its identity as a go-sdk
+// wallet, which a BRC-103 session signs with (keys.LocalDeriver).
+type SessionWalleter interface {
+	SessionWallet() (wallet.Interface, error)
+}
+
+// laneAuth is the station's side of a BRC-103 session with peer (nil on a
+// listener, which takes any dialer and binds each envelope to the
+// session's key).
+func (cfg *Config) laneAuth(peer *ec.PublicKey) (lane.Auth, error) {
+	sw, ok := cfg.Deriver.(SessionWalleter)
+	if !ok {
+		return lane.Auth{}, fmt.Errorf("%w: no session wallet", ErrConfig)
+	}
+	w, err := sw.SessionWallet()
+	if err != nil {
+		return lane.Auth{}, err
+	}
+	return lane.Auth{Wallet: w, Peer: peer}, nil
+}
+
+// replayConfig is the lane replay window for the session mode: on BRC-103
+// the session's nonces replace the envelope nonce window.
+func (cfg *Config) replayConfig() lane.ReplayConfig {
+	return lane.ReplayConfig{Freshness: cfg.Freshness, Now: cfg.Now, SessionNonces: cfg.Session == lane.SessionBRC103}
 }
 
 // newStation builds a station for contract c (validated here).
@@ -340,7 +384,9 @@ func newStation(cfg Config, c *contract.Contract) (*Station, error) {
 		return nil, fmt.Errorf("%w: wallet budget %d sat is below one leg's need of %d sat (deposit %d, funding fee %d, change floor %d)",
 			ErrConfig, b, need, s.cfg.Policy.DepositSat, s.cfg.Policy.FundingFeeSat, ChangeFloorSat)
 	}
-	s.replay = lane.NewReplay(lane.ReplayConfig{Freshness: cfg.Freshness, Now: s.now})
+	rc := cfg.replayConfig()
+	rc.Now = s.now
+	s.replay = lane.NewReplay(rc)
 	if err := s.setContract(c); err != nil {
 		return nil, err
 	}
@@ -866,6 +912,15 @@ func (s *Station) admitLocked(e *lane.Envelope, lazy bool) bool {
 	if e.ChannelID != s.ch.String() {
 		_ = s.faultLocked("channel mismatch")
 		return false
+	}
+	// On a BRC-103 session the session's proven peer key must be the
+	// contract's counterparty. A backstop: the lane has already bound the
+	// envelope's sender to that key.
+	if s.inConn != nil {
+		if pk := s.inConn.PeerKey(); pk != nil && !pk.IsEqual(s.peer) {
+			_ = s.faultLocked("session peer is not the contract's counterparty")
+			return false
+		}
 	}
 	if err := s.replay.Check(e); err != nil {
 		_ = s.faultLocked(err.Error())

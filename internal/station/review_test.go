@@ -106,6 +106,11 @@ type legDeriver struct {
 	onFund func()
 }
 
+// SessionWallet passes the wrapped deriver's session wallet through.
+func (d *legDeriver) SessionWallet() (wallet.Interface, error) {
+	return d.Deriver.(SessionWalleter).SessionWallet()
+}
+
 func (d *legDeriver) match() string {
 	if d.only != "" {
 		return d.only

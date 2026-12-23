@@ -119,7 +119,8 @@ type Deriver interface {
 // LocalDeriver holds a root private key in process: the PoC's lab key
 // holder and the station's own key in sovereign mode.
 type LocalDeriver struct {
-	kd *wallet.KeyDeriver
+	root *ec.PrivateKey
+	kd   *wallet.KeyDeriver
 }
 
 var _ Deriver = (*LocalDeriver)(nil)
@@ -130,7 +131,15 @@ func NewLocalDeriver(root *ec.PrivateKey) (*LocalDeriver, error) {
 	if root == nil {
 		return nil, errors.New("keys: nil root key")
 	}
-	return &LocalDeriver{kd: wallet.NewKeyDeriver(root)}, nil
+	return &LocalDeriver{root: root, kd: wallet.NewKeyDeriver(root)}, nil
+}
+
+// SessionWallet is the identity as go-sdk's wallet.Interface over the same
+// root key (go-sdk's CompletedProtoWallet): what a BRC-103 session signs and
+// checks its handshake and messages with. It is not part of Deriver; a
+// station whose deriver lacks it cannot hold a BRC-103 session.
+func (d *LocalDeriver) SessionWallet() (wallet.Interface, error) {
+	return wallet.NewCompletedProtoWallet(d.root)
 }
 
 // IdentityKey implements Deriver.

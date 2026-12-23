@@ -53,6 +53,7 @@ type Replay struct {
 	freshness time.Duration
 	now       func() time.Time
 	evict     bool
+	noNonces  bool
 }
 
 type window struct {
@@ -72,6 +73,11 @@ type ReplayConfig struct {
 	// idempotent anyway (a payee server's pre-contract proposals), where a
 	// full table must not refuse every newcomer for good.
 	Evict bool
+	// SessionNonces drops the nonce window: the connection is a BRC-103
+	// session, whose own message nonces (claimed once per session by
+	// go-sdk) replace it. lane_seq and freshness still apply, so an
+	// envelope replayed on a later session is still refused.
+	SessionNonces bool
 }
 
 // NewReplay returns an empty replay window.
@@ -85,7 +91,7 @@ func NewReplay(cfg ReplayConfig) *Replay {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Replay{win: map[string]*window{}, nonces: cfg.NonceWindow, freshness: cfg.Freshness, now: cfg.Now, evict: cfg.Evict}
+	return &Replay{win: map[string]*window{}, nonces: cfg.NonceWindow, freshness: cfg.Freshness, now: cfg.Now, evict: cfg.Evict, noNonces: cfg.SessionNonces}
 }
 
 func replayKey(e *Envelope) string { return e.ChannelID + "/" + e.Sender }
@@ -117,7 +123,7 @@ func (r *Replay) Check(e *Envelope) error {
 	if err := checkStep(e.LaneSeq, w.last); err != nil {
 		return err
 	}
-	if w.seen[e.Nonce] {
+	if !r.noNonces && w.seen[e.Nonce] {
 		return fmt.Errorf("%w: nonce", ErrReplay)
 	}
 	return nil
@@ -142,7 +148,7 @@ func (r *Replay) Commit(e *Envelope) error {
 	if w != nil {
 		last = w.last
 	}
-	if e.LaneSeq <= last || (w != nil && w.seen[e.Nonce]) {
+	if e.LaneSeq <= last || (w != nil && !r.noNonces && w.seen[e.Nonce]) {
 		return fmt.Errorf("%w: lane_seq %d, last %d", ErrReplay, e.LaneSeq, last)
 	}
 	if err := checkStep(e.LaneSeq, last); err != nil {
@@ -160,7 +166,9 @@ func (r *Replay) Commit(e *Envelope) error {
 		r.order = append(r.order, k)
 	}
 	w.last = e.LaneSeq
-	w.remember(e.Nonce, r.nonces)
+	if !r.noNonces {
+		w.remember(e.Nonce, r.nonces)
+	}
 	return nil
 }
 
@@ -221,6 +229,9 @@ func (r *Replay) Restore(st map[string]ReplayState) error {
 		}
 		w := &window{last: s.LastSeq, seen: map[string]bool{}}
 		ns := s.Nonces
+		if r.noNonces {
+			ns = nil // a mode switch drops them; lane_seq still refuses a replay
+		}
 		if len(ns) > r.nonces {
 			ns = ns[len(ns)-r.nonces:]
 		}

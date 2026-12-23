@@ -71,8 +71,8 @@ fixtures and the simulation is a labeled example. It proves the mechanism
 end to end in both modes and binds to the bgateway router and the 1BSV
 listener's usage record shape; the commercial seams it names and does not
 build (custody, the consumer wallet, value shaping, rating, pricing,
-admission, durable enforcement, disputes, operations, BRC-103/104,
-net-settle) are in [docs/seams.md](docs/seams.md).
+admission, durable enforcement, disputes, operations, BRC-103 certificate
+policy, net-settle) are in [docs/seams.md](docs/seams.md).
 
 ## Install
 

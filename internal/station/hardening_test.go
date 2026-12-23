@@ -98,9 +98,11 @@ func countEvents(st *Station, kind, substr string) int {
 // payer's lane window, take the station's connection or earn a reply; and a
 // re-wrap naming its real signer is refused before Accept. The honest payer
 // carries on funded. (Review finding: the duplicate short-circuit was read
-// as "payer_sig verified".)
+// as "payer_sig verified".) On the plain lane: on BRC-103 the lane refuses
+// these envelopes first (TestSessionForgeryStopsAtLane).
 func TestForgedResendCannotHijackLane(t *testing.T) {
 	r := newRig(t, nil)
+	r.plain()
 	r.start()
 	r.period(1, 2_000_000, 10_000)
 	q := r.payee()
@@ -375,7 +377,8 @@ func TestAcceptWaitsForDurability(t *testing.T) {
 }
 
 // proposeAs sends a CONTRACT_PROPOSE for c signed by the lab key label on
-// a fresh connection and returns the reply: "accept", or the reject reason.
+// a fresh connection, authenticated as label, and returns the reply:
+// "accept", or the reject reason.
 func proposeAs(t *testing.T, r *rig, label string, c *contract.Contract) string {
 	t.Helper()
 	pb, err := contract.Propose(c)
@@ -390,7 +393,7 @@ func proposeAs(t *testing.T, r *rig, label string, c *contract.Contract) string 
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := lane.Dial(r.ctx, r.sv.Addr(), lane.Limits{})
+	conn, err := dialAs(r, keys.LabDeriver(label))
 	if err != nil {
 		t.Fatal(err)
 	}

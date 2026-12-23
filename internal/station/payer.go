@@ -63,9 +63,21 @@ func (l *Link) Stats() lane.Stats { return l.conn.Stats() }
 
 // Connect dials the payee's lane (loopback only), starts the read loop, and
 // sends what the payee may have missed (the proposal, a pending open,
-// funding, summaries and commitment).
+// funding, summaries and commitment). On BRC-103 (Config.Session) the
+// session is authenticated first and bound to the contract's payee key: a
+// listener with any other identity is refused (lane.ErrPeerKey).
 func (s *Station) Connect(ctx context.Context, addr string) (*Link, error) {
-	c, err := lane.Dial(ctx, addr, s.cfg.Lane)
+	var c *lane.Conn
+	var err error
+	if s.cfg.Session == lane.SessionBRC103 {
+		var a lane.Auth
+		if a, err = s.cfg.laneAuth(s.peer); err != nil {
+			return nil, err
+		}
+		c, err = lane.DialAuth(ctx, addr, s.cfg.Lane, a)
+	} else {
+		c, err = lane.Dial(ctx, addr, s.cfg.Lane)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -140,7 +140,9 @@ func NewServer(ctx context.Context, cfg Config, stateDir string) (*Server, error
 	// The pre-contract window only refuses duplicate proposals (which are
 	// idempotent anyway): it evicts its oldest entry rather than refuse
 	// every newcomer once full.
-	sv.replay = lane.NewReplay(lane.ReplayConfig{Freshness: cfg.Freshness, Now: cfg.Now, Evict: true})
+	rc := cfg.replayConfig()
+	rc.Evict = true
+	sv.replay = lane.NewReplay(rc)
 	if stateDir == "" {
 		return sv, nil
 	}
@@ -311,9 +313,22 @@ func (sv *Server) Sweep(ctx context.Context) {
 	}
 }
 
-// Listen starts serving the payment lane on a loopback address.
+// Listen starts serving the payment lane on a loopback address, in the
+// configured session mode (Config.Session). On BRC-103 any dialer may
+// authenticate; every envelope on its session must be signed by the
+// session's key, so a contract's payer is the session's peer.
 func (sv *Server) Listen(addr string) error {
-	ln, err := lane.Listen(addr, sv.cfg.Lane, 0)
+	var ln *lane.Listener
+	var err error
+	if sv.cfg.Session == lane.SessionBRC103 {
+		var a lane.Auth
+		if a, err = sv.cfg.laneAuth(nil); err != nil {
+			return err
+		}
+		ln, err = lane.ListenAuth(addr, sv.cfg.Lane, 0, a)
+	} else {
+		ln, err = lane.Listen(addr, sv.cfg.Lane, 0)
+	}
 	if err != nil {
 		return err
 	}
