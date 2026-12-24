@@ -6,12 +6,14 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/settle"
 	"github.com/lightwebinc/bflow/internal/station"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -240,10 +242,18 @@ func (s *sim) sovereignLink() error {
 			if err == nil {
 				tx, err = s.chain.Transaction(*id)
 			}
-			ok = err == nil && va.State == "settled" && vb.State == "settled" && va.Doc == vb.Doc && va.Txid == vb.Txid && va.Height == vb.Height &&
-				tx.Outputs[0].Satoshis == va.Sat && !fresh[tx.Outputs[0].LockingScript.String()]
+			// The key of the commitment token (output 0) is new every period.
+			var key string
 			if err == nil {
-				fresh[tx.Outputs[0].LockingScript.String()] = true
+				var pk *ec.PublicKey
+				if pk, _, err = settle.DecodeTokenLock(*tx.Outputs[0].LockingScript); err == nil {
+					key = keys.PubKeyHex(pk)
+				}
+			}
+			ok = err == nil && va.State == "settled" && vb.State == "settled" && va.Doc == vb.Doc && va.Txid == vb.Txid && va.Height == vb.Height &&
+				tx.Outputs[0].Satoshis == va.Sat && !fresh[key]
+			if err == nil {
+				fresh[key] = true
 			}
 			paid++
 			who := "B to A"

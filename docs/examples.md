@@ -49,7 +49,7 @@ invariants
   ok   contract propose/reject/accept     first proposal rejected with a counter pinning the payee's schedule; counter accepted
   ok   refund counter-signed first        the payee's refund signature verified before the funding transaction was broadcast
   ...
-  ok   close settlement                   seq 0xFFFFFFFF, output 0 2044 sat to the payee's derived close key, txid fb397a70864df7f4, SPV verified; 5 settlements, no output 0 reused
+  ok   close settlement                   seq 0xFFFFFFFF, output 0 2044 sat to the payee's derived close key, txid fb397a70864df7f4, SPV verified; 5 settlements, no output 0 key reused
   ...
   ok   gate closed                        feed: closed/dropped; the verify-only agent verified the close commitment and reads closed/dropped
   ...
@@ -470,10 +470,10 @@ asked for. Each channel test takes about 7,100 satoshis from the wallet:
 
 | Test | What it runs |
 | --- | --- |
-| `TestLiveChannel` | a wallet payment, the funding, three paid periods, the close, and a check of the mined settlement by SPV from the header source |
+| `TestLiveChannel` | a wallet payment, the funding, three paid periods, the close, and a check of the mined settlement by SPV from the header source; the payee then collects: it spends the settlement's commitment token (output 0) to its own key, and the test waits for that spend to be mined |
 | `TestLiveReanchor` | the funding, two settlements by cooperative re-anchor with the wallet asked once, the close; then the keyless audit of both state files from a chain that only reads, a leaf proven against a mined re-anchor, and a claim that finds nothing left to do |
 | `TestLiveClaim` | the same two re-anchors, then a payer that goes silent: the claim, from the payee's state file on a chain of its own, settles the last leg and waits for the block; the audit follows |
-| `TestLiveNet` | a sovereign link that net-settles: station A pays the net of period 1 and station B the reversal of period 2, each in one transaction from its own wallet payment (about 2,000 satoshis in all); the test waits until each is mined and the payee holds its Merkle proof and acknowledges it, both stations hold the same txid and height, a chain that only reads audits them, and both stations close once period 3, the one holding the close time, is reconciled |
+| `TestLiveNet` | a sovereign link that net-settles: station A pays the net of period 1 and station B the reversal of period 2, each in one transaction from its own wallet payment (about 2,000 satoshis in all); the test waits until each is mined and the payee holds its Merkle proof and acknowledges it, both stations hold the same txid and height, a chain that only reads audits them, and both stations close once period 3, the one holding the close time, is reconciled; station B then collects period 1: it spends that transaction's commitment token to its own key, and the test waits for that spend to be mined |
 
 ```sh
 BFLOW_LIVE=1 BFLOW_LIVE_REGTEST=1 \
@@ -524,8 +524,8 @@ grep " reanchor " state/re/payer.log | head -4
 
 ```text
 ... payer d8f20c64 reanchor             leg 1: re-anchor proposed at seq 1 (cumulative 7500)
-... payer d8f20c64 reanchor             leg 1: payee's signature verified, settlement 8ac841f2... completed and held; refund of its output 2 (92200 sat, lock time 1146) sent for counter-signature
-... payer d8f20c64 reanchor             leg 1: the refund of output 2 is held; settlement 8ac841f2... is broadcast from this side before its signature is released
+... payer d8f20c64 reanchor             leg 1: payee's signature verified, settlement 8ac841f2... completed and held; refund of its output 1 (92200 sat, lock time 1146) sent for counter-signature
+... payer d8f20c64 reanchor             leg 1: the refund of output 1 is held; settlement 8ac841f2... is broadcast from this side before its signature is released
 ... payer d8f20c64 reanchor             leg 1: settlement 8ac841f2... taken by the chain and released to the payee; commitments continue on leg 2 at once
 ```
 
@@ -573,7 +573,7 @@ leg 4 seq 10 commitment c89ac373... block 1006 (1 conf): input 74993, paid 4875,
 ok: 4 settlements on chain to depth 1 pay 28982 sat, as metered
 ```
 
-Each leg's input is the amount the settlement before it left in output 2.
+Each leg's input is the amount the settlement before it left in output 1.
 The cumulative runs ahead of the metered floor by the prepaid headroom,
 within the prepay cap. A state file with no settlement yet has nothing to
 prove on chain: the command says that nothing was checked and exits `3`.

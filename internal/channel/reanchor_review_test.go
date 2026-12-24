@@ -38,7 +38,7 @@ func (l *lab) openAt(idx uint32, from *Open, deposit uint64, refundSat uint64, l
 }
 
 // TestReanchorNoSecondRefund: a payer that lets a re-anchor lapse holds the
-// payee's signature on a refund of the settlement's output 2. The payee
+// payee's signature on a refund of the settlement's output 1. The payee
 // never counter-signs a second refund of that output: with two, at two lock
 // times, the payer could mine the settlement it kept, have the payee serve
 // the leg under the later lock time and take the deposit back at the
@@ -223,10 +223,10 @@ func TestReanchorOpenChecks(t *testing.T) {
 		}
 		return l, o
 	}
-	t.Run("a deposit that is not output 2", func(t *testing.T) {
+	t.Run("a deposit that is not output 1", func(t *testing.T) {
 		l, o := setup(t)
 		// 100 sat more than the output carries, with a refund the fee bound
-		// still allows: only the comparison with output 2 refuses it.
+		// still allows: only the comparison with output 1 refuses it.
 		for _, d := range []uint64{o.DepositSat + 100, o.DepositSat - 1} {
 			bad := l.openAt(2, o, d, o.DepositSat-exRefundFee-1, o.RefundLockTime, 1)
 			if _, err := l.payee.AckOpen(bad, l.chain.Height()); !errors.Is(err, ErrOpen) || !strings.Contains(err.Error(), "a re-anchor's leg is output") {

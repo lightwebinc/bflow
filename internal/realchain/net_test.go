@@ -57,12 +57,13 @@ func (h *netSide) payee(t *testing.T) *station.Station {
 // proof against its own headers and the transaction against its own net
 // summary, and acknowledges it. Both stations must hold the same
 // transaction for every period, and a chain that only reads audits each
-// from scratch. Finality (6 blocks) is not waited for. It takes the settings TestLiveChannel
+// from scratch. Station B then spends period 1's commitment token to its
+// own key and waits for that spend to be mined. Finality (6 blocks) is not waited for. It takes the settings TestLiveChannel
 // does, spends about 2,000 sat from the wallet (plus the wallet's own fees)
 // and waits for the chain's blocks. It mines nothing.
 func TestLiveNet(t *testing.T) {
 	cfg, walletURL, wait := liveConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*wait+5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*wait+5*time.Minute)
 	t.Cleanup(cancel)
 	a, b := liveKey(t, "net-a"), liveKey(t, "net-b")
 	chainA, err := Open(ctx, cfg)
@@ -260,6 +261,7 @@ func TestLiveNet(t *testing.T) {
 	}
 	wantPayer := []string{"A", "B"}
 	wantSat := []uint64{600, 800}
+	var net1 *transaction.Transaction // period 1's mined net transaction
 	var signed int64
 	for n := uint64(1); n <= 2; n++ {
 		va, vb := view(stA, n), view(stB, n)
@@ -293,7 +295,10 @@ func TestLiveNet(t *testing.T) {
 		if raw := raws[n]; raw != nil && !bytes.Equal(p.Tx.Bytes(), raw) {
 			t.Fatalf("period %d: the mined transaction differs from the stations' bytes", n)
 		}
-		pl, err := settle.DecodePayloadScript(*p.Tx.Outputs[1].LockingScript)
+		if n == 1 {
+			net1 = p.Tx
+		}
+		_, pl, err := settle.DecodeTokenLock(*p.Tx.Outputs[0].LockingScript)
 		if err != nil || uint64(pl.Seq) != n || fmt.Sprintf("%x", pl.SummaryHash[:]) != va.Doc {
 			t.Fatalf("period %d payload %+v: %v", n, pl, err)
 		}
@@ -330,6 +335,16 @@ func TestLiveNet(t *testing.T) {
 		return stA.Pays.Info().Closed && stA.Paid.Info().Closed && stB.Pays.Info().Closed && stB.Paid.Info().Closed
 	})
 	t.Logf("net payments sum to %d sat A to B, the reconciled difference; wallets asked for %d sat (A) and %d sat (B)", signed, wA.Asked(), wB.Asked())
+
+	// Station B collects period 1: it spends the commitment token, output 0
+	// of A's net transaction, alone to its own key, and the chain mines it.
+	// The token's key is "<channel_id> net 1" on A's half-channel.
+	chAB, err := ab.c.Channel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spend := collect(t, ctx, chainB, b, net1, keys.NetKeyID(chAB, 1), a.IdentityKey(), wait, block)
+	t.Logf("station B collected period 1: token spend %s leaves %d sat at B's identity key", spend.TxID(), spend.Outputs[0].Satoshis)
 }
 
 // liveNetReading is a flow5-v1 reading of one link-wide flow.

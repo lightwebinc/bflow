@@ -6,7 +6,7 @@ Copyright 2026 Lightweb Inc. (https://lightweb.net)
 This software is a proof of concept of pay-per-flow: bilateral payment
 channels between a payer and a payee that each meter a service, reconcile
 their cumulative usage, and settle the agreed amount with signed
-commitments and an on-chain settlement whose OP_RETURN commits to an
+commitments and an on-chain settlement whose payment output commits to an
 RFC 6962 Merkle root of the usage.
 
 This product includes software developed at Lightweb Inc. and licensed

@@ -620,10 +620,10 @@ func (m *model) reconciled(p *mProc, half int, n uint64) (uint64, [32]byte, [32]
 // track notes a net transaction seen on its way to a chain.
 func (m *model) track(tx *transaction.Transaction, raw []byte) {
 	id := *tx.TxID()
-	if _, ok := m.txs[id]; ok || len(tx.Outputs) < 2 || tx.Outputs[1].LockingScript == nil {
+	if _, ok := m.txs[id]; ok || len(tx.Outputs) < 1 || tx.Outputs[0].LockingScript == nil {
 		return
 	}
-	pl, err := settle.DecodePayloadScript(*tx.Outputs[1].LockingScript)
+	_, pl, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
 	if err != nil {
 		return
 	}
@@ -1710,14 +1710,14 @@ func (m *model) paysPeriod(p *mProc, id chainhash.Hash, dir int, r netRec) strin
 	if err != nil {
 		return err.Error()
 	}
-	lock, err := settle.P2PKH(key)
+	got, _, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
 	if err != nil {
 		return err.Error()
 	}
 	switch {
 	case x.dir != dir:
 		return "pays the other way"
-	case !tx.Outputs[0].LockingScript.Equals(lock):
+	case !got.IsEqual(key):
 		return fmt.Sprintf("pays another key (it is period %d's)", x.period)
 	case tx.Outputs[0].Satoshis < r.Sat:
 		return fmt.Sprintf("pays %d sat, the document says %d", tx.Outputs[0].Satoshis, r.Sat)

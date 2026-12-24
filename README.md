@@ -18,8 +18,8 @@ agree a canonical-JSON contract, open a half-channel (a bare 2-of-2 funded
 after the payee counter-signs a timelocked refund), meter the service on both
 sides, reconcile on cumulatives (the lower value settles), and the payer
 signs cumulative commitments that the payee gates service on and settles
-on-chain with a `PPF` OP_RETURN committing to an RFC 6962 Merkle root of the
-usage.
+on-chain with a spendable `PPF` commitment token: the payment output itself
+commits to an RFC 6962 Merkle root of the usage.
 
 ```text
    bound mode: one channel, payer = consumer or publisher, payee = operator
@@ -27,7 +27,7 @@ usage.
    bflow-payer ══ payment lane (signed envelopes, loopback) ══▶ bflow-payee
      own meter ─▶ METER_SUMMARY ─────────────────────────────▶ own meter ─▶ reconcile (lower settles)
      COMMITMENT (cumulative, signed) ────────────────────────▶ verify ─▶ gate ─▶ GET /v1/funded
-     SPV check ◀── LEG_SETTLED (txid) ◀──────────────────────── settle ─▶ chain (PPF OP_RETURN)
+     SPV check ◀── LEG_SETTLED (txid) ◀──────────────────────── settle ─▶ chain (PPF token)
                                                                   │
                                             tee (GET /v1/tee): every record signed by payer or payee
                                                                   ▼

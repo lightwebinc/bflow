@@ -158,7 +158,7 @@ type payeeLeg struct {
 	// re is the re-anchor of this leg the payee has signed and not yet
 	// completed or given up.
 	re *payeeReanchor
-	// reanchorOf, when not 0, says this leg is output 2 of that leg's
+	// reanchorOf, when not 0, says this leg is output 1 of that leg's
 	// re-anchor settlement: it is funded by CompleteReanchor, never by
 	// funding evidence.
 	reanchorOf uint32

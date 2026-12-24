@@ -681,7 +681,7 @@ func (s *sim) restart() error {
 
 // auditSettlement plays a third-party auditor: it takes the first mined
 // periodic settlement, SPV-verifies it to depth against the lab chain's
-// headers, reads the PPF payload from output 1, and verifies one usage leaf
+// headers, reads the PPF payload from the commitment token (output 0), and verifies one usage leaf
 // by its Merkle path against the on-chain usage root alone.
 func (s *sim) auditSettlement(c *contract.Contract) error {
 	r := s.rep
@@ -719,10 +719,10 @@ func (s *sim) auditSettlement(c *contract.Contract) error {
 	if err != nil {
 		return err
 	}
-	if len(proof.Tx.Outputs) < 2 {
-		return errors.New("settlement has no payload output")
+	if len(proof.Tx.Outputs) < 1 || proof.Tx.Outputs[0].LockingScript == nil {
+		return errors.New("settlement has no commitment token")
 	}
-	p, err := settle.DecodePayloadScript(*proof.Tx.Outputs[1].LockingScript)
+	_, p, err := settle.DecodeTokenLock(*proof.Tx.Outputs[0].LockingScript)
 	if err != nil {
 		return err
 	}
@@ -790,7 +790,10 @@ func (s *sim) closeMain(c *contract.Contract) error {
 	if err != nil {
 		return err
 	}
-	p, err := settle.DecodePayloadScript(*proof.Tx.Outputs[1].LockingScript)
+	if len(proof.Tx.Outputs) < 1 || proof.Tx.Outputs[0].LockingScript == nil {
+		return errors.New("close settlement has no commitment token")
+	}
+	closeKey, p, err := settle.DecodeTokenLock(*proof.Tx.Outputs[0].LockingScript)
 	if err != nil {
 		return err
 	}
@@ -801,8 +804,7 @@ func (s *sim) closeMain(c *contract.Contract) error {
 	if ch, err := c.Channel(); err == nil {
 		payeeID, _ := c.PayeeKey()
 		if ck, err := keys.PayeeCloseKeyByPayer(s.payerCfg.Deriver, payeeID, ch); err == nil {
-			lock, _ := settle.P2PKH(ck)
-			paysClose = lock != nil && proof.Tx.Outputs[0].LockingScript != nil && proof.Tx.Outputs[0].LockingScript.Equals(lock)
+			paysClose = closeKey.IsEqual(ck)
 		}
 	}
 	seen := map[string]bool{}
@@ -816,11 +818,15 @@ func (s *sim) closeMain(c *contract.Contract) error {
 		if err != nil {
 			return err
 		}
-		k := pr.Tx.Outputs[0].LockingScript.String()
+		pk, _, err := settle.DecodeTokenLock(*pr.Tx.Outputs[0].LockingScript)
+		if err != nil {
+			return err
+		}
+		k := keys.PubKeyHex(pk)
 		distinct = distinct && !seen[k]
 		seen[k] = true
 	}
-	r.check(p.Seq == settle.SeqClose && paysClose && distinct, "close settlement", "seq 0xFFFFFFFF, output 0 %d sat to the payee's derived close key, txid %s, SPV verified; %d settlements, no output 0 reused",
+	r.check(p.Seq == settle.SeqClose && paysClose && distinct, "close settlement", "seq 0xFFFFFFFF, output 0 %d sat to the payee's derived close key, txid %s, SPV verified; %d settlements, no output 0 key reused",
 		closeTx.Out0Sat, short(closeTx.Txid), len(seen))
 	var paid uint64
 	for _, x := range qi.Settlements {

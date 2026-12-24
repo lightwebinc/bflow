@@ -241,7 +241,7 @@ type reanchorRec struct {
 // still replace from that leg's refund lock time.
 type reWatch struct {
 	Leg      uint32 `json:"leg"`       // the leg settled
-	Next     uint32 `json:"next"`      // the leg its output 2 carries (0: none here)
+	Next     uint32 `json:"next"`      // the leg its output 1 carries (0: none here)
 	Txid     string `json:"txid"`      // the settlement
 	Raw      string `json:"raw"`       // sent again until it is mined
 	LockTime uint32 `json:"lock_time"` // the settled leg's refund lock time
@@ -408,7 +408,7 @@ type legInfo struct {
 	// FundingVout is the funding output's index: 0 for a funded leg, 2 for
 	// the leg a re-anchor settlement carries.
 	FundingVout uint32 `json:"funding_vout,omitempty"`
-	// ReanchorOf, when not 0, says the leg is output 2 of that leg's
+	// ReanchorOf, when not 0, says the leg is output 1 of that leg's
 	// re-anchor settlement.
 	ReanchorOf uint32 `json:"reanchor_of,omitempty"`
 	// State: opened, acked, broadcast, funded, settled, refunded; and, on a

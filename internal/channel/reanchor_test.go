@@ -23,7 +23,7 @@ func (l *lab) reParams(lockAhead uint32) ReanchorParams {
 
 // reanchorTo runs steps 1 to 3 of a re-anchor of the active leg and returns
 // what step 4 needs: the payer holds the completed settlement and the
-// counter-signed refund of its output 2, and has released nothing.
+// counter-signed refund of its output 1, and has released nothing.
 func (l *lab) reanchorTo(lockAhead uint32) (leg uint32) {
 	l.t.Helper()
 	prop, err := l.payer.ProposeReanchor()
@@ -84,14 +84,14 @@ func TestReanchorTwice(t *testing.T) {
 	cm2 := l.commit(5_000, summary(1, 3_000))
 
 	re1 := l.reanchor(40)
-	if got := len(re1.Outputs); got != 3 {
+	if got := len(re1.Outputs); got != 2 {
 		t.Fatalf("outputs %d", got)
 	}
 	want2 := uint64(exDeposit - exSettleFee - 5_000)
-	if re1.Outputs[0].Satoshis != 5_000 || re1.Outputs[2].Satoshis != want2 {
-		t.Fatalf("re-anchor pays %d and carries %d, want 5000 and %d", re1.Outputs[0].Satoshis, re1.Outputs[2].Satoshis, want2)
+	if re1.Outputs[0].Satoshis != 5_000 || re1.Outputs[1].Satoshis != want2 {
+		t.Fatalf("re-anchor pays %d and carries %d, want 5000 and %d", re1.Outputs[0].Satoshis, re1.Outputs[1].Satoshis, want2)
 	}
-	pl, err := settle.DecodePayloadScript(*re1.Outputs[1].LockingScript)
+	_, pl, err := settle.DecodeTokenLock(*re1.Outputs[0].LockingScript)
 	if err != nil || pl.Seq != cm2.Seq {
 		t.Fatalf("payload %+v %v", pl, err)
 	}
@@ -109,11 +109,11 @@ func TestReanchorTwice(t *testing.T) {
 	}
 
 	re2 := l.reanchor(40)
-	if re2.Outputs[0].Satoshis != 4_000 || re2.Outputs[2].Satoshis != want2-exSettleFee-4_000 {
-		t.Fatalf("second re-anchor pays %d and carries %d", re2.Outputs[0].Satoshis, re2.Outputs[2].Satoshis)
+	if re2.Outputs[0].Satoshis != 4_000 || re2.Outputs[1].Satoshis != want2-exSettleFee-4_000 {
+		t.Fatalf("second re-anchor pays %d and carries %d", re2.Outputs[0].Satoshis, re2.Outputs[1].Satoshis)
 	}
 	if *re2.Inputs[0].SourceTXID != *re1.TxID() || re2.Inputs[0].SourceTxOutIndex != ReanchorVout {
-		t.Fatal("the second re-anchor does not spend the first's output 2")
+		t.Fatal("the second re-anchor does not spend the first's output 1")
 	}
 	l.commit(12_000, summary(3, 10_000))
 	l.mine(re2)
@@ -144,14 +144,18 @@ func TestReanchorTwice(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for _, tx := range []*transaction.Transaction{re1, re2, ctx} {
-		k := string(*tx.Outputs[0].LockingScript)
+		pk, _, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := string(pk.Compressed())
 		if seen[k] {
 			t.Fatal("a payee key is paid twice")
 		}
 		seen[k] = true
 	}
 	// What is left went back to the payer's change key of leg 3.
-	if got, want := ctx.Outputs[2].Satoshis, uint64(exDeposit-3*exSettleFee-12_500); got != want {
+	if got, want := ctx.Outputs[1].Satoshis, uint64(exDeposit-3*exSettleFee-12_500); got != want {
 		t.Fatalf("change %d, want %d", got, want)
 	}
 	// Leg 1's coin moved into leg 2: its refund is spent for good.
@@ -163,7 +167,7 @@ func TestReanchorTwice(t *testing.T) {
 }
 
 // TestReanchorRefundHeld: once the settlement is released, the payer's
-// refund of output 2 is valid from its lock time on, and not before.
+// refund of output 1 is valid from its lock time on, and not before.
 func TestReanchorRefundHeld(t *testing.T) {
 	l := newLab(t, 1)
 	l.open(40)
@@ -498,8 +502,8 @@ func TestReanchorRefusals(t *testing.T) {
 			c.RefundTx = tx.Bytes()
 		}
 		cases := map[string]*Open{
-			"deposit above output 2":  mut(func(c *Open) { c.DepositSat++ }),
-			"deposit below output 2":  mut(func(c *Open) { c.DepositSat-- }),
+			"deposit above output 1":  mut(func(c *Open) { c.DepositSat++ }),
+			"deposit below output 1":  mut(func(c *Open) { c.DepositSat-- }),
 			"another output":          mut(func(c *Open) { c.FundingOutpoint.Index = 0 }),
 			"another leg re-anchored": mut(func(c *Open) { c.ReanchorOf = 2 }),
 			"not marked a re-anchor":  mut(func(c *Open) { c.ReanchorOf = 0 }),
@@ -611,9 +615,9 @@ func TestReanchorRefusals(t *testing.T) {
 }
 
 // TestReanchorAnotherTxid: a settlement that spends the leg and pays the
-// payee the same, whose output 2 is the next 2-of-2 under a txid the payer
+// payee the same, whose output 1 is the next 2-of-2 under a txid the payer
 // did not build, is not taken as the re-anchor nor as a commitment: the
-// refund the payer holds does not cover its output 2.
+// refund the payer holds does not cover its output 1.
 func TestReanchorAnotherTxid(t *testing.T) {
 	l := newLab(t, 1)
 	l.open(40)
@@ -684,7 +688,7 @@ func TestReanchorWire(t *testing.T) {
 	if _, err := DecodeReanchorComplete([]byte(`{"leg":3,"payer_sig":"` + string(bytes.Repeat([]byte("30"), MaxSigBytes+1)) + `"}`)); !errors.Is(err, ErrWire) {
 		t.Fatalf("long signature: %v", err)
 	}
-	// CHANNEL_OPEN's reanchor_of goes with the next leg and output 2 only.
+	// CHANNEL_OPEN's reanchor_of goes with the next leg and output 1 only.
 	o := sampleOpen()
 	o.Leg, o.ReanchorOf, o.FundingOutpoint.Index = 4, 3, ReanchorVout
 	ob, _ := o.Encode()

@@ -24,13 +24,13 @@ import (
 // On file first. Every re-anchor message leaves only once the state it
 // speaks for is written: the payer's proposal, the payee's signature on the
 // settlement (with the state that froze the leg), the payee's
-// counter-signature on the refund of output 2, and the payer's signature on
+// counter-signature on the refund of output 1, and the payer's signature on
 // the settlement (with that counter-signature). A settlement is broadcast
 // only once it is on file. A station that restarts finds its record of the
 // re-anchor (snapshot.Reanchor) and the message to send again.
 //
 // Who broadcasts. The payer broadcasts the completed settlement itself, as
-// soon as it holds the counter-signed refund of output 2, and sends
+// soon as it holds the counter-signed refund of output 1, and sends
 // REANCHOR_COMPLETE only once the chain has taken it. The payee can sign
 // its half of the settlement again, which gives it another txid that the
 // payer's refund does not cover; with the payer's own copy already taken by
@@ -129,7 +129,7 @@ func (s *Station) settleAskedLocked(ctx context.Context) {
 
 // onReanchorSignedLocked is the payer's steps 2 and 3: the payee's
 // signature verified, the settlement completed and kept, and CHANNEL_OPEN
-// for the leg its output 2 carries.
+// for the leg its output 1 carries.
 //
 // raw is the payee's signed lane envelope. It is kept in the journal: it is
 // the payee's signature, under its identity key, over its signature on this
@@ -171,7 +171,7 @@ func (s *Station) onReanchorSignedLocked(ctx context.Context, body, raw []byte) 
 		State: "opened", Base: re.Cum, OpenBody: b,
 	}
 	re.State, re.Txid, re.Body = reSigned, o.FundingOutpoint.Txid.String(), nil
-	s.logLocked("reanchor", "leg %d: payee's signature verified, settlement %s completed and held; refund of its output 2 (%d sat, lock time %d) sent for counter-signature", m.Leg, re.Txid, o.DepositSat, o.RefundLockTime)
+	s.logLocked("reanchor", "leg %d: payee's signature verified, settlement %s completed and held; refund of its output 1 (%d sat, lock time %d) sent for counter-signature", m.Leg, re.Txid, o.DepositSat, o.RefundLockTime)
 	// On file before the payee hears of the leg, as for any leg.
 	if err := s.durableLocked(); err != nil {
 		return
@@ -209,7 +209,7 @@ func (s *Station) releaseReanchorLocked(ctx context.Context, leg uint32) {
 		old.State = "reanchored"
 	}
 	re.State, re.Body, re.Broadcast = reReleased, b, false
-	s.logLocked("reanchor", "leg %d: the refund of output 2 is held; settlement %s is broadcast from this side before its signature is released", re.Leg, re.Txid)
+	s.logLocked("reanchor", "leg %d: the refund of output 1 is held; settlement %s is broadcast from this side before its signature is released", re.Leg, re.Txid)
 	s.broadcastReanchorLocked(ctx)
 }
 
@@ -374,7 +374,7 @@ func (s *Station) onReanchorProposeLocked(ctx context.Context, body []byte) {
 }
 
 // onReanchorCompleteLocked is the payee's step 4: the payer's signature
-// completes the settlement, the leg its output 2 carries serves at once, and
+// completes the settlement, the leg its output 1 carries serves at once, and
 // the settlement is broadcast (kept and sent again until the chain has it).
 func (s *Station) onReanchorCompleteLocked(ctx context.Context, body []byte) {
 	m, err := channel.DecodeReanchorComplete(body)
@@ -416,7 +416,7 @@ func (s *Station) completeReanchorLocked(ctx context.Context, m *channel.Reancho
 	delete(s.snap.Acks, m.Leg+1)
 	s.snap.ReanchorWatch = w
 	s.boardLocked()
-	s.logLocked("reanchor", "leg %d: settlement %s %s; leg %d serves at once on its output 2 (%d sat)", m.Leg, tx.TxID(), how, m.Leg+1, tx.Outputs[channel.ReanchorVout].Satoshis)
+	s.logLocked("reanchor", "leg %d: settlement %s %s; leg %d serves at once on its output 1 (%d sat)", m.Leg, tx.TxID(), how, m.Leg+1, tx.Outputs[channel.ReanchorVout].Satoshis)
 	s.pushDescriptorsLocked(m.Leg + 1)
 	s.publishDurableLocked(ctx, pendingTx{
 		Leg: m.Leg, Seq: best.Commitment.Seq, Raw: raw, Reason: "reanchor",
@@ -441,7 +441,7 @@ type SpendView interface {
 // sending REANCHOR_COMPLETE: the payer's signature is read from the spender
 // and the re-anchor is completed as if the message had come. That needs the
 // leg's refund counter-signed (CHANNEL_OPEN_ACK): a payer that broadcast
-// before that holds no refund of output 2, and the payee then takes the
+// before that holds no refund of output 1, and the payee then takes the
 // spender as the leg's settlement and opens no leg on it. Either way the
 // payee keeps the spender, sends it to the chain itself and follows it to
 // the confirmation depth. With anything else the payee's commitment stays
@@ -470,7 +470,7 @@ func (s *Station) reanchorFromChainLocked(ctx context.Context, leg uint32) bool 
 		return true
 	}
 	// The re-anchor carries both signatures, so the chain has it or takes
-	// it, and it cannot be completed here: the refund of its output 2 was
+	// it, and it cannot be completed here: the refund of its output 1 was
 	// never counter-signed (the payer broadcast before asking), or was
 	// counter-signed for another txid. The leg is settled by it all the
 	// same, and it pays this side what the commitment would have. No leg
@@ -486,7 +486,7 @@ func (s *Station) reanchorFromChainLocked(ctx context.Context, leg uint32) bool 
 	if li := s.snap.Legs[leg]; li != nil {
 		li.State = "settled"
 	}
-	s.logLocked("reanchor", "leg %d: the payer broadcast a re-anchor of seq %d (%s) whose output 2 has no refund counter-signed here; it pays this side the same %d sat and is taken as the leg's settlement", leg, best.Commitment.Seq, tx.TxID(), best.Out0Sat())
+	s.logLocked("reanchor", "leg %d: the payer broadcast a re-anchor of seq %d (%s) whose output 1 has no refund counter-signed here; it pays this side the same %d sat and is taken as the leg's settlement", leg, best.Commitment.Seq, tx.TxID(), best.Out0Sat())
 	s.byPayerLocked(ctx, pendingTx{
 		Leg: leg, Seq: best.Commitment.Seq,
 		Cum: best.Commitment.CumulativeSat, Out0: best.Out0Sat(), Period: s.snap.SeqPeriod[best.Commitment.Seq],
@@ -533,16 +533,17 @@ func (s *Station) settledElsewhereLocked(ctx context.Context, p pendingTx) {
 		return
 	}
 	tx, err := transaction.NewTransactionFromBytes(raw)
-	if err != nil || len(tx.Inputs) != 1 || tx.Inputs[0].SourceTXID == nil || len(tx.Outputs) < 2 {
+	if err != nil || len(tx.Inputs) != 1 || tx.Inputs[0].SourceTXID == nil || len(tx.Outputs) < 1 {
 		return
 	}
 	by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *tx.Inputs[0].SourceTXID, Index: tx.Inputs[0].SourceTxOutIndex})
 	if err != nil || by == nil || *by.TxID() == *tx.TxID() {
 		return
 	}
-	same := len(by.Outputs) >= 2
-	for i := 0; same && i < 2; i++ {
-		a, b := by.Outputs[i], tx.Outputs[i]
+	// Output 0, the commitment token, is the payment and the payload.
+	same := len(by.Outputs) >= 1
+	if same {
+		a, b := by.Outputs[0], tx.Outputs[0]
 		same = a.Satoshis == b.Satoshis && a.LockingScript != nil && b.LockingScript != nil && bytes.Equal(*a.LockingScript, *b.LockingScript)
 	}
 	if !same {

@@ -97,7 +97,7 @@ type Policy struct {
 	// settlement is mined (channel.Payer.LeaveLeg).
 	RollHold time.Duration
 	// ReanchorCapPct bounds what a payer carries into a re-anchor: the
-	// settlement's output 2, as a percentage of DepositSat (default 10, at
+	// settlement's output 1, as a percentage of DepositSat (default 10, at
 	// most 100). That amount sits in a 2-of-2 whose refund the payer holds
 	// only for the settlement it built; a payee that signs its half again
 	// leaves it movable only with the payee's signature. Above the cap the
@@ -1603,7 +1603,7 @@ type LegView struct {
 	RefundLockTime uint32
 	FundingTxid    string
 	FundingVout    uint32
-	ReanchorOf     uint32 // not 0: the leg is output 2 of that leg's re-anchor settlement
+	ReanchorOf     uint32 // not 0: the leg is output 1 of that leg's re-anchor settlement
 	SettleTxid     string
 	RefundTxid     string
 }

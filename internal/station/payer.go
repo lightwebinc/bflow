@@ -285,7 +285,7 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		s.journal(op{K: opOpenAck, A: e.Body})
 		li.State = "acked"
 		if li.ReanchorOf != 0 {
-			s.logLocked("refund_held", "leg %d: payee's signature on the refund of the re-anchor's output 2 verified", a.Leg)
+			s.logLocked("refund_held", "leg %d: payee's signature on the refund of the re-anchor's output 1 verified", a.Leg)
 			s.releaseReanchorLocked(ctx, a.Leg)
 			return
 		}

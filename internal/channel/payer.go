@@ -67,7 +67,7 @@ type payerLeg struct {
 	// re is the leg's re-anchor, from the proposal until the leg is settled
 	// or the re-anchor given up.
 	re *payerReanchor
-	// reanchorOf, when not 0, says this leg is output 2 of that leg's
+	// reanchorOf, when not 0, says this leg is output 1 of that leg's
 	// re-anchor settlement.
 	reanchorOf uint32
 }
@@ -600,16 +600,16 @@ func (p *Payer) ResolveLeg(ctx context.Context, leg uint32, txid chainhash.Hash,
 		return 0, nil
 	}
 	// Anything else spending the output carries the payer's signature over
-	// a commitment: learn its seq from the payload, then check it as a
-	// settlement (SPV to depth, input, payload, payee key, output 0).
+	// a commitment: learn its seq from the payload in output 0, then check
+	// it as a settlement (SPV to depth, input, payload, payee key, output 0).
 	proof, err := settle.VerifyAtomicBEEF(ctx, beef, &txid, tracker, p.t.Depth)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %w", ErrSettlement, err)
 	}
-	if len(proof.Tx.Outputs) < 2 || proof.Tx.Outputs[1].LockingScript == nil {
+	if len(proof.Tx.Outputs) < 1 || proof.Tx.Outputs[0].LockingScript == nil {
 		return 0, fmt.Errorf("%w: output shape", ErrSettlement)
 	}
-	pl, err := settle.DecodePayloadScript(*proof.Tx.Outputs[1].LockingScript)
+	_, pl, err := settle.DecodeTokenLock(*proof.Tx.Outputs[0].LockingScript)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %w", ErrSettlement, err)
 	}
@@ -643,10 +643,10 @@ func (p *Payer) checkSettlement(ctx context.Context, l *payerLeg, m *LegSettled,
 	if len(tx.Inputs) != 1 || tx.Inputs[0].SourceTXID == nil || *tx.Inputs[0].SourceTXID != l.Outpoint.Txid || tx.Inputs[0].SourceTxOutIndex != l.Outpoint.Index {
 		return 0, nil, fmt.Errorf("%w: does not spend leg %d's funding output", ErrSettlement, l.Index)
 	}
-	if len(tx.Outputs) < 2 || len(tx.Outputs) > 3 || tx.Outputs[0].LockingScript == nil || tx.Outputs[1].LockingScript == nil {
+	if len(tx.Outputs) < 1 || len(tx.Outputs) > 2 || tx.Outputs[0].LockingScript == nil {
 		return 0, nil, fmt.Errorf("%w: output shape", ErrSettlement)
 	}
-	pl, err := settle.DecodePayloadScript(*tx.Outputs[1].LockingScript)
+	_, pl, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: %w", ErrSettlement, err)
 	}
@@ -657,7 +657,7 @@ func (p *Payer) checkSettlement(ctx context.Context, l *payerLeg, m *LegSettled,
 	if err != nil {
 		return 0, nil, err
 	}
-	want, err := settle.P2PKH(key)
+	want, err := settle.TokenLock(key, pl)
 	if err != nil {
 		return 0, nil, err
 	}

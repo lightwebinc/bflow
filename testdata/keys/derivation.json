@@ -23,7 +23,7 @@
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 change 1",
       "owner": "payer",
-      "purpose": "commitment output 2",
+      "purpose": "commitment output 1",
       "pub": "02b0ef11a2bdb75e2bd474d2f22f8548aec064876dc59ef9a86dc4b1d107b59d62"
     },
     {
@@ -47,7 +47,7 @@
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 change 2",
       "owner": "payer",
-      "purpose": "commitment output 2",
+      "purpose": "commitment output 1",
       "pub": "0313d2a3f9072a205e2c2a4946faa86f33eeb2b11baec6ac42ac2f4565306adbcf"
     },
     {

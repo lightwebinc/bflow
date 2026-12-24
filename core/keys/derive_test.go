@@ -69,7 +69,7 @@ func buildVectors(t *testing.T) derivationFile {
 		}
 		add(FundKeyID(c, leg), "payer", "2-of-2 first key", pk.PayerFund, ek.PayerFund)
 		add(FundKeyID(c, leg), "payee", "2-of-2 second key", pk.PayeeFund, ek.PayeeFund)
-		add(ChangeKeyID(c, leg), "payer", "commitment output 2", pk.PayerChange, ek.PayerChange)
+		add(ChangeKeyID(c, leg), "payer", "commitment output 1", pk.PayerChange, ek.PayerChange)
 		add(RefundKeyID(c, leg), "payer", "refund output", pk.PayerRefund, ek.PayerRefund)
 	}
 	for _, seq := range []uint32{1, 2, 4294967294} {

@@ -151,7 +151,7 @@ func TestAuditFindings(t *testing.T) {
 			s := settlementsOf(m)
 			snap["settlements"] = []any{s[0], s[2]}
 		})
-		find(t, p, "does not spend output 2 of the re-anchor before it")
+		find(t, p, "does not spend output 1 of the re-anchor before it")
 	})
 	t.Run("a transaction that is not a settlement", func(t *testing.T) {
 		funding := r.payer.Info().Legs[0].FundingTxid

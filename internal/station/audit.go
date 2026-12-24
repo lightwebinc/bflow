@@ -65,7 +65,7 @@ type AuditLine struct {
 	Seq  uint32 `json:"seq"`
 	Txid string `json:"txid"`
 	// Kind: commitment (the leg ended here and the rest went to the payer),
-	// reanchor (the rest is the next leg, output 2) or close.
+	// reanchor (the rest is the next leg, output 1) or close.
 	Kind          string `json:"kind"`
 	BlockHeight   uint32 `json:"block_height"`
 	Confirmations uint32 `json:"confirmations"`
@@ -73,7 +73,7 @@ type AuditLine struct {
 	// spends, read from a verified transaction.
 	InputSat uint64 `json:"input_sat"`
 	Out0Sat  uint64 `json:"out0_sat"`
-	// NextLegSat is output 2 of a re-anchor: the next leg's deposit.
+	// NextLegSat is output 1 of a re-anchor: the next leg's deposit.
 	NextLegSat uint64 `json:"next_leg_sat,omitempty"`
 	FeeSat     uint64 `json:"fee_sat"`
 	// PaidSat is every out0 through this settlement: the cumulative paid.
@@ -317,15 +317,15 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		}
 		tx := proof.Tx
 		line := AuditLine{Leg: st.Leg, Seq: st.Seq, Txid: st.Txid, Kind: "commitment", BlockHeight: proof.BlockHeight, Confirmations: proof.Confirmations}
-		if len(tx.Inputs) != 1 || len(tx.Outputs) < 2 || len(tx.Outputs) > 3 || tx.Inputs[0].SourceTXID == nil {
+		if len(tx.Inputs) != 1 || len(tx.Outputs) < 1 || len(tx.Outputs) > 2 || tx.Inputs[0].SourceTXID == nil || tx.Outputs[0].LockingScript == nil {
 			r.find("%s: not a settlement: %d inputs, %d outputs", name, len(tx.Inputs), len(tx.Outputs))
 			prev = nil
 			prevLeg, prevSeq = st.Leg, st.Seq
 			continue
 		}
-		p, err := settle.DecodePayloadScript(*tx.Outputs[1].LockingScript)
+		_, p, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
 		if err != nil {
-			r.find("%s: output 1 is not a PPF payload: %v", name, err)
+			r.find("%s: output 0 is not a commitment token: %v", name, err)
 			prev = nil
 			prevLeg, prevSeq = st.Leg, st.Seq
 			continue
@@ -339,7 +339,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		if i > 0 && p.Seq != settle.SeqClose && p.Seq <= prevSeq {
 			r.find("%s: seq %d does not follow seq %d", name, p.Seq, prevSeq)
 		}
-		// The input: output 2 of the re-anchor before, or a funding
+		// The input: output 1 of the re-anchor before, or a funding
 		// transaction proven on its own.
 		in := tx.Inputs[0]
 		spendsPrev := prev != nil && *in.SourceTXID == *prev.TxID() && in.SourceTxOutIndex == channel.ReanchorVout
@@ -382,20 +382,20 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 			}
 		}
 		line.Out0Sat = tx.Outputs[0].Satoshis
-		out := line.Out0Sat + tx.Outputs[1].Satoshis
+		out := line.Out0Sat
 		prev = nil
 		switch {
 		case p.Seq == settle.SeqClose:
 			line.Kind, closed = "close", true
-			if len(tx.Outputs) == 3 {
-				out += tx.Outputs[2].Satoshis
+			if len(tx.Outputs) == 2 {
+				out += tx.Outputs[1].Satoshis
 			}
-		case len(tx.Outputs) == 3:
-			// Output 2 of a commitment pays the rest to the payer's change
+		case len(tx.Outputs) == 2:
+			// Output 1 of a commitment pays the rest to the payer's change
 			// key (P2PKH); of a re-anchor it is the next leg's 2-of-2.
-			out += tx.Outputs[2].Satoshis
-			if !tx.Outputs[2].LockingScript.IsP2PKH() {
-				line.Kind, line.NextLegSat, prev = "reanchor", tx.Outputs[2].Satoshis, tx
+			out += tx.Outputs[1].Satoshis
+			if !tx.Outputs[1].LockingScript.IsP2PKH() {
+				line.Kind, line.NextLegSat, prev = "reanchor", tx.Outputs[1].Satoshis, tx
 			}
 		}
 		if line.InputSat != 0 {
@@ -514,10 +514,10 @@ func AuditLeaf(ctx context.Context, chain AuditChain, c *contract.Contract, txid
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
 	}
-	if len(pr.Tx.Outputs) < 2 {
-		return nil, fmt.Errorf("%w: %s has no payload output", ErrAudit, txid)
+	if len(pr.Tx.Outputs) < 1 || pr.Tx.Outputs[0].LockingScript == nil {
+		return nil, fmt.Errorf("%w: %s has no commitment token", ErrAudit, txid)
 	}
-	p, err := settle.DecodePayloadScript(*pr.Tx.Outputs[1].LockingScript)
+	_, p, err := settle.DecodeTokenLock(*pr.Tx.Outputs[0].LockingScript)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
 	}

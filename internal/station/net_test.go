@@ -289,13 +289,16 @@ func TestNetSettle(t *testing.T) {
 		if tx.Outputs[0].Satoshis != va.Sat {
 			t.Fatalf("period %d pays %d, the ledger says %d", n, tx.Outputs[0].Satoshis, va.Sat)
 		}
-		k := hex.EncodeToString(*tx.Outputs[0].LockingScript)
+		pk, p, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
+		if err != nil {
+			t.Fatalf("period %d: output 0 is not a commitment token: %v", n, err)
+		}
+		k := keys.PubKeyHex(pk)
 		if keysSeen[k] {
-			t.Fatalf("period %d reuses an address", n)
+			t.Fatalf("period %d reuses a key", n)
 		}
 		keysSeen[k] = true
-		p, err := settle.DecodePayloadScript(*tx.Outputs[1].LockingScript)
-		if err != nil || uint64(p.Seq) != n || hex.EncodeToString(p.SummaryHash[:]) != va.Doc {
+		if uint64(p.Seq) != n || hex.EncodeToString(p.SummaryHash[:]) != va.Doc {
 			t.Fatalf("period %d payload %+v: %v", n, p, err)
 		}
 		if l.payerOf(va) == "A" {

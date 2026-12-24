@@ -787,7 +787,7 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 		State: "acked", Base: baseAfterPrev(s.snap.Legs, o.Leg),
 	}
 	if o.ReanchorOf != 0 {
-		s.logLocked("refund_countersigned", "leg %d: refund of the re-anchor's output 2 counter-signed before the settlement is released (%d sat carried on, refund lock time %d, tip %d)", o.Leg, o.DepositSat, o.RefundLockTime, h)
+		s.logLocked("refund_countersigned", "leg %d: refund of the re-anchor's output 1 counter-signed before the settlement is released (%d sat carried on, refund lock time %d, tip %d)", o.Leg, o.DepositSat, o.RefundLockTime, h)
 	} else {
 		s.logLocked("refund_countersigned", "leg %d: refund counter-signed before funding (deposit %d, refund lock time %d, tip %d)", o.Leg, o.DepositSat, o.RefundLockTime, h)
 	}

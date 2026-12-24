@@ -1,4 +1,4 @@
-// Package settle is bflow's settlement layer: the PPF OP_RETURN payload
+// Package settle is bflow's settlement layer: the commitment token and its PPF payload
 // (pay-per-flow DESIGN "Transaction structure", bflow design 3.10), the
 // settlement triggers with jitter (DESIGN "Triggers", design 3.9), the SPV
 // wrapper that refuses a nil tracker and checks confirmation depth (design

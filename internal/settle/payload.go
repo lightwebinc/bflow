@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/script"
+
+	"github.com/lightwebinc/bflow/core/keys"
 )
 
 // The PPF payload (design 3.10; frozen at first publish, design section 10
@@ -16,9 +19,10 @@ const (
 	// and the field list is normative (design 3.12 R4, design decision F1).
 	PayloadLen = 104
 	// PayloadVersion is DESIGN's version byte.
-	PayloadVersion = 0x02
-	// PayloadScriptLen is OP_FALSE OP_RETURN OP_PUSHDATA1 0x68 <104 bytes>.
-	PayloadScriptLen = 4 + PayloadLen
+	PayloadVersion = 0x03
+	// TokenLockLen is the commitment token's lock: 0x21 <33-byte key>
+	// OP_CHECKSIG OP_PUSHDATA1 0x68 <104 bytes> OP_DROP, 142 bytes.
+	TokenLockLen = 1 + keys.PubKeyLen + 3 + PayloadLen + 1
 	// SeqClose marks the close commitment (DESIGN "Close").
 	SeqClose uint32 = 0xFFFFFFFF
 	// MaxSeq is the largest ordinary commitment seq.
@@ -28,10 +32,11 @@ const (
 // PayloadTag is the protocol tag.
 var PayloadTag = [3]byte{'P', 'P', 'F'}
 
-// ErrPayload refuses a malformed payload or payload script.
+// ErrPayload refuses a malformed payload or commitment token lock.
 var ErrPayload = errors.New("settle: not a PPF payload")
 
-// Payload is the settlement commitment carried in output 1.
+// Payload is the settlement commitment carried in output 0, the commitment
+// token.
 type Payload struct {
 	ContractHash [32]byte // active contract (current segment set)
 	Seq          uint32   // 0xFFFFFFFF is close
@@ -39,7 +44,7 @@ type Payload struct {
 	SummaryHash  [32]byte // SHA-256 of the canonical usage summary
 }
 
-// Bytes is the 104-byte payload: "PPF", 0x02, contract hash, seq big-endian,
+// Bytes is the 104-byte payload: "PPF", 0x03, contract hash, seq big-endian,
 // usage root, summary hash.
 func (p Payload) Bytes() []byte {
 	b := make([]byte, PayloadLen)
@@ -52,18 +57,25 @@ func (p Payload) Bytes() []byte {
 	return b
 }
 
-// ScriptBytes is the locking script OP_FALSE OP_RETURN OP_PUSHDATA1 0x68
-// <payload>, 108 bytes.
-func (p Payload) ScriptBytes() []byte {
-	b := make([]byte, 0, PayloadScriptLen)
-	b = append(b, script.OpFALSE, script.OpRETURN, script.OpPUSHDATA1, PayloadLen)
-	return append(b, p.Bytes()...)
-}
-
-// Script is ScriptBytes as a go-sdk script.
-func (p Payload) Script() *script.Script {
-	s := script.Script(p.ScriptBytes())
-	return &s
+// TokenLock is the commitment token's locking script, a PushDrop lock
+// (BRC-48, lock first, one field) that pays key and carries p:
+//
+//	0x21 <33-byte compressed key> OP_CHECKSIG OP_PUSHDATA1 0x68 <payload> OP_DROP
+//
+// The output's value is the payment. The holder of key spends it alone with
+// <sig||0x41> (SignTokenInput).
+func TokenLock(key *ec.PublicKey, p Payload) (*script.Script, error) {
+	if key == nil {
+		return nil, errors.New("settle: nil key")
+	}
+	b := make([]byte, 0, TokenLockLen)
+	b = append(b, keys.PubKeyLen)
+	b = append(b, key.Compressed()...)
+	b = append(b, script.OpCHECKSIG, script.OpPUSHDATA1, PayloadLen)
+	b = append(b, p.Bytes()...)
+	b = append(b, script.OpDROP)
+	s := script.Script(b)
+	return &s, nil
 }
 
 // DecodePayload reads a 104-byte payload. Any other length, tag or version is
@@ -86,15 +98,25 @@ func DecodePayload(b []byte) (Payload, error) {
 	return p, nil
 }
 
-// DecodePayloadScript reads a payload locking script. Only the exact form
-// OP_FALSE OP_RETURN OP_PUSHDATA1 0x68 <104 bytes> is accepted; the length is
-// checked before anything else is read.
-func DecodePayloadScript(s []byte) (Payload, error) {
-	if len(s) != PayloadScriptLen {
-		return Payload{}, fmt.Errorf("%w: script is %d bytes, want %d", ErrPayload, len(s), PayloadScriptLen)
+// DecodeTokenLock reads a commitment token's locking script. Only the exact
+// form of TokenLock is accepted: the length is checked before anything else
+// is read, every opcode byte is compared, and the key goes through the
+// strict key gate (keys.ParsePubKey).
+func DecodeTokenLock(s []byte) (*ec.PublicKey, Payload, error) {
+	if len(s) != TokenLockLen {
+		return nil, Payload{}, fmt.Errorf("%w: lock is %d bytes, want %d", ErrPayload, len(s), TokenLockLen)
 	}
-	if s[0] != script.OpFALSE || s[1] != script.OpRETURN || s[2] != script.OpPUSHDATA1 || s[3] != PayloadLen {
-		return Payload{}, fmt.Errorf("%w: push form % x", ErrPayload, s[0:4])
+	const k = 1 + keys.PubKeyLen // the payload's push form starts here
+	if s[0] != keys.PubKeyLen || s[k] != script.OpCHECKSIG || s[k+1] != script.OpPUSHDATA1 || s[k+2] != PayloadLen || s[TokenLockLen-1] != script.OpDROP {
+		return nil, Payload{}, fmt.Errorf("%w: not a commitment token lock", ErrPayload)
 	}
-	return DecodePayload(s[4:])
+	key, err := keys.ParsePubKey(s[1:k])
+	if err != nil {
+		return nil, Payload{}, fmt.Errorf("%w: %w", ErrPayload, err)
+	}
+	p, err := DecodePayload(s[k+3 : TokenLockLen-1])
+	if err != nil {
+		return nil, Payload{}, err
+	}
+	return key, p, nil
 }

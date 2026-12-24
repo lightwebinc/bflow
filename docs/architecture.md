@@ -150,9 +150,9 @@ inter-domain peers is a seam.
    F4).
    **Cooperative re-anchor.** A payer started with `-reanchor` answers
    `SETTLE_INTENT` another way: the settlement of leg k itself carries leg
-   k+1 as its output 2, a new 2-of-2 holding the rest of the deposit. The
+   k+1 as its output 1, a new 2-of-2 holding the rest of the deposit. The
    payee signs the settlement first (`REANCHOR_SIGNED`), the payer completes
-   it and keeps it, gets the refund of output 2 counter-signed
+   it and keeps it, gets the refund of output 1 counter-signed
    (`CHANNEL_OPEN` with `reanchor_of`, `CHANNEL_OPEN_ACK`), broadcasts the
    settlement itself, and only then releases its signature to the payee
    (`REANCHOR_COMPLETE`). Commitments continue on leg k+1 at once; no wallet
@@ -203,12 +203,18 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   keeps its thresholds. Refund safety settles the leg at once; any other
   trigger asks for the next leg, which the payer provides by re-anchor or
   with new coin.
-- **Transaction:** output 0 pays the payee's BRC-42 key `"<channel_id>
-  <seq>"` (`"<channel_id> close"` for the close), output 1 is the `PPF`
-  OP_RETURN, output 2 is change to the payer's derived change key (omitted
-  when zero) or, in a re-anchor, the next leg's 2-of-2. Miner fees come out
-  of the deposit.
-- **`PPF` payload** (104 bytes, design decision F1): `"PPF"`, version `0x02`,
+- **Transaction:** output 0 is the commitment token: a PushDrop lock
+  (BRC-48) that pays the payee's BRC-42 key `"<channel_id> <seq>"`
+  (`"<channel_id> close"` for the close) and carries the `PPF` payload. Its
+  value is the payment. Output 1 is change to the payer's derived change
+  key (omitted when zero) or, in a re-anchor, the next leg's 2-of-2. Miner
+  fees come out of the deposit.
+- **Commitment token** (142 bytes): `0x21 <payee key> OP_CHECKSIG
+  OP_PUSHDATA1 0x68 <payload> OP_DROP`. The payee alone spends it, with one
+  signature, when it collects the payment; that spend retires the token. No
+  settlement output is unspendable, and settlements do not spend each
+  other's tokens ([protocol.md](protocol.md#transaction-structure)).
+- **`PPF` payload** (104 bytes, design decision F1): `"PPF"`, version `0x03`,
   the contract hash (32), seq (4, big-endian), the usage root (32), the
   summary hash (32).
 - **Usage root:** each metered direction's leaf hashes, sorted by leaf-key
