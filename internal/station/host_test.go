@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -833,7 +834,16 @@ func TestHostRotation(t *testing.T) {
 	if rv := view(); len(rv) != 1 || rv[0].Open[1] != netAwait || rv[0].Pays != x.Pays.Channel().String() {
 		t.Fatalf("X's retired links: %+v", rv)
 	}
-	// Eight net steps of one neighbor at once.
+	// Eight net steps of one neighbor at once: none overlaps another (the
+	// hook widens the window in which two would).
+	var inside, overlaps atomic.Int32
+	s.x.h.midStep = func(string) {
+		if inside.Add(1) > 1 {
+			overlaps.Add(1)
+		}
+		time.Sleep(time.Millisecond)
+		inside.Add(-1)
+	}
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -845,6 +855,10 @@ func TestHostRotation(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	s.x.h.midStep = nil
+	if n := overlaps.Load(); n != 0 {
+		t.Fatalf("%d net steps of one neighbor overlapped", n)
+	}
 	s.quiesce()
 	// A retired link added while a step holds the list is kept.
 	h := s.x.h
