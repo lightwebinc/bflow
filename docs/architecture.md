@@ -59,10 +59,30 @@ beyond `reconciliation_tolerance_bp` is held to the same block distance,
 then lapses the gate. The payer gives up an unmined period by its own
 block count only, never one its chain holds. Close notices settle one final period on both stations;
 both pay every period through it before the halves close.
-`Sovereign.Step` runs in `bflow-sim` and the tests only: a station refuses a
-net-settle contract unless its configuration says the process runs that
-step (`station.Config.NetSettle`), so `bflow-payer` and `bflow-payee`
-refuse one at start.
+A station refuses a net-settle contract unless its configuration says the
+process runs that step (`station.Config.NetSettle`), so `bflow-payer` and
+`bflow-payee` refuse one at start. The process that runs it is a `Host`
+(below), or `bflow-sim` and the tests.
+
+**A station with many channels.** A `station.Host` serves several
+channels in one process, one neighbor each: one payee `Server` holds every
+channel a neighbor pays the station on, the station attaches its own payer
+half for each net-settle neighbor (`Host.Attach`), and the host's step
+(`Host.Step`, looped by `Host.Run`) runs every channel's step and then each
+net-settle neighbor's `Sovereign.Step`. The relation on a link (RFC 9234:
+customer, provider, peer) sets the channel's terms, not its format:
+net-settle by default, prepay for a customer with no standing
+(`Neighbor.Discipline`), and, when `Neighbor.ScheduleRef` is set, the rate
+schedule every contract from that neighbor must pin. The host's admission
+refuses a proposal from a key that is not a neighbor (`not_a_neighbor`),
+a discipline that is not the relation's (`discipline_not_for_relation`),
+another schedule (`rate_not_for_relation`), and a second open net-settle
+channel from one neighbor (`neighbor_has_open_net_channel`), so the paid
+half pairs with the payer half by the neighbor's key without ambiguity,
+again after a restart. Each channel keeps its own lock, state file, gate
+and ledger: one neighbor's step error is reported under its name and the
+others still step, and one neighbor's lapse throttles only that neighbor
+(the feed is by payer, and each neighbor pays with its own key).
 
 ## Stations
 
@@ -74,7 +94,8 @@ for concurrent use with one lock per channel.
 | payer `Station` (`NewPayer`, `Connect`) | `bflow-payer` | the payer identity key, a wallet (the lab faucet, or a BRC-100 wallet on a real chain) | proposes the contract, opens legs (refund counter-signed before funding), meters what it receives, reconciles, signs commitments, SPV-verifies every settlement, refunds a matured unsettled leg, closes |
 | payee `Server` (`NewServer`, `Listen`) | `bflow-payee` | the payee identity key | accepts contracts, runs one `Station` per channel: counter-signs refunds, checks funding with SPV, verifies commitments, reconciles, gates, fires settlement triggers, rolls legs, completes and broadcasts, serves the feed and the tee |
 | `Agent` (`NewAgent`) | `bflow-agent` | public keys only | follows the payee's tee, verifies every record, reconciles, gates, serves its own feed |
-| `Sovereign` | in `bflow-sim` | both halves of one station | pairs a payer half and a payee half, computes the net summary and, for net-settle, pays, checks and verifies the net transactions and feeds the payee half's gate |
+| `Host` (`NewHost`, `Attach`, `Step`, `Run`) | none yet (a library loop) | the station's identity key, one payer half per net-settle neighbor | one payee server for every neighbor's channels, the payer halves, and each net-settle neighbor's sovereign step every period |
+| `Sovereign` | in `Host`, `bflow-sim` | both halves of one station | pairs a payer half and a payee half, computes the net summary and, for net-settle, pays, checks and verifies the net transactions and feeds the payee half's gate |
 
 A payee server bounds what an unfunded proposal can cost it
 (`station.Limits`, labeled values): 4,096 stations, 64 unfunded contracts,

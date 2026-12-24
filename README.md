@@ -75,9 +75,10 @@ admission, durable enforcement, disputes, operations, BRC-103 certificate
 policy) are in [docs/seams.md](docs/seams.md). A sovereign link settles by
 prepay or by net settlement, one net transaction per period
 ([docs/protocol.md](docs/protocol.md#net-settlement-sovereign)). Net
-settlement runs in the simulation and the tests only: `bflow-payer` and
-`bflow-payee` refuse a net-settle contract at start, because no daemon runs
-the sovereign net step yet.
+settlement runs in a `station.Host`, a station with many channels (one per
+neighbor, net-settle and prepay side by side, its loop running each net
+step), and in the simulation; `bflow-payer` and `bflow-payee` refuse a
+net-settle contract at start.
 
 ## Install
 
