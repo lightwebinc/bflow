@@ -10,6 +10,7 @@ import (
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/leaf"
 	"github.com/lightwebinc/bflow/internal/settle"
 	"github.com/lightwebinc/bflow/internal/station"
@@ -19,7 +20,7 @@ import (
 const exConsumer3 = "cu_sim0000000003"
 
 // reanchorChannel runs a third channel whose payer settles by cooperative
-// re-anchor: the wallet pays for one leg and every later leg is output 2 of
+// re-anchor: the wallet pays for one leg and every later leg is output 1 of
 // the settlement before it. The payer then vanishes mid-leg, the payee's
 // operator claims the leg, and a keyless audit checks the whole channel
 // against the chain.
@@ -120,8 +121,8 @@ func (s *sim) reanchorChannel() error {
 		return nil
 	}
 	l2, l3 := pi.Legs[1], pi.Legs[2]
-	r.check(asked == 1 && l2.FundingTxid == qi.Settlements[0].Txid && l3.FundingTxid == qi.Settlements[1].Txid && l2.FundingVout == 2 && l3.FundingVout == 2,
-		"the wallet pays for one leg", "the wallet was asked %d time; leg 2 is output 2 of %s (%d sat) and leg 3 is output 2 of %s (%d sat)",
+	r.check(asked == 1 && l2.FundingTxid == qi.Settlements[0].Txid && l3.FundingTxid == qi.Settlements[1].Txid && l2.FundingVout == channel.ReanchorVout && l3.FundingVout == channel.ReanchorVout,
+		"the wallet pays for one leg", "the wallet was asked %d time; leg 2 is output 1 of %s (%d sat) and leg 3 is output 1 of %s (%d sat)",
 		asked, short(qi.Settlements[0].Txid), l2.DepositSat, short(qi.Settlements[1].Txid), l3.DepositSat)
 	r.check(l3.DepositSat == exDeposit-2*300-qi.Settlements[1].Cumulative, "re-anchors conserve the deposit",
 		"deposit %d = %d paid to the payee + 2 settlement fees of 300 + %d still in leg 3", exDeposit, qi.Settlements[1].Cumulative, l3.DepositSat)

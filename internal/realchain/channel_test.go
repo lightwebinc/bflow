@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
@@ -228,6 +230,69 @@ func (r *rig) run(wait time.Duration, block func()) (funding, settlement chainha
 	return *f, *s
 }
 
+// collectFeeSat is the fee of the payee's spend of a commitment token (one
+// input, one output, about 160 bytes): an example value, not a term.
+const collectFeeSat = 200
+
+// collect is the payee collecting a mined settlement: it spends the
+// commitment token, output 0 of src, locked to d's key under keyID with the
+// payer as counterparty, to a P2PKH of d's own identity key, sends the
+// spend through chain, waits for it to be mined (block is what happens
+// between two looks) and checks its proof by SPV. The token is retired.
+func collect(t *testing.T, ctx context.Context, chain *Chain, d keys.Deriver, src *transaction.Transaction, keyID string, payer *ec.PublicKey, wait time.Duration, block func()) *transaction.Transaction {
+	t.Helper()
+	in := settle.WalletInput{Tx: src, Vout: 0, KeyID: keyID, Counterparty: keys.Other(payer)}
+	tx := transaction.NewTransaction()
+	sat, i, err := settle.AddTokenInput(tx, d, in)
+	if err != nil {
+		t.Fatalf("collect %s: %v", src.TxID(), err)
+	}
+	if sat <= collectFeeSat {
+		t.Fatalf("collect %s: the token holds %d sat, the fee is %d", src.TxID(), sat, collectFeeSat)
+	}
+	to, err := settle.P2PKH(d.IdentityKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: sat - collectFeeSat, LockingScript: to})
+	if err := settle.SignTokenInput(tx, d, i, in); err != nil {
+		t.Fatal(err)
+	}
+	id := *tx.TxID()
+	raw := tx.Bytes()
+	chain.Remember(src)
+	deadline := time.Now().Add(wait)
+	for sent := false; ; block() {
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			t.Fatalf("stopped waiting for the token spend %s (sent: %v)", id, sent)
+		}
+		if !sent {
+			switch _, err := chain.Submit(ctx, raw); {
+			case err == nil:
+				sent = true
+				t.Logf("token spend %s sent: output 0 of %s (%d sat) to the payee's own key, %d sat after a %d sat fee, %d bytes", id, src.TxID(), sat, sat-collectFeeSat, collectFeeSat, len(raw))
+			case errors.Is(err, ErrNoVerdict):
+				continue
+			default:
+				t.Fatalf("the network did not take the token spend %s: %v", id, err)
+			}
+		}
+		beef, err := chain.AtomicBEEF(ctx, id)
+		switch {
+		case errors.Is(err, ErrNotMined):
+			continue
+		case err != nil:
+			t.Fatalf("proof of the token spend %s: %v", id, err)
+		}
+		p, err := settle.VerifyAtomicBEEF(ctx, beef, &id, chain, 1)
+		if err != nil {
+			t.Fatalf("SPV of the token spend %s: %v", id, err)
+		}
+		t.Logf("token spend %s mined: height %d, %d confirmation(s)", id, p.BlockHeight, p.Confirmations)
+		return p.Tx
+	}
+}
+
 // audit checks the mined settlement from scratch, as a third party would:
 // Atomic BEEF from a chain that never saw the channel, SPV against the
 // header source, the PPF payload naming the contract.
@@ -252,12 +317,12 @@ func (r *rig) audit(c *Chain, funding, settlement chainhash.Hash) (fund, set *se
 	if in := set.Tx.Inputs[0]; *in.SourceTXID != funding || in.SourceTxOutIndex != 0 {
 		r.t.Fatal("the settlement does not spend the funding output")
 	}
-	if len(set.Tx.Outputs) < 2 {
+	if len(set.Tx.Outputs) < 1 || len(set.Tx.Outputs) > 2 || set.Tx.Outputs[0].LockingScript == nil {
 		r.t.Fatalf("settlement has %d outputs", len(set.Tx.Outputs))
 	}
-	pl, err := settle.DecodePayloadScript(*set.Tx.Outputs[1].LockingScript)
+	_, pl, err := settle.DecodeTokenLock(*set.Tx.Outputs[0].LockingScript)
 	if err != nil {
-		r.t.Fatalf("PPF payload: %v", err)
+		r.t.Fatalf("commitment token: %v", err)
 	}
 	hash, err := r.c.Hash()
 	if err != nil {
@@ -318,7 +383,19 @@ func TestChannelOverRealChain(t *testing.T) {
 	if n.sentCount(funding.String()) != 1 || n.sentCount(settlement.String()) != 1 {
 		t.Fatalf("broadcasts: funding %d, settlement %d", n.sentCount(funding.String()), n.sentCount(settlement.String()))
 	}
-	r.audit(chainOver(n, &lagging{t: n.c.Tracker()}), funding, settlement)
+	_, set := r.audit(chainOver(n, &lagging{t: n.c.Tracker()}), funding, settlement)
+	// The payee collects: it spends the close's commitment token alone.
+	ch, err := r.c.Channel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spend := collect(t, ctx, payeeChain, payeeD, set.Tx, keys.CloseKeyID(ch), payerD.IdentityKey(), time.Minute, block)
+	if n.sentCount(spend.TxID().String()) != 1 || spend.Outputs[0].Satoshis != set.Tx.Outputs[0].Satoshis-collectFeeSat {
+		t.Fatalf("token spend: sent %d times, pays %d sat", n.sentCount(spend.TxID().String()), spend.Outputs[0].Satoshis)
+	}
+	if by, err := payeeChain.SpentBy(ctx, transaction.Outpoint{Txid: settlement, Index: 0}); err != nil || by == nil || *by.TxID() != *spend.TxID() {
+		t.Fatalf("the chain view does not show the token spent by the payee's spend: %v", err)
+	}
 }
 
 // TestWalletHoldOutlivesARestart: a payment the wallet may have made holds

@@ -16,7 +16,9 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/script/interpreter"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/transaction/template/pushdrop"
 
 	"github.com/lightwebinc/bcommon/sigbackend"
 	"github.com/lightwebinc/bflow/core/keys"
@@ -42,21 +44,28 @@ func TestPayloadLayout(t *testing.T) {
 	if len(b) != PayloadLen || PayloadLen != 104 {
 		t.Fatalf("payload is %d bytes", len(b))
 	}
-	want := "505046" + "02" + hex.EncodeToString(p.ContractHash[:]) + "00000007" +
+	want := "505046" + "03" + hex.EncodeToString(p.ContractHash[:]) + "00000007" +
 		hex.EncodeToString(p.UsageRoot[:]) + hex.EncodeToString(p.SummaryHash[:])
 	if got := hex.EncodeToString(b); got != want {
 		t.Fatalf("payload\n got %s\nwant %s", got, want)
 	}
-	s := p.ScriptBytes()
-	if len(s) != 108 || !bytes.Equal(s[:4], []byte{0x00, 0x6a, 0x4c, 0x68}) || !bytes.Equal(s[4:], b) {
-		t.Fatalf("script % x", s[:4])
+	key := keys.LabKey("token holder").PubKey()
+	lock, err := TokenLock(key, p)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !bytes.Equal(*p.Script(), s) {
-		t.Fatal("Script differs from ScriptBytes")
+	s := []byte(*lock)
+	// 0x21 <key> OP_CHECKSIG OP_PUSHDATA1 0x68 <payload> OP_DROP.
+	if len(s) != TokenLockLen || TokenLockLen != 142 || s[0] != 0x21 || !bytes.Equal(s[1:34], key.Compressed()) ||
+		!bytes.Equal(s[34:37], []byte{0xac, 0x4c, 0x68}) || !bytes.Equal(s[37:141], b) || s[141] != 0x75 {
+		t.Fatalf("lock %x", s)
 	}
-	got, err := DecodePayloadScript(s)
-	if err != nil || got != p {
+	gotKey, got, err := DecodeTokenLock(s)
+	if err != nil || got != p || !gotKey.IsEqual(key) {
 		t.Fatalf("round trip: %v %+v", err, got)
+	}
+	if _, err := TokenLock(nil, p); err == nil {
+		t.Fatal("nil key accepted")
 	}
 	closeP := p
 	closeP.Seq = SeqClose
@@ -65,43 +74,233 @@ func TestPayloadLayout(t *testing.T) {
 	}
 }
 
-func TestPayloadRefusals(t *testing.T) {
-	good := examplePayload().ScriptBytes()
+// oldPayloadScript is the unspendable data output form, OP_FALSE OP_RETURN
+// OP_PUSHDATA1 0x68 <payload>: nothing that reads a commitment accepts it.
+func oldPayloadScript(payload []byte) []byte {
+	return append([]byte{script.OpFALSE, script.OpRETURN, script.OpPUSHDATA1, PayloadLen}, payload...)
+}
+
+func TestTokenLockRefusals(t *testing.T) {
+	key := keys.LabKey("token holder").PubKey()
+	lock, _ := TokenLock(key, examplePayload())
+	good := []byte(*lock)
 	mut := func(f func(b []byte) []byte) []byte { return f(append([]byte(nil), good...)) }
+	v2 := examplePayload().Bytes()
+	v2[3] = 0x02
 	cases := map[string][]byte{
-		"empty":         nil,
-		"short":         good[:107],
-		"long":          append(append([]byte(nil), good...), 0),
-		"no OP_FALSE":   mut(func(b []byte) []byte { return b[1:] }),
-		"OP_TRUE first": mut(func(b []byte) []byte { b[0] = 0x51; return b }),
-		"not OP_RETURN": mut(func(b []byte) []byte { b[1] = 0x61; return b }),
-		"PUSHDATA2":     mut(func(b []byte) []byte { return append([]byte{0x00, 0x6a, 0x4d, 0x68, 0x00}, b[4:]...) }),
-		"push length":   mut(func(b []byte) []byte { b[3] = 0x69; return b }),
-		"tag":           mut(func(b []byte) []byte { b[4] = 'Q'; return b }),
-		"version":       mut(func(b []byte) []byte { b[7] = 0x03; return b }),
+		"empty":           nil,
+		"short":           good[:TokenLockLen-1],
+		"trailing byte":   append(append([]byte(nil), good...), 0),
+		"trailing OP_1":   append(append([]byte(nil), good...), script.Op1),
+		"key push 0x20":   mut(func(b []byte) []byte { b[0] = 0x20; return b }),
+		"key PUSHDATA1":   mut(func(b []byte) []byte { return append([]byte{script.OpPUSHDATA1}, b...)[:TokenLockLen] }),
+		"not OP_CHECKSIG": mut(func(b []byte) []byte { b[34] = script.OpCHECKSIGVERIFY; return b }),
+		"direct push":     mut(func(b []byte) []byte { b[35] = 0x4b; return b }),
+		"PUSHDATA2":       mut(func(b []byte) []byte { b[35] = script.OpPUSHDATA2; return b }),
+		"PUSHDATA2 whole": mut(func(b []byte) []byte {
+			return append(append(append([]byte(nil), b[:35]...), script.OpPUSHDATA2, 0x68, 0x00), b[37:]...)
+		}),
+		"push length":     mut(func(b []byte) []byte { b[36] = 0x69; return b }),
+		"OP_2DROP":        mut(func(b []byte) []byte { b[141] = script.Op2DROP; return b }),
+		"OP_NIP":          mut(func(b []byte) []byte { b[141] = script.OpNIP; return b }),
+		"tag":             mut(func(b []byte) []byte { b[37] = 'Q'; return b }),
+		"version 0x02":    mut(func(b []byte) []byte { b[40] = 0x02; return b }),
+		"version 0x04":    mut(func(b []byte) []byte { b[40] = 0x04; return b }),
+		"uncompressed":    mut(func(b []byte) []byte { b[1] = 0x04; return b }),
+		"hybrid key":      mut(func(b []byte) []byte { b[1] = 0x06; return b }),
+		"key off curve":   mut(func(b []byte) []byte { copy(b[2:34], bytes.Repeat([]byte{0xff}, 32)); return b }),
+		"key x zero":      mut(func(b []byte) []byte { copy(b[2:34], make([]byte, 32)); return b }),
+		"old data output": oldPayloadScript(examplePayload().Bytes()),
+		"old, version 2":  oldPayloadScript(v2),
+		"P2PKH":           func() []byte { l, _ := P2PKH(key); return *l }(),
 	}
 	for name, s := range cases {
-		if _, err := DecodePayloadScript(s); !errors.Is(err, ErrPayload) {
+		if _, _, err := DecodeTokenLock(s); !errors.Is(err, ErrPayload) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+	// An invalid key is refused by the strict key gate.
+	if _, _, err := DecodeTokenLock(cases["key off curve"]); !errors.Is(err, keys.ErrKeyInvalid) {
+		t.Errorf("key off curve: %v", err)
+	}
+	if _, _, err := DecodeTokenLock(cases["uncompressed"]); !errors.Is(err, keys.ErrKeyPrefix) {
+		t.Errorf("uncompressed: %v", err)
 	}
 	if _, err := DecodePayload(make([]byte, 105)); !errors.Is(err, ErrPayload) {
 		t.Error("105-byte payload accepted")
 	}
+	if _, err := DecodePayload(v2); !errors.Is(err, ErrPayload) {
+		t.Error("version 0x02 payload accepted")
+	}
 }
 
-func FuzzDecodePayloadScript(f *testing.F) {
-	f.Add(examplePayload().ScriptBytes())
-	f.Add([]byte{0x00, 0x6a})
+func FuzzDecodeTokenLock(f *testing.F) {
+	lock, _ := TokenLock(keys.LabKey("token holder").PubKey(), examplePayload())
+	f.Add([]byte(*lock))
+	f.Add(oldPayloadScript(examplePayload().Bytes()))
 	f.Fuzz(func(t *testing.T, s []byte) {
-		p, err := DecodePayloadScript(s)
+		key, p, err := DecodeTokenLock(s)
 		if err != nil {
 			return
 		}
-		if !bytes.Equal(p.ScriptBytes(), s) {
-			t.Fatal("accepted script does not re-encode identically")
+		again, err := TokenLock(key, p)
+		if err != nil || !bytes.Equal(*again, s) {
+			t.Fatal("accepted lock does not re-encode identically")
 		}
 	})
+}
+
+// tokenSpend builds the payee's spend of the token at output 0 of src: one
+// input, one P2PKH output of sats to the holder's identity key.
+func tokenSpend(t *testing.T, d keys.Deriver, in WalletInput, sats uint64) *transaction.Transaction {
+	t.Helper()
+	tx := transaction.NewTransaction()
+	_, i, err := AddTokenInput(tx, d, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	to, _ := P2PKH(d.IdentityKey())
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: sats, LockingScript: to})
+	if err := SignTokenInput(tx, d, i, in); err != nil {
+		t.Fatal(err)
+	}
+	return tx
+}
+
+// run executes input 0 of tx against the output it spends, with the rules
+// the lab chain applies.
+func run(tx *transaction.Transaction, prev *transaction.TransactionOutput) error {
+	return interpreter.NewEngine().Execute(
+		interpreter.WithTx(tx, 0, prev),
+		interpreter.WithForkID(),
+		interpreter.WithAfterGenesis(),
+		interpreter.WithAfterChronicle(),
+	)
+}
+
+// TestTokenSpend: the commitment token is a spendable output. The payee
+// spends it alone with <sig||0x41>; go-sdk's interpreter accepts the spend,
+// and refuses another key's signature and a signature over another
+// transaction. go-sdk's PushDrop reader reads the same key and field.
+func TestTokenSpend(t *testing.T) {
+	c := newChain(t, 11)
+	payer, payee := keys.LabDeriver("token payer"), keys.LabDeriver("token payee")
+	ch := keys.ChannelID(h32("token channel"))
+	payload := Payload{ContractHash: h32("contract"), Seq: 4, UsageRoot: h32("root"), SummaryHash: h32("summary")}
+	change, _ := P2PKH(payer.IdentityKey())
+	coin := walletInput(t, c, payer, "token wallet 1", 20_000)
+	net, err := BuildNetTx(NetParams{
+		Payer: payer, Recipient: payee.IdentityKey(), Channel: ch, Period: 4, Payload: payload,
+		NetSat: 7_500, FeeSat: 200, Inputs: []WalletInput{coin}, ChangeLock: change,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := net.Outputs[0]
+	payeeKey, _ := keys.PayeeNetKey(payee, payer.IdentityKey(), ch, 4)
+
+	// go-sdk's PushDrop reader: the same key, one field, the payload.
+	pd := pushdrop.Decode(prev.LockingScript)
+	if pd == nil || pd.LockingPublicKey == nil || !pd.LockingPublicKey.IsEqual(payeeKey) ||
+		len(pd.Fields) != 1 || len(pd.Fields[0]) != PayloadLen || !bytes.Equal(pd.Fields[0], payload.Bytes()) {
+		t.Fatalf("pushdrop.Decode: %+v", pd)
+	}
+
+	in := WalletInput{Tx: net, Vout: 0, KeyID: keys.NetKeyID(ch, 4), Counterparty: keys.Other(payer.IdentityKey())}
+	tx := tokenSpend(t, payee, in, 7_400)
+	u := *tx.Inputs[0].UnlockingScript
+	// <sig||0x41> and nothing else: one push of a DER signature and the
+	// sighash byte.
+	if n := int(u[0]); n != len(u)-1 || u[len(u)-1] != 0x41 || u[1] != 0x30 {
+		t.Fatalf("unlocking script %x", u)
+	}
+	if err := run(tx, prev); err != nil {
+		t.Fatalf("the payee's spend: %v", err)
+	}
+
+	// Another key's signature fails: the payer's own key under the same
+	// key id, and a stranger's.
+	for name, d := range map[string]*keys.LocalDeriver{"payer": payer, "stranger": keys.LabDeriver("token stranger")} {
+		bad, _ := transaction.NewTransactionFromBytes(tx.Bytes())
+		sh, err := tx.CalcInputSignatureHash(0, SigHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := d.SignDigest(in.KeyID, keys.Other(payee.IdentityKey()), sh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		der, _ := sig.ToDER()
+		bu := &script.Script{}
+		_ = bu.AppendPushData(append(der, byte(SigHash)))
+		bad.Inputs[0].UnlockingScript = bu
+		if err := run(bad, prev); err == nil {
+			t.Fatalf("%s's signature spends the token", name)
+		}
+	}
+	// AddTokenInput refuses a deriver whose key is not the token's.
+	if _, _, err := AddTokenInput(transaction.NewTransaction(), payer, in); !errors.Is(err, ErrTokenInput) {
+		t.Fatalf("wrong deriver: %v", err)
+	}
+	// It refuses an output that is not a token (the change, P2PKH).
+	if _, _, err := AddTokenInput(transaction.NewTransaction(), payee, WalletInput{Tx: net, Vout: 1, KeyID: in.KeyID, Counterparty: in.Counterparty}); !errors.Is(err, ErrTokenInput) {
+		t.Fatalf("not a token: %v", err)
+	}
+
+	// SignTokenInput refuses an input that does not spend the token named:
+	// another output of the same transaction, and another transaction.
+	if err := SignTokenInput(tx, payee, 0, WalletInput{Tx: net, Vout: 1, KeyID: in.KeyID, Counterparty: in.Counterparty}); !errors.Is(err, ErrTokenInput) {
+		t.Fatalf("another output: %v", err)
+	}
+	if err := SignTokenInput(tx, payee, 0, WalletInput{Tx: coin.Tx, Vout: 0, KeyID: in.KeyID, Counterparty: in.Counterparty}); !errors.Is(err, ErrTokenInput) {
+		t.Fatalf("another transaction: %v", err)
+	}
+	if err := SignTokenInput(tx, payee, 1, in); !errors.Is(err, ErrTokenInput) {
+		t.Fatalf("no such input: %v", err)
+	}
+	if err := SignTokenInput(tx, payee, 0, WalletInput{Vout: 0, KeyID: in.KeyID, Counterparty: in.Counterparty}); !errors.Is(err, ErrTokenInput) {
+		t.Fatalf("no source transaction: %v", err)
+	}
+
+	// The payee's signature over a different transaction fails: the same
+	// unlocking script on a spend that pays another amount, or elsewhere.
+	other := tokenSpend(t, payee, in, 7_399)
+	moved, _ := transaction.NewTransactionFromBytes(tx.Bytes())
+	moved.Inputs[0].UnlockingScript = other.Inputs[0].UnlockingScript
+	if err := run(moved, prev); err == nil {
+		t.Fatal("a signature over another transaction spends the token")
+	}
+	thief, _ := transaction.NewTransactionFromBytes(tx.Bytes())
+	thief.Outputs[0].LockingScript = change
+	if err := run(thief, prev); err == nil {
+		t.Fatal("the spend's output was changed under the signature")
+	}
+	// An empty unlocking script fails.
+	empty, _ := transaction.NewTransactionFromBytes(tx.Bytes())
+	empty.Inputs[0].UnlockingScript = &script.Script{}
+	if err := run(empty, prev); err == nil {
+		t.Fatal("an empty unlocking script spends the token")
+	}
+
+	// The lab chain accepts the net settlement and then the payee's spend,
+	// and refuses the altered spends.
+	ctx := context.Background()
+	if _, err := (ChainBroadcaster{Chain: c}).Broadcast(ctx, net); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (ChainBroadcaster{Chain: c}).Broadcast(ctx, moved); err == nil {
+		t.Fatal("the chain took a signature over another transaction")
+	}
+	if _, err := (ChainBroadcaster{Chain: c}).Broadcast(ctx, tx); err != nil {
+		t.Fatalf("the chain refused the payee's spend: %v", err)
+	}
+	if _, err := c.Mine(); err != nil {
+		t.Fatal(err)
+	}
+	beef, _ := c.AtomicBEEF(*tx.TxID())
+	if _, err := VerifyAtomicBEEF(ctx, beef, tx.TxID(), c.Tracker(), 1); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func newChain(t *testing.T, seed uint64) *labchain.Chain {
@@ -429,7 +628,7 @@ func TestNetSettlementTx(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tx.Outputs) != 3 || tx.Outputs[0].Satoshis != 7_500 || tx.Outputs[2].Satoshis != 20_000-7_500-200 {
+	if len(tx.Outputs) != 2 || tx.Outputs[0].Satoshis != 7_500 || tx.Outputs[1].Satoshis != 20_000-7_500-200 {
 		t.Fatalf("outputs %d", len(tx.Outputs))
 	}
 	// B checks with its own derivation of its "<channel_id> net <period>" key.
@@ -468,14 +667,32 @@ func TestNetSettlementTx(t *testing.T) {
 	if err := CheckNetTx(nf, bKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
 		t.Fatalf("non-final sequence: %v", err)
 	}
-	// Shape: a fourth output, or value on the payload output, is refused.
+	// Shape: a third output, the old data output form, a P2PKH output 0, or
+	// a token with OP_2DROP, is refused.
+	p2pkh0, _ := P2PKH(bKey)
 	for name, f := range map[string]func(x *transaction.Transaction){
-		"four outputs": func(x *transaction.Transaction) {
+		"three outputs": func(x *transaction.Transaction) {
 			x.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: change})
 		},
-		"valued payload": func(x *transaction.Transaction) { x.Outputs[1].Satoshis = 1 },
+		"no outputs": func(x *transaction.Transaction) { x.Outputs = nil },
+		"old form: P2PKH and a data output": func(x *transaction.Transaction) {
+			data := script.Script(oldPayloadScript(payload.Bytes()))
+			x.Outputs = []*transaction.TransactionOutput{
+				{Satoshis: 7_500, LockingScript: p2pkh0}, {Satoshis: 0, LockingScript: &data}, x.Outputs[1],
+			}
+		},
+		"old data output as output 0": func(x *transaction.Transaction) {
+			data := script.Script(oldPayloadScript(payload.Bytes()))
+			x.Outputs[0].LockingScript = &data
+		},
+		"P2PKH output 0": func(x *transaction.Transaction) { x.Outputs[0].LockingScript = p2pkh0 },
+		"OP_2DROP": func(x *transaction.Transaction) {
+			l := append(script.Script(nil), *x.Outputs[0].LockingScript...)
+			l[TokenLockLen-1] = script.Op2DROP
+			x.Outputs[0].LockingScript = &l
+		},
 		"outputs overflow": func(x *transaction.Transaction) {
-			x.Outputs[2].Satoshis = ^uint64(0) - x.Outputs[0].Satoshis + 1
+			x.Outputs[1].Satoshis = ^uint64(0) - x.Outputs[0].Satoshis + 1
 		},
 	} {
 		x, err := transaction.NewTransactionFromBytes(tx.Bytes())

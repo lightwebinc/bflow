@@ -17,7 +17,7 @@ import (
 )
 
 // Cooperative re-anchor (DESIGN "Settlement and re-anchor"). A settlement
-// of leg k's commitment whose output 2 is leg k+1's 2-of-2, so the channel
+// of leg k's commitment whose output 1 is leg k+1's 2-of-2, so the channel
 // continues on the coin it already holds:
 //
 //  1. the payer names the commitment (REANCHOR_PROPOSE); the payee signs
@@ -26,8 +26,8 @@ import (
 //  2. the payer signs, completing the settlement: its txid, and so leg
 //     k+1's outpoint, is fixed. The payer keeps the completed settlement
 //     to itself. (It could broadcast it from here on; before step 3 is
-//     answered it would hold no refund of output 2.)
-//  3. the payer sends the unsigned refund of output 2 with its signature
+//     answered it would hold no refund of output 1.)
+//  3. the payer sends the unsigned refund of output 1 with its signature
 //     (CHANNEL_OPEN, reanchor_of = k); the payee counter-signs it
 //     (CHANNEL_OPEN_ACK). The payee never counter-signs a second refund of
 //     an output, whatever became of the first leg on it (Payee.acked).
@@ -76,14 +76,14 @@ type ReanchorSigned struct {
 
 // ReanchorComplete is REANCHOR_COMPLETE (payer to payee): the payer's
 // signature over the same settlement, released once the payer holds the
-// counter-signed refund of its output 2.
+// counter-signed refund of its output 1.
 type ReanchorComplete struct {
 	Leg      uint32
 	PayerSig []byte
 }
 
 // ReanchorParams are the payer's numbers for the leg a re-anchor creates.
-// Its deposit is not a choice: it is the settlement's output 2.
+// Its deposit is not a choice: it is the settlement's output 1.
 type ReanchorParams struct {
 	SettleFeeSat   uint64
 	RefundFeeSat   uint64
@@ -105,7 +105,7 @@ type payeeReanchor struct {
 	seq  uint32
 	tx   *transaction.Transaction // unsigned
 	sig  []byte                   // the payee's
-	out2 uint64
+	out1 uint64
 }
 
 // --- payer ---
@@ -163,7 +163,7 @@ func (p *Payer) reanchorTxLocked(l *payerLeg) (*transaction.Transaction, keys.Le
 // HandleReanchorSigned takes the payee's signature (step 1), verifies it
 // over the settlement this side rebuilds, signs and so completes the
 // settlement (step 2), and returns CHANNEL_OPEN for leg+1: the unsigned
-// refund of the settlement's output 2 with the payer's signature (step 3).
+// refund of the settlement's output 1 with the payer's signature (step 3).
 // The completed settlement stays here until ReleaseReanchor.
 func (p *Payer) HandleReanchorSigned(m *ReanchorSigned, o ReanchorParams) (*Open, error) {
 	if m == nil {
@@ -227,7 +227,7 @@ func (p *Payer) HandleReanchorSigned(m *ReanchorSigned, o ReanchorParams) (*Open
 }
 
 // ReleaseReanchor is step 4: with the payee's signature on the refund of
-// output 2 verified (HandleOpenAck), it hands out the payer's signature on
+// output 1 verified (HandleOpenAck), it hands out the payer's signature on
 // the settlement and moves commitments to leg+1, which starts from the
 // settled cumulative. It is refused until that refund is held.
 func (p *Payer) ReleaseReanchor(leg uint32) (*ReanchorComplete, error) {
@@ -320,19 +320,19 @@ func (p *Payer) reanchorSettledLocked(ctx context.Context, l *payerLeg, m *LegSe
 	return nil
 }
 
-// commitmentShape refuses a settlement whose output 2 is not the leg's
+// commitmentShape refuses a settlement whose output 1 is not the leg's
 // change to the payer: a re-anchor mined under a txid the payer did not
-// build, whose output 2 no refund of the payer covers.
+// build, whose output 1 no refund of the payer covers.
 func commitmentShape(l *payerLeg, tx *transaction.Transaction) error {
-	if len(tx.Outputs) < 3 {
+	if len(tx.Outputs) < 2 {
 		return nil
 	}
 	want, err := settle.P2PKH(l.Keys.PayerChange)
 	if err != nil {
 		return err
 	}
-	if tx.Outputs[2].LockingScript == nil || !bytes.Equal(*tx.Outputs[2].LockingScript, *want) {
-		return fmt.Errorf("%w: output 2 does not pay the payer's change key (a re-anchor under another txid: its output 2 is not covered by the refund held)", ErrSettlement)
+	if tx.Outputs[1].LockingScript == nil || !bytes.Equal(*tx.Outputs[1].LockingScript, *want) {
+		return fmt.Errorf("%w: output 1 does not pay the payer's change key (a re-anchor under another txid: its output 1 is not covered by the refund held)", ErrSettlement)
 	}
 	return nil
 }
@@ -396,7 +396,7 @@ func (p *Payee) SignReanchor(m *ReanchorPropose, height uint32) (*ReanchorSigned
 		return nil, err
 	}
 	p.freezeLocked(l)
-	l.re = &payeeReanchor{seq: m.Seq, tx: tx, sig: sig, out2: tx.Outputs[ReanchorVout].Satoshis}
+	l.re = &payeeReanchor{seq: m.Seq, tx: tx, sig: sig, out1: tx.Outputs[ReanchorVout].Satoshis}
 	return &ReanchorSigned{Leg: m.Leg, Seq: m.Seq, PayeeSig: append([]byte(nil), sig...)}, nil
 }
 
@@ -478,7 +478,7 @@ func (p *Payee) ReanchorOnChain(leg uint32, spender *transaction.Transaction) (*
 }
 
 // checkReanchorOpenLocked holds a CHANNEL_OPEN to the re-anchor the payee
-// signed: a re-anchor's open must name the leg being re-anchored, output 2
+// signed: a re-anchor's open must name the leg being re-anchored, output 1
 // and exactly the coin that output carries; while a re-anchor is under way
 // no other leg is opened.
 func (p *Payee) checkReanchorOpenLocked(o *Open) error {
@@ -490,15 +490,15 @@ func (p *Payee) checkReanchorOpenLocked(o *Open) error {
 		return fmt.Errorf("%w: leg %d is being re-anchored", ErrOpen, l.Index)
 	case l == nil || o.ReanchorOf != l.Index || o.Leg != l.Index+1:
 		return fmt.Errorf("%w: no re-anchor of leg %d is signed", ErrOpen, o.ReanchorOf)
-	case o.FundingOutpoint.Index != ReanchorVout || o.DepositSat != l.re.out2:
-		return fmt.Errorf("%w: a re-anchor's leg is output %d with %d sat", ErrOpen, ReanchorVout, l.re.out2)
+	case o.FundingOutpoint.Index != ReanchorVout || o.DepositSat != l.re.out1:
+		return fmt.Errorf("%w: a re-anchor's leg is output %d with %d sat", ErrOpen, ReanchorVout, l.re.out1)
 	}
 	return nil
 }
 
 // CompleteReanchor is the payee's step 4: the payer's signature must verify
 // over the settlement the payee signed, and the completed settlement must
-// be the transaction whose output 2 the payee counter-signed the refund of.
+// be the transaction whose output 1 the payee counter-signed the refund of.
 // Leg+1 then counts as funded and becomes the active leg, starting from the
 // settled cumulative; the returned settlement is ready to broadcast, with
 // the commitment it settles.

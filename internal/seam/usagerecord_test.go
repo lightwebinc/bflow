@@ -279,7 +279,7 @@ func TestBoundModeListenerRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := settle.DecodePayloadScript(*proof.Tx.Outputs[1].LockingScript)
+	_, p, err := settle.DecodeTokenLock(*proof.Tx.Outputs[0].LockingScript)
 	if err != nil {
 		t.Fatal(err)
 	}

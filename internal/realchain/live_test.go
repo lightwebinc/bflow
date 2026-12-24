@@ -64,8 +64,9 @@ func fee(tx *transaction.Transaction) (uint64, bool) {
 
 // TestLiveChannel runs one prepaid channel on a real chain: a BRC-100
 // wallet funds the leg, the payer pays for three periods, the close settles
-// on chain, and the mined settlement is checked by SPV against the header
-// source. It spends real coin of that chain (about 7,100 sat from the
+// on chain, the mined settlement is checked by SPV against the header
+// source, and the payee then spends the settlement's commitment token to
+// its own key and waits for that spend to be mined. It spends real coin of that chain (about 7,100 sat from the
 // wallet, plus the wallet's own fee), so it runs only when asked:
 //
 //	BFLOW_LIVE=1
@@ -98,7 +99,7 @@ func TestLiveChannel(t *testing.T) {
 			t.Fatalf("BFLOW_LIVE_WAIT: %v", err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*wait+5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*wait+5*time.Minute)
 	defer cancel()
 
 	// Two chains, as a payer and a payee in two processes would have.
@@ -163,8 +164,20 @@ func TestLiveChannel(t *testing.T) {
 		funding, fund.BlockHeight, fund.Confirmations, fund.Tx.Outputs[0].Satoshis, fundOut-fund.Tx.Outputs[0].Satoshis, testNeed-fundOut)
 	t.Logf("settlement %s: height %d, %d confirmation(s), %s, fee %d sat",
 		settlement, set.BlockHeight, set.Confirmations, strings.Join(outs, ", "), testDeposit-setOut)
-	t.Logf("wallet asked for %d sat in all; left on chain at keys of this run: %d sat to the payee's close key, %d sat payer settlement change, %d sat payer funding change",
-		w.Asked(), set.Tx.Outputs[0].Satoshis, setOut-set.Tx.Outputs[0].Satoshis, fundOut-fund.Tx.Outputs[0].Satoshis)
+	// The payee collects: it spends the close's commitment token, output 0
+	// of the settlement, alone to its own key, and the chain mines it.
+	ch, err := r.c.Channel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spend := collect(t, ctx, payeeChain, payeeD, set.Tx, keys.CloseKeyID(ch), payerD.IdentityKey(), wait, func() {
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+	})
+	t.Logf("wallet asked for %d sat in all; left on chain at keys of this run: %d sat at the payee's identity key (token spend %s, the %d sat of the close less its %d sat fee), %d sat payer settlement change, %d sat payer funding change",
+		w.Asked(), spend.Outputs[0].Satoshis, spend.TxID(), set.Tx.Outputs[0].Satoshis, collectFeeSat, setOut-set.Tx.Outputs[0].Satoshis, fundOut-fund.Tx.Outputs[0].Satoshis)
 }
 
 // liveRig opens a re-anchoring channel on the real chain the BFLOW_LIVE
@@ -248,7 +261,7 @@ func liveConfig(t *testing.T) (cfg Config, walletURL string, wait time.Duration)
 
 // TestLiveReanchor runs one prepaid channel on a real chain through two
 // cooperative re-anchors and a close: the wallet funds leg 1 and is not
-// asked again, legs 2 and 3 are output 2 of the settlement before them, and
+// asked again, legs 2 and 3 are output 1 of the settlement before them, and
 // each serves before its settlement is mined. A chain that only reads then
 // audits the channel with no key from each side's state file, one leaf is
 // proven against a mined re-anchor, and the claim, run from the payee's

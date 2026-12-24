@@ -33,8 +33,8 @@ import (
 // byte-identical reconciled summaries, and the net payer pays the change in
 // the net position since the period before in one net transaction from its
 // own wallet, to the net payee's "<channel_id> net <period>" key on the net
-// payer's own half-channel, the PPF payload in output 1 committing to the
-// document. A change below minimum_settlement_sat is carried forward to a
+// payer's own half-channel: output 0 is the commitment token, whose PPF
+// payload commits to the document. A change below minimum_settlement_sat is carried forward to a
 // later period, and always paid in the contract's last period and in the
 // final period of a close.
 //

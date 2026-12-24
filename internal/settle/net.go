@@ -81,7 +81,7 @@ type NetParams struct {
 	NetSat    uint64
 	FeeSat    uint64
 	Inputs    []WalletInput
-	// ChangeLock is output 2's lock, the payer wallet's change (required
+	// ChangeLock is output 1's lock, the payer wallet's change (required
 	// when the inputs exceed the net amount and the fee).
 	ChangeLock *script.Script
 }
@@ -90,8 +90,9 @@ type NetParams struct {
 var ErrNet = errors.New("settle: invalid net settlement")
 
 // BuildNetTx builds and signs the net payer's settlement transaction:
-// out 0 P2PKH NetSat to the recipient's derived net key, out 1 the PPF
-// payload, out 2 change to ChangeLock (omitted when 0).
+// out 0 the commitment token, NetSat locked to the recipient's derived net
+// key with the PPF payload (TokenLock), out 1 change to ChangeLock (omitted
+// when 0).
 func BuildNetTx(p NetParams) (*transaction.Transaction, error) {
 	switch {
 	case p.Payer == nil || p.Recipient == nil:
@@ -119,12 +120,11 @@ func BuildNetTx(p NetParams) (*transaction.Transaction, error) {
 	if change > 0 && p.ChangeLock == nil {
 		return nil, fmt.Errorf("%w: change %d and no change lock", ErrNet, change)
 	}
-	out0, err := P2PKH(recipKey)
+	out0, err := TokenLock(recipKey, p.Payload)
 	if err != nil {
 		return nil, err
 	}
 	tx.AddOutput(&transaction.TransactionOutput{Satoshis: p.NetSat, LockingScript: out0})
-	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 0, LockingScript: p.Payload.Script()})
 	if change > 0 {
 		tx.AddOutput(&transaction.TransactionOutput{Satoshis: change, LockingScript: p.ChangeLock})
 	}
@@ -135,10 +135,10 @@ func BuildNetTx(p NetParams) (*transaction.Transaction, error) {
 }
 
 // CheckNetTx is the recipient's shape check of a net settlement next to
-// its Merkle proof (MinedProof): output 0 pays at least netSat to
-// recipientKey (the recipient's own derived "<channel_id> net <period>"
-// key), output 1 is exactly the expected payload, and at most one change
-// output follows. Paying more is a gift: the ledgers of both stations
+// its Merkle proof (MinedProof): output 0 is exactly the commitment token
+// expected, the lock of recipientKey (the recipient's own derived
+// "<channel_id> net <period>" key) with the expected payload, it pays at
+// least netSat, and at most one change output follows. Paying more is a gift: the ledgers of both stations
 // follow the period's document, not the amount paid. It has at least one input, every input's sequence is final
 // (0xffffffff), and its outputs sum within the money supply.
 func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat uint64, want Payload) error {
@@ -153,7 +153,7 @@ func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat 
 			return fmt.Errorf("%w: input %d is not final (sequence %#x)", ErrNet, i, in.SequenceNumber)
 		}
 	}
-	if len(tx.Outputs) < 2 || len(tx.Outputs) > 3 {
+	if len(tx.Outputs) < 1 || len(tx.Outputs) > 2 {
 		return fmt.Errorf("%w: %d outputs", ErrNet, len(tx.Outputs))
 	}
 	var sum uint64
@@ -163,27 +163,16 @@ func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat 
 		}
 		sum += o.Satoshis
 	}
-	lock, err := P2PKH(recipientKey)
+	lock, err := TokenLock(recipientKey, want)
 	if err != nil {
 		return err
 	}
 	o0 := tx.Outputs[0]
 	if o0.LockingScript == nil || !bytes.Equal(*o0.LockingScript, *lock) {
-		return fmt.Errorf("%w: output 0 does not pay the recipient's derived key", ErrNet)
+		return fmt.Errorf("%w: output 0 is not the commitment token expected", ErrNet)
 	}
 	if o0.Satoshis < netSat {
 		return fmt.Errorf("%w: output 0 pays %d, want at least %d", ErrNet, o0.Satoshis, netSat)
-	}
-	o1 := tx.Outputs[1]
-	if o1.LockingScript == nil || o1.Satoshis != 0 {
-		return fmt.Errorf("%w: output 1 is not the payload", ErrNet)
-	}
-	got, err := DecodePayloadScript(*o1.LockingScript)
-	if err != nil {
-		return err
-	}
-	if got != want {
-		return fmt.Errorf("%w: payload differs", ErrNet)
 	}
 	return nil
 }

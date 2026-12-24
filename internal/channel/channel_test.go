@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"math/rand/v2"
+	"strings"
 	"testing"
 	"time"
 
@@ -415,18 +416,21 @@ func TestSettlementMinedAndVerified(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tx.Outputs) != 3 || tx.Outputs[0].Satoshis != 8_000 || tx.Outputs[1].Satoshis != 0 ||
-		tx.Outputs[2].Satoshis != exDeposit-exSettleFee-8_000 {
+	if len(tx.Outputs) != 2 || tx.Outputs[0].Satoshis != 8_000 ||
+		tx.Outputs[1].Satoshis != exDeposit-exSettleFee-8_000 {
 		t.Fatalf("outputs")
 	}
 	if tx.LockTime != 0 || tx.Inputs[0].SequenceNumber != 0xFFFFFFFF {
 		t.Fatal("commitment lock time or sequence")
 	}
-	pl, err := settle.DecodePayloadScript(*tx.Outputs[1].LockingScript)
+	tokenKey, pl, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
 	if err != nil {
 		t.Fatal(err)
 	}
 	terms := l.payee.Terms()
+	if k, _ := keys.PayeeSettlementKey(l.payeeD, terms.Payer, terms.Channel, 2); !tokenKey.IsEqual(k) {
+		t.Fatal("the token is not locked to the payee's seq 2 key")
+	}
 	if pl.ContractHash != terms.ContractHash || pl.Seq != 2 || pl.UsageRoot != s1.UsageRoot || pl.SummaryHash != s1.Hash {
 		t.Fatalf("payload %+v", pl)
 	}
@@ -439,23 +443,34 @@ func TestSettlementMinedAndVerified(t *testing.T) {
 	if _, err := settle.VerifyAtomicBEEF(l.ctx, beef, tx.TxID(), l.chain.Tracker(), 1); err != nil {
 		t.Fatal(err)
 	}
-	// The payee, and only it, spends output 0 with its derived key.
-	priv, err := l.payeeD.DerivePrivateKey(keys.SettlementKeyID(terms.Channel, 2), keys.Other(terms.Payer))
+	// The payee, and only it, spends output 0, the commitment token, with
+	// its derived key: <sig||0x41> alone.
+	mined, _ := l.chain.Transaction(*tx.TxID())
+	in := settle.WalletInput{Tx: mined, Vout: 0, KeyID: keys.SettlementKeyID(terms.Channel, 2), Counterparty: keys.Other(terms.Payer)}
+	lock, _ := settle.P2PKH(keys.LabKey("payee treasury").PubKey())
+	// The payer cannot: its key under the same key id is another key.
+	if _, _, err := settle.AddTokenInput(transaction.NewTransaction(), l.payerD, settle.WalletInput{Tx: mined, Vout: 0, KeyID: in.KeyID, Counterparty: keys.Other(terms.Payee)}); !errors.Is(err, settle.ErrTokenInput) {
+		t.Fatalf("the payer's key was taken for the token's: %v", err)
+	}
+	spend := transaction.NewTransaction()
+	_, i, err := settle.AddTokenInput(spend, l.payeeD, in)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mined, _ := l.chain.Transaction(*tx.TxID())
-	spend := transaction.NewTransaction()
-	spend.AddInput(&transaction.TransactionInput{SourceTXID: mined.TxID(), SourceTxOutIndex: 0, SourceTransaction: mined, SequenceNumber: 0xFFFFFFFF})
-	lock, _ := settle.P2PKH(keys.LabKey("payee treasury").PubKey())
 	spend.AddOutput(&transaction.TransactionOutput{Satoshis: 7_900, LockingScript: lock})
-	sh, _ := spend.CalcInputSignatureHash(0, settle.SigHash)
-	sig, _ := priv.Sign(sh)
-	der, _ := sig.ToDER()
-	u := &script.Script{}
-	_ = u.AppendPushData(append(der, byte(settle.SigHash)))
-	_ = u.AppendPushData(priv.PubKey().Compressed())
-	spend.Inputs[0].UnlockingScript = u
+	if err := settle.SignTokenInput(spend, l.payeeD, i, in); err != nil {
+		t.Fatal(err)
+	}
+	// The unlocking script of a P2PKH output, <sig||0x41> <key>, does not
+	// spend a token.
+	asP2PKH, _ := transaction.NewTransactionFromBytes(spend.Bytes())
+	u := append(script.Script(nil), *spend.Inputs[0].UnlockingScript...)
+	payeeKey, _ := keys.PayeeSettlementKey(l.payeeD, terms.Payer, terms.Channel, 2)
+	_ = u.AppendPushData(payeeKey.Compressed())
+	asP2PKH.Inputs[0].UnlockingScript = &u
+	if _, err := l.chain.Submit(asP2PKH); !errors.Is(err, labchain.ErrScript) {
+		t.Fatalf("a P2PKH unlocking script on a token: %v", err)
+	}
 	l.mine(spend)
 }
 
@@ -481,14 +496,14 @@ func TestSpillmanOlderCommitmentUnderpaysPayee(t *testing.T) {
 			t.Fatalf("SPV: %v", err)
 		}
 	}
-	if !(oldTx.Outputs[0].Satoshis < newTx.Outputs[0].Satoshis && oldTx.Outputs[2].Satoshis > newTx.Outputs[2].Satoshis) {
+	if !(oldTx.Outputs[0].Satoshis < newTx.Outputs[0].Satoshis && oldTx.Outputs[1].Satoshis > newTx.Outputs[1].Satoshis) {
 		t.Fatal("older commitment does not underpay the payee")
 	}
 	// The payee cannot raise its own payment: the payer's signature covers
 	// every output.
 	raised, _ := Complete(newer, l.payeeD)
 	raised.Outputs[0].Satoshis++
-	raised.Outputs[2].Satoshis--
+	raised.Outputs[1].Satoshis--
 	if _, err := l.chain.Submit(raised); !errors.Is(err, labchain.ErrScript) {
 		t.Fatalf("raised output 0: %v", err)
 	}
@@ -684,11 +699,10 @@ func TestClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeKey, _ := keys.PayeeCloseKey(l.payeeD, keys.LabKey("payer").PubKey(), l.payee.Terms().Channel)
-	closeLock, _ := settle.P2PKH(closeKey)
-	if !bytes.Equal(*tx.Outputs[0].LockingScript, *closeLock) || tx.Outputs[0].Satoshis != 9_500 {
-		t.Fatal("close does not pay the payee's derived close key")
+	tokenKey, pl, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
+	if err != nil || !tokenKey.IsEqual(closeKey) || tx.Outputs[0].Satoshis != 9_500 {
+		t.Fatalf("close does not pay the payee's derived close key: %v", err)
 	}
-	pl, _ := settle.DecodePayloadScript(*tx.Outputs[1].LockingScript)
 	if pl.Seq != settle.SeqClose {
 		t.Fatalf("close payload seq %x", pl.Seq)
 	}
@@ -878,9 +892,8 @@ func TestCloseKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	closeLock, _ := settle.P2PKH(closeKey)
-	if !bytes.Equal(*tx.Outputs[0].LockingScript, *closeLock) {
-		t.Fatal("the completed close does not pay the close key")
+	if tokenKey, _, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript); err != nil || !tokenKey.IsEqual(closeKey) {
+		t.Fatalf("the completed close does not pay the close key: %v", err)
 	}
 	// The payer refuses a mined close that pays the fixed output instead
 	// (the forged transaction it was made to sign, completed with the
@@ -973,5 +986,97 @@ func TestSeqExhaustion(t *testing.T) {
 	}
 	if _, err := l.payer.Close(6_000, emptySummary()); err != nil {
 		t.Fatalf("close after exhaustion: %v", err)
+	}
+}
+
+// TestPayerSettlementChecks: the payer's check of a mined settlement of its
+// leg (checkSettlement). Each transaction here carries both signatures of
+// the leg's 2-of-2 and is mined, so only the check named refuses it: a
+// well-formed token to another of the payee's keys, a token whose payload
+// names another contract or another seq, a third output, and an output 0
+// outside the leg's bound.
+func TestPayerSettlementChecks(t *testing.T) {
+	type forgery struct {
+		seq  uint32 // the seq LEG_SETTLED names
+		make func(l *lab, leg Leg, terms Terms) *transaction.Transaction
+		want string
+	}
+	build := func(l *lab, terms Terms, leg Leg, seq uint32, cum uint64, key *ec.PublicKey) *transaction.Transaction {
+		tx, err := BuildCommitmentTx(&terms, &leg, seq, cum, emptySummary(), key)
+		if err != nil {
+			l.t.Fatal(err)
+		}
+		return tx
+	}
+	seqKey := func(l *lab, terms Terms, seq uint32) *ec.PublicKey {
+		k, err := keys.PayeeSettlementKey(l.payeeD, terms.Payer, terms.Channel, seq)
+		if err != nil {
+			l.t.Fatal(err)
+		}
+		return k
+	}
+	for name, f := range map[string]forgery{
+		"the honest settlement": {seq: 3, make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			return build(l, terms, leg, 3, 9_000, seqKey(l, terms, 3))
+		}},
+		"a token to settlement key 4": {seq: 3, want: "does not pay seq 3's key", make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			return build(l, terms, leg, 3, 9_000, seqKey(l, terms, 4))
+		}},
+		"a payload of another contract": {seq: 3, want: "another contract or seq", make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			terms.ContractHash = h32("another contract")
+			return build(l, terms, leg, 3, 9_000, seqKey(l, terms, 3))
+		}},
+		"a payload of another seq": {seq: 3, want: "another contract or seq", make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			return build(l, terms, leg, 4, 9_000, seqKey(l, terms, 3))
+		}},
+		"three outputs": {seq: 3, want: "output shape", make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			tx := build(l, terms, leg, 3, 9_000, seqKey(l, terms, 3))
+			tx.Outputs[1].Satoshis -= 1_000
+			lock, _ := settle.P2PKH(keys.LabKey("third output").PubKey())
+			tx.AddOutput(&transaction.TransactionOutput{Satoshis: 1_000, LockingScript: lock})
+			return tx
+		}},
+		"output 0 above the deposit less the fee": {seq: 3, want: "outside the leg", make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			tx := build(l, terms, leg, 3, 9_000, seqKey(l, terms, 3))
+			tx.Outputs[0].Satoshis = leg.DepositSat - leg.SettleFeeSat + 1
+			tx.Outputs = tx.Outputs[:1]
+			return tx
+		}},
+		"output 0 of nothing": {seq: 3, want: "outside the leg", make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			tx := build(l, terms, leg, 3, 9_000, seqKey(l, terms, 3))
+			tx.Outputs[1].Satoshis += tx.Outputs[0].Satoshis
+			tx.Outputs[0].Satoshis = 0
+			return tx
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLab(t, 1)
+			l.open(50)
+			l.commit(5_000, emptySummary())
+			l.commit(8_000, emptySummary())
+			terms := l.payee.Terms()
+			leg := l.payerLegCopy(1)
+			tx := f.make(l, leg, terms)
+			payerSig, err := signFund(l.payerD, terms.Payee, terms.Channel, 1, tx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payeeSig, err := signFund(l.payeeD, terms.Payer, terms.Channel, 1, tx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tx.Inputs[0].UnlockingScript, err = multisigUnlock(payerSig, payeeSig); err != nil {
+				t.Fatal(err)
+			}
+			l.mine(tx)
+			beef, _ := l.chain.AtomicBEEF(*tx.TxID())
+			err = l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: f.seq, Txid: *tx.TxID()}, beef, l.chain.Tracker())
+			switch {
+			case f.want == "" && err != nil:
+				t.Fatalf("refused: %v", err)
+			case f.want != "" && (!errors.Is(err, ErrSettlement) || !strings.Contains(err.Error(), f.want)):
+				t.Fatalf("want ErrSettlement %q, got %v", f.want, err)
+			}
+		})
 	}
 }

@@ -88,9 +88,9 @@ func (p *pickyChain) set(f func()) {
 	f()
 }
 
-// isReanchor reports a settlement whose output 2 is a bare 2-of-2.
+// isReanchor reports a settlement whose output 1 is a bare 2-of-2.
 func isReanchor(tx *transaction.Transaction) bool {
-	return len(tx.Outputs) == 3 && tx.Outputs[2].LockingScript != nil && !tx.Outputs[2].LockingScript.IsP2PKH()
+	return len(tx.Outputs) == 2 && tx.Outputs[1].LockingScript != nil && !tx.Outputs[1].LockingScript.IsP2PKH()
 }
 
 // hook counts the messages of one type a station sends, and runs f before
@@ -316,7 +316,7 @@ func nonceSig(priv []byte, digest []byte, nonce uint32) []byte {
 
 // TestReanchorRefusedStopsSigning: the payee signs its half of the
 // settlement a second time and that copy is mined. The payer's refund does
-// not cover its output 2. The payer refuses it as the leg's settlement and
+// not cover its output 1. The payer refuses it as the leg's settlement and
 // signs nothing more on the leg that rests on it.
 func TestReanchorRefusedStopsSigning(t *testing.T) {
 	t.Parallel()
@@ -549,7 +549,7 @@ func TestReanchorOnFileFirst(t *testing.T) {
 		dir := filepath.Join(r.dir, "payee")
 		lock := lockDir(t, dir)
 		// The payee's signature on the settlement is on file; the next
-		// thing it is asked for is the refund of output 2.
+		// thing it is asked for is the refund of output 1.
 		hook(r.payee(), channel.TypeReanchorSigned, lock)
 		sent := hook(r.payee(), channel.TypeOpenAck, nil)
 		before := r.count(sent, r.payee())
@@ -693,7 +693,7 @@ func TestReanchorBroadcastEarly(t *testing.T) {
 	if s := qi.Settlements[0]; s.Cumulative != held.BestCum || s.Seq != held.BestSeq || s.Out0Sat != tx.Outputs[0].Satoshis {
 		t.Fatalf("settlement %+v, held seq %d cum %d", s, held.BestSeq, held.BestCum)
 	}
-	// The refund of its output 2 was never counter-signed, and is not now.
+	// The refund of its output 1 was never counter-signed, and is not now.
 	if qi.ActiveLeg != 0 || len(qi.Legs) != 1 || qi.Reanchor != "" {
 		t.Fatalf("payee after: %+v", qi)
 	}

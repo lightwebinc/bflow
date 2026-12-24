@@ -294,7 +294,7 @@ a real chain ([protocol.md](protocol.md#cooperative-re-anchor)).
 
 | Part | Where | What it does |
 | --- | --- | --- |
-| Cooperative re-anchor | `bflow-payer -reanchor`; `bflow-payee -no-reanchor` refuses it | continues a channel across settlements with no new funding transaction: the settlement's output 2 is the next leg. The rolling leg stays the default and the fallback |
+| Cooperative re-anchor | `bflow-payer -reanchor`; `bflow-payee -no-reanchor` refuses it | continues a channel across settlements with no new funding transaction: the settlement's output 1 is the next leg. The rolling leg stays the default and the fallback |
 | Claim | `bflow-claim`, `Station.Claim` | settles the open leg now with the best commitment the payee holds, from the payee's state file |
 | Audit | `bflow-audit`, `station.Audit`, `station.AuditLeaf` | with no key: every settlement by SPV, each leg followed to what it spends, amounts against the periods rebuilt from the signed summaries; single-leaf proofs against a mined usage root |
 
@@ -315,7 +315,7 @@ Known limits:
   reason.
 - **A payer that broadcasts early risks its own remainder.** The payer can
   broadcast the settlement from the moment it has the payee's signature.
-  Before the refund of output 2 is counter-signed it holds no way to take
+  Before the refund of output 1 is counter-signed it holds no way to take
   that output back alone. The payee is paid the same either way. It takes
   the transaction as the leg's settlement once the leg's two signatures
   verify on it, sends it to the chain itself and follows it to depth.
@@ -340,7 +340,7 @@ Known limits:
   dropped the leg the re-anchor made; the payer waits for a settlement
   notice it can verify and does not get one. Both are paid what they are
   owed: the payee by output 0 of the re-anchor, the payer by its refund of
-  output 2 at that leg's lock time. The channel does not continue, the
+  output 1 at that leg's lock time. The channel does not continue, the
   payee's record names a transaction that is not on chain, and the audit
   reports it. An operator opens a new channel.
 - **A rolled leg can still cost the sender its credit, in two cases.** The
@@ -379,12 +379,24 @@ Known limits:
 - **The audit trusts the list of settlements to be complete at its end.** It
   does not ask the chain whether the last leg on file was spent.
 - **The audit does not check who owns output 0.** It checks how much each
-  settlement paid, not that the key paid is the payee's: those keys can be
-  derived only by the two parties.
+  settlement's commitment token holds, not that the token's key is the
+  payee's: those keys can be derived only by the two parties.
 - **The audit reads a whole state file.** There is no smaller evidence
   bundle to hand to a third party.
 - **Leftover coin is not swept.** A claimed or closed channel leaves the
-  payer's change at its derived keys, as before.
+  payer's change at its derived keys, and each settlement's payment in its
+  commitment token at the payee's derived key.
+- **Collecting a commitment token is not built.** No daemon or command
+  spends a token: `bflow-claim` settles a channel, it does not collect what
+  a settlement paid. The payee's wallet collects. It spends output 0 of the
+  settlement with the PushDrop unlock, one signature `<DER || 0x41>`
+  (SIGHASH_ALL | FORKID) and no key, under protocol `[2, "pay per flow"]`
+  with the payer as counterparty and the key id of the settlement:
+  `"<channel_id> <seq>"` for a commitment or a re-anchor,
+  `"<channel_id> close"` for the close, `"<channel_id> net <period>"` for a
+  net payment (the channel is the net payer's half-channel). The library
+  calls are `settle.AddTokenInput` and `settle.SignTokenInput`; the live
+  tests collect with them. That spend retires the token.
 
 ### The lab chain
 

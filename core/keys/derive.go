@@ -75,7 +75,7 @@ func FundKeyID(c ChannelID, leg uint32) string {
 	return c.String() + " fund " + strconv.FormatUint(uint64(leg), 10)
 }
 
-// ChangeKeyID is "<channel_id> change <leg>": the payer's commitment output 2.
+// ChangeKeyID is "<channel_id> change <leg>": the payer's commitment output 1.
 func ChangeKeyID(c ChannelID, leg uint32) string {
 	return c.String() + " change " + strconv.FormatUint(uint64(leg), 10)
 }
@@ -196,7 +196,7 @@ func AnyonePublicKey(owner *ec.PublicKey, keyID string) (*ec.PublicKey, error) {
 type LegKeys struct {
 	PayerFund   *ec.PublicKey // first key of the 2-of-2
 	PayeeFund   *ec.PublicKey // second key of the 2-of-2
-	PayerChange *ec.PublicKey // commitment output 2
+	PayerChange *ec.PublicKey // commitment output 1
 	PayerRefund *ec.PublicKey // refund output
 }
 

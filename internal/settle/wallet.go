@@ -104,3 +104,77 @@ func SignWalletInputs(tx *transaction.Transaction, d keys.Deriver, ins []WalletI
 	}
 	return nil
 }
+
+// ErrTokenInput refuses a token input that is missing or is not a
+// commitment token locked to the key the deriver says it is.
+var ErrTokenInput = errors.New("settle: invalid token input")
+
+// AddTokenInput appends to tx an input that spends a commitment token
+// (TokenLock): output in.Vout of in.Tx, locked to d's key derived under
+// in.KeyID and in.Counterparty. This is how a payee collects a settlement.
+// It returns the token's value and the input's index for SignTokenInput.
+func AddTokenInput(tx *transaction.Transaction, d keys.Deriver, in WalletInput) (sat uint64, index int, err error) {
+	if tx == nil || d == nil {
+		return 0, 0, fmt.Errorf("%w: nil transaction or deriver", ErrTokenInput)
+	}
+	if in.Tx == nil || int(in.Vout) >= len(in.Tx.Outputs) {
+		return 0, 0, fmt.Errorf("%w: no source output", ErrTokenInput)
+	}
+	src := in.Tx.Outputs[in.Vout]
+	if src.LockingScript == nil {
+		return 0, 0, fmt.Errorf("%w: no source lock", ErrTokenInput)
+	}
+	key, _, err := DecodeTokenLock(*src.LockingScript)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: %w", ErrTokenInput, err)
+	}
+	pub, err := d.DerivePublicKey(in.KeyID, in.Counterparty, true)
+	if err != nil {
+		return 0, 0, err
+	}
+	if !bytes.Equal(key.Compressed(), pub.Compressed()) {
+		return 0, 0, fmt.Errorf("%w: the token is not locked to key %q", ErrTokenInput, in.KeyID)
+	}
+	if src.Satoshis > contract.MaxMoneySat {
+		return 0, 0, fmt.Errorf("%w: value above the money supply", ErrTokenInput)
+	}
+	tx.AddInput(&transaction.TransactionInput{
+		SourceTXID: in.Tx.TxID(), SourceTxOutIndex: in.Vout, SourceTransaction: in.Tx,
+		SequenceNumber: transaction.DefaultSequenceNumber,
+	})
+	return src.Satoshis, len(tx.Inputs) - 1, nil
+}
+
+// SignTokenInput signs input index of the finished tx, an input added by
+// AddTokenInput for in, SIGHASH_ALL|FORKID, with d's key: the unlocking
+// script is <sig||0x41>. It refuses an input that does not spend output
+// in.Vout of in.Tx.
+func SignTokenInput(tx *transaction.Transaction, d keys.Deriver, index int, in WalletInput) error {
+	if tx == nil || d == nil || index < 0 || index >= len(tx.Inputs) {
+		return fmt.Errorf("%w: no input %d", ErrTokenInput, index)
+	}
+	if in.Tx == nil {
+		return fmt.Errorf("%w: no source transaction", ErrTokenInput)
+	}
+	if ti := tx.Inputs[index]; ti.SourceTXID == nil || *ti.SourceTXID != *in.Tx.TxID() || ti.SourceTxOutIndex != in.Vout {
+		return fmt.Errorf("%w: input %d does not spend output %d of %s", ErrTokenInput, index, in.Vout, in.Tx.TxID())
+	}
+	sh, err := tx.CalcInputSignatureHash(uint32(index), SigHash)
+	if err != nil {
+		return err
+	}
+	sig, err := d.SignDigest(in.KeyID, in.Counterparty, sh)
+	if err != nil {
+		return err
+	}
+	der, err := sig.ToDER()
+	if err != nil {
+		return err
+	}
+	u := &script.Script{}
+	if err := u.AppendPushData(append(der, byte(SigHash))); err != nil {
+		return err
+	}
+	tx.Inputs[index].UnlockingScript = u
+	return nil
+}

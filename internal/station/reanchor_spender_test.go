@@ -116,9 +116,9 @@ func TestSettlementLyingSpentBy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The same outputs 0 and 1, and the rest to someone else.
+	// The same output 0, and the rest to someone else.
 	fake := junkSigned(tx)
-	fake.Outputs = append(append([]*transaction.TransactionOutput(nil), tx.Outputs[:2]...), &transaction.TransactionOutput{Satoshis: 1, LockingScript: tx.Outputs[0].LockingScript})
+	fake.Outputs = append(append([]*transaction.TransactionOutput(nil), tx.Outputs[:1]...), &transaction.TransactionOutput{Satoshis: 1, LockingScript: tx.Outputs[0].LockingScript})
 	if *fake.TxID() == *tx.TxID() {
 		t.Fatal("the made-up spender is the settlement")
 	}
@@ -141,7 +141,7 @@ func TestSettlementLyingSpentBy(t *testing.T) {
 }
 
 // TestReanchorByPayerFollowed: the payee's chain view shows the re-anchor
-// with both signatures as the leg's spender, the refund of its output 2 was
+// with both signatures as the leg's spender, the refund of its output 1 was
 // never counter-signed, and no chain has the transaction yet. The payee
 // takes it as the leg's settlement, keeps it, sends it to the chain itself
 // and follows it to the confirmation depth.
@@ -198,7 +198,7 @@ func TestReanchorByPayerFollowed(t *testing.T) {
 }
 
 // TestClaimSpenderSeenLater: the payer mined the re-anchor before it had any
-// refund of output 2, and the payee's chain view does not show it when the
+// refund of output 1, and the payee's chain view does not show it when the
 // payee claims. The claim's commitment is a double spend and waits. When the
 // view shows the spender, with both signatures, it takes the commitment's
 // place as the leg's settlement and is followed.
