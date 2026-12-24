@@ -73,7 +73,9 @@ type Adapter interface {
 
 // Bounds and PoC defaults (not frozen; policy parameters, design section 7).
 const (
-	DefaultMaxKeys     = 4096
+	// DefaultMaxKeys is also the most a Meter takes: a period's leaves are
+	// its touched keys, and a METER_SUMMARY carries no more than this.
+	DefaultMaxKeys     = summary.MaxMeterLeaves
 	DefaultDedupWindow = 1 << 16
 	DefaultMaxAhead    = 4
 	MaxRecordIDLen     = 256
@@ -85,7 +87,8 @@ const (
 // Config configures a Meter.
 type Config struct {
 	Contract *contract.Contract
-	// MaxKeys bounds the leaf keys tracked (DefaultMaxKeys).
+	// MaxKeys bounds the leaf keys tracked (DefaultMaxKeys; a larger value
+	// is taken as DefaultMaxKeys, so every period's summary can be built).
 	MaxKeys int
 	// DedupWindow bounds the remembered record ids (DefaultDedupWindow).
 	DedupWindow int
@@ -97,6 +100,9 @@ type Config struct {
 // Stats count what Ingest did.
 type Stats struct {
 	Accepted, Replayed, Stale, PreStart, Refused, TooFar, SamplesRefused uint64
+	// KeysRefused counts samples of a new key refused because the meter
+	// already tracks MaxKeys keys: their use is not metered here.
+	KeysRefused uint64
 }
 
 // Errors a caller may test for with errors.Is.
@@ -171,7 +177,7 @@ func New(cfg Config) (*Meter, error) {
 		keys:     map[string]*keyState{},
 		seen:     map[string]struct{}{},
 	}
-	if m.maxKeys <= 0 {
+	if m.maxKeys <= 0 || m.maxKeys > DefaultMaxKeys {
 		m.maxKeys = DefaultMaxKeys
 	}
 	if m.maxAhead == 0 {
@@ -239,6 +245,9 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 		ok, err := m.sample(r, s, n, inChannel)
 		if err != nil {
 			m.stats.SamplesRefused++
+			if errors.Is(err, ErrCapacity) {
+				m.stats.KeysRefused++
+			}
 			continue
 		}
 		used = used || ok

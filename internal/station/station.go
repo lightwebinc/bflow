@@ -1073,6 +1073,13 @@ func (s *Station) Ingest(r meter.Reading) (bool, error) {
 		return false, err
 	}
 	s.journal(op{K: opIngest, Read: readingRecOf(r)})
+	if s.m.Stats().KeysRefused > 0 {
+		// The meter tracks as many flows as a summary can carry, over the
+		// channel's life. Use on a flow past that is not metered on this
+		// side and so is never billed. Said once.
+		s.logOnceLocked("meter full", "meter_full",
+			"this side's meter tracks %d flows, the most a METER_SUMMARY carries: use on further flows is not metered here", meter.DefaultMaxKeys)
+	}
 	return ok, nil
 }
 
