@@ -218,7 +218,23 @@ each `pays.state` is locked exclusively too, as `bflow-payer` and
 `bflow-claim` lock theirs, so a second daemon or a payer on the same file
 is refused (exit 2), and it may not lie inside `<state_dir>/payee` (exit
 2). A `pays.state` that cannot be read for any reason but not existing
-exits 1; only a missing one is proposed anew. Each step's error is logged by neighbor; the
+exits 1; only a missing one is proposed anew.
+
+Rotating a neighbor's payer half to a new channel (after both stations
+closed the link): stop the daemon, move the old file's path from
+`pays.state` into `pays.retired`, point `pays.state` at a new path and
+`pays.contract` at the new contract (its `effective_from` differs from the
+old one's, so the old and new links do not mirror each other), and start
+it. Every `pays.retired` file is locked like `pays.state`, restored, paired
+with the paid half it mirrors and stepped, at every start, until every
+period on its ledger is final (a period sent and not yet mined, or
+awaiting the neighbor's proof); the new half is proposed only once all of
+them are final, and the log says when a retired file is final and may
+leave the list. A payer state file to the same neighbor beside
+`pays.state` that is in neither member and has a period not final is
+refused (exit 2): list it in `pays.retired`. `pays.retired` files may not
+lie inside `<state_dir>/payee` either; paths are compared with symbolic
+links resolved. Each step's error is logged by neighbor; the
 other neighbors keep stepping. SIGINT or SIGTERM stops it (exit 0); a bad
 config exits 2. Meters are not wired: readings reach the channels through
 the meter seam.

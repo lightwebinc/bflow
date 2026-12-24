@@ -172,6 +172,10 @@ func TestStationLocksPayerHalf(t *testing.T) {
 	if _, err := station.LockState(r.stPath); !errors.Is(err, station.ErrLocked) {
 		t.Fatalf("bflow-payer's lock: %v", err)
 	}
+	// bflow-payee -state-dir=<state_dir>/payee takes this lock first.
+	if _, err := station.LockStateDir(filepath.Join(r.cfg.StateDir, "payee")); !errors.Is(err, station.ErrLocked) {
+		t.Fatalf("bflow-payee's lock on the payee directory: %v", err)
+	}
 	d.stop()
 	release, err := station.LockState(r.stPath)
 	if err != nil {
@@ -206,6 +210,89 @@ func TestStationPaysStateRefusals(t *testing.T) {
 	log = syncBuf{}
 	if code := run(context.Background(), r.write("loop-host.json", bad), &log); code != 1 || strings.Contains(log.String(), "proposing") {
 		t.Fatalf("stat error: exit %d: %s", code, log.String())
+	}
+}
+
+// withOpenPeriod rewrites a payer state file with one period on its net
+// ledger not final (an await period), as a rotation can leave one behind.
+func withOpenPeriod(t *testing.T, path string) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["snap"].(map[string]any)["net"] = map[string]any{"1": map[string]any{"period": 1, "payer": "b", "state": "await", "doc": "", "root": ""}}
+	b, _ = json.Marshal(m)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestStationRotationGuards: after a rotation (pays.state moved to a new
+// path), the old state file with a period not final must be listed in
+// pays.retired (exit 2 otherwise, nothing proposed); listed, it is
+// restored and must pair with a paid half (here none: exit 2, nothing
+// proposed). A retired half whose ledger is final is said so, and the new
+// half is proposed.
+func TestStationRotationGuards(t *testing.T) {
+	r := newRig(t)
+	d := start(t, r.write("host.json", r.cfg))
+	d.waitFor("neighbor p: connect")
+	d.stop()
+	rot := r.cfg
+	rot.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	pays := *rot.Neighbors[0].Pays
+	pays.State = filepath.Join(r.dir, "x-p-2.json")
+	rot.Neighbors[0].Pays = &pays
+	// The old half is final (nothing metered): listed, it is said so and
+	// the new half is proposed.
+	pays.Retired = []string{r.stPath}
+	ok := start(t, r.write("final.json", rot))
+	ok.waitFor("proposing channel")
+	ok.stop()
+	if !strings.Contains(ok.log.String(), "is final: it may leave pays.retired") {
+		t.Fatalf("final retired: %s", ok.log.String())
+	}
+	if err := os.Remove(pays.State); err != nil {
+		t.Fatal(err)
+	}
+	withOpenPeriod(t, r.stPath)
+	pays.Retired = nil
+	var log syncBuf
+	if code := run(context.Background(), r.write("unlisted.json", rot), &log); code != 2 || !strings.Contains(log.String(), "list it in pays.retired") || strings.Contains(log.String(), "proposing") {
+		t.Fatalf("unlisted: exit %d: %s", code, log.String())
+	}
+	pays.Retired = []string{r.stPath}
+	log = syncBuf{}
+	if code := run(context.Background(), r.write("listed.json", rot), &log); code != 2 || !strings.Contains(log.String(), "paid halves mirror") || strings.Contains(log.String(), "proposing") {
+		t.Fatalf("listed, unpaired: exit %d: %s", code, log.String())
+	}
+}
+
+// TestStationInsideSymlink: a pays.state that reaches the payee channels'
+// directory through a symbolic link is refused.
+func TestStationInsideSymlink(t *testing.T) {
+	r := newRig(t)
+	payee := filepath.Join(r.cfg.StateDir, "payee")
+	if err := os.MkdirAll(payee, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(r.dir, "alias")
+	if err := os.Symlink(payee, link); err != nil {
+		t.Fatal(err)
+	}
+	cfg := r.cfg
+	cfg.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	pays := *cfg.Neighbors[0].Pays
+	pays.State = filepath.Join(link, "x-p.json")
+	cfg.Neighbors[0].Pays = &pays
+	var log syncBuf
+	if code := run(context.Background(), r.write("alias.json", cfg), &log); code != 2 || !strings.Contains(log.String(), "inside") {
+		t.Fatalf("exit %d: %s", code, log.String())
 	}
 }
 

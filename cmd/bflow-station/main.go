@@ -63,6 +63,11 @@ type Pays struct {
 	Contract string `json:"contract"` // proposed when State does not exist yet
 	State    string `json:"state"`
 	Addr     string `json:"addr"` // the neighbor's payment lane
+	// Retired lists earlier payer halves to this neighbor (state files)
+	// whose ledgers may still hold a period not final: each is restored,
+	// locked and stepped until final, and no new half is proposed while
+	// one is not final.
+	Retired []string `json:"retired"`
 }
 
 func main() {
@@ -99,9 +104,14 @@ func run(ctx context.Context, path string, log io.Writer) int {
 	}
 	payeeDir := filepath.Join(cfg.StateDir, "payee")
 	for _, n := range cfg.Neighbors {
-		if n.Pays != nil && inside(payeeDir, n.Pays.State) {
-			say("neighbor %s: pays.state %s is inside %s, the payee channels' directory", n.Name, n.Pays.State, payeeDir)
-			return 2
+		if n.Pays == nil {
+			continue
+		}
+		for _, f := range append([]string{n.Pays.State}, n.Pays.Retired...) {
+			if inside(payeeDir, f) {
+				say("neighbor %s: %s is inside %s, the payee channels' directory", n.Name, f, payeeDir)
+				return 2
+			}
 		}
 	}
 	unlock, err := station.LockStateDir(payeeDir)
@@ -159,31 +169,64 @@ func run(ctx context.Context, path string, log io.Writer) int {
 			}
 		}
 	}()
+	var pending []*proposal
 	for _, n := range cfg.Neighbors {
 		if n.Pays == nil {
 			continue
 		}
 		pc := base
-		pc.Role, pc.StatePath, pc.NetSettle = contract.RolePayer, n.Pays.State, true
+		pc.Role, pc.NetSettle = contract.RolePayer, true
 		pc.Wallet = &station.LabWallet{D: d, F: faucet}
-		// The payer half's state file is this process's alone while it
+		// Every payer half's state file is this process's alone while it
 		// runs (as for bflow-payer and bflow-claim): two processes on one
 		// file would each fund and sign over the other.
-		release, err := station.LockState(n.Pays.State)
-		if err != nil {
-			say("neighbor %s: %v", n.Name, err)
-			return 2
+		for _, f := range append([]string{n.Pays.State}, n.Pays.Retired...) {
+			release, err := station.LockState(f)
+			if err != nil {
+				say("neighbor %s: %s: %v", n.Name, f, err)
+				return 2
+			}
+			defer release()
 		}
-		defer release()
-		var st *station.Station
+		if code := unlisted(n, say); code != 0 {
+			return code
+		}
+		var waiting []*station.Station
+		for _, f := range n.Pays.Retired {
+			rc := pc
+			rc.StatePath = f
+			old, err := station.Restore(ctx, rc)
+			if err != nil {
+				say("neighbor %s: retired %s: %v", n.Name, f, err)
+				return 1
+			}
+			if station.LedgerFinal(old) {
+				say("neighbor %s: retired %s is final: it may leave pays.retired", n.Name, f)
+				continue
+			}
+			if err := h.Retire(n.Name, old); err != nil {
+				say("neighbor %s: retired %s: %v", n.Name, f, err)
+				return 2
+			}
+			say("neighbor %s: stepping retired channel %s until it is final", n.Name, old.Channel())
+			waiting = append(waiting, old)
+			halves = append(halves, &half{name: n.Name, addr: n.Pays.Addr, st: old})
+		}
+		pc.StatePath = n.Pays.State
 		_, serr := os.Stat(n.Pays.State)
 		switch {
 		case serr == nil:
-			if st, err = station.Restore(ctx, pc); err != nil {
+			st, err := station.Restore(ctx, pc)
+			if err != nil {
 				say("neighbor %s: resume: %v", n.Name, err)
 				return 1
 			}
 			say("neighbor %s: resumed channel %s", n.Name, st.Channel())
+			if err := h.Attach(n.Name, st); err != nil {
+				say("%v", err)
+				return 2
+			}
+			halves = append(halves, &half{name: n.Name, addr: n.Pays.Addr, st: st})
 		case !errors.Is(serr, fs.ErrNotExist):
 			say("neighbor %s: state: %v", n.Name, serr)
 			return 1
@@ -192,17 +235,38 @@ func run(ctx context.Context, path string, log io.Writer) int {
 				say("neighbor %s: contract: %v", n.Name, err)
 				return 2
 			}
-			if st, err = station.NewPayer(pc); err != nil {
-				say("neighbor %s: %v", n.Name, err)
+			pending = append(pending, &proposal{name: n.Name, addr: n.Pays.Addr, cfg: pc, waiting: waiting})
+		}
+	}
+	// propose makes each new payer half whose retired halves are all final.
+	propose := func() int {
+		var still []*proposal
+		for _, p := range pending {
+			if !p.ready() {
+				if !p.said {
+					say("neighbor %s: the new payer half waits for its retired halves to be final", p.name)
+					p.said = true
+				}
+				still = append(still, p)
+				continue
+			}
+			st, err := station.NewPayer(p.cfg)
+			if err != nil {
+				say("neighbor %s: %v", p.name, err)
 				return 2
 			}
-			say("neighbor %s: proposing channel %s", n.Name, st.Channel())
+			say("neighbor %s: proposing channel %s", p.name, st.Channel())
+			if err := h.Attach(p.name, st); err != nil {
+				say("%v", err)
+				return 2
+			}
+			halves = append(halves, &half{name: p.name, addr: p.addr, st: st})
 		}
-		if err := h.Attach(n.Name, st); err != nil {
-			say("%v", err)
-			return 2
-		}
-		halves = append(halves, &half{name: n.Name, addr: n.Pays.Addr, st: st})
+		pending = still
+		return 0
+	}
+	if code := propose(); code != 0 {
+		return code
 	}
 	if err := h.Server().Listen(cfg.Listen); err != nil {
 		say("%v", err)
@@ -234,6 +298,9 @@ func run(ctx context.Context, path string, log io.Writer) int {
 		if err := h.Step(ctx); err != nil {
 			say("%v", err)
 		}
+		if code := propose(); code != 0 {
+			return code
+		}
 		select {
 		case <-ctx.Done():
 			say("stopped")
@@ -243,10 +310,81 @@ func run(ctx context.Context, path string, log io.Writer) int {
 	}
 }
 
-// inside reports whether path lies in dir.
+// proposal is a new payer half waiting for its retired halves.
+type proposal struct {
+	name, addr string
+	cfg        station.Config
+	waiting    []*station.Station
+	said       bool
+}
+
+func (p *proposal) ready() bool {
+	for _, st := range p.waiting {
+		if !station.LedgerFinal(st) {
+			return false
+		}
+	}
+	return true
+}
+
+// unlisted refuses a payer state file to this neighbor, beside pays.state,
+// that is neither pays.state nor in pays.retired and still has a period
+// not final: the daemon would not step it, and its period would be lost.
+func unlisted(n Neighbor, say func(string, ...any)) int {
+	k, err := keys.ParsePubKeyHex(n.Key)
+	if err != nil {
+		say("neighbor %s: %v", n.Name, err)
+		return 2
+	}
+	key := keys.PubKeyHex(k)
+	listed := map[string]bool{}
+	for _, f := range append([]string{n.Pays.State}, n.Pays.Retired...) {
+		if a, err := filepath.Abs(f); err == nil {
+			listed[a] = true
+		}
+	}
+	dir := filepath.Dir(n.Pays.State)
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		say("neighbor %s: %v", n.Name, err)
+		return 1
+	}
+	for _, e := range ents {
+		f, _ := filepath.Abs(filepath.Join(dir, e.Name()))
+		if e.IsDir() || !strings.HasSuffix(f, ".json") || listed[f] {
+			continue
+		}
+		role, payee, open, err := station.StateNet(f)
+		if err != nil || role != contract.RolePayer || payee != key || open == 0 {
+			continue
+		}
+		say("neighbor %s: %s pays this neighbor and has %d periods not final: list it in pays.retired", n.Name, f, open)
+		return 2
+	}
+	return 0
+}
+
+// resolve is path with its directory's symbolic links resolved (the file
+// itself may not exist yet).
+func resolve(path string) (string, error) {
+	a, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if r, err := filepath.EvalSymlinks(a); err == nil {
+		return r, nil
+	}
+	dir, err := resolve(filepath.Dir(a)) // ends at the root, which resolves
+	if err != nil {
+		return a, err
+	}
+	return filepath.Join(dir, filepath.Base(a)), nil
+}
+
+// inside reports whether path lies in dir, symbolic links resolved.
 func inside(dir, path string) bool {
-	a, err1 := filepath.Abs(dir)
-	b, err2 := filepath.Abs(path)
+	a, err1 := resolve(dir)
+	b, err2 := resolve(path)
 	if err1 != nil || err2 != nil {
 		return false
 	}

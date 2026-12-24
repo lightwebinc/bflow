@@ -91,8 +91,11 @@ owed period settles by its own close: a net-settle paid half closes only
 with its payer half (`Sovereign.closeIfPaid`, once every period through
 the close's final period is recorded and none is still to be built), and
 a period still sent or awaiting its proof then finishes on the old link,
-which the host keeps stepping as retired (`NeighborView.Retired`) until
-its ledger is final.
+which the host keeps stepping as retired (`NeighborView.Retired`, each
+with its open periods and their states) until its ledger is final; a
+process hands a retired half back after a restart with `Host.Retire`
+(`bflow-station`: `pays.retired`). One neighbor's net steps run one at a
+time.
 
 ## Stations
 

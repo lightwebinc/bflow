@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,6 +72,9 @@ type star struct {
 	custConn *Link
 	custCum  map[string]uint64
 	period   uint64
+	// retired: earlier payer halves to P1, X's and P1's, rotated out
+	// (TestHostRotation); started, restarted and retired with the star.
+	retired []*starHalf
 }
 
 var starPeers = []string{"p1", "p2"}
@@ -184,6 +188,16 @@ func (s *star) start() {
 			s.t.Fatal(err)
 		}
 	}
+	for _, hf := range s.retired {
+		var err error
+		if hf.conn, err = hf.payer.Connect(s.ctx, hf.to.h.Server().Addr()); err != nil {
+			s.t.Fatal(err)
+		}
+		s.t.Cleanup(hf.conn.Close)
+		if err := s.hostOf(hf).Retire(s.neighborOf(hf), hf.payer); err != nil {
+			s.t.Fatal(err)
+		}
+	}
 	var err error
 	if s.custConn, err = s.cust.Connect(s.ctx, s.x.h.Server().Addr()); err != nil {
 		s.t.Fatal(err)
@@ -192,10 +206,26 @@ func (s *star) start() {
 	s.step()
 }
 
+// hostOf is the host a payer half belongs to; neighborOf the neighbor name
+// it pays there.
+func (s *star) hostOf(hf *starHalf) *Host {
+	if hf.to == s.x {
+		return s.p["p1"].h
+	}
+	return s.x.h
+}
+
+func (s *star) neighborOf(hf *starHalf) string {
+	if hf.to == s.x {
+		return "x"
+	}
+	return hf.to.name
+}
+
 // restart stops every process and starts it again from its state files.
 func (s *star) restart() {
 	s.t.Helper()
-	for _, hf := range s.halves() {
+	for _, hf := range append(s.halves(), s.retired...) {
 		hf.conn.Close()
 	}
 	s.custConn.Close()
@@ -203,7 +233,7 @@ func (s *star) restart() {
 		n.h.Close()
 	}
 	var err error
-	for _, hf := range s.halves() {
+	for _, hf := range append(s.halves(), s.retired...) {
 		if hf.payer, err = Restore(s.ctx, hf.pcfg); err != nil {
 			s.t.Fatal(err)
 		}
@@ -251,7 +281,7 @@ func (s *star) quiesce() {
 		}
 		g.links = append(g.links, l)
 	}
-	for _, hf := range s.halves() {
+	for _, hf := range append(s.halves(), s.retired...) {
 		add(hf.conn, hf.to.h.Server())
 	}
 	add(s.custConn, s.x.h.Server())
@@ -702,7 +732,7 @@ func TestHostClosedHalfRetires(t *testing.T) {
 	retired := func() int {
 		for _, v := range s.x.h.Neighbors() {
 			if v.Name == "p1" {
-				return v.Retired
+				return len(v.Retired)
 			}
 		}
 		return -1
@@ -719,6 +749,149 @@ func TestHostClosedHalfRetires(t *testing.T) {
 	}
 	if sv, ok := s.x.h.Link("p1"); !ok || sv.Paid.Channel() != py.Channel() || sv.Pays != np {
 		t.Fatal("the new halves are not paired")
+	}
+}
+
+// rotate replaces a payer half with a new one on a fresh channel and state
+// file, its contract effective from start (so the old and new links do not
+// mirror each other), attached where the old one was; the old half is kept
+// as retired.
+func (s *star) rotate(hf *starHalf, start time.Time) *starHalf {
+	s.t.Helper()
+	c := renewed(s.t, hf.c)
+	c.EffectiveFrom = canon.FormatTime(start)
+	pcfg := hf.pcfg
+	pcfg.Contract = c
+	pcfg.StatePath = strings.TrimSuffix(hf.pcfg.StatePath, ".json") + "-2.json"
+	py, err := NewPayer(pcfg)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	nh := &starHalf{link: hf.link, c: c, pcfg: pcfg, payer: py, to: hf.to}
+	if err := s.hostOf(hf).Attach(s.neighborOf(hf), py); err != nil {
+		s.t.Fatal(err)
+	}
+	s.retired = append(s.retired, hf)
+	return nh
+}
+
+// TestHostRotation: P1 pays its period-1 debt to X, and the payment is not
+// mined yet (P1: sent, X: awaiting the proof) when both close the link.
+// Each station rotates its payer half to a new channel; the old links are
+// retired. Eight concurrent net steps of one neighbor are safe; a retired
+// link added while a step holds the list is kept. After a restart of every
+// process, with the old halves retired from their state files, the
+// payment is mined and the old period settles on both stations through
+// the retired links' own steps.
+func TestHostRotation(t *testing.T) {
+	t.Parallel()
+	s := newStar(t, nil)
+	p1in := s.in["p1"].payer
+	p1in.mu.Lock()
+	p1in.cfg.Policy.MineOnBroadcast = false
+	p1in.mu.Unlock()
+	s.next(map[string]uint64{"link-p1-x": 900_000}, 1_000_000)
+	x, _ := s.x.h.Link("p1")
+	q, _ := s.p["p1"].h.Link("x")
+	for _, sv := range []Sovereign{x, q} {
+		if err := sv.Close(s.ctx, "rotate"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.next(map[string]uint64{}, 1_000_000)
+	open := func(sv Sovereign) map[uint64]string {
+		sv.Pays.mu.Lock()
+		defer sv.Pays.mu.Unlock()
+		out := map[uint64]string{}
+		for p, r := range sv.Pays.snap.Net {
+			out[p] = r.State
+		}
+		return out
+	}
+	if !x.Pays.Info().Closed || !q.Pays.Info().Closed || open(x)[1] != netAwait || open(q)[1] != netSent {
+		t.Fatalf("before the rotation: closed %v %v, X %v, P1 %v", x.Pays.Info().Closed, q.Pays.Info().Closed, open(x), open(q))
+	}
+	start, _, _ := summary.PeriodBounds(s.out["p1"].c, s.period+1)
+	s.out["p1"] = s.rotate(s.out["p1"], start)
+	s.in["p1"] = s.rotate(s.in["p1"], start)
+	for _, hf := range []*starHalf{s.out["p1"], s.in["p1"]} {
+		var err error
+		if hf.conn, err = hf.payer.Connect(s.ctx, hf.to.h.Server().Addr()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(hf.conn.Close)
+	}
+	s.quiesce()
+	view := func() []RetiredView {
+		for _, v := range s.x.h.Neighbors() {
+			if v.Name == "p1" {
+				return v.Retired
+			}
+		}
+		return nil
+	}
+	if rv := view(); len(rv) != 1 || rv[0].Open[1] != netAwait || rv[0].Pays != x.Pays.Channel().String() {
+		t.Fatalf("X's retired links: %+v", rv)
+	}
+	// Eight net steps of one neighbor at once.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.x.h.StepNeighbor(s.ctx, "p1"); err != nil && !errors.Is(err, ErrNotYet) {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	s.quiesce()
+	// A retired link added while a step holds the list is kept.
+	h := s.x.h
+	h.midStep = func(string) {
+		h.mu.Lock()
+		n := h.byName["p1"]
+		n.retired = append(n.retired, n.retired[0])
+		h.mu.Unlock()
+	}
+	_ = h.StepNeighbor(s.ctx, "p1")
+	h.midStep = nil
+	if rv := view(); len(rv) != 2 {
+		t.Fatalf("an addition during the step was lost: %d", len(rv))
+	}
+	h.mu.Lock()
+	h.byName["p1"].retired = h.byName["p1"].retired[:1]
+	h.mu.Unlock()
+	s.quiesce()
+
+	s.restart()
+	if rv := view(); len(rv) != 1 || rv[0].Open[1] != netAwait {
+		t.Fatalf("after the restart: %+v", rv)
+	}
+	if _, err := s.chain.Mine(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20 && (len(view()) > 0 || !LedgerFinal(s.retired[1].payer)); i++ {
+		s.mine(1)
+	}
+	if rv := view(); len(rv) != 0 {
+		t.Fatalf("the old period did not settle on X: %+v", rv)
+	}
+	if !LedgerFinal(s.retired[1].payer) {
+		t.Fatal("the old period did not settle on P1")
+	}
+	for _, hf := range s.retired {
+		hf.payer.mu.Lock()
+		var st string
+		for _, r := range hf.payer.snap.NetDone {
+			if r.Period == 1 {
+				st = r.State
+			}
+		}
+		hf.payer.mu.Unlock()
+		if st != netSettled {
+			t.Fatalf("%s: period 1 %q", hf.link, st)
+		}
 	}
 }
 
