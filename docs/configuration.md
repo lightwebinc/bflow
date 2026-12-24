@@ -55,7 +55,7 @@ Three rules hold for every command:
 
 | Flag | Default | Notes |
 | --- | --- | --- |
-| `-key-file` | none | identity private key: one line of 64 lowercase hex characters (32 bytes), file at most 256 bytes. Not on `bflow-agent`, which holds no private key |
+| `-key-file` | none | identity private key: one line of 64 lowercase hex characters (32 bytes), file at most 256 bytes, mode 0600 or tighter (a file group or others may read or write is refused). Not on `bflow-agent`, which holds no private key |
 | `-lab-key` | none | LAB ONLY: a deterministic lab identity from a label (`payer`, `payee`, ...). Give `-key-file` or `-lab-key`, never both, never neither. Not on `bflow-agent` |
 | `-chain` | `127.0.0.1:18332`; none on the agent | the lab chain API (`bflow-sim chain`). The payer also takes every deposit from its faucet (coinbase: only on the synthetic lab chain, for development and tests). Optional on the agent, where it is the header source for the refund window. Not with `-header-source` |
 | `-header-source`, `-regtest` | none | run on a real chain: see [A real chain](#a-real-chain) |
@@ -212,8 +212,13 @@ only. `-config` names a JSON host file (unknown members are refused):
 payer half (its contract is proposed when its state file does not exist
 yet; otherwise the state file is restored). `schedule_ref` pins the rate a
 neighbor's contracts must carry; `key_file`, `session` and `schedules` are
-as for the other daemons. The payee channels live in `<state_dir>/payee`,
-locked while the daemon runs. Each step's error is logged by neighbor; the
+as for the other daemons (a key file must be mode 0600 or tighter). The
+payee channels live in `<state_dir>/payee`, locked while the daemon runs;
+each `pays.state` is locked exclusively too, as `bflow-payer` and
+`bflow-claim` lock theirs, so a second daemon or a payer on the same file
+is refused (exit 2), and it may not lie inside `<state_dir>/payee` (exit
+2). A `pays.state` that cannot be read for any reason but not existing
+exits 1; only a missing one is proposed anew. Each step's error is logged by neighbor; the
 other neighbors keep stepping. SIGINT or SIGTERM stops it (exit 0); a bad
 config exits 2. Meters are not wired: readings reach the channels through
 the meter seam.

@@ -18,9 +18,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -95,7 +97,14 @@ func run(ctx context.Context, path string, log io.Writer) int {
 			return 2
 		}
 	}
-	unlock, err := station.LockStateDir(cfg.StateDir)
+	payeeDir := filepath.Join(cfg.StateDir, "payee")
+	for _, n := range cfg.Neighbors {
+		if n.Pays != nil && inside(payeeDir, n.Pays.State) {
+			say("neighbor %s: pays.state %s is inside %s, the payee channels' directory", n.Name, n.Pays.State, payeeDir)
+			return 2
+		}
+	}
+	unlock, err := station.LockStateDir(payeeDir)
 	if err != nil {
 		say("%v", err)
 		return 2
@@ -126,7 +135,7 @@ func run(ctx context.Context, path string, log io.Writer) int {
 	}
 	base := station.Config{Deriver: d, Schedules: sch, Chain: client, Session: cfg.Session,
 		Policy: station.Policy{MineOnBroadcast: cfg.LabMine}, Log: logEv}
-	hc := station.HostConfig{StateDir: filepath.Join(cfg.StateDir, "payee"), Payee: base}
+	hc := station.HostConfig{StateDir: payeeDir, Payee: base}
 	hc.Payee.Board = enforce.NewBoard(enforce.Throttle{}, time.Now)
 	for _, n := range cfg.Neighbors {
 		k, err := keys.ParsePubKeyHex(n.Key)
@@ -157,14 +166,28 @@ func run(ctx context.Context, path string, log io.Writer) int {
 		pc := base
 		pc.Role, pc.StatePath, pc.NetSettle = contract.RolePayer, n.Pays.State, true
 		pc.Wallet = &station.LabWallet{D: d, F: faucet}
+		// The payer half's state file is this process's alone while it
+		// runs (as for bflow-payer and bflow-claim): two processes on one
+		// file would each fund and sign over the other.
+		release, err := station.LockState(n.Pays.State)
+		if err != nil {
+			say("neighbor %s: %v", n.Name, err)
+			return 2
+		}
+		defer release()
 		var st *station.Station
-		if _, err := os.Stat(n.Pays.State); err == nil {
-			st, err = station.Restore(ctx, pc)
-			if err != nil {
+		_, serr := os.Stat(n.Pays.State)
+		switch {
+		case serr == nil:
+			if st, err = station.Restore(ctx, pc); err != nil {
 				say("neighbor %s: resume: %v", n.Name, err)
 				return 1
 			}
-		} else {
+			say("neighbor %s: resumed channel %s", n.Name, st.Channel())
+		case !errors.Is(serr, fs.ErrNotExist):
+			say("neighbor %s: state: %v", n.Name, serr)
+			return 1
+		default:
 			if pc.Contract, err = station.LoadContract(n.Pays.Contract); err != nil {
 				say("neighbor %s: contract: %v", n.Name, err)
 				return 2
@@ -173,6 +196,7 @@ func run(ctx context.Context, path string, log io.Writer) int {
 				say("neighbor %s: %v", n.Name, err)
 				return 2
 			}
+			say("neighbor %s: proposing channel %s", n.Name, st.Channel())
 		}
 		if err := h.Attach(n.Name, st); err != nil {
 			say("%v", err)
@@ -194,6 +218,7 @@ func run(ctx context.Context, path string, log io.Writer) int {
 				case <-x.link.Done():
 					x.link.Close()
 					x.link = nil
+					say("neighbor %s: lane closed, redialing", x.name)
 				default:
 				}
 			}
@@ -201,6 +226,8 @@ func run(ctx context.Context, path string, log io.Writer) int {
 				if x.link, err = x.st.Connect(ctx, x.addr); err != nil {
 					say("neighbor %s: connect: %v", x.name, err)
 					x.link = nil
+				} else {
+					say("neighbor %s: connected to %s", x.name, x.addr)
 				}
 			}
 		}
@@ -214,6 +241,17 @@ func run(ctx context.Context, path string, log io.Writer) int {
 		case <-t.C:
 		}
 	}
+}
+
+// inside reports whether path lies in dir.
+func inside(dir, path string) bool {
+	a, err1 := filepath.Abs(dir)
+	b, err2 := filepath.Abs(path)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(a, b)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // load reads and checks the host config file.

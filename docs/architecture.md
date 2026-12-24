@@ -85,8 +85,14 @@ others still step, and one neighbor's lapse throttles only that neighbor
 (the feed is by payer, and each neighbor pays with its own key). A paid
 half that closes alone stays paired until the neighbor opens a new net
 channel, which then pairs without a restart; a new net channel whose
-period terms differ from the attached payer half's is refused at the door
-(`terms_not_mirror_of_payer_half`).
+period terms differ from the attached, open payer half's is refused at the
+door (`terms_not_mirror_of_payer_half`). At a re-pair the old link's last
+owed period settles by its own close: a net-settle paid half closes only
+with its payer half (`Sovereign.closeIfPaid`, once every period through
+the close's final period is recorded and none is still to be built), and
+a period still sent or awaiting its proof then finishes on the old link,
+which the host keeps stepping as retired (`NeighborView.Retired`) until
+its ledger is final.
 
 ## Stations
 

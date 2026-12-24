@@ -662,6 +662,66 @@ func TestHostRepairAfterPaidCloses(t *testing.T) {
 	}
 }
 
+// TestHostClosedHalfRetires: once both halves of P1's link have closed,
+// the closed payer half is no longer the mirror a new net channel must
+// match; a new payer half attached in its place retires the old link,
+// which the host keeps stepping while its ledger has a period not final.
+func TestHostClosedHalfRetires(t *testing.T) {
+	t.Parallel()
+	s := newStar(t, nil)
+	oldPays, oldPaid := s.out["p1"].payer, s.in["p1"].paid(t)
+	for _, st := range []*Station{oldPays, oldPaid} {
+		st.mu.Lock()
+		st.snap.Closed = true
+		st.mu.Unlock()
+	}
+	other := renewed(t, s.in["p1"].c)
+	other.Settlement.IntervalSec *= 2
+	py, got, why := s.propose(s.x.h, s.p["p1"].d, other, nil)
+	if got != StatusAccepted {
+		t.Fatalf("terms after the payer half closed: %s %q", got, why)
+	}
+	// An open period on the old ledger keeps the old link stepping.
+	oldPays.mu.Lock()
+	if oldPays.snap.Net == nil {
+		oldPays.snap.Net = map[uint64]*netRec{}
+	}
+	oldPays.snap.Net[99] = &netRec{Period: 99, State: netAwait}
+	oldPays.mu.Unlock()
+	nc := renewed(t, s.out["p1"].c)
+	nc.Settlement.IntervalSec = other.Settlement.IntervalSec
+	pc := s.out["p1"].pcfg
+	pc.Contract, pc.StatePath = nc, ""
+	np, err := NewPayer(pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.x.h.Attach("p1", np); err != nil {
+		t.Fatal(err)
+	}
+	retired := func() int {
+		for _, v := range s.x.h.Neighbors() {
+			if v.Name == "p1" {
+				return v.Retired
+			}
+		}
+		return -1
+	}
+	if n := retired(); n != 1 {
+		t.Fatalf("retired %d", n)
+	}
+	oldPays.mu.Lock()
+	delete(oldPays.snap.Net, 99)
+	oldPays.mu.Unlock()
+	_ = s.x.h.StepNeighbor(s.ctx, "p1")
+	if n := retired(); n != 0 {
+		t.Fatalf("retired %d once final", n)
+	}
+	if sv, ok := s.x.h.Link("p1"); !ok || sv.Paid.Channel() != py.Channel() || sv.Pays != np {
+		t.Fatal("the new halves are not paired")
+	}
+}
+
 // TestHostAttachFresh: on a host with nothing attached, Attach refuses
 // another neighbor's half, another station's half and a prepay half.
 func TestHostAttachFresh(t *testing.T) {

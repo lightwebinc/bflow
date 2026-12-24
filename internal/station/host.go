@@ -72,7 +72,10 @@ type hostNeighbor struct {
 	key  string
 	pays *Station // this station pays the neighbor (net-settle only)
 	paid string   // channel id of the paired paid half (net-settle)
-	err  error    // the last step's error
+	// retired: earlier links of this neighbor whose ledger still has a
+	// period not final (sent, awaiting a proof); stepped until it is.
+	retired []Sovereign
+	err     error // the last step's error
 }
 
 // Host is a station with many channels. Safe for concurrent use; Step and
@@ -189,7 +192,7 @@ func (h *Host) admit(c *contract.Contract) string {
 	if c.NetSettle() && len(h.openNet(n.key)) > 0 {
 		return RefuseNeighborHasOpen
 	}
-	if c.NetSettle() && pays != nil && periodTermsDiffer(pays.Contract(), c) != "" {
+	if c.NetSettle() && pays != nil && !pays.Info().Closed && periodTermsDiffer(pays.Contract(), c) != "" {
 		return RefuseTermsNotMirror
 	}
 	return ""
@@ -244,6 +247,9 @@ func (h *Host) Attach(name string, pays *Station) error {
 		return fmt.Errorf("%w: neighbor %s: an open payer half is attached", ErrConfig, name)
 	}
 	if n.pays != pays {
+		if old := h.sv.Station(n.paid); n.pays != nil && old != nil && !ledgerFinal(n.pays) {
+			n.retired = append(n.retired, Sovereign{Pays: n.pays, Paid: old})
+		}
 		n.paid = ""
 	}
 	n.pays = pays
@@ -317,14 +323,33 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 		return nil
 	}
 	sv, err := h.pair(n)
+	retired := append([]Sovereign(nil), n.retired...)
 	h.mu.Unlock()
 	if err == nil {
 		err = sv.Step(ctx)
 	}
+	var keep []Sovereign
+	for _, old := range retired {
+		if rerr := old.Step(ctx); rerr != nil && err == nil {
+			err = fmt.Errorf("retired link %s: %w", old.Pays.Channel(), rerr)
+		}
+		if !ledgerFinal(old.Pays) {
+			keep = append(keep, old)
+		}
+	}
 	h.mu.Lock()
 	n.err = err
+	n.retired = append(keep, n.retired[len(retired):]...) // an Attach meanwhile may have added one
 	h.mu.Unlock()
 	return err
+}
+
+// ledgerFinal reports whether every period on a payer half's net ledger is
+// final.
+func ledgerFinal(s *Station) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.snap.Net) == 0
 }
 
 // Step is one period step of the whole station: every channel's step, then
@@ -394,6 +419,7 @@ type NeighborView struct {
 	Discipline string
 	Pays       string   // channel id of this station's payer half ("" for none)
 	Paid       []string // ids of the open channels the neighbor pays this station on
+	Retired    int      // earlier links still stepped until their ledgers are final
 	LastErr    string
 }
 
@@ -413,6 +439,7 @@ func (h *Host) Neighbors() []NeighborView {
 				v.Paid = append(v.Paid, st.Channel().String())
 			}
 		}
+		v.Retired = len(n.retired)
 		if n.err != nil {
 			v.LastErr = n.err.Error()
 		}
