@@ -117,8 +117,8 @@ func TestRev6MeterFullAtSummaryLimit(t *testing.T) {
 	if n := countEvents(q, "summary_failed", ""); n != 0 {
 		t.Fatalf("%d summary_failed events", n)
 	}
-	if got := q.m.Closed(); got != 1 {
-		t.Fatalf("meter closed %d periods", got)
+	if n := countEvents(q, "meter_summary", fmt.Sprintf("period 1 closed: %d leaves", summary.MaxMeterLeaves)); n != 1 {
+		t.Fatalf("%d meter_summary events for a full period", n)
 	}
 }
 

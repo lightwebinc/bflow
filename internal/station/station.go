@@ -1120,7 +1120,12 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 			return
 		}
 		body, err := ms.Encode()
+		if err == nil && len(body) > summary.MaxMeterBytes {
+			err = fmt.Errorf("body of %d bytes, at most %d", len(body), summary.MaxMeterBytes)
+		}
 		if err != nil {
+			s.logOnceLocked(fmt.Sprintf("meter summary %d", n), "summary_failed",
+				"period %d: this side's METER_SUMMARY cannot be built (%v): the period is never reconciled", n, err)
 			return
 		}
 		env, err := lane.Seal(lane.DeriverSigner{D: s.cfg.Deriver}, s.ch, lane.TypeMeterSummary, s.snap.OutSeq+1, now, body)
