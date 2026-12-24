@@ -8,7 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
 	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/leaf"
 	"github.com/lightwebinc/bflow/internal/settle"
 )
@@ -159,6 +163,44 @@ func TestAuditFindings(t *testing.T) {
 			settlementsOf(m)[0].(map[string]any)["txid"] = funding
 		})
 		find(t, p, "settlement 1")
+	})
+	t.Run("a settlement with three outputs", func(t *testing.T) {
+		// A mined transaction with one input and settlement 1's own
+		// commitment token as output 0, and two more outputs.
+		id, err := chainhash.NewHashFromHex(r.payer.Info().Settlements[0].Txid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		real, err := r.chain.Transaction(*id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := keys.LabDeriver("three outputs")
+		pub, _ := d.DerivePublicKey("coin", keys.Anyone(), true)
+		coin, err := r.chain.FundKey(pub, 50_000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := []settle.WalletInput{{Tx: coin, Vout: 0, KeyID: "coin", Counterparty: keys.Anyone()}}
+		tx := transaction.NewTransaction()
+		_, pubs, err := settle.AddWalletInputs(tx, d, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, _ := settle.P2PKH(pub)
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: real.Outputs[0].Satoshis, LockingScript: real.Outputs[0].LockingScript})
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: 1_000, LockingScript: lock})
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: 1_000, LockingScript: lock})
+		if err := settle.SignWalletInputs(tx, d, in, pubs); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.chain.SubmitAndMine(tx); err != nil {
+			t.Fatal(err)
+		}
+		p := editState(t, r.payeeState(), func(m map[string]any) {
+			settlementsOf(m)[0].(map[string]any)["txid"] = tx.TxID().String()
+		})
+		find(t, p, "not a settlement: 1 inputs, 3 outputs")
 	})
 	t.Run("a transaction the chain does not have", func(t *testing.T) {
 		p := editState(t, r.payeeState(), func(m map[string]any) {

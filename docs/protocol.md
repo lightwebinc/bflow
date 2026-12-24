@@ -925,7 +925,9 @@ strict key gate, and the payload must carry version `0x03`. Another length,
 another push form, a trailing byte, `OP_2DROP` in place of `OP_DROP`,
 another payload version, or an `OP_FALSE OP_RETURN` data output is refused
 (tested). go-sdk's PushDrop reader reads the same key and the same single
-field from the lock (tested).
+field from the lock (tested). A station's state file holds settlements in
+this form under state version 2; a file of another version is refused when
+it is loaded (tested).
 
 The payload is 104 bytes, DESIGN's field list (design 3.12 R4, design
 decision F1): `"PPF"`, version `0x03`, the contract hash (32), seq (4,

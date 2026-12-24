@@ -247,6 +247,21 @@ func TestTokenSpend(t *testing.T) {
 		t.Fatalf("not a token: %v", err)
 	}
 
+	// SignTokenInput refuses an input that does not spend the token named:
+	// another output of the same transaction, and another transaction.
+	if err := SignTokenInput(tx, payee, 0, WalletInput{Tx: net, Vout: 1, KeyID: in.KeyID, Counterparty: in.Counterparty}); !errors.Is(err, ErrTokenInput) {
+		t.Fatalf("another output: %v", err)
+	}
+	if err := SignTokenInput(tx, payee, 0, WalletInput{Tx: coin.Tx, Vout: 0, KeyID: in.KeyID, Counterparty: in.Counterparty}); !errors.Is(err, ErrTokenInput) {
+		t.Fatalf("another transaction: %v", err)
+	}
+	if err := SignTokenInput(tx, payee, 1, in); !errors.Is(err, ErrTokenInput) {
+		t.Fatalf("no such input: %v", err)
+	}
+	if err := SignTokenInput(tx, payee, 0, WalletInput{Vout: 0, KeyID: in.KeyID, Counterparty: in.Counterparty}); !errors.Is(err, ErrTokenInput) {
+		t.Fatalf("no source transaction: %v", err)
+	}
+
 	// The payee's signature over a different transaction fails: the same
 	// unlocking script on a spend that pays another amount, or elsewhere.
 	other := tokenSpend(t, payee, in, 7_399)

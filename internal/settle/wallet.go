@@ -147,10 +147,17 @@ func AddTokenInput(tx *transaction.Transaction, d keys.Deriver, in WalletInput) 
 
 // SignTokenInput signs input index of the finished tx, an input added by
 // AddTokenInput for in, SIGHASH_ALL|FORKID, with d's key: the unlocking
-// script is <sig||0x41>.
+// script is <sig||0x41>. It refuses an input that does not spend output
+// in.Vout of in.Tx.
 func SignTokenInput(tx *transaction.Transaction, d keys.Deriver, index int, in WalletInput) error {
 	if tx == nil || d == nil || index < 0 || index >= len(tx.Inputs) {
 		return fmt.Errorf("%w: no input %d", ErrTokenInput, index)
+	}
+	if in.Tx == nil {
+		return fmt.Errorf("%w: no source transaction", ErrTokenInput)
+	}
+	if ti := tx.Inputs[index]; ti.SourceTXID == nil || *ti.SourceTXID != *in.Tx.TxID() || ti.SourceTxOutIndex != in.Vout {
+		return fmt.Errorf("%w: input %d does not spend output %d of %s", ErrTokenInput, index, in.Vout, in.Tx.TxID())
 	}
 	sh, err := tx.CalcInputSignatureHash(uint32(index), SigHash)
 	if err != nil {

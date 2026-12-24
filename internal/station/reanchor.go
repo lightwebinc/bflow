@@ -515,8 +515,8 @@ func (s *Station) byPayerLocked(ctx context.Context, p pendingTx, by *transactio
 
 // settledElsewhereLocked looks at what the chain view says spent the input
 // of a settlement the chain will not take. When the spender pays the payee
-// exactly what this settlement pays (the same output 0 and the same payload
-// output) and carries both signatures of the leg's 2-of-2 (so the chain has
+// exactly what this settlement pays (the same output 0, the commitment token:
+// the same amount, key and payload) and carries both signatures of the leg's 2-of-2 (so the chain has
 // it or takes it), the leg is settled by it and the payee is whole: it is a
 // re-anchor of the same commitment that the payer broadcast. It takes the
 // place of the payee's settlement on file, and is sent to the chain and

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"math/rand/v2"
+	"strings"
 	"testing"
 	"time"
 
@@ -985,5 +986,97 @@ func TestSeqExhaustion(t *testing.T) {
 	}
 	if _, err := l.payer.Close(6_000, emptySummary()); err != nil {
 		t.Fatalf("close after exhaustion: %v", err)
+	}
+}
+
+// TestPayerSettlementChecks: the payer's check of a mined settlement of its
+// leg (checkSettlement). Each transaction here carries both signatures of
+// the leg's 2-of-2 and is mined, so only the check named refuses it: a
+// well-formed token to another of the payee's keys, a token whose payload
+// names another contract or another seq, a third output, and an output 0
+// outside the leg's bound.
+func TestPayerSettlementChecks(t *testing.T) {
+	type forgery struct {
+		seq  uint32 // the seq LEG_SETTLED names
+		make func(l *lab, leg Leg, terms Terms) *transaction.Transaction
+		want string
+	}
+	build := func(l *lab, terms Terms, leg Leg, seq uint32, cum uint64, key *ec.PublicKey) *transaction.Transaction {
+		tx, err := BuildCommitmentTx(&terms, &leg, seq, cum, emptySummary(), key)
+		if err != nil {
+			l.t.Fatal(err)
+		}
+		return tx
+	}
+	seqKey := func(l *lab, terms Terms, seq uint32) *ec.PublicKey {
+		k, err := keys.PayeeSettlementKey(l.payeeD, terms.Payer, terms.Channel, seq)
+		if err != nil {
+			l.t.Fatal(err)
+		}
+		return k
+	}
+	for name, f := range map[string]forgery{
+		"the honest settlement": {seq: 3, make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			return build(l, terms, leg, 3, 9_000, seqKey(l, terms, 3))
+		}},
+		"a token to settlement key 4": {seq: 3, want: "does not pay seq 3's key", make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			return build(l, terms, leg, 3, 9_000, seqKey(l, terms, 4))
+		}},
+		"a payload of another contract": {seq: 3, want: "another contract or seq", make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			terms.ContractHash = h32("another contract")
+			return build(l, terms, leg, 3, 9_000, seqKey(l, terms, 3))
+		}},
+		"a payload of another seq": {seq: 3, want: "another contract or seq", make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			return build(l, terms, leg, 4, 9_000, seqKey(l, terms, 3))
+		}},
+		"three outputs": {seq: 3, want: "output shape", make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			tx := build(l, terms, leg, 3, 9_000, seqKey(l, terms, 3))
+			tx.Outputs[1].Satoshis -= 1_000
+			lock, _ := settle.P2PKH(keys.LabKey("third output").PubKey())
+			tx.AddOutput(&transaction.TransactionOutput{Satoshis: 1_000, LockingScript: lock})
+			return tx
+		}},
+		"output 0 above the deposit less the fee": {seq: 3, want: "outside the leg", make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			tx := build(l, terms, leg, 3, 9_000, seqKey(l, terms, 3))
+			tx.Outputs[0].Satoshis = leg.DepositSat - leg.SettleFeeSat + 1
+			tx.Outputs = tx.Outputs[:1]
+			return tx
+		}},
+		"output 0 of nothing": {seq: 3, want: "outside the leg", make: func(l *lab, leg Leg, terms Terms) *transaction.Transaction {
+			tx := build(l, terms, leg, 3, 9_000, seqKey(l, terms, 3))
+			tx.Outputs[1].Satoshis += tx.Outputs[0].Satoshis
+			tx.Outputs[0].Satoshis = 0
+			return tx
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLab(t, 1)
+			l.open(50)
+			l.commit(5_000, emptySummary())
+			l.commit(8_000, emptySummary())
+			terms := l.payee.Terms()
+			leg := l.payerLegCopy(1)
+			tx := f.make(l, leg, terms)
+			payerSig, err := signFund(l.payerD, terms.Payee, terms.Channel, 1, tx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payeeSig, err := signFund(l.payeeD, terms.Payer, terms.Channel, 1, tx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tx.Inputs[0].UnlockingScript, err = multisigUnlock(payerSig, payeeSig); err != nil {
+				t.Fatal(err)
+			}
+			l.mine(tx)
+			beef, _ := l.chain.AtomicBEEF(*tx.TxID())
+			err = l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: f.seq, Txid: *tx.TxID()}, beef, l.chain.Tracker())
+			switch {
+			case f.want == "" && err != nil:
+				t.Fatalf("refused: %v", err)
+			case f.want != "" && (!errors.Is(err, ErrSettlement) || !strings.Contains(err.Error(), f.want)):
+				t.Fatalf("want ErrSettlement %q, got %v", f.want, err)
+			}
+		})
 	}
 }

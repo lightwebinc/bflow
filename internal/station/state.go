@@ -27,8 +27,12 @@ import (
 // State file bounds (PoC bounds, not frozen). The file is checked against
 // MaxStateBytes before it is read, and parsed under stateLimits before it is
 // decoded.
+//
+// StateVersion names the form of everything the file holds, the settlement
+// transactions among them: version 2 holds settlements whose output 0 is
+// the commitment token. A file of another version is refused at load.
 const (
-	StateVersion  = 1
+	StateVersion  = 2
 	MaxStateBytes = 256 << 20
 	maxEvents     = 512
 	maxResults    = 32
@@ -405,7 +409,7 @@ type legInfo struct {
 	RefundLockTime uint32 `json:"refund_locktime"`
 	Base           uint64 `json:"base"`
 	FundingTxid    string `json:"funding_txid"`
-	// FundingVout is the funding output's index: 0 for a funded leg, 2 for
+	// FundingVout is the funding output's index: 0 for a funded leg, 1 for
 	// the leg a re-anchor settlement carries.
 	FundingVout uint32 `json:"funding_vout,omitempty"`
 	// ReanchorOf, when not 0, says the leg is output 1 of that leg's
@@ -672,7 +676,7 @@ func readState(path string) (*stateFile, error) {
 		return nil, fmt.Errorf("%w: %v", ErrState, err)
 	}
 	if sf.V != StateVersion {
-		return nil, fmt.Errorf("%w: version %d", ErrState, sf.V)
+		return nil, fmt.Errorf("%w: the file is version %d and this build reads only version %d: its settlements are in another form, and it is not converted", ErrState, sf.V, StateVersion)
 	}
 	sf.Snap.fillMaps()
 	return &sf, nil

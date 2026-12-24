@@ -23,7 +23,7 @@ func reanchoring(c *contract.Contract, payer *station.Policy) {
 func (r *rig) payeeState() string { return filepath.Join(r.dir, "payee", r.c.ChannelID+".json") }
 
 // runReanchor opens a prepaid channel, funds leg 1 from the wallet, pays,
-// settles twice by cooperative re-anchor (legs 2 and 3 are output 2 of the
+// settles twice by cooperative re-anchor (legs 2 and 3 are output 1 of the
 // settlement before), pays one more period on leg 3 and, with closeIt,
 // closes. It returns once the payer has verified every settlement by SPV.
 func (r *rig) runReanchor(wait time.Duration, block func(), closeIt bool) {

@@ -327,7 +327,7 @@ func TestStateFileGuards(t *testing.T) {
 		"not json":      "{",
 		"float":         `{"v":1.5}`,
 		"wrong version": `{"v":9,"role":"payer","contract":{},"ops":[],"snap":{}}`,
-		"wrong role":    `{"v":1,"role":"payee","contract":{},"ops":[],"snap":{}}`,
+		"wrong role":    `{"v":2,"role":"payee","contract":{},"ops":[],"snap":{}}`,
 	} {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -335,6 +335,17 @@ func TestStateFileGuards(t *testing.T) {
 		if _, err := Restore(r.ctx, cfg); err == nil {
 			t.Errorf("%s: restored", name)
 		}
+	}
+	// A file of the version before the commitment token is refused, and the
+	// refusal names both versions.
+	if StateVersion != 2 {
+		t.Fatalf("state version %d", StateVersion)
+	}
+	if err := os.WriteFile(path, []byte(`{"v":1,"role":"payer","contract":{},"ops":[],"snap":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(r.ctx, cfg); !errors.Is(err, ErrState) || !strings.Contains(err.Error(), "version 1") || !strings.Contains(err.Error(), "version 2") {
+		t.Errorf("version 1 state: %v", err)
 	}
 	big, _ := os.Create(path)
 	if err := big.Truncate(MaxStateBytes + 1); err != nil {

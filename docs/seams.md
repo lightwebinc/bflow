@@ -385,10 +385,18 @@ Known limits:
   bundle to hand to a third party.
 - **Leftover coin is not swept.** A claimed or closed channel leaves the
   payer's change at its derived keys, and each settlement's payment in its
-  commitment token at the payee's derived key. The stations do not collect
-  the tokens: the payee's wallet spends each one with
-  `settle.AddTokenInput` and `settle.SignTokenInput` when it collects, and
-  that spend retires the token.
+  commitment token at the payee's derived key.
+- **Collecting a commitment token is not built.** No daemon or command
+  spends a token: `bflow-claim` settles a channel, it does not collect what
+  a settlement paid. The payee's wallet collects. It spends output 0 of the
+  settlement with the PushDrop unlock, one signature `<DER || 0x41>`
+  (SIGHASH_ALL | FORKID) and no key, under protocol `[2, "pay per flow"]`
+  with the payer as counterparty and the key id of the settlement:
+  `"<channel_id> <seq>"` for a commitment or a re-anchor,
+  `"<channel_id> close"` for the close, `"<channel_id> net <period>"` for a
+  net payment (the channel is the net payer's half-channel). The library
+  calls are `settle.AddTokenInput` and `settle.SignTokenInput`; the live
+  tests collect with them. That spend retires the token.
 
 ### The lab chain
 
