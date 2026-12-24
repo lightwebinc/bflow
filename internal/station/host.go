@@ -93,6 +93,7 @@ const (
 	RefuseDiscipline      = "discipline_not_for_relation"
 	RefuseRate            = "rate_not_for_relation"
 	RefuseNeighborHasOpen = "neighbor_has_open_net_channel"
+	RefuseTermsNotMirror  = "terms_not_mirror_of_payer_half"
 )
 
 // NewHost checks the neighbors and starts the payee Server (restoring every
@@ -158,10 +159,16 @@ func (h *Host) add(n Neighbor) error {
 // admit is the host's acceptance check of a proposal: the payer is a
 // neighbor, the discipline is its relation's, the rate its relation's, and
 // a net-settle neighbor has one open net channel to this station at most
-// (the paid half pairs with the payer half without ambiguity).
+// (the paid half pairs with the payer half without ambiguity), and a net
+// channel shares the period terms of the payer half attached for that
+// neighbor (the two halves of one link net their periods together).
 func (h *Host) admit(c *contract.Contract) string {
 	h.mu.Lock()
 	n := h.byKey[c.Parties.Payer.IdentityKey]
+	var pays *Station
+	if n != nil {
+		pays = n.pays
+	}
 	h.mu.Unlock()
 	if n == nil {
 		return RefuseNotNeighbor
@@ -181,6 +188,9 @@ func (h *Host) admit(c *contract.Contract) string {
 	}
 	if c.NetSettle() && len(h.openNet(n.key)) > 0 {
 		return RefuseNeighborHasOpen
+	}
+	if c.NetSettle() && pays != nil && periodTermsDiffer(pays.Contract(), c) != "" {
+		return RefuseTermsNotMirror
 	}
 	return ""
 }
@@ -242,7 +252,9 @@ func (h *Host) Attach(name string, pays *Station) error {
 
 // pair returns the neighbor's sovereign link, or ErrNotYet while the
 // neighbor has not opened its half. A paid half once paired stays paired
-// until both halves have closed.
+// while it is open, and after it closes while the neighbor has opened no
+// other net channel (the close completes on it); once the neighbor opens a
+// new one, the payer half pairs with that.
 func (h *Host) pair(n *hostNeighbor) (Sovereign, error) {
 	if n.pays == nil {
 		return Sovereign{}, fmt.Errorf("%w: no payer half attached", ErrNotYet)
@@ -250,6 +262,9 @@ func (h *Host) pair(n *hostNeighbor) (Sovereign, error) {
 	var paid *Station
 	if n.paid != "" {
 		paid = h.sv.Station(n.paid)
+	}
+	if paid != nil && paid.Info().Closed && len(h.openNet(n.key)) > 0 {
+		paid = nil // closed alone: the neighbor's new channel takes its place
 	}
 	if paid == nil {
 		open := h.openNet(n.key)
@@ -378,7 +393,7 @@ type NeighborView struct {
 	Relation   string
 	Discipline string
 	Pays       string   // channel id of this station's payer half ("" for none)
-	Paid       []string // channel ids the neighbor pays this station on
+	Paid       []string // ids of the open channels the neighbor pays this station on
 	LastErr    string
 }
 
@@ -394,7 +409,7 @@ func (h *Host) Neighbors() []NeighborView {
 			v.Pays = n.pays.Channel().String()
 		}
 		for _, st := range sts {
-			if st.Contract().Parties.Payer.IdentityKey == n.key {
+			if st.Contract().Parties.Payer.IdentityKey == n.key && !st.Info().Closed {
 				v.Paid = append(v.Paid, st.Channel().String())
 			}
 		}

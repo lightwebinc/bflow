@@ -191,6 +191,33 @@ Exit status: `0` no finding; `1` findings, or a leaf that does not verify;
 a summary that does not verify, a chain that does not answer); `3` the
 state file records no settlement, so nothing was checked on chain.
 
+## bflow-station
+
+A station with many channels (`station.Host`): one payee lane for every
+channel a neighbor pays it on, its own payer half for each net-settle
+neighbor, and the net settlement step of every link each period. Lab chain
+only. `-config` names a JSON host file (unknown members are refused):
+
+```json
+{"lab_key":"station x","chain":"127.0.0.1:18332","listen":"127.0.0.1:9700",
+ "state_dir":"/var/lib/bflow-station","step":"1s","lab_mine":true,
+ "neighbors":[
+  {"name":"p1","key":"<33-byte hex>","relation":"peer",
+   "pays":{"contract":"x-p1.contract.json","state":"x-p1.json","addr":"127.0.0.1:9701"}},
+  {"name":"c","key":"<33-byte hex>","relation":"customer","standing":false}]}
+```
+
+`relation` is `customer`, `provider` or `peer`; a customer without
+`standing` prepays, every other neighbor net-settles and names `pays`, the
+payer half (its contract is proposed when its state file does not exist
+yet; otherwise the state file is restored). `schedule_ref` pins the rate a
+neighbor's contracts must carry; `key_file`, `session` and `schedules` are
+as for the other daemons. The payee channels live in `<state_dir>/payee`,
+locked while the daemon runs. Each step's error is logged by neighbor; the
+other neighbors keep stepping. SIGINT or SIGTERM stops it (exit 0); a bad
+config exits 2. Meters are not wired: readings reach the channels through
+the meter seam.
+
 ## A real chain
 
 `-header-source` moves a daemon from the lab chain to a real chain. The

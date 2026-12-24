@@ -574,31 +574,198 @@ func TestHostAdmission(t *testing.T) {
 		c.Pricing.RateScheduleRef = tc.ref
 		c.Parties.Payer.IdentityKey = keys.PubKeyHex(d.IdentityKey())
 		c.Parties.Payee.IdentityKey = keys.PubKeyHex(s.x.d.IdentityKey())
-		cfg := s.custCfg
-		cfg.Deriver, cfg.Contract, cfg.Schedules, cfg.StatePath = d, c, sch, ""
-		cfg.NetSettle = c.NetSettle()
-		cfg.Wallet = &LabWallet{D: d, F: s.custCfg.Wallet.(*LabWallet).F}
-		py, err := NewPayer(cfg)
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		ln, err := py.Connect(s.ctx, s.x.h.Server().Addr())
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		if err := py.WaitFor(s.ctx, func(in Info) bool { return in.Status != StatusProposed }); err != nil {
-			t.Fatal(err)
-		}
-		py.mu.Lock()
-		got, why := py.snap.Status, py.snap.RejectReason
-		py.mu.Unlock()
-		ln.Close()
+		_, got, why := s.propose(s.x.h, d, c, sch)
 		if got != StatusRejected || why != tc.want {
 			t.Fatalf("%s: %s %q, want rejected %q", tc.name, got, why, tc.want)
 		}
 	}
 	if n := len(s.x.h.Server().Stations()); n != 3 {
 		t.Fatalf("X holds %d channels", n)
+	}
+}
+
+// propose has d propose c to host h and returns the payer and its answer.
+func (s *star) propose(h *Host, d *keys.LocalDeriver, c *contract.Contract, sch map[string]*summary.Schedule) (*Station, string, string) {
+	s.t.Helper()
+	cfg := s.custCfg
+	cfg.Deriver, cfg.Contract, cfg.StatePath = d, c, ""
+	if sch != nil {
+		cfg.Schedules = sch
+	}
+	cfg.NetSettle = c.NetSettle()
+	cfg.Wallet = &LabWallet{D: d, F: s.custCfg.Wallet.(*LabWallet).F}
+	py, err := NewPayer(cfg)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	ln, err := py.Connect(s.ctx, h.Server().Addr())
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.t.Cleanup(ln.Close)
+	if err := py.WaitFor(s.ctx, func(in Info) bool { return in.Status != StatusProposed }); err != nil {
+		s.t.Fatal(err)
+	}
+	py.mu.Lock()
+	defer py.mu.Unlock()
+	return py, py.snap.Status, py.snap.RejectReason
+}
+
+// renewed is a copy of c on a fresh channel id.
+func renewed(t *testing.T, c *contract.Contract) *contract.Contract {
+	t.Helper()
+	c2 := *c
+	id, err := keys.NewChannelID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2.ChannelID = id.String()
+	return &c2
+}
+
+// TestHostRepairAfterPaidCloses: the paid half of P1's link closes alone.
+// The pairing holds it (the close completes on it) while P1 has no other
+// net channel; X refuses a new one whose period terms differ from its own
+// payer half's, accepts a mirror, and pairs its payer half with that
+// without a restart. Neighbors lists only the open channel.
+func TestHostRepairAfterPaidCloses(t *testing.T) {
+	t.Parallel()
+	s := newStar(t, nil)
+	old := s.in["p1"].paid(t)
+	old.mu.Lock()
+	old.snap.Closed = true
+	old.mu.Unlock()
+	if sv, ok := s.x.h.Link("p1"); !ok || sv.Paid != old {
+		t.Fatal("the closed paid half is no longer paired while no other is open")
+	}
+	d := s.p["p1"].d
+	bad := renewed(t, s.in["p1"].c)
+	bad.Settlement.IntervalSec *= 2
+	if _, got, why := s.propose(s.x.h, d, bad, nil); got != StatusRejected || why != RefuseTermsNotMirror {
+		t.Fatalf("terms not mirrored: %s %q", got, why)
+	}
+	py, got, why := s.propose(s.x.h, d, renewed(t, s.in["p1"].c), nil)
+	if got != StatusAccepted {
+		t.Fatalf("mirror: %s %q", got, why)
+	}
+	if err := s.x.h.StepNeighbor(s.ctx, "p1"); err != nil {
+		t.Fatal(err)
+	}
+	sv, ok := s.x.h.Link("p1")
+	if !ok || sv.Paid.Channel() != py.Channel() {
+		t.Fatalf("not paired with the new channel: %v", ok)
+	}
+	for _, v := range s.x.h.Neighbors() {
+		if v.Name == "p1" && (len(v.Paid) != 1 || v.Paid[0] != py.Channel().String()) {
+			t.Fatalf("p1's open channels: %v", v.Paid)
+		}
+	}
+}
+
+// TestHostAttachFresh: on a host with nothing attached, Attach refuses
+// another neighbor's half, another station's half and a prepay half.
+func TestHostAttachFresh(t *testing.T) {
+	t.Parallel()
+	s := newStar(t, nil)
+	cfg := s.x.cfg
+	cfg.StateDir = ""
+	fresh, err := NewHost(s.ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	payer := func(d *keys.LocalDeriver, c *contract.Contract) *Station {
+		pc := s.out["p1"].pcfg
+		pc.Deriver, pc.Contract, pc.StatePath, pc.NetSettle = d, c, "", c.NetSettle()
+		pc.Wallet = &LabWallet{D: d, F: s.custCfg.Wallet.(*LabWallet).F}
+		st, err := NewPayer(pc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	cd := keys.LabDeriver("star customer")
+	stranger := renewed(t, s.out["p1"].c)
+	stranger.Parties.Payer.IdentityKey = keys.PubKeyHex(cd.IdentityKey())
+	prepay := summary.ExampleContract("fresh prepay", contract.SchemaUsageV1, []string{"cu_fresh0000001"}, []string{contract.DirEgress})
+	prepay.Parties.Payer.IdentityKey = keys.PubKeyHex(s.x.d.IdentityKey())
+	prepay.Parties.Payee.IdentityKey = keys.PubKeyHex(s.p["p1"].d.IdentityKey())
+	for _, tc := range []struct {
+		name string
+		st   *Station
+	}{
+		{"another neighbor's half", s.out["p2"].payer},
+		{"another station's half", payer(cd, stranger)},
+		{"a prepay half", payer(s.x.d, prepay)},
+	} {
+		if err := fresh.Attach("p1", tc.st); !errors.Is(err, ErrConfig) {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+	}
+	if err := fresh.Attach("p1", s.out["p1"].payer); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestHostStepErrors: a neighbor's step error comes out of Host.Step and
+// reaches Run's onErr, named by the neighbor.
+func TestHostStepErrors(t *testing.T) {
+	t.Parallel()
+	s := newStar(t, nil)
+	h := s.x.h
+	h.mu.Lock()
+	n := h.byName["p1"]
+	keep := n.pays
+	n.pays = s.out["p2"].payer // not the mirror of P1's half
+	h.mu.Unlock()
+	if err := h.Step(s.ctx); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "neighbor p1") {
+		t.Fatalf("Step: %v", err)
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	got := make(chan error, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- h.Run(ctx, time.Millisecond, func(err error) {
+			select {
+			case got <- err:
+			default:
+			}
+		})
+	}()
+	err := <-got
+	cancel()
+	<-done
+	if !strings.Contains(err.Error(), "neighbor p1") {
+		t.Fatalf("onErr: %v", err)
+	}
+	h.mu.Lock()
+	n.pays = keep
+	h.mu.Unlock()
+}
+
+// TestHostCallerPolicy: the caller's Policy.AcceptContract still decides
+// after the host's own checks pass.
+func TestHostCallerPolicy(t *testing.T) {
+	t.Parallel()
+	s := newStar(t, nil)
+	cfg := s.x.cfg
+	cfg.StateDir = t.TempDir()
+	cfg.Payee.Board = enforce.NewBoard(enforce.Throttle{BytesPerSecond: 1000}, s.clock.Now)
+	cfg.Payee.Policy.AcceptContract = func(*contract.Contract) (string, *contract.Contract) { return "not_today", nil }
+	yd := keys.LabDeriver("star y")
+	cfg.Payee.Deriver = yd
+	y, err := NewHost(s.ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer y.Close()
+	if err := y.Server().Listen("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	c := renewed(t, s.cust.Contract())
+	c.Parties.Payee.IdentityKey = keys.PubKeyHex(yd.IdentityKey())
+	if _, got, why := s.propose(y, keys.LabDeriver("star customer"), c, nil); got != StatusRejected || why != "not_today" {
+		t.Fatalf("caller policy: %s %q", got, why)
 	}
 }
 
@@ -726,8 +893,9 @@ func TestHostRunLoop(t *testing.T) {
 // ways on every link and on the customer's channel, random stretches in
 // which one peer withholds its payments, blocks mined at random, and
 // restarts of every process from its state files. At every step: X's feed
-// funds every neighbor that is not withholding (isolation), and the
-// customer stays funded. At the end, with every peer paying again, every
+// funds every neighbor that is not withholding (isolation), the customer
+// stays funded, and the withholding peer is not funded once a period it
+// owes is past its deadline (each seed reaches one). At the end, with every peer paying again, every
 // link's ledgers agree on both stations and every period is settled.
 // BFLOW_HOST_SEEDS=n runs n seeds (default 3; 1 with -short).
 func TestHostSoak(t *testing.T) {
@@ -751,22 +919,58 @@ func TestHostSoak(t *testing.T) {
 				c.Enforcement.StaleWindows = 1
 				c.Enforcement.SettleBlocks = 3
 			})
-			withholding := ""
+			withholding, held := "", 0
+			// checkHeld: a period the withholding peer owes, unpaid past
+			// settle_blocks on X's base for it, has X's feed not funding it.
+			checkHeld := func() {
+				if withholding == "" {
+					return
+				}
+				sv, ok := s.x.h.Link(withholding)
+				if !ok {
+					return
+				}
+				xIsA := sv.SideA()
+				for _, v := range sv.Ledger() {
+					if v.Payer == "none" || (v.Payer == "a") == xIsA || v.State == netSettled || v.Sat == 0 {
+						continue
+					}
+					sv.Pays.mu.Lock()
+					hp := sv.Pays.snap.NetTips[v.Period]
+					sv.Pays.mu.Unlock()
+					if hp == 0 || s.chain.Height() < hp+3 {
+						continue
+					}
+					if a := s.xAction(s.p[withholding].d); a == enforce.ActionFunded {
+						t.Fatalf("period %d: %s owes period %d past its deadline and X's feed funds it", s.period, withholding, v.Period)
+					}
+					held++
+				}
+			}
+			release := func() {
+				s.mine(4)
+				checkHeld()
+				s.in[withholding].payer.SetWithhold(s.ctx, false)
+				withholding = ""
+			}
 			periods := 8 + rng.IntN(5)
 			for k := 0; k < periods; k++ {
 				switch r := rng.IntN(10); {
 				case r == 0:
 					s.restart()
-				case r <= 2 && withholding == "":
+				case (r <= 2 || k == 1) && withholding == "":
 					withholding = starPeers[rng.IntN(len(starPeers))]
 					s.in[withholding].payer.SetWithhold(s.ctx, true)
 				case r <= 4 && withholding != "":
-					s.in[withholding].payer.SetWithhold(s.ctx, false)
-					withholding = ""
+					release()
 				}
 				tr := map[string]uint64{}
 				for _, hf := range s.halves() {
 					tr[hf.link] = uint64(rng.IntN(10)) * 100_000
+				}
+				if withholding != "" {
+					// The withholding peer owes X every period.
+					tr[s.in[withholding].link], tr[s.out[withholding].link] = 900_000, 0
 				}
 				s.next(tr, uint64(1+rng.IntN(3))*1_000_000)
 				if b := rng.IntN(3); b > 0 {
@@ -782,9 +986,13 @@ func TestHostSoak(t *testing.T) {
 				if a := s.xAction(keys.LabDeriver("star customer")); a != enforce.ActionFunded {
 					t.Fatalf("period %d: the customer: %s", s.period, a)
 				}
+				checkHeld()
 			}
 			if withholding != "" {
-				s.in[withholding].payer.SetWithhold(s.ctx, false)
+				release()
+			}
+			if held == 0 {
+				t.Fatal("no withholding stretch reached a deadline")
 			}
 			s.mine(1)
 			s.step()

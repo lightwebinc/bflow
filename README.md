@@ -77,7 +77,8 @@ prepay or by net settlement, one net transaction per period
 ([docs/protocol.md](docs/protocol.md#net-settlement-sovereign)). Net
 settlement runs in a `station.Host`, a station with many channels (one per
 neighbor, net-settle and prepay side by side, its loop running each net
-step), and in the simulation; `bflow-payer` and `bflow-payee` refuse a
+step), served by the `bflow-station` daemon (lab chain only), and in the
+simulation; `bflow-payer` and `bflow-payee` refuse a
 net-settle contract at start.
 
 ## Install
@@ -130,6 +131,7 @@ channel by cooperative re-anchor, claims it and audits it.
 | `bflow-sim chain` | serves the synthetic lab chain and its faucet on loopback, for the daemons and other projects' tests (coinbase: only on the synthetic lab chain, for development and tests) |
 | `bflow-sim contract` | prints a labeled example contract proposal for `bflow-payer` |
 | `bflow-payee` | the payee: lane listener, one station per channel, the funded-state feed and the tee; holds the payee key (the claim and treasury stand-in). On the lab chain, or on a real chain with `-header-source` |
+| `bflow-station` | a station with many channels: one payee lane for every neighbor, a payer half per net-settle neighbor, the net settlement step of every link each period; `-config` names a JSON host file (key, lab chain, lane, state directory, neighbors). Lab chain only; meters through the meter seam |
 | `bflow-payer` | the payer: proposes, funds legs from the lab faucet or, on a real chain, from a BRC-100 wallet, meters, reconciles, commits, verifies settlements, refunds, closes; with `-reanchor` it settles by cooperative re-anchor, with no new coin per settlement |
 | `bflow-agent` | the verify-only edge agent: follows the tee with public keys only and serves its own feed; its header source is the lab chain's or a real chain's |
 | `bflow-claim` | claims a channel for the payee: completes and broadcasts the best commitment held on the open leg, from the payee's state file, and verifies it by SPV |
