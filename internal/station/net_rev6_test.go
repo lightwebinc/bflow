@@ -66,12 +66,7 @@ func (l *netLink) stepNoPayerAB() {
 		l.ba.sv.Step(l.ctx)
 		l.ba.payer.Step(l.ctx)
 		l.quiesce()
-		for _, s := range []Sovereign{l.stA, l.stB} {
-			if err := s.Step(l.ctx); err != nil {
-				l.t.Fatal(err)
-			}
-		}
-		l.quiesce()
+		l.netSteps()
 	}
 }
 
@@ -890,12 +885,7 @@ func TestRev6EitherHalfClosedLapses(t *testing.T) {
 					}
 					l.ba.sv.Step(l.ctx)
 					l.quiesce()
-					for _, s := range []Sovereign{l.stA, l.stB} {
-						if err := s.Step(l.ctx); err != nil {
-							t.Fatal(err)
-						}
-					}
-					l.quiesce()
+					l.netSteps()
 				}
 			}
 			_, end, _ := summary.PeriodBounds(l.ab.c, 1)

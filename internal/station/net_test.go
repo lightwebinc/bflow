@@ -94,9 +94,9 @@ func newNetLink(t *testing.T, mutate func(*contract.Contract)) *netLink {
 			mutate(c)
 		}
 		qcfg := Config{Role: contract.RolePayee, Deriver: to, Schedules: sch, Chain: client, Now: l.clock.Now, Policy: pol,
-			Board: enforce.NewBoard(enforce.Throttle{BytesPerSecond: 1000}, l.clock.Now), NetSettle: true}
+			Board: enforce.NewBoard(enforce.Throttle{BytesPerSecond: 1000}, l.clock.Now), NetSettle: true, Lane: testLane}
 		pcfg := Config{Role: contract.RolePayer, Deriver: from, Schedules: sch, Chain: client, Now: l.clock.Now, Policy: pol,
-			Contract: c, StatePath: filepath.Join(dir, label+"-payer.json"), Wallet: &LabWallet{D: from, F: faucet}, NetSettle: true}
+			Contract: c, StatePath: filepath.Join(dir, label+"-payer.json"), Wallet: &LabWallet{D: from, F: faucet}, NetSettle: true, Lane: testLane}
 		h := &netHalf{c: c, pcfg: pcfg}
 		var err error
 		if h.sv, err = NewServer(ctx, qcfg, filepath.Join(dir, label+"-payee")); err != nil {
@@ -127,26 +127,20 @@ func newNetLink(t *testing.T, mutate func(*contract.Contract)) *netLink {
 	return l
 }
 
+// quiesce returns once nothing is in flight on either half's lane, both at
+// one instant (quiesceLanes).
 func (l *netLink) quiesce() {
 	l.t.Helper()
-	for _, h := range []*netHalf{l.ab, l.ba} {
-		deadline := time.Now().Add(quiesceLimit)
-		for stable := 0; stable < 3; time.Sleep(3 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				l.t.Fatal("not quiescent")
-			}
-			p, q := h.link.Stats(), h.sv.ConnStats()
-			if p.Queued == p.Written && q.Queued == q.Written && p.Written == q.Handled && q.Written == p.Handled {
-				stable++
-			} else {
-				stable = 0
-			}
-		}
-	}
+	quiesceLanes(l.t, lanePair{l.ab.link, l.ab.sv}, lanePair{l.ba.link, l.ba.sv})
 }
 
 // step runs both halves' steps and, once both stations are paired, both
-// stations' net steps, twice.
+// stations' net steps (netSteps), three times. Each station's net step ends
+// with the lanes quiet, so what it sent (a close notice, a proof, an answer to one)
+// is with the peer before the peer's own net step: the outcome is the same
+// on every run. Two stations stepping back to back would leave it to the
+// scheduler whether the peer acts on a message at this step or the next,
+// and a close notice taken one step late names a later final period.
 func (l *netLink) step() {
 	l.t.Helper()
 	for i := 0; i < 3; i++ {
@@ -155,12 +149,20 @@ func (l *netLink) step() {
 			h.payer.Step(l.ctx)
 		}
 		l.quiesce()
-		for _, s := range []Sovereign{l.stA, l.stB} {
-			if s.Pays != nil {
-				if err := s.Step(l.ctx); err != nil {
-					l.t.Fatal(err)
-				}
-			}
+		l.netSteps()
+	}
+}
+
+// netSteps runs both stations' net steps, A's then B's, each followed to
+// quiet lanes.
+func (l *netLink) netSteps() {
+	l.t.Helper()
+	for _, s := range []Sovereign{l.stA, l.stB} {
+		if s.Pays == nil {
+			continue // newNetLink: not paired yet
+		}
+		if err := s.Step(l.ctx); err != nil {
+			l.t.Fatal(err)
 		}
 		l.quiesce()
 	}

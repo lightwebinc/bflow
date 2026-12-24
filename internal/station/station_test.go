@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -96,9 +97,9 @@ func newRig(t *testing.T, mutate func(*contract.Contract)) *rig {
 		mutate(r.c)
 	}
 	pol := Policy{DepositSat: 100_000, SettleFeeSat: 300, RefundFeeSat: 200, FundingFeeSat: 100, InitialSpendSat: 2_000, MineOnBroadcast: true}
-	r.qcfg = Config{Role: contract.RolePayee, Deriver: keys.LabDeriver("payee"), Schedules: sch, Chain: client, Now: r.clock.Now, Board: r.board, Policy: pol}
+	r.qcfg = Config{Role: contract.RolePayee, Deriver: keys.LabDeriver("payee"), Schedules: sch, Chain: client, Now: r.clock.Now, Board: r.board, Policy: pol, Lane: testLane}
 	r.pcfg = Config{Role: contract.RolePayer, Deriver: keys.LabDeriver("payer"), Schedules: sch, Chain: client, Now: r.clock.Now, Policy: pol,
-		Contract: r.c, StatePath: filepath.Join(r.dir, "payer.json")}
+		Contract: r.c, StatePath: filepath.Join(r.dir, "payer.json"), Lane: testLane}
 	r.pcfg.Wallet = &LabWallet{D: r.pcfg.Deriver, F: faucet}
 	return r
 }
@@ -131,27 +132,105 @@ func (r *rig) start() {
 	r.step()
 }
 
-// quiesceLimit guards against a lane that never settles. It is not a wait:
-// tests run in parallel under the race detector, and on a busy runner a
-// lane can take most of a minute to drain.
-const quiesceLimit = 3 * time.Minute
+// quiesceMargin is how long before the test binary's own deadline
+// (go test -timeout) a quiesce gives up, so its counters are reported
+// before the binary panics.
+//
+// A quiesce has no limit of its own: no span of wall-clock time tells a
+// lane that never settles from one that is slow. A handler derives a
+// leg's key window under its station's lock, seconds of processor time
+// under the race detector, and with many tests in parallel on few
+// processors (go test -cpu 2 on a large host still runs GOMAXPROCS-at-start
+// tests at once) one handler has taken more than three minutes. The only
+// budget is the run's.
+const quiesceMargin = 20 * time.Second
+
+// testLane is the lane limits of the stations under test: no idle limit to
+// speak of. The lane's idle limit is a real-time read deadline (ten
+// minutes by default), while the tests run on their own clock: a test
+// whose lane carries nothing for a while (every proof acknowledged, the
+// close notices past their bound) loses its connections once the run is
+// slow enough, and a closed lane never balances its counters.
+var testLane = lane.Limits{Idle: 24 * time.Hour}
+
+// liveConns is the number of lane connections the server holds.
+func (sv *Server) liveConns() int {
+	sv.mu.Lock()
+	defer sv.mu.Unlock()
+	return len(sv.conns)
+}
+
+// lanePair is the two ends of one lane: the payer's link and the payee's
+// server.
+type lanePair struct {
+	link *Link
+	sv   *Server
+}
+
+// laneCounters reads every frame counter of the lanes, one after another.
+func laneCounters(lanes []lanePair) []lane.Stats {
+	out := make([]lane.Stats, 0, 2*len(lanes))
+	for _, x := range lanes {
+		out = append(out, x.link.Stats(), x.sv.ConnStats())
+	}
+	return out
+}
+
+// quiesceLanes returns once nothing is in flight on any of the lanes: no
+// frame queued and unwritten, none written and unhandled, on all of them
+// at one instant. A handler queues its replies before its frame counts as
+// handled (on its own lane or, for a station of two halves, on another of
+// these lanes), so at such an instant nothing more will move until the
+// test acts. A lane both of whose ends are closed fails at once.
+//
+// The counters are read one after another, not at one instant, so one
+// balanced reading proves nothing: a reply queued, written and handled
+// between two of its reads can look balanced with a frame in flight. Two
+// readings that are equal do: a counter only rises, so each kept its value
+// from its first read to its second, and all of them held those values at
+// the instant between the two readings. The sleep is only the poll
+// interval.
+func quiesceLanes(t *testing.T, lanes ...lanePair) {
+	t.Helper()
+	balanced := func(c []lane.Stats) bool {
+		for i := 0; i < len(c); i += 2 {
+			p, q := c[i], c[i+1]
+			if p.Queued != p.Written || q.Queued != q.Written || p.Written != q.Handled || q.Written != p.Handled {
+				return false
+			}
+		}
+		return true
+	}
+	deadline, limited := t.Deadline()
+	deadline = deadline.Add(-quiesceMargin)
+	var prev []lane.Stats
+	for {
+		cur := laneCounters(lanes)
+		if balanced(cur) && slices.Equal(prev, cur) {
+			return
+		}
+		for i, x := range lanes {
+			select {
+			case <-x.link.Done():
+				// The server's side is gone too and the link counted
+				// frames: the two ends can never balance.
+				if x.sv.liveConns() == 0 && cur[2*i] != (lane.Stats{}) {
+					t.Fatalf("lane %d is closed with frames counted, it cannot quiesce (link, server per lane): %+v", i, cur)
+				}
+			default:
+			}
+		}
+		if limited && time.Now().After(deadline) {
+			t.Fatalf("not quiescent %s before the run's deadline (link, server per lane): %+v", quiesceMargin, cur)
+		}
+		prev = cur
+		time.Sleep(time.Millisecond)
+	}
+}
 
 func (r *rig) quiesce() {
 	r.t.Helper()
-	deadline := time.Now().Add(quiesceLimit)
-	stable := 0
-	for time.Now().Before(deadline) {
-		p, q := r.link.Stats(), r.sv.ConnStats()
-		if p.Queued == p.Written && q.Queued == q.Written && p.Written == q.Handled && q.Written == p.Handled {
-			if stable++; stable >= 3 {
-				return
-			}
-		} else {
-			stable = 0
-		}
-		time.Sleep(3 * time.Millisecond)
-	}
-	r.t.Fatal("not quiescent")
+	quiesceLanes(r.t, lanePair{r.link, r.sv})
 }
 
 func (r *rig) step() {

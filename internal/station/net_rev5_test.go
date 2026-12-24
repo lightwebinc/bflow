@@ -157,12 +157,7 @@ func TestRev5WithheldSummaryLapses(t *testing.T) {
 			l.ba.sv.Step(l.ctx)
 			l.ba.payer.Step(l.ctx)
 			l.quiesce()
-			for _, s := range []Sovereign{l.stA, l.stB} {
-				if err := s.Step(l.ctx); err != nil {
-					t.Fatal(err)
-				}
-			}
-			l.quiesce()
+			l.netSteps()
 		}
 		return l.stB.Paid.Gate().Status()
 	}
