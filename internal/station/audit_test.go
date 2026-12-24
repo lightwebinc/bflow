@@ -76,6 +76,7 @@ func reanchoredChannel(t *testing.T) *rig {
 // the amounts adding up to the cumulative, and each payload's summary a
 // period both parties signed.
 func TestAuditReanchorChannel(t *testing.T) {
+	t.Parallel()
 	r := reanchoredChannel(t)
 	before, _ := os.ReadFile(r.payeeState())
 	for _, path := range []string{r.payeeState(), r.pcfg.StatePath} {
@@ -106,6 +107,7 @@ func TestAuditReanchorChannel(t *testing.T) {
 
 // TestAuditRolledChannel: the same over legs each funded with new coin.
 func TestAuditRolledChannel(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.start()
 	var n uint64
@@ -118,6 +120,7 @@ func TestAuditRolledChannel(t *testing.T) {
 
 // TestAuditFindings: what does not match is found.
 func TestAuditFindings(t *testing.T) {
+	t.Parallel()
 	r := reanchoredChannel(t)
 	find := func(t *testing.T, path, want string) {
 		t.Helper()
@@ -235,6 +238,7 @@ func TestAuditFindings(t *testing.T) {
 // TestAuditLeaf: one leaf is proven from a state file with no key and
 // verified against the usage root of a mined re-anchor settlement alone.
 func TestAuditLeaf(t *testing.T) {
+	t.Parallel()
 	r := reanchoredChannel(t)
 	rep := r.audit(r.payeeState())
 	line := rep.Settlements[1]
@@ -286,6 +290,7 @@ func TestAuditLeaf(t *testing.T) {
 // The claim settles the leg with the best commitment held, once; a second
 // claim does nothing new; the settlement verifies to depth and audits.
 func TestClaim(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.start()
 	r.period(1, 2_000_000, 10_000)
@@ -370,6 +375,7 @@ func TestClaim(t *testing.T) {
 // payer never completed it. The claim gives the re-anchor up and settles the
 // leg with the commitment held; the re-anchor's leg is gone.
 func TestClaimDuringReanchor(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	r.start()
 	drop(r.payer, "REANCHOR_COMPLETE", "CHANNEL_OPEN")
@@ -402,6 +408,7 @@ func TestClaimDuringReanchor(t *testing.T) {
 // TestClaimNothingHeld: a funded leg with no commitment has nothing to
 // claim; the payer's refund recovers it.
 func TestClaimNothingHeld(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.start()
 	if qi := r.payee().Info(); qi.ActiveLeg != 1 {
@@ -433,6 +440,7 @@ func TestClaimNothingHeld(t *testing.T) {
 // audit follows the settlements on either side of it, names the leg in
 // between, and finds nothing.
 func TestAuditLegEndedWithNothing(t *testing.T) {
+	t.Parallel()
 	r, w := reRig(t)
 	r.start()
 	// The payer signs nothing from its re-anchor proposal on: leg 2 never
@@ -488,6 +496,7 @@ func TestAuditLegEndedWithNothing(t *testing.T) {
 // TestAuditNothingChecked: a state file with no settlement proves nothing.
 // The report says so; it is not a pass.
 func TestAuditNothingChecked(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.start()
 	r.period(1, 2_000_000, 10_000)

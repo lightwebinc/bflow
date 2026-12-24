@@ -52,6 +52,7 @@ func (r *rig) spender(tx *transaction.Transaction) string {
 // transaction no chain took. The payee does not give its commitment up for
 // it: it broadcasts the commitment, and that settles the leg.
 func TestReanchorLyingSpentBy(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	lc := &pickyChain{Chain: r.client}
 	r.qcfg.Chain = lc
@@ -100,6 +101,7 @@ func TestReanchorLyingSpentBy(t *testing.T) {
 // payee's settlement stays on file and is broadcast again; nothing is
 // recorded as settled until the chain has it.
 func TestSettlementLyingSpentBy(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	qc := &pickyChain{Chain: r.client, refuse: func(*transaction.Transaction) bool { return true }}
 	r.qcfg.Chain = qc
@@ -144,6 +146,7 @@ func TestSettlementLyingSpentBy(t *testing.T) {
 // takes it as the leg's settlement, keeps it, sends it to the chain itself
 // and follows it to the confirmation depth.
 func TestReanchorByPayerFollowed(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	qc := &pickyChain{Chain: r.client}
 	r.qcfg.Chain = qc
@@ -200,6 +203,7 @@ func TestReanchorByPayerFollowed(t *testing.T) {
 // view shows the spender, with both signatures, it takes the commitment's
 // place as the leg's settlement and is followed.
 func TestClaimSpenderSeenLater(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	qc := &pickyChain{Chain: r.client, blind: true}
 	r.qcfg.Chain = qc
@@ -251,6 +255,7 @@ func TestClaimSpenderSeenLater(t *testing.T) {
 // payee counter-signed it), and pays the payee nothing: it is not booked as
 // the payee's settlement, which stays on file and is broadcast again.
 func TestSettlementRefundShown(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	qc := &pickyChain{Chain: r.client, refuse: func(*transaction.Transaction) bool { return true }}
 	r.qcfg.Chain = qc
