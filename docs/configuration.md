@@ -230,9 +230,12 @@ with the paid half it mirrors and stepped, at every start, until every
 period on its ledger is final (a period sent and not yet mined, or
 awaiting the neighbor's proof); the new half is proposed only once all of
 them are final, and the log says when a retired file is final and may
-leave the list. A payer state file to the same neighbor beside
-`pays.state` that is in neither member and has a period not final is
-refused (exit 2): list it in `pays.retired`. `pays.retired` files may not
+leave the list. A retired file must be a closed channel: an open one is
+refused (exit 2), and a file another process holds is refused too (exit
+2). A payer state file to the same neighbor in the directory of
+`pays.state` (only that directory is scanned) that is in neither member
+and has a period not final is refused (exit 2): list it in
+`pays.retired`. A symbolic link to a listed file counts as listed. `pays.retired` files may not
 lie inside `<state_dir>/payee` either; paths are compared with symbolic
 links resolved. Each step's error is logged by neighbor; the
 other neighbors keep stepping. SIGINT or SIGTERM stops it (exit 0); a bad

@@ -834,14 +834,18 @@ func TestHostRotation(t *testing.T) {
 	if rv := view(); len(rv) != 1 || rv[0].Open[1] != netAwait || rv[0].Pays != x.Pays.Channel().String() {
 		t.Fatalf("X's retired links: %+v", rv)
 	}
-	// Eight net steps of one neighbor at once: none overlaps another (the
-	// hook widens the window in which two would).
+	// Eight net steps of one neighbor at once: none overlaps another. The
+	// hook holds each step inside for a while, watching for a second one
+	// to arrive; with the per-neighbor lock none can. The bound only ends
+	// the watch: a slow run can miss an overlap, never invent one.
 	var inside, overlaps atomic.Int32
 	s.x.h.midStep = func(string) {
 		if inside.Add(1) > 1 {
 			overlaps.Add(1)
 		}
-		time.Sleep(time.Millisecond)
+		for end := time.Now().Add(100 * time.Millisecond); time.Now().Before(end) && overlaps.Load() == 0; {
+			time.Sleep(time.Millisecond)
+		}
 		inside.Add(-1)
 	}
 	var wg sync.WaitGroup
@@ -906,6 +910,106 @@ func TestHostRotation(t *testing.T) {
 		if st != netSettled {
 			t.Fatalf("%s: period 1 %q", hf.link, st)
 		}
+	}
+}
+
+// TestHostRetireGuards: Retire refuses a half that is the attached one,
+// open, another station's, a payee half, or one that pays another key; a
+// closed half whose ledger is final is not kept. The paid half it pairs
+// with excludes the one paired with the attached half and those other
+// retired links hold, and two mirrors left over are refused.
+func TestHostRetireGuards(t *testing.T) {
+	t.Parallel()
+	s := newStar(t, nil)
+	h := s.x.h
+	p1 := s.p["p1"].d
+	setClosed := func(st *Station) {
+		st.mu.Lock()
+		st.snap.Closed = true
+		st.mu.Unlock()
+	}
+	// half is a closed payer half of X to P1 mirroring P1's half, with a
+	// period not final unless final.
+	half := func(d *keys.LocalDeriver, final bool) *Station {
+		c := renewed(t, s.out["p1"].c)
+		c.Parties.Payer.IdentityKey = keys.PubKeyHex(d.IdentityKey())
+		pc := s.out["p1"].pcfg
+		pc.Deriver, pc.Contract, pc.StatePath = d, c, ""
+		pc.Wallet = &LabWallet{D: d, F: s.custCfg.Wallet.(*LabWallet).F}
+		st, err := NewPayer(pc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setClosed(st)
+		if !final {
+			st.mu.Lock()
+			if st.snap.Net == nil {
+				st.snap.Net = map[uint64]*netRec{}
+			}
+			st.snap.Net[1] = &netRec{Period: 1, State: netAwait}
+			st.mu.Unlock()
+		}
+		return st
+	}
+	retired := func() int {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return len(h.byName["p1"].retired)
+	}
+	refuse := func(name string, st *Station) {
+		t.Helper()
+		if err := h.Retire("p1", st); !errors.Is(err, ErrConfig) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	// Final ledgers: each check alone stands between these and a quiet nil.
+	refuse("another station's half", half(keys.LabDeriver("star customer"), true))
+	refuse("a payee half", func() *Station { st := s.in["p1"].paid(t); setClosed(st); return st }())
+	setClosed(s.out["p2"].payer)
+	refuse("a half to another neighbor", s.out["p2"].payer)
+	if err := h.Retire("p1", half(s.x.d, true)); err != nil || retired() != 0 {
+		t.Fatalf("a final half: %v, %d retired", err, retired())
+	}
+	// P1's old paid half (paired with the attached half) is closed: P1
+	// may open another, which mirrors too.
+	propose := func() *Station {
+		t.Helper()
+		py, got, why := s.propose(h, p1, renewed(t, s.in["p1"].c), nil)
+		if got != StatusAccepted {
+			t.Fatalf("propose: %s %q", got, why)
+		}
+		return h.Server().Station(py.Channel().String())
+	}
+	second := propose()
+	// With a free mirror, only the guard refuses these.
+	open := half(s.x.d, false)
+	open.mu.Lock()
+	open.snap.Closed = false
+	open.mu.Unlock()
+	refuse("an open half", open)
+	attached := s.out["p1"].payer
+	setClosed(attached)
+	attached.mu.Lock()
+	attached.snap.Net = map[uint64]*netRec{1: {Period: 1, State: netAwait}}
+	attached.mu.Unlock()
+	refuse("the attached half", attached)
+	r1 := half(s.x.d, false)
+	if err := h.Retire("p1", r1); err != nil || retired() != 1 || h.byName["p1"].retired[0].Paid != second {
+		t.Fatalf("r1 pairs with the one free mirror: %v", err)
+	}
+	setClosed(second)
+	third := propose()
+	r2 := half(s.x.d, false)
+	if err := h.Retire("p1", r2); err != nil || retired() != 2 || h.byName["p1"].retired[1].Paid != third {
+		t.Fatalf("r2 pairs with the mirror r1 does not hold: %v", err)
+	}
+	setClosed(third)
+	propose()
+	h.mu.Lock()
+	h.byName["p1"].retired = nil // free second and third again
+	h.mu.Unlock()
+	if err := h.Retire("p1", half(s.x.d, false)); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "3 paid halves") {
+		t.Fatalf("several mirrors: %v", err)
 	}
 }
 

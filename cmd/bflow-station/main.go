@@ -200,6 +200,10 @@ func run(ctx context.Context, path string, log io.Writer) int {
 				say("neighbor %s: retired %s: %v", n.Name, f, err)
 				return 1
 			}
+			if !old.Info().Closed {
+				say("neighbor %s: retired %s is an open channel (%s): only a closed half is retired; close the link first", n.Name, f, old.Channel())
+				return 2
+			}
 			if station.LedgerFinal(old) {
 				say("neighbor %s: retired %s is final: it may leave pays.retired", n.Name, f)
 				continue
@@ -327,9 +331,12 @@ func (p *proposal) ready() bool {
 	return true
 }
 
-// unlisted refuses a payer state file to this neighbor, beside pays.state,
-// that is neither pays.state nor in pays.retired and still has a period
-// not final: the daemon would not step it, and its period would be lost.
+// unlisted refuses a payer state file to this neighbor that is neither
+// pays.state nor in pays.retired and still has a period not final: the
+// daemon would not step it, and its period would be lost. It scans only
+// the directory pays.state is in (a file elsewhere is not seen), comparing
+// paths with symbolic links resolved, so a link to a listed file counts as
+// listed.
 func unlisted(n Neighbor, say func(string, ...any)) int {
 	k, err := keys.ParsePubKeyHex(n.Key)
 	if err != nil {
@@ -339,7 +346,7 @@ func unlisted(n Neighbor, say func(string, ...any)) int {
 	key := keys.PubKeyHex(k)
 	listed := map[string]bool{}
 	for _, f := range append([]string{n.Pays.State}, n.Pays.Retired...) {
-		if a, err := filepath.Abs(f); err == nil {
+		if a, err := resolve(f); err == nil {
 			listed[a] = true
 		}
 	}
@@ -350,8 +357,9 @@ func unlisted(n Neighbor, say func(string, ...any)) int {
 		return 1
 	}
 	for _, e := range ents {
-		f, _ := filepath.Abs(filepath.Join(dir, e.Name()))
-		if e.IsDir() || !strings.HasSuffix(f, ".json") || listed[f] {
+		f := filepath.Join(dir, e.Name())
+		r, err := resolve(f)
+		if e.IsDir() || !strings.HasSuffix(f, ".json") || err != nil || listed[r] {
 			continue
 		}
 		role, payee, open, err := station.StateNet(f)

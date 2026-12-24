@@ -363,7 +363,9 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 // Retire hands the host an earlier payer half to a net-settle neighbor
 // whose ledger may still have a period not final (sent, or awaiting the
 // neighbor's proof): the host pairs it with the paid half it mirrors and
-// steps that link until its ledger is final. A daemon that rotates a
+// steps that link until its ledger is final. Only a closed half is
+// retired (a closed half stays closed), so a retired link is dropped once
+// it is closed and its ledger is final. A daemon that rotates a
 // neighbor's payer half to a new channel retires the old one here at every
 // start (bflow-station's pays.retired). A final ledger is not kept.
 func (h *Host) Retire(name string, pays *Station) error {
@@ -373,12 +375,22 @@ func (h *Host) Retire(name string, pays *Station) error {
 	switch {
 	case n == nil:
 		return fmt.Errorf("%w: no neighbor %s", ErrConfig, name)
-	case pays == nil || pays.role != contract.RolePayer || !pays.Contract().NetSettle():
-		return fmt.Errorf("%w: neighbor %s: not a net-settle payer half", ErrConfig, name)
-	case keys.PubKeyHex(pays.self) != h.self || keys.PubKeyHex(pays.peer) != n.key:
-		return fmt.Errorf("%w: neighbor %s: the half is not this station's to that neighbor", ErrConfig, name)
+	case pays == nil:
+		return fmt.Errorf("%w: neighbor %s: no payer half", ErrConfig, name)
+	case pays.role != contract.RolePayer:
+		return fmt.Errorf("%w: neighbor %s: not a payer half", ErrConfig, name)
+	case !pays.Contract().NetSettle():
+		return fmt.Errorf("%w: neighbor %s: not a net-settle half", ErrConfig, name)
+	case keys.PubKeyHex(pays.self) != h.self:
+		return fmt.Errorf("%w: neighbor %s: the half is another station's", ErrConfig, name)
+	case keys.PubKeyHex(pays.peer) != n.key:
+		return fmt.Errorf("%w: neighbor %s: the half pays another key", ErrConfig, name)
 	case pays == n.pays:
 		return fmt.Errorf("%w: neighbor %s: the half is the attached one", ErrConfig, name)
+	case !pays.Info().Closed:
+		// An open half is never retired: it would go on signing and paying
+		// beside the attached one. Close the link first.
+		return fmt.Errorf("%w: neighbor %s: the half %s is open; only a closed half is retired", ErrConfig, name, pays.Channel())
 	}
 	for _, r := range n.retired {
 		if r.Pays == pays {
@@ -388,9 +400,20 @@ func (h *Host) Retire(name string, pays *Station) error {
 	if ledgerFinal(pays) {
 		return nil
 	}
+	// The paid half it mirrors: this neighbor's, not the one paired with
+	// the attached payer half, not one another retired link holds.
+	used := map[*Station]bool{}
+	if n.paid != "" {
+		if st := h.sv.Station(n.paid); st != nil {
+			used[st] = true
+		}
+	}
+	for _, r := range n.retired {
+		used[r.Paid] = true
+	}
 	var match []*Station
 	for _, st := range h.sv.Stations() {
-		if st.Contract().Parties.Payer.IdentityKey == n.key && (Sovereign{Pays: pays, Paid: st}).Check() == nil {
+		if !used[st] && st.Contract().Parties.Payer.IdentityKey == n.key && (Sovereign{Pays: pays, Paid: st}).Check() == nil {
 			match = append(match, st)
 		}
 	}

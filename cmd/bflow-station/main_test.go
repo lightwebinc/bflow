@@ -213,9 +213,10 @@ func TestStationPaysStateRefusals(t *testing.T) {
 	}
 }
 
-// withOpenPeriod rewrites a payer state file with one period on its net
-// ledger not final (an await period), as a rotation can leave one behind.
-func withOpenPeriod(t *testing.T, path string) {
+// editState rewrites a payer state file: closed sets the channel closed;
+// open adds one period on its net ledger not final (an await period), as
+// a rotation can leave one behind.
+func editState(t *testing.T, path string, closed, open bool) {
 	t.Helper()
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -225,7 +226,13 @@ func withOpenPeriod(t *testing.T, path string) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		t.Fatal(err)
 	}
-	m["snap"].(map[string]any)["net"] = map[string]any{"1": map[string]any{"period": 1, "payer": "b", "state": "await", "doc": "", "root": ""}}
+	snap := m["snap"].(map[string]any)
+	if closed {
+		snap["closed"] = true
+	}
+	if open {
+		snap["net"] = map[string]any{"1": map[string]any{"period": 1, "payer": "b", "state": "await", "doc": "", "root": ""}}
+	}
 	b, _ = json.Marshal(m)
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
@@ -233,11 +240,12 @@ func withOpenPeriod(t *testing.T, path string) {
 }
 
 // TestStationRotationGuards: after a rotation (pays.state moved to a new
-// path), the old state file with a period not final must be listed in
-// pays.retired (exit 2 otherwise, nothing proposed); listed, it is
-// restored and must pair with a paid half (here none: exit 2, nothing
-// proposed). A retired half whose ledger is final is said so, and the new
-// half is proposed.
+// path), a retired file that is an open channel is refused; a closed one
+// whose ledger is final is said so and the new half is proposed. A closed
+// old file with a period not final must be listed in pays.retired (exit 2
+// otherwise, nothing proposed; a symbolic link to it counts as listed);
+// listed, it must pair with a paid half (here none: exit 2, nothing
+// proposed); and a file another process holds is refused (exit 2).
 func TestStationRotationGuards(t *testing.T) {
 	r := newRig(t)
 	d := start(t, r.write("host.json", r.cfg))
@@ -248,9 +256,16 @@ func TestStationRotationGuards(t *testing.T) {
 	pays := *rot.Neighbors[0].Pays
 	pays.State = filepath.Join(r.dir, "x-p-2.json")
 	rot.Neighbors[0].Pays = &pays
-	// The old half is final (nothing metered): listed, it is said so and
-	// the new half is proposed.
 	pays.Retired = []string{r.stPath}
+	expect := func(name string, code int, want string) {
+		t.Helper()
+		var log syncBuf
+		if got := run(context.Background(), r.write(name+".json", rot), &log); got != code || !strings.Contains(log.String(), want) || strings.Contains(log.String(), "proposing") {
+			t.Fatalf("%s: exit %d: %s", name, got, log.String())
+		}
+	}
+	expect("open", 2, "only a closed half is retired")
+	editState(t, r.stPath, true, false)
 	ok := start(t, r.write("final.json", rot))
 	ok.waitFor("proposing channel")
 	ok.stop()
@@ -260,17 +275,23 @@ func TestStationRotationGuards(t *testing.T) {
 	if err := os.Remove(pays.State); err != nil {
 		t.Fatal(err)
 	}
-	withOpenPeriod(t, r.stPath)
+	editState(t, r.stPath, true, true)
 	pays.Retired = nil
-	var log syncBuf
-	if code := run(context.Background(), r.write("unlisted.json", rot), &log); code != 2 || !strings.Contains(log.String(), "list it in pays.retired") || strings.Contains(log.String(), "proposing") {
-		t.Fatalf("unlisted: exit %d: %s", code, log.String())
+	expect("unlisted", 2, "list it in pays.retired")
+	link := filepath.Join(r.dir, "old-link.json")
+	if err := os.Symlink(r.stPath, link); err != nil {
+		t.Fatal(err)
 	}
+	pays.Retired = []string{link}
+	expect("symlinked", 2, "paid halves mirror")
 	pays.Retired = []string{r.stPath}
-	log = syncBuf{}
-	if code := run(context.Background(), r.write("listed.json", rot), &log); code != 2 || !strings.Contains(log.String(), "paid halves mirror") || strings.Contains(log.String(), "proposing") {
-		t.Fatalf("listed, unpaired: exit %d: %s", code, log.String())
+	expect("listed", 2, "paid halves mirror")
+	release, err := station.LockState(r.stPath)
+	if err != nil {
+		t.Fatal(err)
 	}
+	expect("held", 2, "in use")
+	release()
 }
 
 // TestStationInsideSymlink: a pays.state that reaches the payee channels'
