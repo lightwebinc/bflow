@@ -72,7 +72,12 @@ end to end in both modes and binds to the bgateway router and the 1BSV
 listener's usage record shape; the commercial seams it names and does not
 build (custody, the consumer wallet, value shaping, rating, pricing,
 admission, durable enforcement, disputes, operations, BRC-103 certificate
-policy, net-settle) are in [docs/seams.md](docs/seams.md).
+policy) are in [docs/seams.md](docs/seams.md). A sovereign link settles by
+prepay or by net settlement, one net transaction per period
+([docs/protocol.md](docs/protocol.md#net-settlement-sovereign)). Net
+settlement runs in the simulation and the tests only: `bflow-payer` and
+`bflow-payee` refuse a net-settle contract at start, because no daemon runs
+the sovereign net step yet.
 
 ## Install
 
@@ -96,7 +101,7 @@ From a checkout, `make build` puts every command in `bin/`.
 
 The end-to-end simulation runs a bound channel, a refund channel, a channel
 that settles by cooperative re-anchor and a sovereign link in one process on
-the synthetic lab chain, checks 37 invariants and exits non-zero if any
+the synthetic lab chain, checks 39 invariants and exits non-zero if any
 fails (about 10 seconds):
 
 ```console
@@ -108,7 +113,7 @@ main channel ebbec36e9812c7b2 (bound mode, usage-v1, prepay; payer 02540319a515c
   ...
   paid 32780 sat in 5 on-chain settlements for a reconciled floor of 26498 sat; prepaid headroom left at close: 6282 sat ...
 ...
-RESULT: PASS (37 of 37 invariants held)
+RESULT: PASS (37 of 39 invariants held)
 ```
 
 [docs/examples.md](docs/examples.md) runs the payee, payer and agent as
@@ -120,7 +125,7 @@ channel by cooperative re-anchor, claims it and audits it.
 
 | Command | What it does |
 | --- | --- |
-| `bflow-sim` | the end-to-end simulation: a bound channel, a refund channel and a sovereign link and a re-anchored, claimed and audited channel in one process, 37 invariants checked |
+| `bflow-sim` | the end-to-end simulation: a bound channel, a refund channel and a sovereign link and a re-anchored, claimed and audited channel in one process, 39 invariants checked |
 | `bflow-sim chain` | serves the synthetic lab chain and its faucet on loopback, for the daemons and other projects' tests (coinbase: only on the synthetic lab chain, for development and tests) |
 | `bflow-sim contract` | prints a labeled example contract proposal for `bflow-payer` |
 | `bflow-payee` | the payee: lane listener, one station per channel, the funded-state feed and the tee; holds the payee key (the claim and treasury stand-in). On the lab chain, or on a real chain with `-header-source` |

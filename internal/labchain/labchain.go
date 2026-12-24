@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/bsv-blockchain/go-sdk/block"
@@ -74,10 +75,11 @@ type Block struct {
 }
 
 type txEntry struct {
-	raw     []byte
-	height  uint32 // 0 while pending
-	path    *transaction.MerklePath
-	parents []chainhash.Hash
+	raw      []byte
+	height   uint32 // 0 while pending
+	path     *transaction.MerklePath
+	parents  []chainhash.Hash
+	coinbase bool
 }
 
 // Chain is a synthetic chain. It is safe for concurrent use.
@@ -365,7 +367,7 @@ func (c *Chain) mineLocked(extra []chainhash.Hash) (Block, error) {
 	height := c.height + 1
 	cb := c.labCoinbase(height, "coinbase")
 	cbid := *cb.TxID()
-	c.txs[cbid] = &txEntry{raw: cb.Bytes()}
+	c.txs[cbid] = &txEntry{raw: cb.Bytes(), coinbase: true}
 	txids := append([]chainhash.Hash{cbid}, c.pending...)
 	txids = append(txids, extra...)
 	paths, root, err := blockPaths(height, txids)
@@ -391,6 +393,112 @@ func (c *Chain) mineLocked(extra []chainhash.Hash) (Block, error) {
 	c.height, c.prev, c.time = height, h.Hash(), h.Timestamp
 	c.pending = nil
 	return Block{Height: height, Header: *h, Txids: txids}, nil
+}
+
+// ErrReorg refuses a Reorg or an Evict the chain cannot do.
+var ErrReorg = errors.New("labchain: reorg")
+
+// Reorg undoes the top n blocks, as a reorganization to a chain that does
+// not have them yet: their transactions other than the coinbases go back
+// to the pending set in block order, their headers leave the header store,
+// and the tip moves back n blocks; the next Mine builds other blocks at
+// those heights, so a proof into an undone block no longer checks. Lab
+// chain only (tests).
+func (c *Chain) Reorg(n int) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n < 1 || uint32(n) > c.height-c.opts.StartHeight {
+		return fmt.Errorf("%w: %d blocks of %d", ErrReorg, n, c.height-c.opts.StartHeight)
+	}
+	from := c.height - uint32(n) + 1
+	type back struct {
+		h   uint32
+		off uint64
+		id  chainhash.Hash
+	}
+	var backs []back
+	for id, e := range c.txs {
+		switch {
+		case e.height < from:
+		case e.coinbase:
+			delete(c.txs, id)
+		default:
+			off := uint64(0)
+			for _, el := range e.path.Path[0] {
+				if el.Txid != nil && *el.Txid {
+					off = el.Offset
+				}
+			}
+			backs = append(backs, back{e.height, off, id})
+		}
+	}
+	sort.Slice(backs, func(i, j int) bool {
+		if backs[i].h != backs[j].h {
+			return backs[i].h < backs[j].h
+		}
+		return backs[i].off < backs[j].off
+	})
+	ids := make([]chainhash.Hash, 0, len(backs)+len(c.pending))
+	for _, b := range backs {
+		e := c.txs[b.id]
+		e.height, e.path = 0, nil
+		ids = append(ids, b.id)
+	}
+	c.pending = append(ids, c.pending...)
+	c.store.cut(from)
+	c.height = from - 1
+	c.prev, c.time = chainhash.Hash{}, c.opts.StartTime
+	if h, ok := c.store.Header(c.height); ok {
+		c.prev, c.time = h.Hash(), h.Timestamp
+	}
+	return nil
+}
+
+// Evict drops a pending transaction, as a node's mempool does for one a
+// conflicting transaction replaced: its inputs are unspent again and its
+// outputs are gone. A transaction that is mined, or whose outputs a
+// pending transaction spends, is refused. Lab chain only (tests).
+func (c *Chain) Evict(txid chainhash.Hash) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.txs[txid]
+	if !ok || e.height != 0 {
+		return fmt.Errorf("%w: %s is not pending", ErrReorg, txid)
+	}
+	for op := range c.spent {
+		if op.Txid == txid {
+			return fmt.Errorf("%w: an output of %s is spent", ErrReorg, txid)
+		}
+	}
+	tx, err := transaction.NewTransactionFromBytes(e.raw)
+	if err != nil {
+		return err
+	}
+	for _, in := range tx.Inputs {
+		op := transaction.Outpoint{Txid: *in.SourceTXID, Index: in.SourceTxOutIndex}
+		pe, ok := c.txs[op.Txid]
+		if !ok {
+			return fmt.Errorf("%w: parent %s unknown", ErrReorg, op.Txid)
+		}
+		parent, err := transaction.NewTransactionFromBytes(pe.raw)
+		if err != nil || int(op.Index) >= len(parent.Outputs) {
+			return fmt.Errorf("%w: parent output %s:%d", ErrReorg, op.Txid, op.Index)
+		}
+		o := parent.Outputs[op.Index]
+		c.utxos[op] = &transaction.TransactionOutput{Satoshis: o.Satoshis, LockingScript: script.NewFromBytes(append([]byte(nil), *o.LockingScript...))}
+		delete(c.spent, op)
+	}
+	for i := range tx.Outputs {
+		delete(c.utxos, transaction.Outpoint{Txid: txid, Index: uint32(i)})
+	}
+	delete(c.txs, txid)
+	for i, id := range c.pending {
+		if id == txid {
+			c.pending = append(c.pending[:i:i], c.pending[i+1:]...)
+			break
+		}
+	}
+	return nil
 }
 
 // Fund mints a transaction paying sats to lock and mines it in its own block
@@ -604,6 +712,18 @@ func (s *HeaderStore) add(height uint32, h *block.Header) {
 	if height > s.tip {
 		s.tip = height
 	}
+}
+
+// cut drops the headers from height on; the tip is the height before.
+func (s *HeaderStore) cut(from uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for h := range s.headers {
+		if h >= from {
+			delete(s.headers, h)
+		}
+	}
+	s.tip = from - 1
 }
 
 // Header returns the header at height.

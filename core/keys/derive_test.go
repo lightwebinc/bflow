@@ -182,6 +182,8 @@ func TestKeyIDs(t *testing.T) {
 		RefundKeyID(c, 3):              h + " refund 3",
 		LaneKeyID(c):                   h + " lane",
 		CloseKeyID(c):                  h + " close",
+		NetKeyID(c, 1):                 h + " net 1",
+		NetKeyID(c, 1<<40):             h + " net 1099511627776",
 	} {
 		if got != want {
 			t.Errorf("got %q want %q", got, want)
@@ -280,6 +282,47 @@ func TestCloseKeyDistinct(t *testing.T) {
 		t.Fatal("nil payer accepted")
 	}
 	if _, err := PayeeCloseKeyByPayer(payer, nil, c); err == nil {
+		t.Fatal("nil payee accepted")
+	}
+}
+
+// TestNetKeyDistinct: a net key id is never a settlement, close, fund,
+// change or refund key id; both sides derive the same key; each period has
+// its own key, never one of the channel's settlement keys.
+func TestNetKeyDistinct(t *testing.T) {
+	payer, payee := LabDeriver("station a"), LabDeriver("station b")
+	c := labChannel()
+	ids := map[string]bool{CloseKeyID(c): true, LaneKeyID(c): true}
+	for i := uint32(0); i < 64; i++ {
+		ids[SettlementKeyID(c, i)] = true
+		ids[FundKeyID(c, i)], ids[ChangeKeyID(c, i)], ids[RefundKeyID(c, i)] = true, true, true
+	}
+	seen := map[string]bool{}
+	for n := uint64(1); n <= 64; n++ {
+		id := NetKeyID(c, n)
+		if ids[id] {
+			t.Fatalf("net key id %q is another kind's", id)
+		}
+		byPayer, err := PayeeNetKeyByPayer(payer, payee.IdentityKey(), c, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		own, err := PayeeNetKey(payee, payer.IdentityKey(), c, n)
+		if err != nil || !own.IsEqual(byPayer) {
+			t.Fatalf("period %d: the two sides disagree: %v", n, err)
+		}
+		if seen[PubKeyHex(own)] {
+			t.Fatalf("period %d reuses a key", n)
+		}
+		seen[PubKeyHex(own)] = true
+		if k, _ := PayeeSettlementKey(payee, payer.IdentityKey(), c, uint32(n)); k.IsEqual(own) {
+			t.Fatalf("period %d's net key is settlement key %d", n, n)
+		}
+	}
+	if _, err := PayeeNetKey(payee, nil, c, 1); err == nil {
+		t.Fatal("nil payer accepted")
+	}
+	if _, err := PayeeNetKeyByPayer(payer, nil, c, 1); err == nil {
 		t.Fatal("nil payee accepted")
 	}
 }

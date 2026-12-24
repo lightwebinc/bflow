@@ -28,7 +28,7 @@ deposits, fees, caps, throttle rates, windows) is a labeled example.
 | Scale | one agent per channel, one station per channel | the funded-state feed, the tee, leg descriptors and key windows | operator-wide funded evaluation across edges, claim batching, channels sharded by id |
 | BRC-103/104 sessions | BRC-103 mutual authentication on the loopback lane by default (go-sdk `auth.Peer` over the lane's frames): the payer dials the contract's payee key and refuses any other, every identity key passes the strict gate, an envelope must come from the session's peer, and BRC-103 message nonces replace the envelope nonce window; the signed envelopes, `lane_seq` and freshness stay. Certificates are carried (answered when asked, kept when presented), never required. The plain lane stays as `-session plain` | `lane.Session`, `lane.Auth` (`Allow`, `Certificates`), `station.Config.Session`, `station.SessionWalleter` | which certificate types inter-domain peers require (DESIGN open question 4), a dialer allow list on the payee, a session wallet from a BRC-100 wallet or treasury signer instead of an in-process key, and links off the host |
 | Broadcast and receipts | built for a broadcaster with the ARC interface (BSV Broadcaster, formerly Arcade), a chain view and a header source such as the header daemon `bheaderd` (`realchain.Chain`, [A real chain](#a-real-chain)); the lab chain's loopback API, with mining on demand and BUMPs it mints, stays the default | `station.Chain` (`Submit`, `AtomicBEEF`, header source), `settle.Broadcaster` | mined-status callbacks in place of asking every step, the operator's fabric-native transaction ingress lane, the BRC-135 header lane as the SPV header source, and a payee that notices and replaces a settlement the network later drops |
-| Net-settle discipline | two prepay half-channels; the net SettlementSummary computed and cross-checked every period | `station.Sovereign.Net`, `settle.BuildNetTx`, `settle.CheckNetTx` | one net transaction per period from the net payer's UTXOs (DESIGN phase 6), with a contract discipline that expresses it |
+| Net-settle discipline | built for sovereign links (contract v4 `discipline: net-settle`): one net transaction per period from the net payer's wallet to a fresh key of the net payee, checked against the net payee's own net summary, a change below `minimum_settlement_sat` carried forward, the payer sending each with its Merkle proof once mined until the payee acknowledges it (with backoff, after the final period too; a NET_REFUSED draws one resend per half credit window at most), the payee counting a period paid only on a proof that checks against its own headers and answering `NET_REFUSED` for a wrong one, replacements on the same coin so at most one mines (only when the payer's chain refuses the current version, at most two), deadlines in blocks of the payee's own headers (`settle_blocks`: throttle, then lapse; fail closed, an unrecorded period counts as unpaid whatever the cause), the payee's own meter against what the reconciled summaries bill (prepay's funded predicate, with the reconciliation tolerance, a shortfall held to the unpaid-period distance), a reorg putting a period back to awaiting its proof with NET_REFUSED repeated until it is proven again, the payer giving up an unmined period by its own block count only (never one its chain holds), and a close notice the peer adopts so both stations close through the same final period, paid; the half-channels hold no deposit | `station.Sovereign.Step`, `station.Sovereign.Close`, `settle.BuildNetTx`, `settle.CheckNetTx`, `settle.NetPeriod` | a daemon that runs the sovereign step (`bflow-payer` and `bflow-payee` refuse a net-settle contract; `station.Config.NetSettle`), a deposit both ways under net-settle (DESIGN suggests deposits as security), and a durable escalation path that does more than the gate's lapse for an unpaid net |
 
 ## Integration seams (built)
 
@@ -47,7 +47,7 @@ GET /v1/funded?subject=<id>      one subject's entry
 The document is canonical JSON, `v: 1`:
 
 ```json
-{"channels":{"<channel id>":{"gate":"funded","payer":"<key>","schema":"bgw-v1","since":"...","state":"funded","subjects":["<id>"]}},
+{"channels":{"<channel id>":{"gate":"funded","payer":"<key>","schema":"bgw-v1","since":"...","stale_windows":1,"state":"funded","subjects":["<id>"]}},
  "credit_window_ms":60000,"generated_at":"2026-09-28T00:00:00Z",
  "payers":{"<key>":{"channels":["<channel id>"],"gate":"funded","since":"...","state":"funded"}},
  "publishers":{"<publisher key>":{"since":"...","state":"throttled"}},
@@ -56,7 +56,9 @@ The document is canonical JSON, `v: 1`:
 ```
 
 (values above are labeled examples). `channels` carries each channel's
-own state, payer, leaf schema and subjects: a consumer that admits a payer
+own state, payer, leaf schema, subjects and `stale_windows` (the contract's
+term, 1 for a version 3 contract; an additive member a reader may ignore,
+and then holds one window): a consumer that admits a payer
 on one named channel (a door taking the channel id as its proof) reads it,
 never the payer's aggregate in `payers`, which an open second channel lifts,
 and checks the schema is the one it meters (a router: `bgw-v1`). A closed
@@ -86,7 +88,9 @@ same bounds and key gate as `enforce.DecodeFeed`.
   A publisher the feed does not list takes the rule's `unknown` state
   (`dropped` by default). A stale or unreachable feed keeps the last
   applied state for the credit window (the rule's, else the feed's
-  `credit_window_ms`), then throttles every publisher. A document generated
+  `credit_window_ms`), then throttles every publisher. bgateway reads one
+  window today; a channel entry's `stale_windows` is there for its router
+  to hold that many windows for a registered channel. A document generated
   longer ago than the window is not applied, so a file whose writer died
   goes stale too.
 - **1BSV consumer edge.** `subjects` is keyed by consumer id, the shape a
@@ -129,6 +133,16 @@ same bounds and key gate as `enforce.DecodeFeed`.
   ingress at rate zero). Daemons read recorded files with
   `-meter usagerecord:<file>`. A live read needs a read-only aggregator tee
   (a network question).
+- **bgateway link meter.** Built in bgateway: a site gateway
+  (`bgw-site`, `"meter": {"listen": "<loopback>"}`) counts what each
+  sealed link carried, one flow5-v1 leaf per directed link, whose `link`
+  is the subject a contract names. It serves the same tap document as the
+  router, and `meter.BgwTap` reads it for a flow5-v1 contract
+  (`-meter flow5-tap:http://<loopback>:<port>`). The record gives the
+  period (a flow5-v1 leaf has none); periods are unix aligned, so the
+  contract's `effective_from` should fall on a period boundary. The epoch is
+  unix nanoseconds, compared only for equality. The tap's `/v1/usage` lines
+  carry no period bounds, so bflow does not read them.
 - **Sovereign links.** `meter.Flow5Synth` (synthetic flow5-v1) with
   `-meter flow5:<link>:<seed>`; an eBPF/XDP meter would implement the same
   `meter.Adapter`.

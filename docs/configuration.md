@@ -37,7 +37,7 @@ Three rules hold for every command:
   lab chain and the wallet are a `host:port` whose host is a loopback IP
   literal (`127.0.0.1`, `[::1]`). Names, `localhost` included, and any other
   address are refused at start
-  (`labchain: address is not a loopback IP literal`). A `bgw-tap` URL must
+  (`labchain: address is not a loopback IP literal`). A `bgw-tap` or `flow5-tap` URL must
   be plain `http` to a loopback IP. The one exception is a real chain's
   services: its broadcaster, its chain view and a header source whose
   headers are checked are URLs and may be on other hosts
@@ -114,7 +114,11 @@ refunds, closes.
 Fixed in code (labeled examples, `station.Policy`): settle fee 300,
 refund fee 200 and funding fee 100 satoshis, headroom of
 `lookahead_periods` + 2 periods of recent spend within `prepay_cap_sat`,
-and a period grace of 2 s.
+and a period grace of 2 s. Under `net-settle` the net payer pays the settle
+fee on each net transaction and asks its wallet for three fees more than the
+net (room for two replacements on the same coin, each with a higher fee).
+The net payee sets no fee floor: a net transaction counts once it is mined
+and proven.
 
 ## bflow-agent
 
@@ -127,7 +131,7 @@ The verify-only edge agent. It has no flag that loads a private key.
 | `-tee` | `127.0.0.1:9601` | the payee's `-http` address |
 | `-http` | `127.0.0.1:9602` | the agent's own feed, `GET /v1/funded` |
 | `-feed-file` | none | also write the feed atomically every tick |
-| `-stale-after` | one contract period | tee silence before the gate holds; the hold lasts one credit window, then a funded payer is throttled, never dropped |
+| `-stale-after` | one contract period | tee silence before the gate holds; the hold lasts the contract's `stale_windows` credit windows (one for contract v3), then a funded payer is throttled, never dropped |
 | `-escalations` | none | as on the payee |
 | `-throttle-bps` | `8333` | LABELED EXAMPLE: as on the payee |
 
@@ -297,7 +301,7 @@ What differs from the lab chain while running:
 
 `bflow-sim [flags]` runs a bound channel, a refund channel and a sovereign
 link in one process on a virtual clock, then a channel that settles by
-cooperative re-anchor, is claimed and is audited, and checks 37 invariants.
+cooperative re-anchor, is claimed and is audited, and checks 39 invariants.
 
 | Flag | Default | Notes |
 | --- | --- | --- |
@@ -346,11 +350,14 @@ must match the contract's `leaf_schema`.
 | `none` | any | no meter (a payer that only pays) |
 | `usagerecord:<file>[:<edge_id>]` | `usage-v1` | recorded 1BSV listener records, one JSON object per line; `<edge_id>` stands in for records that carry none. Records whose `consumer_id` is not a contract subject are skipped |
 | `bgw-tap:<url>` | `bgw-v1` | the bgateway router's tap, for example `bgw-tap:http://127.0.0.1:18790`; any path in the URL is replaced by the tap's `/v1/bflow/usage` |
+| `flow5-tap:<url>` | `flow5-v1` | a bgateway site gateway's link meter, for example `flow5-tap:http://127.0.0.1:9751`; the same tap document as `bgw-tap`, one leaf per directed link, the record giving the period |
 | `flow5:<link>:<seed>[:<scale_bp>]` | `flow5-v1` | synthetic readings, one period per contract period: 8 flows, about 150,000 bytes per flow per period. Two meters with the same seed see the same true traffic; `<scale_bp>` reads it in basis points of the truth (`9990` reads 0.1% low; omitted or `0` reads exactly) |
 
 ## Contract file
 
-The contract is canonical JSON, version 3: keys sorted by byte order at
+The contract is canonical JSON, version 3 or 4 (version 4 is version 3
+plus `enforcement.stale_windows`, the optional `enforcement.settle_blocks`
+and the `net-settle` discipline): keys sorted by byte order at
 every level, no insignificant whitespace, integers only, lowercase hex,
 timestamps RFC 3339 UTC with `Z` and whole seconds. The parser refuses
 unknown keys and any input that is not already canonical; surrounding
@@ -407,10 +414,10 @@ its keys are lab keys):
 
 | Field | Rule |
 | --- | --- |
-| `version` | `3` only |
+| `version` | `3` or `4`; a version 3 document that carries a version 4 key is refused |
 | `channel_id` | 64 lowercase hex; new per (payer, payee). 64 zeros in a `-contract` file draws a fresh one |
 | `arrangement.mode` | `bound` or `sovereign` |
-| `arrangement.discipline` | `prepay` only (net-settle is not built) |
+| `arrangement.discipline` | `prepay`, or `net-settle` (version 4, sovereign only: one net transaction per period, no deposit). `bflow-payer` and `bflow-payee` refuse a `net-settle` contract at start: no daemon runs the sovereign net step yet (it runs in `bflow-sim` and the tests) |
 | `arrangement.metered_directions` | non-empty, strictly ascending subset of `egress`, `ingress` |
 | `arrangement.billed_directions` | non-empty, strictly ascending subset of the metered directions |
 | `arrangement.leaf_schema` | `usage-v1`, `flow5-v1` or `bgw-v1` |
@@ -420,18 +427,20 @@ its keys are lab keys):
 | `pricing.rate_schedule_ref` | SHA-256 of the pinned schedule's canonical bytes, 64 lowercase hex |
 | `pricing.rate_schedule_summary` | optional; an informative object (the ref is normative), at most 8 KiB |
 | `pricing.rounding` | `ceil` only |
-| `pricing.minimum_settlement_sat` | at most the money supply (2.1e15) |
+| `pricing.minimum_settlement_sat` | at most the money supply (2.1e15). Under `net-settle`, a period's net change below it is carried forward and paid once the change carried reaches it, and always in the contract's last period (the last whole period ending at or before `expires_at`) and in the final period of a close |
 | `settlement.interval_sec` | the period, 1 to 31,622,400 (366 days) |
 | `settlement.interval_jitter_pct` | 0 to 99 |
 | `settlement.lookahead_periods` | 0 to 10,000 |
 | `settlement.max_unsettled_periods` | 1 to 10,000 |
 | `settlement.confirmation_depth` | 1 to 1,000 |
-| `settlement.reconciliation_tolerance_bp` | 0 to 10,000 |
+| `settlement.reconciliation_tolerance_bp` | 0 to 10,000. Under `net-settle` it is also how far what the reconciled summaries bill for the peer's use may fall short of the payee's own meter; a shortfall beyond it throttles the payee's gate `settle_blocks` blocks after it is first seen and lapses it with `lapse_action` `settle_blocks` times (1 + `stale_windows`) blocks after |
 | `settlement.prepay_cap_sat` | 1 to the money supply |
 | `settlement.amount_threshold_sat`, `settlement.units_threshold` | trigger thresholds; `0` disables |
 | `enforcement.lapse_action` | `throttle` or `drop` |
 | `enforcement.delinquency_action` | `notify`, `suspend` or `close` |
 | `enforcement.dispute_window_sec` | 0 to 31,622,400 |
+| `enforcement.stale_windows` | version 4 only, required: 1 to 4, the credit windows a gate holds a stale control input before it throttles a funded payer (version 3 holds one). Under `net-settle` it also counts in blocks: a period not proven `settle_blocks` blocks after its end throttles the payee's gate, and one not proven `settle_blocks` times (1 + `stale_windows`) blocks after its end lapses it with `lapse_action`. A period not recorded, for any reason, is late in the same way once the meter is closed through it (fail closed), and so is a shortfall of the billed use against the payee's own meter, from the tip it was first seen at. The payer gives up a net transaction its chain has not mined and does not hold, recording the period unsettled, only once it has seen its own tip rise `settle_blocks` times (1 + `stale_windows`) plus 6 times since the final period's end (or since the period was recorded or left mined, if later), counting at most one block a step; a tip that does not move gives nothing up. Close notices are sent until the end of the final period (or two credit windows after a close that names an earlier period than the contract's last, if later) plus the stale hold and one credit window |
+| `enforcement.settle_blocks` | version 4 only: 1 to 144, default 6 when absent. Under `net-settle`, the blocks the payee's own headers move past a period's end before an unproven period throttles the gate (see `stale_windows`). Both halves of a sovereign link must carry the same value; the funded-state feed carries it. A header source that is behind compresses the deadline: the payee reads the period's end at its own lagging tip and counts from there. Under `net-settle` the period must be long against the block time, or periods pile up unpaid to the 256-period cap and the link throttles |
 | `segments` | an array, at most 64: `{effective_from, rate_schedule_ref}`, each starting after the previous one and before `expires_at`, on a period boundary |
 | `effective_from`, `expires_at` | canonical timestamps; `expires_at` after `effective_from` |
 

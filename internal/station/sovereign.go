@@ -20,13 +20,12 @@ import (
 // stations compute DESIGN's SettlementSummary from the two half-channels'
 // reconciled summaries (Net): amounts owed each way, the net payer and the
 // net amount. Both stations hold identical reconciled summaries of both
-// half-channels, so they reach identical values, which the simulation
-// checks. PoC reading: the on-chain settlement stays on the two prepay
-// half-channels (each settles its own leg on its own triggers); replacing
-// them with one net transaction per period from the net payer's UTXOs
-// (settle.BuildNetTx, CheckNetTx) is the net-settle discipline, DESIGN phase 6
-// and bflow design lever 8.2, which the contract (discipline "prepay" only)
-// does not yet express. The net amount is the input that discipline needs.
+// half-channels, so they reach identical values. Under a version 3
+// contract (discipline prepay) the on-chain settlement stays on the two
+// prepay half-channels, each settling its own leg. Under a version 4
+// contract with discipline net-settle the halves are not funded and the net
+// payer pays the change in the net position every period in one net
+// transaction from its own wallet (Step, net.go).
 type Sovereign struct {
 	Pays *Station // this station is the payer
 	Paid *Station // this station is the payee
@@ -49,7 +48,39 @@ func (sv Sovereign) Check() error {
 	if sv.Pays.role != contract.RolePayer || sv.Paid.role != contract.RolePayee {
 		return fmt.Errorf("%w: roles", ErrConfig)
 	}
+	if why := periodTermsDiffer(a, b); why != "" {
+		return fmt.Errorf("%w: the halves' period terms differ: %s", ErrConfig, why)
+	}
 	return nil
+}
+
+// periodTermsDiffer names the first period term two halves of one link do
+// not share, or is "". Both stations number, close and net the periods of
+// both halves together, so the halves must agree on the periods, the
+// credit window, the stale hold, the confirmation depth, the settlement
+// minimum and the discipline.
+func periodTermsDiffer(a, b *contract.Contract) string {
+	switch {
+	case a.Arrangement.Discipline != b.Arrangement.Discipline:
+		return "arrangement.discipline"
+	case a.Settlement.IntervalSec != b.Settlement.IntervalSec:
+		return "settlement.interval_sec"
+	case a.EffectiveFrom != b.EffectiveFrom:
+		return "effective_from"
+	case a.ExpiresAt != b.ExpiresAt:
+		return "expires_at"
+	case a.Settlement.LookaheadPeriods != b.Settlement.LookaheadPeriods:
+		return "settlement.lookahead_periods"
+	case contract.StaleWindowsOf(a) != contract.StaleWindowsOf(b):
+		return "enforcement.stale_windows"
+	case contract.SettleBlocksOf(a) != contract.SettleBlocksOf(b):
+		return "enforcement.settle_blocks"
+	case a.Settlement.ConfirmationDepth != b.Settlement.ConfirmationDepth:
+		return "settlement.confirmation_depth"
+	case a.Pricing.MinimumSettlementSat != b.Pricing.MinimumSettlementSat:
+		return "pricing.minimum_settlement_sat"
+	}
+	return ""
 }
 
 // FloorAt is rate(summary) of reconciled period n, if kept.

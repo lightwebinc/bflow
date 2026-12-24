@@ -59,7 +59,7 @@ func run(args []string) int {
 	session := fs.String("session", lane.SessionBRC103, "payment lane session: brc103 (BRC-103 mutual authentication, the peer key must be the contract's counterparty) or plain")
 	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API and faucet (loopback); the faucet mints each deposit; coinbase: only on the synthetic lab chain (development and tests). Not with -header-source")
 	statePath := fs.String("state", "", "state file (required: the payer's deposits depend on it)")
-	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
+	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
 	var schedules station.Strings
 	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labeled example)")
 	tick := fs.Duration("tick", time.Second, "step interval")
@@ -177,6 +177,10 @@ func run(args []string) int {
 		}
 		if cfg.Contract, err = station.LoadContract(*contractFile); err != nil {
 			fmt.Fprintln(os.Stderr, "bflow-payer: contract:", err)
+			return 2
+		}
+		if cfg.Contract.NetSettle() {
+			fmt.Fprintln(os.Stderr, "bflow-payer: contract:", station.ErrNetSettleDaemon)
 			return 2
 		}
 		if st, err = station.NewPayer(cfg); err != nil {

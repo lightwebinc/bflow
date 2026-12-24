@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -419,9 +420,10 @@ func TestNetSettlementTx(t *testing.T) {
 	}
 	payload := Payload{ContractHash: h32("contract a to b"), Seq: 4, UsageRoot: h32("root"), SummaryHash: h32("summary")}
 	in := walletInput(t, c, a, "station wallet 1", 20_000)
+	change, _ := P2PKH(a.IdentityKey())
 	params := NetParams{
-		Payer: a, Recipient: b.IdentityKey(), Channel: ch, Seq: 4, ChangeLeg: 1, Payload: payload,
-		NetSat: sum.NetSat, FeeSat: 200, Inputs: []WalletInput{in},
+		Payer: a, Recipient: b.IdentityKey(), Channel: ch, Period: 4, Payload: payload,
+		NetSat: sum.NetSat, FeeSat: 200, Inputs: []WalletInput{in}, ChangeLock: change,
 	}
 	tx, err := BuildNetTx(params)
 	if err != nil {
@@ -430,8 +432,8 @@ func TestNetSettlementTx(t *testing.T) {
 	if len(tx.Outputs) != 3 || tx.Outputs[0].Satoshis != 7_500 || tx.Outputs[2].Satoshis != 20_000-7_500-200 {
 		t.Fatalf("outputs %d", len(tx.Outputs))
 	}
-	// B checks with its own derivation of its "<channel_id> <seq>" key.
-	bKey, _ := keys.PayeeSettlementKey(b, a.IdentityKey(), ch, 4)
+	// B checks with its own derivation of its "<channel_id> net <period>" key.
+	bKey, _ := keys.PayeeNetKey(b, a.IdentityKey(), ch, 4)
 	if err := CheckNetTx(tx, bKey, sum.NetSat, payload); err != nil {
 		t.Fatal(err)
 	}
@@ -440,12 +442,50 @@ func TestNetSettlementTx(t *testing.T) {
 	if err := CheckNetTx(tx, bKey, sum.NetSat, wrong); !errors.Is(err, ErrNet) {
 		t.Fatalf("wrong payload: %v", err)
 	}
+	wrong = payload
+	wrong.SummaryHash = h32("another summary")
+	if err := CheckNetTx(tx, bKey, sum.NetSat, wrong); !errors.Is(err, ErrNet) {
+		t.Fatalf("mismatched summary: %v", err)
+	}
 	if err := CheckNetTx(tx, bKey, sum.NetSat+1, payload); !errors.Is(err, ErrNet) {
 		t.Fatalf("short payment: %v", err)
 	}
-	otherKey, _ := keys.PayeeSettlementKey(b, a.IdentityKey(), ch, 5)
+	if err := CheckNetTx(tx, bKey, sum.NetSat-1, payload); err != nil {
+		t.Fatalf("overpayment: %v", err)
+	}
+	otherKey, _ := keys.PayeeNetKey(b, a.IdentityKey(), ch, 5)
 	if err := CheckNetTx(tx, otherKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
 		t.Fatalf("wrong key: %v", err)
+	}
+	// A channel settlement key with the same number is another key.
+	setKey, _ := keys.PayeeSettlementKey(b, a.IdentityKey(), ch, 4)
+	if err := CheckNetTx(tx, setKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
+		t.Fatalf("settlement key: %v", err)
+	}
+	// A non-final sequence, or outputs past the money supply, are refused.
+	nf, _ := transaction.NewTransactionFromBytes(tx.Bytes())
+	nf.Inputs[0].SequenceNumber = 0xfffffffe
+	if err := CheckNetTx(nf, bKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
+		t.Fatalf("non-final sequence: %v", err)
+	}
+	// Shape: a fourth output, or value on the payload output, is refused.
+	for name, f := range map[string]func(x *transaction.Transaction){
+		"four outputs": func(x *transaction.Transaction) {
+			x.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: change})
+		},
+		"valued payload": func(x *transaction.Transaction) { x.Outputs[1].Satoshis = 1 },
+		"outputs overflow": func(x *transaction.Transaction) {
+			x.Outputs[2].Satoshis = ^uint64(0) - x.Outputs[0].Satoshis + 1
+		},
+	} {
+		x, err := transaction.NewTransactionFromBytes(tx.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		f(x)
+		if err := CheckNetTx(x, bKey, sum.NetSat, payload); !errors.Is(err, ErrNet) {
+			t.Fatalf("%s: %v", name, err)
+		}
 	}
 	if _, err := (ChainBroadcaster{Chain: c}).Broadcast(ctx, tx); err != nil {
 		t.Fatal(err)
@@ -457,16 +497,37 @@ func TestNetSettlementTx(t *testing.T) {
 	if _, err := VerifyAtomicBEEF(ctx, beef, tx.TxID(), c.Tracker(), 1); err != nil {
 		t.Fatal(err)
 	}
+	// MinedProof: the proof's root against the tracker's header.
+	if got, h, _, err := MinedProof(ctx, beef, tx.TxID(), c.Tracker()); err != nil || h != c.Height() || !got.TxID().Equal(*tx.TxID()) {
+		t.Fatalf("mined proof: %v at %d", err, h)
+	}
+	if _, _, _, err := MinedProof(ctx, beef, &chainhash.Hash{1}, c.Tracker()); !errors.Is(err, ErrSubject) {
+		t.Fatalf("other subject: %v", err)
+	}
+	if _, _, _, err := MinedProof(ctx, beef, tx.TxID(), labchain.NewHeaderStore()); !errors.Is(err, ErrSPV) {
+		t.Fatalf("headers more than MaxRootAhead below the block: %v", err)
+	}
+	behind, _ := labchain.New(labchain.Options{Seed: 8, StartHeight: c.Height() - 3, GrindBits: 1})
+	if _, _, _, err := MinedProof(ctx, beef, tx.TxID(), behind.Tracker()); !errors.Is(err, ErrNoVerdict) {
+		t.Fatalf("headers a few blocks below the block: %v", err)
+	}
+	other, _ := labchain.New(labchain.Options{Seed: 9, StartHeight: c.Height() + 5, GrindBits: 1})
+	_ = other.MineEmpty(1)
+	if _, _, _, err := MinedProof(ctx, beef, tx.TxID(), other.Tracker()); errors.Is(err, ErrNoVerdict) || err == nil {
+		t.Fatalf("another chain's header at the height: %v", err)
+	}
 
 	// Refusals.
 	for name, f := range map[string]func(p *NetParams){
-		"seq 0":         func(p *NetParams) { p.Seq = 0; p.Payload.Seq = 0 },
-		"payload seq":   func(p *NetParams) { p.Payload.Seq = 9 },
-		"zero net":      func(p *NetParams) { p.NetSat = 0 },
-		"short inputs":  func(p *NetParams) { p.NetSat = 19_900 },
-		"no inputs":     func(p *NetParams) { p.Inputs = nil },
-		"foreign input": func(p *NetParams) { p.Inputs = []WalletInput{walletInput(t, c, b, "station wallet 1", 20_000)} },
-		"nil payer":     func(p *NetParams) { p.Payer = nil },
+		"period 0":       func(p *NetParams) { p.Period = 0; p.Payload.Seq = 0 },
+		"period big":     func(p *NetParams) { p.Period = 1 << 32; p.Payload.Seq = 0 },
+		"payload seq":    func(p *NetParams) { p.Payload.Seq = 9 },
+		"zero net":       func(p *NetParams) { p.NetSat = 0 },
+		"short inputs":   func(p *NetParams) { p.NetSat = 19_900 },
+		"no inputs":      func(p *NetParams) { p.Inputs = nil },
+		"no change lock": func(p *NetParams) { p.ChangeLock = nil },
+		"foreign input":  func(p *NetParams) { p.Inputs = []WalletInput{walletInput(t, c, b, "station wallet 1", 20_000)} },
+		"nil payer":      func(p *NetParams) { p.Payer = nil },
 	} {
 		p := params
 		p.Inputs = []WalletInput{walletInput(t, c, a, "station wallet 2", 20_000)}
@@ -474,6 +535,46 @@ func TestNetSettlementTx(t *testing.T) {
 		if _, err := BuildNetTx(p); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+func TestNetPeriod(t *testing.T) {
+	for _, c := range []struct {
+		prev, pos int64
+		side      Side
+		sat       uint64
+	}{{0, 500, SideA, 500}, {500, 200, SideB, 300}, {200, 200, SideNone, 0}, {-100, 50, SideA, 150}} {
+		if s, n := NetDue(c.prev, c.pos); s != c.side || n != c.sat {
+			t.Errorf("NetDue(%d, %d) = %d %d", c.prev, c.pos, s, n)
+		}
+	}
+	doc := NetPeriod{A: "02aa", B: "03bb", Period: 3, Payer: "a", NetSat: 7, Schema: NetPeriodSchema,
+		AToB: NetHalf{ChannelID: "ab", OwedSat: 10}, BToA: NetHalf{ChannelID: "ba", OwedSat: 3}}
+	b, err := doc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(b), `{"a":"02aa","a_to_b":{"channel_id":"ab","owed_sat":10,`) {
+		t.Fatalf("not canonical: %s", b)
+	}
+	// Golden: every member, both channel ids included, in canonical order.
+	full := NetPeriod{A: "02aa", B: "03bb", Period: 3, Payer: "a", NetSat: 7, Schema: NetPeriodSchema,
+		AToB: NetHalf{ChannelID: "ab01", OwedSat: 10, SummaryHash: "11", UsageRoot: "22"},
+		BToA: NetHalf{ChannelID: "ba02", OwedSat: 3, SummaryHash: "33", UsageRoot: "44"}}
+	fb, err := full.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const golden = `{"a":"02aa","a_to_b":{"channel_id":"ab01","owed_sat":10,"summary_hash":"11","usage_root":"22"},` +
+		`"b":"03bb","b_to_a":{"channel_id":"ba02","owed_sat":3,"summary_hash":"33","usage_root":"44"},` +
+		`"net_sat":7,"payer":"a","period":3,"schema":"bflow-net-v1"}`
+	if string(fb) != golden {
+		t.Fatalf("net period bytes:\n%s\nwant\n%s", fb, golden)
+	}
+	h1, _ := doc.Hash()
+	doc.NetSat = 8
+	if h2, _ := doc.Hash(); h1 == h2 {
+		t.Fatal("hash ignores the amount")
 	}
 }
 

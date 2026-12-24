@@ -16,6 +16,7 @@ import (
 
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/summary"
 )
 
 var update = flag.Bool("update", false, "rewrite golden files")
@@ -199,6 +200,36 @@ func TestFailFunctional(t *testing.T) {
 	st = g.Tick(c.add(10 * time.Minute))
 	if st.Action != ActionDropped || !st.Stale {
 		t.Fatalf("payer-caused drop during an outage: %+v", st)
+	}
+}
+
+// TestStaleWindows: a contract's stale_windows N holds a stale control
+// input for N credit windows, then throttles, and never drops or escalates
+// for staleness alone.
+func TestStaleWindows(t *testing.T) {
+	for _, n := range []uint64{1, 2, 4} {
+		c := &clock{t0}
+		tm := terms(contract.LapseDrop, "suspend")
+		tm.StaleWindows = n
+		g := newGate(c, tm, nil)
+		g.ControlSeen(c.add(time.Second))
+		g.Evaluate(c.t, Inputs{BestSat: 5000, OwedSat: 1000})
+		// Stale after one period of silence; held N credit windows (one
+		// minute each) past that.
+		hold := time.Minute + time.Duration(n)*time.Minute
+		st := g.Tick(c.add(hold))
+		if !st.Stale || st.Action != ActionFunded {
+			t.Fatalf("N=%d: at the end of the hold: %+v", n, st)
+		}
+		st = g.Tick(c.add(time.Second))
+		if st.Action != ActionThrottled || st.Reason != ReasonControlStale {
+			t.Fatalf("N=%d: past the hold: %+v", n, st)
+		}
+		for i := 0; i < 20; i++ {
+			if st = g.Tick(c.add(time.Minute)); st.Action == ActionDropped || st.State == StateDelinquent {
+				t.Fatalf("N=%d: staleness dropped or escalated: %+v", n, st)
+			}
+		}
 	}
 }
 
@@ -480,9 +511,10 @@ func TestFeedChannelSchema(t *testing.T) {
 	}
 	id := strings.Repeat("cd", 32)
 	for name, bad := range map[string]string{
-		"channel id": strings.Replace(string(doc), `"`+id+`":{"gate"`, `"`+id[:62]+`":{"gate"`, 1),
-		"gate":       strings.Replace(string(doc), `"gate":"lapsed","payer"`, `"gate":"open","payer"`, 1),
-		"state":      strings.Replace(string(doc), `"since":"2026-09-28T00:00:00Z","state":"throttled","subjects"`, `"since":"2026-09-28T00:00:00Z","state":"slow","subjects"`, 1),
+		"channel id":    strings.Replace(string(doc), `"`+id+`":{"gate"`, `"`+id[:62]+`":{"gate"`, 1),
+		"gate":          strings.Replace(string(doc), `"gate":"lapsed","payer"`, `"gate":"open","payer"`, 1),
+		"state":         strings.Replace(string(doc), `"stale_windows":1,"state":"throttled","subjects"`, `"stale_windows":1,"state":"slow","subjects"`, 1),
+		"stale_windows": strings.Replace(string(doc), `"stale_windows":1,"state":"throttled"`, `"stale_windows":5,"state":"throttled"`, 1),
 	} {
 		if bad == string(doc) {
 			t.Fatalf("%s: nothing replaced", name)
@@ -490,6 +522,36 @@ func TestFeedChannelSchema(t *testing.T) {
 		if _, err := DecodeFeed([]byte(bad)); err == nil {
 			t.Errorf("%s: a bad channel entry decoded", name)
 		}
+	}
+}
+
+// TestFeedStaleWindows: each channel entry carries its contract's
+// stale_windows (1 for version 3), and a feed without the member (an older
+// writer) still decodes, read as one window.
+func TestFeedStaleWindows(t *testing.T) {
+	b, _ := boardFixture()
+	c := summary.ExampleContractV4("stale", contract.SchemaUsageV1, []string{"cu_lab000000009"}, []string{contract.DirEgress})
+	c.ChannelID = strings.Repeat("ef", 32)
+	c.Enforcement.StaleWindows, c.Enforcement.SettleBlocks = 3, 9
+	c.Arrangement.Mode, c.Arrangement.Discipline = contract.ModeSovereign, contract.DisciplineNetSettle
+	g := NewGate(GateConfig{Channel: c.ChannelID, Payer: c.Parties.Payer.IdentityKey, Schema: c.Arrangement.LeafSchema,
+		Subjects: c.Arrangement.Subjects, Terms: TermsOf(c)})
+	b.Add(g)
+	f := b.Feed()
+	if f.Channels[c.ChannelID].StaleWindows != 3 || f.Channels[strings.Repeat("cd", 32)].StaleWindows != 1 ||
+		f.Channels[c.ChannelID].SettleBlocks != 9 || f.Channels[strings.Repeat("cd", 32)].SettleBlocks != 0 {
+		t.Fatalf("stale windows: %+v", f.Channels)
+	}
+	doc, err := f.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := strings.ReplaceAll(string(doc), `"stale_windows":1,`, "")
+	old = strings.ReplaceAll(old, `"stale_windows":3,`, "")
+	old = strings.ReplaceAll(old, `"settle_blocks":9,`, "")
+	back, err := DecodeFeed([]byte(old))
+	if err != nil || back.Channels[c.ChannelID].StaleWindows != 0 {
+		t.Fatalf("a feed without stale_windows: %v", err)
 	}
 }
 

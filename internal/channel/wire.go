@@ -1,7 +1,10 @@
 package channel
 
 import (
+	"encoding/hex"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -319,7 +322,8 @@ func DecodeLegSettled(b []byte) (*LegSettled, error) {
 }
 
 type closeWire struct {
-	Reason string `json:"reason"`
+	FinalPeriod uint64 `json:"final_period,omitempty"`
+	Reason      string `json:"reason"`
 }
 
 // Encode writes CLOSE's canonical body.
@@ -327,7 +331,7 @@ func (c *Close) Encode() ([]byte, error) {
 	if !validReason(c.Reason) {
 		return nil, wireErr("reason %q", c.Reason)
 	}
-	return canon.Marshal(closeWire{Reason: c.Reason})
+	return canon.Marshal(closeWire{Reason: c.Reason, FinalPeriod: c.FinalPeriod})
 }
 
 // DecodeClose reads a canonical CLOSE body.
@@ -339,5 +343,110 @@ func DecodeClose(b []byte) (*Close, error) {
 	if !validReason(w.Reason) {
 		return nil, wireErr("reason is not a token")
 	}
-	return &Close{Reason: w.Reason}, nil
+	return &Close{Reason: w.Reason, FinalPeriod: w.FinalPeriod}, nil
+}
+
+// MaxNetBEEFBytes bounds a NET_SETTLEMENT's Atomic BEEF: the transaction
+// (64 wallet inputs fit well within half of it) and its Merkle proof.
+const MaxNetBEEFBytes = 64 << 10
+
+var netLimits = canon.Limits{MaxBytes: 2*MaxNetBEEFBytes + 256, MaxDepth: 2, MaxMembers: 8}
+
+type netSettlementWire struct {
+	Beef   string `json:"beef"`
+	Period uint64 `json:"period"`
+}
+
+// Encode writes NET_SETTLEMENT's canonical body.
+func (n *NetSettlement) Encode() ([]byte, error) {
+	if n.Period < 1 || len(n.Beef) == 0 || len(n.Beef) > MaxNetBEEFBytes {
+		return nil, wireErr("net settlement period %d, %d bytes", n.Period, len(n.Beef))
+	}
+	return canon.Marshal(netSettlementWire{Period: n.Period, Beef: hex.EncodeToString(n.Beef)})
+}
+
+// DecodeNetSettlement reads a canonical NET_SETTLEMENT body.
+func DecodeNetSettlement(b []byte) (*NetSettlement, error) {
+	var w netSettlementWire
+	if err := canon.Unmarshal(b, netLimits, &w); err != nil {
+		return nil, wireErr("net settlement: %v", err)
+	}
+	if w.Period < 1 {
+		return nil, wireErr("net settlement period 0")
+	}
+	beef, err := hexField("beef", w.Beef, -1, MaxNetBEEFBytes)
+	if err != nil {
+		return nil, err
+	}
+	if len(beef) == 0 {
+		return nil, wireErr("net settlement without BEEF")
+	}
+	return &NetSettlement{Period: w.Period, Beef: beef}, nil
+}
+
+type netAckWire struct {
+	Period uint64 `json:"period"`
+	Txid   string `json:"txid"`
+}
+
+// Encode writes NET_ACK's canonical body.
+func (n *NetAck) Encode() ([]byte, error) {
+	return canon.Marshal(netAckWire{Period: n.Period, Txid: n.Txid.String()})
+}
+
+// DecodeNetAck reads a canonical NET_ACK body.
+func DecodeNetAck(b []byte) (*NetAck, error) {
+	var w netAckWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("net ack: %v", err)
+	}
+	txid, err := txidField("txid", w.Txid)
+	if err != nil {
+		return nil, err
+	}
+	if w.Period < 1 {
+		return nil, wireErr("net ack period 0")
+	}
+	return &NetAck{Period: w.Period, Txid: txid}, nil
+}
+
+// MaxNetRefusedReason bounds NET_REFUSED's reason (UTF-8 bytes).
+const MaxNetRefusedReason = 256
+
+type netRefusedWire struct {
+	Period uint64 `json:"period"`
+	Reason string `json:"reason"`
+	Txid   string `json:"txid"`
+}
+
+// Encode writes NET_REFUSED's canonical body; a reason past
+// MaxNetRefusedReason bytes is cut there.
+func (n *NetRefused) Encode() ([]byte, error) {
+	if n.Period < 1 {
+		return nil, wireErr("net refused period 0")
+	}
+	r := n.Reason
+	if len(r) > MaxNetRefusedReason {
+		r = strings.ToValidUTF8(r[:MaxNetRefusedReason], "")
+	}
+	return canon.Marshal(netRefusedWire{Period: n.Period, Reason: r, Txid: n.Txid.String()})
+}
+
+// DecodeNetRefused reads a canonical NET_REFUSED body.
+func DecodeNetRefused(b []byte) (*NetRefused, error) {
+	var w netRefusedWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("net refused: %v", err)
+	}
+	txid, err := txidField("txid", w.Txid)
+	if err != nil {
+		return nil, err
+	}
+	if w.Period < 1 {
+		return nil, wireErr("net refused period 0")
+	}
+	if len(w.Reason) > MaxNetRefusedReason || !utf8.ValidString(w.Reason) {
+		return nil, wireErr("net refused reason")
+	}
+	return &NetRefused{Period: w.Period, Txid: txid, Reason: w.Reason}, nil
 }

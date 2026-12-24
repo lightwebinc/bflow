@@ -42,7 +42,7 @@ func exampleContract(label string, depth uint64) *contract.Contract {
 	id := h32("bflow lab channel " + label)
 	ref := h32("example lab schedule")
 	return &contract.Contract{
-		Version:   contract.Version,
+		Version:   contract.Version3,
 		ChannelID: fmt.Sprintf("%x", id[:]),
 		Arrangement: contract.Arrangement{
 			Mode: contract.ModeBound, Discipline: contract.DisciplinePrepay,

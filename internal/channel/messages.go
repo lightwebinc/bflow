@@ -18,6 +18,16 @@ const (
 	TypeSettleIntent     = "SETTLE_INTENT"
 	TypeLegSettled       = "LEG_SETTLED"
 	TypeClose            = "CLOSE"
+	// TypeNetSettlement and TypeNetAck carry a sovereign net settlement
+	// (contract v4 discipline net-settle): the net payer sends its mined
+	// net transaction with its Merkle proof on its own half-channel's lane,
+	// and the net payee acknowledges it once the proof checks against its
+	// own headers and the period is on file as paid. NET_REFUSED is the net
+	// payee's word that a proof does not check, or no longer does: the net
+	// payer sends the current one.
+	TypeNetSettlement = "NET_SETTLEMENT"
+	TypeNetAck        = "NET_ACK"
+	TypeNetRefused    = "NET_REFUSED"
 )
 
 // Open is CHANNEL_OPEN (DESIGN, plus leg and settle_fee_sat, design 3.3
@@ -88,7 +98,36 @@ type LegSettled struct {
 	Txid chainhash.Hash
 }
 
-// Close is CLOSE {reason} (design 3.11).
-type Close struct {
+// NetSettlement is NET_SETTLEMENT {period, beef}: period's net
+// transaction as Atomic BEEF (BRC-95) carrying its Merkle proof.
+type NetSettlement struct {
+	Period uint64
+	Beef   []byte
+}
+
+// NetAck is NET_ACK {period, txid}: the net payee holds period as paid by
+// the mined net transaction txid.
+type NetAck struct {
+	Period uint64
+	Txid   chainhash.Hash
+}
+
+// NetRefused is NET_REFUSED {period, txid, reason}: the net payee does not
+// hold period as paid by txid: its proof does not check, or the block it
+// named is no longer in the payee's headers. A hint only: only a proof
+// moves the payee toward paid.
+type NetRefused struct {
+	Period uint64
+	Txid   chainhash.Hash
 	Reason string
+}
+
+// Close is CLOSE {reason} (design 3.11). On a net-settle half-channel a
+// CLOSE with FinalPeriod set is a sovereign close notice: the payer closes
+// once every period through FinalPeriod is paid, and the peer adopts that
+// final period (station net.go). FinalPeriod 0 (absent on the wire) is the
+// close itself.
+type Close struct {
+	Reason      string
+	FinalPeriod uint64
 }

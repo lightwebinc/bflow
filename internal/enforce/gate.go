@@ -61,8 +61,9 @@ type GateConfig struct {
 	// action (as "notify").
 	Escalator Escalator
 	// StaleAfter is how long the control input may be silent before the
-	// gate holds its state (default one period). The hold lasts one credit
-	// window; then a funded subject is throttled.
+	// gate holds its state (default one period). The hold lasts
+	// stale_windows credit windows (Terms.StaleHold); then a funded subject
+	// is throttled.
 	StaleAfter time.Duration
 	// Now is the clock; default time.Now.
 	Now func() time.Time
@@ -168,6 +169,24 @@ func (g *Gate) Evaluate(now time.Time, in Inputs) Status {
 	return st
 }
 
+// Throttle throttles a funded gate at now without evaluating the
+// predicate, as a control input stale past its hold does (net settlement:
+// a payment whose proof is late in blocks). A lapsed or closed gate is left
+// as it is; the next Evaluate on a fresh control input decides again.
+func (g *Gate) Throttle(now time.Time) Status {
+	g.mu.Lock()
+	changed := g.state == StateFunded && g.action == ActionFunded
+	if changed {
+		g.action, g.reason = ActionThrottled, ReasonControlStale
+	}
+	st, cb := g.statusLocked(), g.onChange
+	g.mu.Unlock()
+	if changed && cb != nil {
+		cb(st)
+	}
+	return st
+}
+
 // Tick re-applies the timers at now with the last inputs: control staleness
 // and delinquency. It never evaluates a new predicate result.
 func (g *Gate) Tick(now time.Time) Status {
@@ -218,9 +237,10 @@ func (g *Gate) applyLocked(now time.Time, fresh bool) (Status, bool, func(Status
 	g.stale = age > g.staleAfter()
 	switch {
 	case g.stale:
-		// Hold the last known state for one credit window; past it a funded
-		// subject is throttled. Nothing is ever dropped for an outage.
-		if age > g.staleAfter()+g.cfg.Terms.CreditWindow() && g.action == ActionFunded {
+		// Hold the last known state for stale_windows credit windows; past
+		// them a funded subject is throttled. Nothing is ever dropped for an
+		// outage.
+		if age > g.staleAfter()+g.cfg.Terms.StaleHold() && g.action == ActionFunded {
 			g.action, g.reason = ActionThrottled, ReasonControlStale
 		}
 	case fresh || g.reason == ReasonControlStale:

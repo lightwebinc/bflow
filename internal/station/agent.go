@@ -103,7 +103,7 @@ type AgentConfig struct {
 	Board     *enforce.Board
 	Escalator enforce.Escalator
 	// StaleAfter: the tee may be silent this long before the gate holds
-	// (default one period); after one more credit window a funded payer is
+	// (default one period); after stale_windows more credit windows a funded payer is
 	// throttled.
 	StaleAfter time.Duration
 	Grace      time.Duration // period close grace (default 2s)
@@ -230,7 +230,7 @@ func (a *Agent) Ingest(r meter.Reading) error {
 
 // Follow reads the tee once and applies it, then evaluates the gate. A tee
 // that cannot be read leaves the state unchanged (fail functional): the gate
-// holds, and throttles a funded payer only after its credit window.
+// holds, and throttles a funded payer only after its stale hold.
 func (a *Agent) Follow(ctx context.Context) error {
 	a.mu.Lock()
 	src, since := a.cfg.Tee, a.since
@@ -267,7 +267,7 @@ func (a *Agent) Follow(ctx context.Context) error {
 			// payee's key window is exhausted: design 3.12 R11, design
 			// decision F8), so it evaluates nothing, not even its last
 			// verified best against its growing meter: the timers alone run
-			// (stale, hold one credit window, then throttle; never drop).
+			// (stale, hold stale_windows credit windows, then throttle; never drop).
 			a.gate.Tick(now)
 		} else {
 			a.evaluateLocked(now)
@@ -431,6 +431,11 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 	}
 	if ch != a.cfg.Channel {
 		return fmt.Errorf("channel %s", ch)
+	}
+	if c.NetSettle() {
+		// A verify-only agent follows a prepay channel's commitments; a
+		// net-settle half has none (its stations gate it themselves).
+		return fmt.Errorf("%w: a net-settle channel has no commitments to follow", ErrPolicy)
 	}
 	sched := map[string]*summary.Schedule{}
 	refs := []string{c.Pricing.RateScheduleRef}

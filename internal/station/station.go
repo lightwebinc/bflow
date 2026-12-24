@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"sort"
 	"strings"
@@ -37,6 +38,10 @@ var (
 	ErrNotYet  = errors.New("station: not in a state that allows this")
 	ErrPolicy  = errors.New("station: refused by policy")
 	ErrWaiting = errors.New("station: condition not reached")
+	// ErrNetSettleDaemon refuses a net-settle contract in a process that
+	// runs no Sovereign step (Config.NetSettle), such as bflow-payer and
+	// bflow-payee.
+	ErrNetSettleDaemon = errors.New("a net-settle contract needs a sovereign station that runs the net settlement step; bflow-payer and bflow-payee do not, so it is refused")
 )
 
 // Status values.
@@ -127,7 +132,7 @@ type Policy struct {
 
 	// Both.
 	Grace           time.Duration // a period closes at its end plus Grace (default 2s)
-	MineOnBroadcast bool          // lab: mine confirmation_depth blocks after each broadcast
+	MineOnBroadcast bool          // lab: mine confirmation_depth blocks after each broadcast (net: at least 6)
 }
 
 // DefaultReanchorCapPct is Policy.ReanchorCapPct's default.
@@ -234,6 +239,12 @@ type Config struct {
 	Freshness time.Duration // lane freshness window (default lane.DefaultFreshness)
 	// Log receives report events as they happen (optional).
 	Log func(role contract.Role, channel string, e Event)
+	// NetSettle declares that the process runs a Sovereign step for each
+	// net-settle channel (contract v4 discipline net-settle). A net-settle
+	// half has no legs and no commitments: without the sovereign step
+	// nothing pays it and its gate has no control input, so a station
+	// without NetSettle refuses a net-settle contract (ErrConfig).
+	NetSettle bool
 }
 
 // Station is one side of one channel: a payer (consumer, publisher, or a
@@ -285,6 +296,28 @@ type Station struct {
 	// sendDrop, when set and true for a message type, loses that message
 	// after it is sealed (tests: a peer that hears nothing).
 	sendDrop func(typ string) bool
+	// sendTap, when set, takes each message instead of the lane (tests: a
+	// model lane); true means it was taken.
+	sendTap func(typ string, body []byte) bool
+	// netBackoff (net-settle payer half): each period's NET_SETTLEMENT
+	// resend backoff.
+	netBackoff map[uint64]*netBack
+	// netRefusedAt (net-settle payer half): when a NET_REFUSED last made a
+	// period's proof go again; netRefusedIgnored counts those ignored
+	// inside the interval.
+	netRefusedAt      map[uint64]time.Time
+	netRefusedN       map[uint64]int
+	netRefusedIgnored uint64
+	// saveFail, when set and true, fails the next save (tests).
+	saveFail func() bool
+	// netReconciled, when set, stands in for the reconciled periods of a
+	// net-settle half (tests: a model link without METER_SUMMARY).
+	netReconciled func(n uint64) (floor uint64, hash, root [32]byte, ok bool)
+	// netClosedHook and netMeterHook, when set, stand in for the period
+	// the meter is closed through and the NetMeter on file (tests: the
+	// model link).
+	netClosedHook func() uint64
+	netMeterHook  func() *netMeter
 	// saveErr is the last failed save (nil once a save succeeds): while it
 	// is set the station's promises are not durable (Info.SaveFailing).
 	saveErr error
@@ -377,6 +410,9 @@ func newStation(cfg Config, c *contract.Contract) (*Station, error) {
 	if role != cfg.Role {
 		return nil, fmt.Errorf("%w: deriver is the contract's %s, configured as %s", ErrConfig, role, cfg.Role)
 	}
+	if c.NetSettle() && !cfg.NetSettle {
+		return nil, fmt.Errorf("%w: %w", ErrConfig, ErrNetSettleDaemon)
+	}
 	s := &Station{cfg: cfg, role: role, trig: map[uint32]*settle.Trigger{}, results: map[uint64]*reconcile.Result{},
 		changed: make(chan struct{}), snap: newSnapshot(), openSeen: map[uint32]bool{}}
 	s.cfg.Policy.defaults(c)
@@ -396,6 +432,11 @@ func newStation(cfg Config, c *contract.Contract) (*Station, error) {
 // setContract (re)binds the station to c and builds fresh cores. Called
 // before any leg exists (a counter-proposal replaces the proposal).
 func (s *Station) setContract(c *contract.Contract) error {
+	if c.Arrangement.Mode == contract.ModeSovereign && s.cfg.Session == lane.SessionPlain {
+		// A sovereign link is two stations on their own: the BRC-103
+		// session is what binds each lane to the peer's identity.
+		return fmt.Errorf("%w: a sovereign link needs session %s, not %s (plain is for bound mode only)", ErrConfig, lane.SessionBRC103, lane.SessionPlain)
+	}
 	cb, err := c.Encode()
 	if err != nil {
 		return err
@@ -469,11 +510,18 @@ func newGateFor(c *contract.Contract, esc enforce.Escalator, now func() time.Tim
 	if err != nil {
 		return nil, err
 	}
-	g := enforce.NewGate(enforce.GateConfig{
+	cfg := enforce.GateConfig{
 		Channel: ch.String(), Payer: keys.PubKeyHex(payerKey), Schema: c.Arrangement.LeafSchema,
 		Subjects: append([]string(nil), c.Arrangement.Subjects...), Terms: enforce.TermsOf(c),
 		Escalator: esc, Now: now,
-	})
+	}
+	if c.NetSettle() {
+		// The control input is the net transactions: last fresh at the end
+		// plus grace of the oldest period not yet seen settled (net.go), and
+		// stale one credit window after that.
+		cfg.StaleAfter = cfg.Terms.CreditWindow()
+	}
+	g := enforce.NewGate(cfg)
 	g.SetPrepayCap(c.Settlement.PrepayCapSat)
 	return g, nil
 }
@@ -541,6 +589,9 @@ func (s *Station) journal(o op) {
 func (s *Station) saveLocked() error {
 	if s.cfg.StatePath == "" || s.replaying || s.gone {
 		return nil
+	}
+	if s.saveFail != nil && s.saveFail() {
+		return fmt.Errorf("%w: save failed (injected)", ErrState)
 	}
 	s.snap.Replay = s.replay.State()
 	if s.gate != nil {
@@ -617,6 +668,13 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 	s.replaying, s.replayAt = false, time.Time{}
 	s.ops = sf.Ops
 	s.snap = sf.Snap
+	if s.c.NetSettle() {
+		var latest uint64
+		for k := range s.results {
+			latest = max(latest, k)
+		}
+		s.pruneResults(latest)
+	}
 	// A chain that sends a transaction with its parents attached is told
 	// again of every wallet coin on file, so that a funding transaction
 	// still to be sent does not depend on the chain view for its parent.
@@ -626,6 +684,9 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 		}
 	}
 	s.rememberLocked(s.snap.WalletCoin)
+	for _, r := range s.snap.Net {
+		s.rememberLocked(r.Coin)
+	}
 	if s.role == contract.RolePayer {
 		if s.snap.AcceptedAt == "" && s.snap.Status == StatusAccepted {
 			s.snap.AcceptedAt = fmtTime(s.now())
@@ -891,6 +952,10 @@ func (s *Station) sendLocked(typ string, body []byte) error {
 			s.teeLocked(teeEnv, raw)
 		}
 	}
+	if s.sendTap != nil && s.sendTap(typ, body) {
+		s.sent++
+		return nil
+	}
 	if s.conn == nil {
 		return ErrNotYet
 	}
@@ -982,7 +1047,12 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 	s.inConn = conn
 	defer func() { s.inConn = nil }()
 	s.handled++
-	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled) {
+	// A closed channel still takes LEG_SETTLED, and a closed net-settle half
+	// still takes the net messages: the payer sends each net transaction
+	// until the payee acknowledges it, close or no close.
+	// A CLOSE too: a close notice may arrive after the close itself.
+	netMsg := e.Type == channel.TypeNetSettlement || e.Type == channel.TypeNetAck || e.Type == channel.TypeNetRefused || e.Type == channel.TypeClose
+	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && !(netMsg && s.netSettleLocked())) {
 		return
 	}
 	if s.role == contract.RolePayer {
@@ -1029,10 +1099,17 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 			if owed, err := s.owedLocked(); err == nil {
 				s.snap.Spend.Observe(owed)
 			}
+			if s.netSettleLocked() {
+				s.netOwnLocked(n)
+			}
 		}
 		ms, err := summary.BuildMeterSummary(s.c, n, leaves)
 		if err != nil {
-			s.logLocked("error", "meter summary %d: %v", n, err)
+			// The period is closed on the meter and has no summary: it is
+			// never reconciled (a net-settle link lapses on it at its
+			// deadline, fail closed). Said once, naming the cause.
+			s.logOnceLocked(fmt.Sprintf("meter summary %d", n), "summary_failed",
+				"period %d: this side's METER_SUMMARY cannot be built (%v): the period is never reconciled", n, err)
 			return
 		}
 		body, err := ms.Encode()
@@ -1141,6 +1218,9 @@ func (s *Station) reconcileLocked(ctx context.Context) {
 			}
 		}
 		floor, _ := s.rateLocked(res.Summary)
+		if s.role == contract.RolePayee && s.netSettleLocked() {
+			s.netMeterLocked(n, floor)
+		}
 		if len(res.Flags) > 0 {
 			s.snap.Flagged++
 			s.snap.FlaggedN = append(s.snap.FlaggedN, n)
@@ -1181,8 +1261,25 @@ func (s *Station) reconcileLocked(ctx context.Context) {
 
 func (s *Station) keepResult(res *reconcile.Result) {
 	s.results[res.Period] = res
+	s.pruneResults(res.Period)
+}
+
+// pruneResults drops the results more than maxResults periods before
+// latest. A net-settle half keeps every result from its ledger's next
+// period on (NetNext): the net ledger records a period only once both
+// halves have reconciled it, and one half may lag the other by any number
+// of periods. While a journal replays the ledger is not known yet, so
+// nothing is pruned until Restore has the snapshot.
+func (s *Station) pruneResults(latest uint64) {
+	keepFrom := uint64(math.MaxUint64)
+	if s.c.NetSettle() {
+		if s.replaying {
+			return
+		}
+		keepFrom = max(s.snap.NetNext, 1)
+	}
 	for k := range s.results {
-		if k+maxResults <= res.Period {
+		if k+maxResults <= latest && k < keepFrom {
 			delete(s.results, k)
 		}
 	}
@@ -1229,7 +1326,10 @@ func (s *Station) latestLocked() (*summary.Summary, uint64) {
 // owedLocked is owed(c): the payee's rating of its own meter, the period in
 // progress included (design 3.14). PoC: across a segment boundary the base
 // is the latest reconciled summary's.
-func (s *Station) owedLocked() (uint64, error) {
+func (s *Station) owedLocked() (uint64, error) { return s.owedOfLocked(s.m.Units()) }
+
+// owedOfLocked rates cumulative units of the payee's own meter.
+func (s *Station) owedOfLocked(units map[string]uint64) (uint64, error) {
 	ref, _, _ := s.c.ActiveSegment(s.now())
 	sc, ok := s.sched[ref]
 	if !ok {
@@ -1239,7 +1339,7 @@ func (s *Station) owedLocked() (uint64, error) {
 	if lat := s.rec.Latest(); lat != nil && lat.RateScheduleRef == ref {
 		base = lat.SegmentBase
 	}
-	return summary.RateUnits(s.m.Units(), base, sc)
+	return summary.RateUnits(units, base, sc)
 }
 
 // broadcastLocked submits a completed transaction to the chain and, on the
@@ -1414,6 +1514,11 @@ func (s *Station) recTrackerLocked() *recTracker { return &recTracker{t: s.cfg.C
 // fundedOnceLocked reports whether any leg of the channel has been funded
 // (it may since have settled).
 func (s *Station) fundedOnceLocked() bool {
+	if s.netSettleLocked() {
+		// A net-settle half is never funded: it is on the board, and past
+		// the unfunded expiry, once its contract is accepted.
+		return s.snap.Status == StatusAccepted || s.snap.Closed
+	}
 	for _, l := range s.snap.Legs {
 		if l.State == "funded" || l.State == "settled" {
 			return true

@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
@@ -35,7 +38,10 @@ type sovHalf struct {
 // stations A and B run the same software, each the payer of the half-channel
 // for the carriage it receives and the payee of the other, both directions
 // metered by both stations with synthetic flow5-v1 readings, and each period
-// both compute the same net SettlementSummary.
+// both compute the same net SettlementSummary. The two half-channels
+// net-settle (contract v4, DESIGN "Net settlement"): each period the net
+// payer pays the net difference in one transaction from its own coins, and
+// the net payee checks it against its own net summary.
 func (s *sim) sovereignLink() error {
 	r := s.rep
 	ctx := s.ctx
@@ -43,7 +49,8 @@ func (s *sim) sovereignLink() error {
 	start := s.clock.Now().Truncate(time.Minute).Add(time.Minute)
 	s.clock.Set(start)
 	half := func(label string, from, to *keys.LocalDeriver, seed uint64) (*sovHalf, error) {
-		c := summary.ExampleContract(label, contract.SchemaFlow5V1, []string{sovLink}, []string{contract.DirEgress})
+		c := summary.ExampleContractV4(label, contract.SchemaFlow5V1, []string{sovLink}, []string{contract.DirEgress})
+		c.Arrangement.Discipline = contract.DisciplineNetSettle
 		ch, err := keys.NewChannelID()
 		if err != nil {
 			return nil, err
@@ -51,11 +58,11 @@ func (s *sim) sovereignLink() error {
 		c.ChannelID = ch.String()
 		c.EffectiveFrom = canon.FormatTime(start)
 		c.Pricing.RateScheduleRef = s.exRef
-		c.Settlement.PrepayCapSat = exCap
 		c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(from.IdentityKey()), Role: "station"}
 		c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(to.IdentityKey()), Role: "station"}
 		qcfg := s.payeeCfg
 		qcfg.Deriver, qcfg.Board, qcfg.Policy.AcceptContract, qcfg.Escalator = to, nil, nil, nil
+		qcfg.NetSettle = true // this process runs the sovereign net step
 		sv, err := station.NewServer(ctx, qcfg, filepath.Join(s.opt.Dir, "sovereign-"+label))
 		if err != nil {
 			return nil, err
@@ -65,6 +72,7 @@ func (s *sim) sovereignLink() error {
 		}
 		pcfg := s.payerCfg
 		pcfg.Deriver, pcfg.Contract = from, c
+		pcfg.NetSettle = true
 		pcfg.Wallet = &station.LabWallet{D: from, F: s.faucet}
 		pcfg.StatePath = filepath.Join(s.opt.Dir, "sovereign-"+label+"-payer.json")
 		py, err := station.NewPayer(pcfg)
@@ -108,11 +116,24 @@ func (s *sim) sovereignLink() error {
 		}
 		return nil
 	}
+	// Station A is the payer of a to b and the payee of b to a; B mirrors.
+	var stA, stB station.Sovereign
 	step := func() error {
-		for i := 0; i < 2; i++ {
+		for i := 0; i < 3; i++ {
 			for _, h := range halves {
 				h.server.Step(ctx)
 				h.payer.Step(ctx)
+			}
+			if err := quiesce(); err != nil {
+				return err
+			}
+			for _, st := range []station.Sovereign{stA, stB} {
+				if st.Pays == nil {
+					continue
+				}
+				if err := st.Step(ctx); err != nil {
+					return err
+				}
 			}
 			if err := quiesce(); err != nil {
 				return err
@@ -123,9 +144,8 @@ func (s *sim) sovereignLink() error {
 	if err := step(); err != nil {
 		return err
 	}
-	// Station A is the payer of a to b and the payee of b to a; B mirrors.
-	stA := station.Sovereign{Pays: ab.payer, Paid: ba.server.Stations()[0]}
-	stB := station.Sovereign{Pays: ba.payer, Paid: ab.server.Stations()[0]}
+	stA = station.Sovereign{Pays: ab.payer, Paid: ba.server.Stations()[0]}
+	stB = station.Sovereign{Pays: ba.payer, Paid: ab.server.Stations()[0]}
 	if err := stA.Check(); err != nil {
 		return err
 	}
@@ -133,7 +153,7 @@ func (s *sim) sovereignLink() error {
 		return err
 	}
 	r.line("")
-	r.line("sovereign link %s: stations A %s and B %s, two prepay half-channels, flow5-v1 metered by both stations", sovLink,
+	r.line("sovereign link %s: stations A %s and B %s, two net-settle half-channels, flow5-v1 metered by both stations", sovLink,
 		short(keys.PubKeyHex(a.IdentityKey())), short(keys.PubKeyHex(b.IdentityKey())))
 	agree := 0
 	for n := uint64(1); n <= sovPeriods; n++ {
@@ -183,15 +203,78 @@ func (s *sim) sovereignLink() error {
 		}
 	}
 	r.check(funded, "sovereign halves funded", "each station's payee half gates its own interface: both funded after %d periods, both reconciled", sovPeriods)
-	for _, h := range halves {
-		if err := h.payer.Close(ctx, "link_end"); err != nil {
-			return fmt.Errorf("close %s: %w", h.payer.Channel(), err)
+	// Close: each station closes its paying half once the period holding
+	// the close time is reconciled, recorded and paid; that final period
+	// pays whatever change is still carried below the settlement minimum.
+	for _, st := range []station.Sovereign{stA, stB} {
+		if err := st.Close(ctx, "link_end"); err != nil {
+			return fmt.Errorf("close %s: %w", st.Pays.Channel(), err)
 		}
 	}
-	if err := quiesce(); err != nil {
+	_, final := stA.Closing()
+	_, end, _ := summary.PeriodBounds(ab.payer.Contract(), final)
+	s.clock.Set(end.Add(exGrace + time.Second))
+	if err := step(); err != nil {
 		return err
 	}
-	closed := ab.payer.Info().Closed && ba.payer.Info().Closed
-	r.check(closed, "sovereign link closed", "both half-channels closed with a final settlement to each station's derived close key")
+	closed := ab.payer.Info().Closed && ba.payer.Info().Closed && stA.Paid.Info().Closed && stB.Paid.Info().Closed
+	r.check(closed, "sovereign link closed", "both half-channels closed once period %d, the one holding the close time, was reconciled and paid; net settlement holds no channel funds", final)
+	// Every net transaction: both stations hold the same txid at the same
+	// height, settled; the chain's copy pays the period's net from the net
+	// payer to a fresh key of the net payee; and the signed payments sum to
+	// the reconciled difference.
+	sameTx, paid, zero := uint64(0), 0, 0
+	var signed int64
+	fresh := map[string]bool{}
+	for n := uint64(1); n <= final; n++ {
+		va, vb, ok := netView(stA, n), netView(stB, n), true
+		switch {
+		case va == nil || vb == nil:
+			ok = false
+		case va.Payer == "none":
+			ok = va.Sat == 0 && va.Txid == "" && vb.Txid == "" && vb.Payer == "none"
+			zero++
+		default:
+			var tx *transaction.Transaction
+			id, err := chainhash.NewHashFromHex(va.Txid)
+			if err == nil {
+				tx, err = s.chain.Transaction(*id)
+			}
+			ok = err == nil && va.State == "settled" && vb.State == "settled" && va.Doc == vb.Doc && va.Txid == vb.Txid && va.Height == vb.Height &&
+				tx.Outputs[0].Satoshis == va.Sat && !fresh[tx.Outputs[0].LockingScript.String()]
+			if err == nil {
+				fresh[tx.Outputs[0].LockingScript.String()] = true
+			}
+			paid++
+			who := "B to A"
+			if (va.Payer == "a") == stA.SideA() {
+				who = "A to B"
+				signed += int64(va.Sat)
+			} else {
+				signed -= int64(va.Sat)
+			}
+			r.line("  period %d net transaction %s: %d sat %s, the same txid and height on both stations, settled", n, short(va.Txid), va.Sat, who)
+		}
+		if ok {
+			sameTx++
+		}
+	}
+	through, pos := stA.NetThrough() // side a to side b
+	if !stA.SideA() {
+		pos = -pos // A to B
+	}
+	r.check(sameTx == final, "sovereign net transactions agreed", "%d of %d periods: %d net transactions, the same txid and height on both stations, each settled to a fresh key; %d periods paid nothing (netted to zero, or a change below the %d sat minimum carried forward)",
+		sameTx, final, paid, zero, ab.payer.Contract().Pricing.MinimumSettlementSat)
+	r.check(through == final && signed == pos, "sovereign net payments sum", "net payments through period %d sum to %d sat A to B, the reconciled difference is %d sat", through, signed, pos)
+	return nil
+}
+
+// netView is period n of a station's net ledger, or nil.
+func netView(st station.Sovereign, n uint64) *station.NetView {
+	for _, v := range st.Ledger() {
+		if v.Period == n {
+			return &v
+		}
+	}
 	return nil
 }

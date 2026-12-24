@@ -541,6 +541,52 @@ type snapshot struct {
 	Tee           []TeeRecord                `json:"tee,omitempty"`
 	TeeNext       uint64                     `json:"tee_next"`
 	Events        []Event                    `json:"events"`
+	// Net: a net-settle payer half, the sovereign station's net ledger
+	// (periods not yet final) and its base (net.go). NetTips: each ended
+	// period's deadline base h_p, this station's header tip at the first
+	// step at or after the period's end (until the period is final).
+	Net     map[uint64]*netRec `json:"net,omitempty"`
+	NetBase *netBase           `json:"net_base,omitempty"`
+	NetDone []*netRec          `json:"net_done,omitempty"` // the recent final periods
+	NetTips map[uint64]uint32  `json:"net_tips,omitempty"`
+	// NetClose: the sovereign close under way (net.go).
+	NetClose *netClose `json:"net_close,omitempty"`
+	// NetCloseNotice: a net-settle payee half, the peer's close notice (a
+	// CLOSE naming its final period), for the sovereign step to adopt.
+	NetCloseNotice *netClose `json:"net_close_notice,omitempty"`
+	// NetNext: both halves of a net-settle link, the ledger's next period
+	// to record (set by the sovereign step). Reconciled results from it on
+	// are never pruned, and a NET_SETTLEMENT far past it is refused.
+	NetNext uint64 `json:"net_next,omitempty"`
+	// NetInbox: a net-settle payee half, NET_SETTLEMENT Atomic BEEF (hex)
+	// by period, not yet checked. NetFresh (the last sovereign step),
+	// NetStale, NetOverdue and NetLapse are its gate's net control input,
+	// set by the sovereign step.
+	NetInbox   map[uint64]string `json:"net_inbox,omitempty"`
+	NetFresh   string            `json:"net_fresh,omitempty"`
+	NetStale   bool              `json:"net_stale,omitempty"`
+	NetOverdue uint64            `json:"net_overdue,omitempty"`
+	NetLapse   bool              `json:"net_lapse,omitempty"`
+	// NetOwn: a net-settle payee half, its own meter of the peer's use,
+	// rated, at the close of each period not yet reconciled. NetMeter: the
+	// latest reconciled period's own meter against what the reconciled
+	// summary bills. NetShort: the gate input when that falls short of the
+	// own meter beyond the contract's tolerance (set by the sovereign step).
+	NetOwn   map[uint64]uint64 `json:"net_own,omitempty"`
+	NetMeter *netMeter         `json:"net_meter,omitempty"`
+	NetShort *enforce.Inputs   `json:"net_short,omitempty"`
+	// NetShortAt: the header tip when the current shortfall was first seen
+	// (stale settle_blocks above it, NetShort from
+	// settle_blocks*(1+stale_windows) above it). NetUnrated: periods whose
+	// own meter could not be rated (stale until a later period rates).
+	NetShortAt *uint32         `json:"net_short_at,omitempty"`
+	NetUnrated map[uint64]bool `json:"net_unrated,omitempty"`
+	// NetEnd: a net-settle payer half, the final period, the highest header
+	// tip read since its end and how many steps found the tip higher (Seen).
+	// A period not mined, and not held by its chain, once Seen is
+	// settle_blocks*(1+stale_windows)+netBury above its own start (netRec
+	// GiveFrom) is final unsettled.
+	NetEnd *netEnd `json:"net_end,omitempty"`
 }
 
 func newSnapshot() snapshot {

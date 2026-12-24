@@ -36,7 +36,7 @@ func exampleScheduleRef(example string) string {
 func exampleContract() *Contract {
 	c := sha256.Sum256([]byte("bflow lab channel 1"))
 	return &Contract{
-		Version:   Version,
+		Version:   Version3,
 		ChannelID: fmt.Sprintf("%x", c[:]),
 		Arrangement: Arrangement{
 			Mode:              ModeBound,
@@ -127,6 +127,7 @@ func TestDecodeRefusals(t *testing.T) {
 		"uppercase channel id":  func(c *Contract) { c.ChannelID = strings.ToUpper(c.ChannelID) },
 		"short channel id":      func(c *Contract) { c.ChannelID = c.ChannelID[:62] },
 		"net-settle discipline": func(c *Contract) { c.Arrangement.Discipline = "net-settle" },
+		"postpaid discipline":   func(c *Contract) { c.Arrangement.Discipline = "postpaid" },
 		"unknown mode":          func(c *Contract) { c.Arrangement.Mode = "hybrid" },
 		"unsorted metered":      func(c *Contract) { c.Arrangement.MeteredDirections = []string{DirIngress, DirEgress} },
 		"billed not metered":    func(c *Contract) { c.Arrangement.MeteredDirections = []string{DirIngress} },
@@ -456,5 +457,84 @@ func TestOperatorOutputRetired(t *testing.T) {
 	other := bytes.Replace(good, []byte(`"role":"operator"`), []byte(`"role":"operator","zz":1`), 1)
 	if err := func() error { _, err := Decode(other); return err }(); !errors.Is(err, canon.ErrRoundTrip) || strings.Contains(err.Error(), "operator_output") {
 		t.Fatalf("another unknown key: %v", err)
+	}
+}
+
+// Version 4 adds enforcement.stale_windows (1 to 4, required); version 3
+// documents keep decoding unchanged and refuse the version 4 key.
+func TestVersion4StaleWindows(t *testing.T) {
+	v4 := func(c *Contract) { c.Version, c.Enforcement.StaleWindows = Version4, 2 }
+	b := mutate(t, v4)
+	c, err := Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"stale_windows":2`) || StaleWindowsOf(c) != 2 {
+		t.Fatalf("v4 stale windows: %s", b)
+	}
+	v3, err := Decode(mutate(t, func(*Contract) {}))
+	if err != nil || StaleWindowsOf(v3) != 1 {
+		t.Fatalf("v3: %v", err)
+	}
+	for name, f := range map[string]func(c *Contract){
+		"v4 without stale_windows": func(c *Contract) { c.Version = Version4 },
+		"v4 stale_windows 5":       func(c *Contract) { c.Version, c.Enforcement.StaleWindows = Version4, 5 },
+		"v3 with stale_windows":    func(c *Contract) { c.Enforcement.StaleWindows = 1 },
+		"version 5":                func(c *Contract) { c.Version, c.Enforcement.StaleWindows = 5, 1 },
+	} {
+		if _, err := Decode(mutate(t, f)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// Version 4 adds enforcement.settle_blocks (1 to 144, optional, default 6);
+// version 3 refuses it.
+func TestVersion4SettleBlocks(t *testing.T) {
+	b := mutate(t, func(c *Contract) { c.Version, c.Enforcement.StaleWindows, c.Enforcement.SettleBlocks = Version4, 1, 12 })
+	c, err := Decode(b)
+	if err != nil || !strings.Contains(string(b), `"settle_blocks":12`) || SettleBlocksOf(c) != 12 {
+		t.Fatalf("v4 settle blocks: %v %s", err, b)
+	}
+	c, err = Decode(mutate(t, func(c *Contract) { c.Version, c.Enforcement.StaleWindows = Version4, 1 }))
+	if err != nil || SettleBlocksOf(c) != DefaultSettleBlocks {
+		t.Fatalf("v4 default: %v", err)
+	}
+	for name, f := range map[string]func(c *Contract){
+		"v4 settle_blocks 145": func(c *Contract) {
+			c.Version, c.Enforcement.StaleWindows, c.Enforcement.SettleBlocks = Version4, 1, 145
+		},
+		"v3 with settle_blocks": func(c *Contract) { c.Enforcement.SettleBlocks = 6 },
+	} {
+		if _, err := Decode(mutate(t, f)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// Net-settle is a version 4 discipline of sovereign contracts only.
+func TestNetSettleDiscipline(t *testing.T) {
+	sov := func(c *Contract) {
+		c.Version, c.Enforcement.StaleWindows = Version4, 1
+		c.Arrangement.Mode, c.Arrangement.Discipline = ModeSovereign, DisciplineNetSettle
+	}
+	c, err := Decode(mutate(t, sov))
+	if err != nil || !c.NetSettle() {
+		t.Fatalf("v4 sovereign net-settle: %v", err)
+	}
+	for name, f := range map[string]func(c *Contract){
+		"bound": func(c *Contract) { sov(c); c.Arrangement.Mode = ModeBound },
+		"v3": func(c *Contract) {
+			sov(c)
+			c.Version, c.Enforcement.StaleWindows = Version3, 0
+		},
+	} {
+		if _, err := Decode(mutate(t, f)); err == nil {
+			t.Errorf("%s net-settle accepted", name)
+		}
+	}
+	// Version 4 prepay, bound or sovereign, decodes.
+	if _, err := Decode(mutate(t, func(c *Contract) { c.Version, c.Enforcement.StaleWindows = Version4, 4 })); err != nil {
+		t.Fatal(err)
 	}
 }

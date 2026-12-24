@@ -113,7 +113,8 @@ func (a *agentRun) retarget(sv *station.Server) {
 }
 
 // compare records the agent's invariants, then runs a control outage: the
-// tee is cut, the gate holds its last state for one credit window, then
+// tee is cut, the gate holds its last state for one credit window (a v3
+// contract), then
 // throttles (never drops), and recovers at once when the tee returns.
 func (a *agentRun) compare() error {
 	r := a.s.rep

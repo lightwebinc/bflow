@@ -41,11 +41,28 @@ usage tap, subjects are publisher identity keys).
 directions of a link. Each station is the payer of the half-channel for the
 carriage it receives and the payee of the other (`station.Sovereign`), and
 each funds its own deposits. Leaf schema `flow5-v1`, subjects are link ids;
-the meter is synthetic (`meter.Flow5Synth`). The protocol's net-settle discipline
-is not built: the link runs as two prepay half-channels, and the net
-SettlementSummary is computed and cross-checked every period
-(`Sovereign.Net`); the net transaction builder exists (`settle.BuildNetTx`,
-`CheckNetTx`) and is not wired into the stations.
+the meter is synthetic (`meter.Flow5Synth`). A link settles by `prepay`
+(two funded half-channels, each settling its own legs) or, with a contract
+v4 `net-settle` discipline, by one net transaction per period from the net
+payer's wallet, checked by the net payee against its own net summary
+(`Sovereign.Step`; [protocol.md](protocol.md#net-settlement-sovereign)).
+Net-settle half-channels hold no deposit. A period counts as paid only once
+the payee holds its net transaction with a Merkle proof that checks against
+the payee's own headers; the lane messages are hints. The payer's
+replacements spend the coin of its first transaction, so at most one mines.
+Deadlines count blocks on the payee's own headers: an unproven period, or
+one not recorded for any reason (fail closed), throttles the payee half's
+gate `settle_blocks` blocks after its end and lapses it `settle_blocks *
+stale_windows` blocks later; a stalled tip lapses nothing. The payee also
+applies prepay's funded predicate to its own meter: billed use short of it
+beyond `reconciliation_tolerance_bp` is held to the same block distance,
+then lapses the gate. The payer gives up an unmined period by its own
+block count only, never one its chain holds. Close notices settle one final period on both stations;
+both pay every period through it before the halves close.
+`Sovereign.Step` runs in `bflow-sim` and the tests only: a station refuses a
+net-settle contract unless its configuration says the process runs that
+step (`station.Config.NetSettle`), so `bflow-payer` and `bflow-payee`
+refuse one at start.
 
 ## Stations
 
@@ -57,7 +74,7 @@ for concurrent use with one lock per channel.
 | payer `Station` (`NewPayer`, `Connect`) | `bflow-payer` | the payer identity key, a wallet (the lab faucet, or a BRC-100 wallet on a real chain) | proposes the contract, opens legs (refund counter-signed before funding), meters what it receives, reconciles, signs commitments, SPV-verifies every settlement, refunds a matured unsettled leg, closes |
 | payee `Server` (`NewServer`, `Listen`) | `bflow-payee` | the payee identity key | accepts contracts, runs one `Station` per channel: counter-signs refunds, checks funding with SPV, verifies commitments, reconciles, gates, fires settlement triggers, rolls legs, completes and broadcasts, serves the feed and the tee |
 | `Agent` (`NewAgent`) | `bflow-agent` | public keys only | follows the payee's tee, verifies every record, reconciles, gates, serves its own feed |
-| `Sovereign` | in `bflow-sim` | both halves of one station | pairs a payer half and a payee half and computes the net summary |
+| `Sovereign` | in `bflow-sim` | both halves of one station | pairs a payer half and a payee half, computes the net summary and, for net-settle, pays, checks and verifies the net transactions and feeds the payee half's gate |
 
 A payee server bounds what an unfunded proposal can cost it
 (`station.Limits`, labeled values): 4,096 stations, 64 unfunded contracts,
@@ -93,8 +110,8 @@ payee over TCP on loopback.
 
 **Messages:** `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT`, `CONTRACT_REJECT`,
 `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `CHANNEL_FUNDED`, `COMMITMENT`,
-`COMMITMENT_RESULT`, `METER_SUMMARY`, `SETTLE_INTENT`, `LEG_SETTLED` and
-`CLOSE`. On BRC-103 they ride as general messages; certificate policy for
+`COMMITMENT_RESULT`, `METER_SUMMARY`, `SETTLE_INTENT`, `LEG_SETTLED`,
+`CLOSE`, the re-anchor messages, and `NET_SETTLEMENT`, `NET_ACK` and `NET_REFUSED`. On BRC-103 they ride as general messages; certificate policy for
 inter-domain peers is a seam.
 
 ## Channel lifecycle
@@ -230,10 +247,12 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   writes an evidence record (`-escalations`).
 - **Fail functional:** a silent meter freezes owed; a stale control input
   (the agent's tee, or a payee that cannot save its state) holds the last
-  state for one credit window (`lookahead_periods` periods, at least one),
-  then throttles a funded payer, and never drops or escalates on an outage
-  alone (design decision F7; a tolerance of N credit windows as a contract term
-  is a possible later upgrade, not built). An agent whose payee key window
+  state for `stale_windows` credit windows (a credit window is
+  `lookahead_periods` periods, at least one; `stale_windows` is a contract
+  version 4 term, 1 to 4, and 1 for a version 3 contract), then throttles a
+  funded payer, and never drops or escalates on an outage alone (design
+  decision F7, ruling O42). A net-settle payee half's unproven period is not
+  an outage: past its block deadline its gate lapses with `lapse_action`. An agent whose payee key window
   is exhausted cannot verify payment, so it treats that the same way and
   evaluates nothing meanwhile, not even its last verified commitment against
   its growing meter (design decision F8).
@@ -392,7 +411,9 @@ read with `-meter bgw-tap:<url>`, and the agent's funded-state feed gates
 the router's `funded` policy rule (`bgw-router -funded-feed`). A publisher
 that withholds commitments is throttled, then dropped, and forwarded again
 once it commits. `internal/seam` proves it against bgateway's own binaries
-([examples.md](examples.md#5-the-bgateway-seam-test)).
+([examples.md](examples.md#5-the-bgateway-seam-test)). A bgateway site
+gateway's link meter serves the same tap document with `flow5-v1` leaves, one
+per directed link, read with `-meter flow5-tap:<url>`.
 
 **1BSV bound mode (built to the record shape).** `meter.UsageRecordConfig`
 maps the listener's metering record (egress per class, the aggregate as class
@@ -404,8 +425,8 @@ questions on the network side ([below](#open-questions)), not bflow work.
 
 **Commercial seams (named, not built).** Custody, the consumer wallet, value
 shaping, rating and invoicing, pricing, subject ownership, admission,
-incentivization, durable enforcement, disputes, operations, scale,
-BRC-103 certificate policy and net-settle. Broadcast and the consumer wallet are built as
+incentivization, durable enforcement, disputes, operations, scale
+and BRC-103 certificate policy. Broadcast and the consumer wallet are built as
 far as [A real chain](#a-real-chain) says; cooperative re-anchor, the claim
 of one channel and the audit are built
 ([protocol.md](protocol.md#cooperative-re-anchor)).
@@ -449,8 +470,8 @@ comments.
 | F1 | the `PPF` payload is 104 bytes (the protocol's field list sums to 104) | `settle.PayloadLen`; a test refuses 105 |
 | F2 | usage-root trees are RFC 6962 before any on-chain anchor | built on bcommon's `commit`; no leaf-count binding in the root ([protocol.md](protocol.md#usage-summary-and-merkle-tree)) |
 | F4 | rolling funding legs are a lab-only reading | built, and the default; the cooperative re-anchor used outside the lab is built behind the payer's `-reanchor`, with the rolling leg as its fallback |
-| F7 | a stale funded-state feed holds one credit window, then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; an N-credit-window contract term is a possible later upgrade |
-| F8 | an exhausted payee key window throttles after one credit window | the agent reads it as a stale control input and evaluates nothing meanwhile |
+| F7 | a stale funded-state feed holds `stale_windows` credit windows (one for contract v3), then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; the feed's `channels` entry carries the contract's `stale_windows` for a router to apply (bgateway reads one window today) |
+| F8 | an exhausted payee key window throttles after the stale hold (`stale_windows` credit windows) | the agent reads it as a stale control input and evaluates nothing meanwhile |
 | F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; close pays `"<channel_id> close"`, carried in every key window; contract v3 has no `operator_output` |
 | | shared routines come from bcommon rather than being duplicated | `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `headers`, `publish`, `nodeapi`, `producer`, `walletfund`, `jsonwallet` and `guard` (a real chain); not `verify`, the carrier SPV with no finality rule: funding and settlement are payments and go through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)) |
 

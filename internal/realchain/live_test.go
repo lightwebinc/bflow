@@ -178,25 +178,7 @@ func liveRig(t *testing.T, name string) (r *rig, cfg Config, w *Wallet, wait tim
 // named.
 func liveRigWith(t *testing.T, name string, budget uint64, opt func(*contract.Contract, *station.Policy)) (r *rig, cfg Config, w *Wallet, wait time.Duration, block func()) {
 	t.Helper()
-	if os.Getenv("BFLOW_LIVE") != "1" {
-		t.Skip("set BFLOW_LIVE=1 (and BFLOW_LIVE_HEADERS, _SETTLE, _VIEW, _WALLET) to run on a real chain")
-	}
-	cfg = Config{
-		HeaderSource: os.Getenv("BFLOW_LIVE_HEADERS"), Settle: os.Getenv("BFLOW_LIVE_SETTLE"), View: os.Getenv("BFLOW_LIVE_VIEW"),
-		Regtest: os.Getenv("BFLOW_LIVE_REGTEST") == "1",
-		Note:    func(f string, a ...any) { t.Logf("note: "+f, a...) },
-	}
-	walletURL := os.Getenv("BFLOW_LIVE_WALLET")
-	if cfg.HeaderSource == "" || cfg.Settle == "" || cfg.View == "" || walletURL == "" {
-		t.Fatal("BFLOW_LIVE_HEADERS, BFLOW_LIVE_SETTLE, BFLOW_LIVE_VIEW and BFLOW_LIVE_WALLET are all required")
-	}
-	wait = 12 * time.Minute
-	if s := os.Getenv("BFLOW_LIVE_WAIT"); s != "" {
-		var err error
-		if wait, err = time.ParseDuration(s); err != nil || wait <= 0 {
-			t.Fatalf("BFLOW_LIVE_WAIT: %v", err)
-		}
-	}
+	cfg, walletURL, wait := liveConfig(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*wait+5*time.Minute)
 	t.Cleanup(cancel)
 	payerChain, err := Open(ctx, cfg)
@@ -235,6 +217,33 @@ func liveRigWith(t *testing.T, name string, budget uint64, opt func(*contract.Co
 		}
 	}
 	return r, cfg, w, wait, block
+}
+
+// liveConfig reads the BFLOW_LIVE settings, skipping the test when
+// BFLOW_LIVE is not 1: the chain's settings, the wallet and the wait for
+// each block.
+func liveConfig(t *testing.T) (cfg Config, walletURL string, wait time.Duration) {
+	t.Helper()
+	if os.Getenv("BFLOW_LIVE") != "1" {
+		t.Skip("set BFLOW_LIVE=1 (and BFLOW_LIVE_HEADERS, _SETTLE, _VIEW, _WALLET) to run on a real chain")
+	}
+	cfg = Config{
+		HeaderSource: os.Getenv("BFLOW_LIVE_HEADERS"), Settle: os.Getenv("BFLOW_LIVE_SETTLE"), View: os.Getenv("BFLOW_LIVE_VIEW"),
+		Regtest: os.Getenv("BFLOW_LIVE_REGTEST") == "1",
+		Note:    func(f string, a ...any) { t.Logf("note: "+f, a...) },
+	}
+	walletURL = os.Getenv("BFLOW_LIVE_WALLET")
+	if cfg.HeaderSource == "" || cfg.Settle == "" || cfg.View == "" || walletURL == "" {
+		t.Fatal("BFLOW_LIVE_HEADERS, BFLOW_LIVE_SETTLE, BFLOW_LIVE_VIEW and BFLOW_LIVE_WALLET are all required")
+	}
+	wait = 12 * time.Minute
+	if s := os.Getenv("BFLOW_LIVE_WAIT"); s != "" {
+		var err error
+		if wait, err = time.ParseDuration(s); err != nil || wait <= 0 {
+			t.Fatalf("BFLOW_LIVE_WAIT: %v", err)
+		}
+	}
+	return cfg, walletURL, wait
 }
 
 // TestLiveReanchor runs one prepaid channel on a real chain through two

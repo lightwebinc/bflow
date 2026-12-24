@@ -33,7 +33,7 @@ go run -tags bdk ./cmd/bflow-sim -sig-backend native   # with the native signatu
 The simulation runs in one process over loopback: a lab chain with its HTTP
 API and faucet, a payee server, a payer station, a verify-only agent, the
 funded-state feed over HTTP, then a second channel for the refund path and a
-sovereign link. It checks 37 invariants (listed at the end) and prints a
+sovereign link. It checks 39 invariants (listed at the end) and prints a
 per-period table.
 
 The daemons run the same code as separate processes on loopback:
@@ -118,17 +118,56 @@ Two stations, identical software, both directions metered by both parties
 carriage it receives and the payee of the other). Each station's own wallet
 funds its deposits.
 
-**PoC simplification S1 (net settlement).** DESIGN's A4 discipline is
-net-settle: one net transaction per period from the net payer. The contract
-v3 schema has only `discipline: prepay`, and net-settle is protocol still
-to build (DESIGN phase 6, design lever 8.2).
-bflow runs the link as two prepay half-channels, each settling its own legs,
-and computes DESIGN's SettlementSummary every period (`Sovereign.Net`: owed
-each way, net payer, net amount) from the two half-channels' reconciled
-summaries; the simulation checks both stations reach identical values. The
-net transaction builder exists (`settle.BuildNetTx`, `CheckNetTx`) and is not
-wired into the stations. The sovereign meter is synthetic flow5-v1
-(`meter.Flow5Synth`); eBPF/XDP is lever 8.7.
+A sovereign link settles by either discipline. With `prepay` (contract v3
+or v4) each half-channel funds its own legs and settles them as in bound
+mode. With `net-settle` (contract v4 only, sovereign only: DESIGN's A4
+discipline, phase 6) the stations pay one net transaction per period from
+the net payer (see [Net settlement](#net-settlement-sovereign)). A bound
+contract with `net-settle` is refused by the contract check and by the
+verify-only agent.
+
+**PoC simplification S1 (net-settle half-channels hold no deposit).** DESIGN
+leaves open whether net-settle half-channels are funded. bflow does not fund
+them and they carry no commitments: a payee keeps every commitment it
+accepted, and each stays spendable while the funding output is unspent, so
+commitments for the gross amounts next to net payments made outside the
+channel would let a payee take from the deposit what the net transactions
+already paid. Net-settle is therefore DESIGN's bounded-window discipline
+("Genuinely bidirectional value, trusted counterparty | `net-settle` (fewer
+TXs, bounded window both ways)"). What bounds each station's exposure as
+a payee:
+
+- the peer's use it carries from the end of the last period the peer paid
+  until its own header tip is `settle_blocks * (1 + stale_windows)` blocks
+  further on, throttled from `settle_blocks` blocks, lapsed after. That
+  holds for a period recorded and unpaid and, fail closed, for one not
+  recorded at all once the meter is closed through it, whatever keeps it
+  unrecorded (the peer's summary missing, this side's own summary
+  unbuildable, anything else). Nothing is late while its tip does not
+  move: a stalled header source carries the peer on;
+- what the peer under-reports within `reconciliation_tolerance_bp` of the
+  station's own meter, for good (the lower meter sets what is settled, so
+  the tolerance is given away); and beyond it, the peer's use until the
+  shortfall has stood the same distance from the tip it was first seen
+  at: throttled `settle_blocks` blocks on, lapsed
+  `settle_blocks * (1 + stale_windows)` blocks on;
+- a change below `minimum_settlement_sat` carried forward (at most the
+  minimum less one satoshi).
+
+A header source that is behind shortens these distances, and the period
+must be long against the block time. A period counts as paid only once the
+payee holds the net transaction with a Merkle proof that checks against its
+own headers; it is final once buried 6 blocks. A link that wants a deposit
+both ways uses `prepay`. The sovereign meter is synthetic flow5-v1
+(`meter.Flow5Synth`) or a bgateway site gateway's link meter
+(`-meter flow5-tap:<url>`); eBPF/XDP is lever 8.7.
+
+Both halves of a sovereign link must share their period terms:
+`interval_sec`, `effective_from`, `expires_at`, `lookahead_periods`,
+`stale_windows`, `settle_blocks`, `confirmation_depth`,
+`minimum_settlement_sat` and the discipline. `Sovereign.Check` refuses a
+pair that does not. A sovereign station refuses `-session plain`: the
+BRC-103 session is what binds each lane to the peer's identity.
 
 ## Identity and session
 
@@ -225,10 +264,15 @@ signature triple is.
 `CONTRACT_REJECT`, `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `COMMITMENT` and
 `METER_SUMMARY`, plus bflow's `CHANNEL_FUNDED`,
 `COMMITMENT_RESULT`, `SETTLE_INTENT`, `LEG_SETTLED` and `CLOSE` (DESIGN's
-signed "close requests", named in design 3.11 and 3.15), and the three
+signed "close requests", named in design 3.11 and 3.15; on a net-settle
+half-channel a `CLOSE` with `final_period` is a close notice, under
+[Net settlement](#net-settlement-sovereign)), and the three
 messages of a cooperative re-anchor, `REANCHOR_PROPOSE`, `REANCHOR_SIGNED`
 and `REANCHOR_COMPLETE` (fields under
-[Cooperative re-anchor](#cooperative-re-anchor)).
+[Cooperative re-anchor](#cooperative-re-anchor)), and the three messages of
+net settlement, `NET_SETTLEMENT`, `NET_ACK` and `NET_REFUSED` (under
+[Net settlement](#net-settlement-sovereign); a `NET_SETTLEMENT` carries
+Atomic BEEF of at most 64 KiB, a refusal's reason is at most 256 bytes).
 `LEG_SETTLED` carries the txid; the payer fetches the Atomic BEEF from its
 own chain source and SPV-verifies it (PoC choice: the body format is the
 channel package's and carries no BEEF).
@@ -555,6 +599,8 @@ The stations never meter; they ingest `meter.Reading` values from adapters:
   (recorded files; `-meter usagerecord:<file>`);
 - bgateway: `meter.BgwTap` reads the router's tap over loopback
   (`-meter bgw-tap:<url>`);
+- a bgateway site gateway's link meter: the same reader over flow5-v1
+  leaves, the record giving the period (`-meter flow5-tap:<url>`);
 - sovereign: `meter.Flow5Synth`, synthetic (`-meter flow5:<link>:<seed>`).
 
 Periods close at their end plus a grace (default 2 s); each side then signs
@@ -624,15 +670,220 @@ there, and shows a tampered leaf refused.
 
 ### Net settlement (sovereign)
 
-See S1: computed and cross-checked every period, not broadcast as one net
-transaction.
+DESIGN: "Both stations exchange signed `METER_SUMMARY` messages at tick
+time, compute identical `SettlementSummary` values (amounts owed each way,
+net payer, net amount), and the **net payer** constructs the settlement TX.
+Reconciliation rules above apply first."
+
+As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
+
+1. Each half-channel exchanges signed `METER_SUMMARY` messages and
+   reconciles every period exactly as in prepay (the lower meter settles).
+2. Once both halves have reconciled period n, each station builds the same
+   net document (`settle.NetPeriod`, schema `bflow-net-v1`, canonical JSON):
+   both identity keys, sides ordered by key bytes (side a sorts first), each
+   half's channel id, reconciled cumulative floor, summary hash and usage
+   root, the net payer and the net amount. Its SHA-256 is the period's net
+   summary hash. Both stations hold the same document because both halves'
+   reconciled summaries are byte for byte the same on both stations.
+3. The position through n is the floor a owes b less the floor b owes a.
+   The net payment of period n is the change in the position since period
+   n-1: positive, side a pays; negative, side b pays; zero, no transaction.
+   A reversal is paid by the other side in the same way.
+4. A change below the contract's `minimum_settlement_sat` pays nothing that
+   period: it is carried forward, and a later period pays everything carried
+   once the change since the last payment reaches the minimum. The
+   contract's last period, and the final period of a close, pay whatever is
+   carried, however small. Both stations carry the same amounts, so their
+   documents stay the same.
+5. The net payer builds one transaction from its own wallet's coins: output
+   0 pays the net amount to the net payee's key
+   `"<channel_id> net <period>"` on the net payer's half-channel, output 1
+   is the PPF payload (the paying half's contract hash, seq = the period,
+   its reconciled usage root, and the net summary hash), output 2 is change.
+   Every input is final (sequence `0xffffffff`). The wallet is asked once
+   per period, for the net plus three settle fees, and that one coin is
+   kept on file with the period, with its key id, before anything spends
+   it: every version of the period's transaction spends it, so at most one
+   version can mine. Each version is on file before it leaves (signing is
+   deterministic, so a restart sends that very transaction again and never
+   builds another), and nothing is built or sent while the state file
+   cannot be saved.
+6. Replacement. The payer puts its current version to its own chain at
+   every step until one of the period's versions is mined. When its chain
+   refuses it for good:
+   - a refusal that is no conflict (the network refuses it, or its coin is
+     unknown): the payer builds a replacement on the same coin with the fee
+     raised by the settle fee, at most twice; past that the current version
+     is sent as it is.
+   - a conflict (an input already spent by another transaction, worded as
+     an SV node, the lab chain, realchain or the broadcaster word it,
+     `DOUBLE_SPEND_ATTEMPTED` included): when the chain holds another
+     version of the period, that one becomes current; otherwise the period
+     stays pending (event `net_conflict`). No version ever spends another
+     coin.
+7. Once its own chain shows one of the period's versions mined, with a
+   Merkle proof that checks against its own headers, the period is mined
+   for the payer, and it sends `NET_SETTLEMENT {period, beef}` (the Atomic
+   BEEF of that transaction with its proof, rebuilt from its chain each
+   time) on its half-channel's lane, oldest period first, at most 8 a step,
+   each period again after a sixteenth of a credit window, doubling to half
+   a window, until a `NET_ACK {period, txid}` naming that very transaction
+   comes back. An ack naming another transaction is ignored. Every step the
+   payer checks the proof again; once it is buried 6 blocks in its own
+   headers the period is final for the payer, acknowledged or not (the
+   transaction's bytes and coin are dropped, its txid and height kept), and
+   still sent while unacknowledged, also after the final period and after
+   the close (at most 8 a step, with the backoff above). The payer checks
+   each BEEF against its own headers before it leaves and sends none that
+   carries no proof: the payee keeps only the newest message of a period,
+   so a BEEF the chain hands back unmined would push out a good proof. A proof whose
+   block left its headers returns the period to following the chain, and
+   one mined again is sent at once.
+8. Giving up, by blocks only. From its first step at or after the end of
+   the final period (the contract's last, or the close's) by the clock, in
+   which it reads its own header tip, recorded or not, the payer counts
+   the steps that find that tip higher than any it read before (`NetEnd`;
+   at most one block a step, so a header source that was behind and
+   catches up at once counts one block; a tip that drops counts nothing
+   and resets nothing). Each period's own count starts there, or when it
+   is recorded or leaves mined, if later. A period of its own whose
+   transaction is not mined once its count reaches
+   `settle_blocks * (1 + stale_windows) + 6` is recorded final but
+   unsettled (event `net_unsettled`) on the payer only, which puts nothing
+   of it to the chain again. One its chain shows mined, or holds (took the
+   current version), is never given up. A tip that does not move gives
+   nothing up, whatever the clock says. Close notices are sent until the resend bound: `stale_windows`
+   plus one credit window after the end of the final period, or after the
+   time a close records its final period at the latest (two credit windows
+   after it was set), whichever is later. A close naming the contract's
+   last period needs no agreement, so it does not move the bound.
+9. The net payee: a period is paid only when the payee holds the payer's
+   transaction with a Merkle proof that checks against its own block
+   headers (`settle.MinedProof`). Nothing else moves it toward paid: the
+   payee never judges an unmined transaction, never asks a broadcaster or
+   a chain about one, and has no fee floor. It keeps a `NET_SETTLEMENT`
+   only for a period up to its ledger's next period plus
+   `lookahead_periods` plus two, at most one per period (the newest) and
+   at most 64 in all. Every step it checks each:
+   - the proof checks: the transaction is checked with `CheckNetTx`
+     against its own net document (output 0 pays at least the net amount
+     to its own derived key, the payload at zero value commits to its own
+     period, usage root and summary hash, at most one change output, at
+     least one input, every input final, outputs within the money supply).
+     One that checks makes the period paid at the proof's height; the
+     ledger is saved, then the message leaves the inbox, then `NET_ACK`
+     goes. One that does not is answered `NET_REFUSED` and dropped.
+   - the headers give no verdict yet (they cannot be read, or their tip is
+     below the proof's block by at most 144 blocks): the message stays for
+     the next step. That is no refusal and no lapse trigger. A proof whose
+     block is more than 144 above the tip is refused.
+   - no proof (an unmined transaction): dropped without a word.
+   - a proof that does not check, or evidence that is no Atomic BEEF of
+     the named transaction: answered `NET_REFUSED` (garbage without a
+     txid is only logged) and dropped.
+   A proof for a period final with the same transaction is acknowledged
+   again (the first ack was lost); for one paid and not final it is
+   checked like the first, and one that checks in another block (the first
+   left the chain) moves the period there.
+10. Every step the payee checks the proof of each paid period that is not
+    final again against its headers: buried 6 blocks it is final (txid and
+    height kept). One whose block left its headers returns the period to
+    awaiting payment, its deadline restarted from the current tip, and
+    `NET_REFUSED` tells the payer. The refusal may be lost, so the payee
+    repeats it for a period it once held paid and holds awaiting again, with
+    the proofs' backoff and at most 8 a step, until a proof checks again. A
+    header source error changes nothing. `NET_REFUSED {period, txid,
+    reason}` makes the payer clear the acknowledgment of its mined (or
+    final) transaction and send it again at once, at most once per half
+    credit window a period: more refusals inside that are counted and
+    ignored, so refusals never draw proofs faster than the backoff.
+11. The net payee's deadline is counted in blocks of its own headers. For
+    each period it records `h_p`, its header tip at its first step at or
+    after the period's end. A period not paid by tip
+    `h_p + settle_blocks` is stale: the gate throttles. A recorded period
+    not paid by tip `h_p + settle_blocks * (1 + stale_windows)` lapses: the
+    gate is evaluated with the owed amount and lapses with the contract's
+    `lapse_action`, and a lapse that lasts escalates as any lapse does.
+    `h_p` is recorded for every ended period, reconciled or not. Fail
+    closed: a period not recorded lapses at the same tip as an unpaid one
+    once the meter of either half is closed through it, whatever the cause
+    (the peer's `METER_SUMMARY` missing; this side's own summary that
+    cannot be built, said once by event `summary_failed`; anything else).
+    Periods reconcile in order on each half, so none after a missing
+    summary is recorded until it arrives. The proof, or the summary,
+    restores `funded`. There is no
+    clock deadline: a
+    header tip that does not move (its header source down or stalled)
+    makes nothing late. A period below the minimum is carried forward and
+    is never owed. An owed period stays owed until it is proven: neither a
+    bound nor the payer's giving up clears it. Once the final period has
+    ended the payee's gate is closed for good. The control input is as
+    fresh as the last sovereign step: a station whose step stops goes
+    stale, held `stale_windows` credit windows, then throttled. While its
+    state file cannot be saved the gate only tightens.
+    Apart from the blocks, the payee applies prepay's funded predicate to
+    its own meter: at each period's close it rates its own meter of the
+    peer's use (without the period in progress), and once the period is
+    reconciled it compares that with what the reconciled summary bills
+    (both cumulative). Billed plus `reconciliation_tolerance_bp` of its own
+    meter below its own meter is a shortfall (event `net_short`), held to
+    the distance of an unpaid period from the tip it was first seen at:
+    stale `settle_blocks` blocks on, lapsed with `lapse_action` (as under
+    prepay) `settle_blocks * (1 + stale_windows)` blocks on. Cured, the
+    mark clears; a new shortfall counts again. A period whose own meter
+    cannot be rated is logged and throttles until a later period rates.
+    The lower meter still sets what is settled. So a peer that reports low
+    use stays funded only while what it under-reports is within the
+    tolerance, or for the lapse distance (a boundary skew that the next
+    period cures never lapses).
+12. The net periods are the whole periods of the contract: the last is the
+    last period whose end is at or before `expires_at`. A partial period
+    after it is never a net period.
+13. Close (`Sovereign.Close`). A close notice the peer has sent already is
+    adopted first; the station's own close then names its own final
+    period, the one holding the close time (or the next period not
+    recorded, if later, at most the contract's last period), when that is
+    earlier than the adopted one and fits, and the rule below settles the
+    two. The closing station sends a close notice,
+    `CLOSE {reason, final_period}` on its paying half's lane, once the
+    close is on its state file, at every step up to the resend bound,
+    after its close has completed too. A `CLOSE` without `final_period` on
+    a net-settle half is ignored. Both stations must make the same period
+    final, and a period's document changes by being final only when it
+    carries a change below the minimum. The rule:
+    - the final period is recorded once the peer's notice names it too, or
+      two credit windows after this station set it (a peer that never
+      answers does not hold the close open; the second window leaves room
+      for the round trip of a peer that names a later period);
+    - the earlier of two final periods wins while it fits on both: a
+      station adopts a notice earlier than its own final period if that
+      period is not recorded yet, or is the last one recorded and carried
+      nothing;
+    - a station that cannot honor the peer's earlier period (it recorded
+      that period with a carry) keeps, or names, a later one: the next
+      period it has not recorded. The peer gives way to the later one a
+      credit window after its own notice went out, if its own final period
+      would not change by not being final;
+    - a peer's notice past the contract's last period is refused.
+    A station's close completes, and both its halves close, once every
+    period through the final one is reconciled on both halves, recorded,
+    and its own payments built (the final one paying any change still
+    carried); until then each step carries the close on
+    (`Sovereign.Closing`). A closed paying half still sends its proofs
+    until each is acknowledged, and a closed payee half still takes proofs
+    for the periods it is owed, its gate closed (the books converge). A net-settle half cannot be closed except
+    this way. A peer that runs a version without close notices refuses the
+    notice body (strict canonical decoding).
 
 ### Payment addresses
 
 Every settlement pays the payee's BRC-42 key `"<channel_id> <seq>"` under
 `[2, "pay per flow"]`, and the close pays its `"<channel_id> close"` key
 (below); funding, change and refund keys add `fund`, `change` and `refund`
-key ids (design 3.8). No address is reused: the close key id is never a
+key ids (design 3.8), and a net-settle period pays the net payee's
+`"<channel_id> net <period>"` key on the net payer's half-channel, a key id
+no settlement or close key can take. No address is reused: the close key id is never a
 settlement key id, and a test checks the close key against every key of the
 first windows. A verify-only agent receives the payee's settlement keys in
 signed key windows (1,024 keys each), each window also carrying the close
@@ -646,7 +897,9 @@ are refused (tested).
 
 DESIGN's outputs: out 0 to the derived payee key, out 1 the PPF OP_RETURN,
 out 2 change to the payer's derived change key (omitted when zero), or in a
-re-anchor settlement the next leg's 2-of-2 funding output. The
+re-anchor settlement the next leg's 2-of-2 funding output. A net
+transaction spends the net payer's own coins (DESIGN: "payer UTXOs (net
+TX)") and has the same three outputs. The
 payload is 104 bytes, DESIGN's field list (design 3.12 R4, design decision
 F1); a 105-byte payload is refused (tested).
 
@@ -778,16 +1031,22 @@ Limits:
   decides from `delinquency_action` (PoC: `notify` keeps the lapse action,
   `suspend` and `close` drop) and writes an evidence record.
 - Fail functional: a silent meter freezes owed; a stale control input (for
-  the agent, the tee) holds the last state for one credit window after it
-  goes stale, then throttles a funded payer, and never drops or escalates on
-  an outage alone.
+  the agent, the tee) holds the last state for `stale_windows` credit
+  windows after it goes stale (one for contract v3), then throttles a funded
+  payer, and never drops or escalates on an outage alone. A net-settle
+  payee half counts its deadline in blocks of its own headers: a period
+  without a proof is stale `settle_blocks` blocks after its end, and lapses
+  with `lapse_action` `settle_blocks * stale_windows` blocks later; a
+  header source that is down or stalled makes nothing late (see
+  [Net settlement](#net-settlement-sovereign)).
 - The funded-state feed: `GET /v1/funded`, `GET /v1/funded?payer=<key>`
   (strict gate on the key), `GET /v1/funded?subject=<id>`, and an atomic JSON
   file. Per-subject states use design 5.1's vocabulary
   (`funded|throttled|dropped`); bgw-v1 subjects appear under `publishers`
   exactly as design 5.1 specifies, other schemas under `subjects`, and each
   payer under `payers`. The golden is `internal/enforce/testdata/feed-v1.json`.
-- A channel reaches the feed with its first funded leg; before that it has
+- A channel reaches the feed with its first funded leg (a net-settle half,
+  which has no legs, once its contract is accepted); before that it has
   paid nothing, its gate neither lapses nor escalates, and it names no
   subject. A payer's entry is the most restrictive of its open channels (a
   closed channel counts only when all are closed, so a rollover to a
@@ -807,14 +1066,21 @@ and the broker's suspend primitive are seams.
 
 **Reading S10 (stale control).** design 3.14 says a
 silent control plane means "state unchanged". The gate keeps the last known
-state for one credit window after its control input goes stale, then
+state for `stale_windows` credit windows (one for contract v3) after its
+control input goes stale, then
 throttles, and never drops or escalates for staleness alone, the rule the
 protocol's enforcement document states: design 3.12
 R11's treatment generalized from an exhausted key window to any stale
 control input. Design decision F7 applies it to a stale
 funded-state feed (bgateway's router applies the same rule to the feed it
-reads); a tolerance of N credit windows as a contract term is recorded as a
-possible later upgrade and is not built. Design decision F8 bounds the
+reads). **Contract v4 `enforcement.stale_windows`** (ruling O42) sets the
+hold: an integer 1 to 4, required in version 4 and refused outside that
+range; a version 3 contract has no such key and holds one window. The
+payee's gate, the verify-only agent's gate and the feed's per-channel entry
+all carry it: the feed writes `stale_windows` in each `channels` entry (an
+additive member), so a router can hold a stale feed that many windows
+before it throttles that channel's payer; a reader that ignores it holds
+one. Design decision F8 bounds the
 bounded exhausted key window: an agent that lacks the payee key for a
 commitment's seq cannot verify payment, so it reads the condition as a stale
 control input and evaluates nothing until keys arrive, not even its last
@@ -908,4 +1174,8 @@ cooperative re-anchor with the wallet asked once and the deposit conserved,
 a leg the payer left claimed by the payee once, the whole channel audited
 with no key, and a leaf proven against a re-anchor; the sovereign net
 summary agreed by both
-stations every period; the sovereign halves funded and closed.
+stations every period; the sovereign halves funded; every net transaction
+the same on both stations, proven by its Merkle proof to both, to a fresh
+key; the link closed
+once the period holding the close time was reconciled and paid; the net
+payments through that period summing to the reconciled difference.

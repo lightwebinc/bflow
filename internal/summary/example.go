@@ -8,7 +8,8 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 )
 
-// ExampleContract is a LAB EXAMPLE contract for tests and lab fixtures: the
+// ExampleContract is a LAB EXAMPLE version 3 contract for tests and lab
+// fixtures (ExampleContractV4 is its version 4 form): the
 // lab payer and payee keys, a 60-second period, 1 percent tolerance
 // (100 bp), ExampleSchedule pinned, and every number a labeled example,
 // never a commercial term. label seeds the channel id.
@@ -24,7 +25,7 @@ func ExampleContract(label, schema string, subjects, metered []string) *contract
 	}
 	billed := []string{metered[0]}
 	return &contract.Contract{
-		Version:   contract.Version,
+		Version:   contract.Version3,
 		ChannelID: fmt.Sprintf("%x", ch[:]),
 		Arrangement: contract.Arrangement{
 			Mode:              mode,
@@ -52,4 +53,13 @@ func ExampleContract(label, schema string, subjects, metered []string) *contract
 		EffectiveFrom: "2026-09-28T00:00:00Z",
 		ExpiresAt:     "2026-10-28T00:00:00Z",
 	}
+}
+
+// ExampleContractV4 is ExampleContract as a version 4 contract, holding a
+// stale control input for one credit window (enforcement.stale_windows 1).
+func ExampleContractV4(label, schema string, subjects, metered []string) *contract.Contract {
+	c := ExampleContract(label, schema, subjects, metered)
+	c.Version = contract.Version4
+	c.Enforcement.StaleWindows = 1
+	return c
 }

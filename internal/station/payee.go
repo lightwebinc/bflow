@@ -729,8 +729,23 @@ func (s *Station) handlePayeeLocked(ctx context.Context, e *lane.Envelope, raw [
 		cl, err := channel.DecodeClose(e.Body)
 		if err == nil {
 			s.teeLocked(teeEnv, raw)
+			if cl.FinalPeriod != 0 {
+				s.onCloseNoticeLocked(cl)
+				break
+			}
+			if s.snap.Closed {
+				break
+			}
+			if s.netSettleLocked() {
+				// A net-settle half closes with its own station's close; the
+				// peer's close comes as a close notice.
+				s.logOnceLocked("net plain close", "lane_refused", "a CLOSE without a final period on a net-settle half (ignored)")
+				break
+			}
 			s.logLocked("close_requested", "payer requested close: %s", cl.Reason)
 		}
+	case channel.TypeNetSettlement:
+		s.onNetSettlementLocked(e.Body)
 	default:
 		s.logLocked("lane_refused", "unexpected %s from the payer", e.Type)
 	}
@@ -1036,6 +1051,10 @@ func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 	if s.snap.Closed {
 		return
 	}
+	if s.netSettleLocked() {
+		s.evaluateNetLocked()
+		return
+	}
 	if !s.fundedOnceLocked() {
 		// Nothing funded yet: the gate is off the board and must not lapse
 		// or escalate (an unfunded proposal naming someone's subject could
@@ -1062,7 +1081,7 @@ func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 	if s.saveErr != nil {
 		// Not durable: the gate does not move on state a crash would lose.
 		// The station is its own control plane, so this is a stale control
-		// input: held, then throttled after a credit window, never dropped.
+		// input: held stale_windows credit windows, then throttled, never dropped.
 		s.gate.Tick(now)
 		return
 	}

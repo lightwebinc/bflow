@@ -33,7 +33,8 @@
 // delivery, so owed freezes and nothing tightens. A stale control input (the
 // source of the gate's commitment state, for a verify-only agent the payee
 // key holder's feed) never changes the state by itself: the gate keeps the
-// last known state for one credit window, then throttles a funded subject,
+// last known state for stale_windows credit windows (contract v4; one for
+// v3), then throttles a funded subject,
 // and never drops on an outage alone. A drop that the payer's own behavior
 // caused before the outage is kept.
 //

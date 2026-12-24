@@ -30,7 +30,7 @@ bin/bflow-sim
 One process runs a lab chain with its HTTP API and faucet, a payee server, a
 payer station, a verify-only agent and the funded-state feed, then a second
 channel for the refund path and a sovereign link, on a virtual clock. It
-prints the channel, a per-period table and 37 invariants, and exits non-zero
+prints the channel, a per-period table and 39 invariants, and exits non-zero
 if any fails (about 10 seconds):
 
 ```text
@@ -53,9 +53,11 @@ invariants
   ...
   ok   gate closed                        feed: closed/dropped; the verify-only agent verified the close commitment and reads closed/dropped
   ...
-  ok   sovereign link closed              both half-channels closed with a final settlement to each station's derived close key
+  ok   sovereign link closed              both half-channels closed once period 6, the one holding the close time, was reconciled and paid; net settlement holds no channel funds
+  ok   sovereign net transactions agreed  6 of 6 periods: 1 net transactions, the same txid and height on both stations, each settled to a fresh key; 5 periods paid nothing (netted to zero, or a change below the 546 sat minimum carried forward)
+  ok   sovereign net payments sum         net payments through period 6 sum to -538 sat A to B, the reconciled difference is -538 sat
 
-RESULT: PASS (37 of 37 invariants held)
+RESULT: PASS (37 of 39 invariants held)
 ```
 
 From period 8 the simulation's payer withholds commitments. Once its
@@ -312,7 +314,7 @@ make docker-smoke     # runs bflow-sim in bflow:dev, the image just built
 invariants
   ok   contract propose/reject/accept     first proposal rejected with a counter pinning the payee's schedule; counter accepted
   ...
-RESULT: PASS (37 of 37 invariants held)
+RESULT: PASS (37 of 39 invariants held)
 docker-smoke: PASS (bflow:dev)
 ```
 
@@ -462,15 +464,16 @@ What to expect when a part is missing or wrong:
 | `contract_dead` in the payer's log | no first leg was under way within 30 minutes of the acceptance; propose a new channel |
 | `broadcast ... failed, kept for retry` | the broadcaster or the network did not take a transaction; it is sent again every tick |
 
-**The live tests.** `internal/realchain` has three tests that each run a
-whole channel on a real chain from fresh keys. They are skipped unless asked
-for, and each takes about 7,100 satoshis from the wallet:
+**The live tests.** `internal/realchain` has tests that each run a whole
+channel or link on a real chain from fresh keys. They are skipped unless
+asked for. Each channel test takes about 7,100 satoshis from the wallet:
 
 | Test | What it runs |
 | --- | --- |
 | `TestLiveChannel` | a wallet payment, the funding, three paid periods, the close, and a check of the mined settlement by SPV from the header source |
 | `TestLiveReanchor` | the funding, two settlements by cooperative re-anchor with the wallet asked once, the close; then the keyless audit of both state files from a chain that only reads, a leaf proven against a mined re-anchor, and a claim that finds nothing left to do |
 | `TestLiveClaim` | the same two re-anchors, then a payer that goes silent: the claim, from the payee's state file on a chain of its own, settles the last leg and waits for the block; the audit follows |
+| `TestLiveNet` | a sovereign link that net-settles: station A pays the net of period 1 and station B the reversal of period 2, each in one transaction from its own wallet payment (about 2,000 satoshis in all); the test waits until each is mined and the payee holds its Merkle proof and acknowledges it, both stations hold the same txid and height, a chain that only reads audits them, and both stations close once period 3, the one holding the close time, is reconciled |
 
 ```sh
 BFLOW_LIVE=1 BFLOW_LIVE_REGTEST=1 \
@@ -482,7 +485,8 @@ BFLOW_LIVE_KEYS=$HOME/bflow-live-keys \
 go test -count=1 -run TestLiveChannel -v ./internal/realchain/
 ```
 
-Name `TestLiveReanchor` or `TestLiveClaim` in `-run` for the others.
+Name `TestLiveReanchor`, `TestLiveClaim` or `TestLiveNet` in `-run` for the
+others.
 `BFLOW_LIVE_KEYS` keeps the run's two identity keys in that directory
 (mode 0600), which is the only way back to the coin the run leaves at
 their derived keys. Without it the keys are dropped and that coin is gone.
