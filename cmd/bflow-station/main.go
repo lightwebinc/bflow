@@ -81,7 +81,7 @@ type half struct {
 }
 
 func run(ctx context.Context, path string, log io.Writer) int {
-	say := func(format string, a ...any) { fmt.Fprintf(log, "bflow-station: "+format+"\n", a...) }
+	say := func(format string, a ...any) { _, _ = fmt.Fprintf(log, "bflow-station: "+format+"\n", a...) }
 	cfg, err := load(path)
 	if err != nil {
 		say("%v", err)

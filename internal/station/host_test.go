@@ -734,7 +734,7 @@ func TestHostStepErrors(t *testing.T) {
 	}()
 	err := <-got
 	cancel()
-	<-done
+	_ = <-done
 	if !strings.Contains(err.Error(), "neighbor p1") {
 		t.Fatalf("onErr: %v", err)
 	}
