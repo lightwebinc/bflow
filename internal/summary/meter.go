@@ -15,8 +15,12 @@ import (
 
 // MaxMeterLeaves bounds the leaves in one METER_SUMMARY (design 3.7: a PoC
 // bound, not frozen, so a full message fits the lane's 1 MiB frame with room
-// for the envelope). Larger leaf sets are a seam (leaves by reference).
-const MaxMeterLeaves = 2048
+// for the envelope). The largest leaf of the three schemas encodes in under
+// 700 bytes inside a summary (measured: flow5-v1 with a 128-character link
+// and full counters is 637), so MaxMeterLeaves of them stay under
+// MaxMeterBytes. A meter tracks no more keys than this (meter.DefaultMaxKeys).
+// Larger leaf sets are a seam (leaves by reference).
+const MaxMeterLeaves = 1024
 
 // MaxMeterBytes bounds a METER_SUMMARY body: the 1 MiB lane frame less room
 // for the envelope.

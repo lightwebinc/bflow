@@ -609,6 +609,17 @@ tolerance flags, dispute after 3 consecutive flagged periods, all in
 `internal/reconcile`). Both sides compute byte-identical reconciled
 summaries; the simulation compares the hashes every period.
 
+A meter tracks at most 1,024 leaf keys over a channel's life, the most one
+`METER_SUMMARY` carries: that many of the largest leaves of the three
+schemas fit the message's size bound. A summary that still cannot be built
+or is too large is said once (event `summary_failed`), and its period is
+never reconciled. Keys
+are never retired. Use on a key past the limit is not metered on that side
+and settles nothing; the station says so once (event `meter_full`). For
+`flow5-v1` a key is one five-tuple on one link, so a long-lived link with
+many short flows reaches the limit; folding the excess into one leaf and
+retiring idle keys are not built.
+
 **PoC simplification S7.** No live aggregator tee: its read moves the
 journal's served mark (design 5.2, a network question). The simulation feeds
 synthetic listener-shaped records to both sides; the payer's is its own

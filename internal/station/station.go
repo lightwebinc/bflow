@@ -1073,6 +1073,13 @@ func (s *Station) Ingest(r meter.Reading) (bool, error) {
 		return false, err
 	}
 	s.journal(op{K: opIngest, Read: readingRecOf(r)})
+	if s.m.Stats().KeysRefused > 0 {
+		// The meter tracks as many flows as a summary can carry, over the
+		// channel's life. Use on a flow past that is not metered on this
+		// side and so is never billed. Said once.
+		s.logOnceLocked("meter full", "meter_full",
+			"this side's meter tracks %d flows, the most a METER_SUMMARY carries: use on further flows is not metered here", meter.DefaultMaxKeys)
+	}
 	return ok, nil
 }
 
@@ -1113,7 +1120,12 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 			return
 		}
 		body, err := ms.Encode()
+		if err == nil && len(body) > summary.MaxMeterBytes {
+			err = fmt.Errorf("body of %d bytes, at most %d", len(body), summary.MaxMeterBytes)
+		}
 		if err != nil {
+			s.logOnceLocked(fmt.Sprintf("meter summary %d", n), "summary_failed",
+				"period %d: this side's METER_SUMMARY cannot be built (%v): the period is never reconciled", n, err)
 			return
 		}
 		env, err := lane.Seal(lane.DeriverSigner{D: s.cfg.Deriver}, s.ch, lane.TypeMeterSummary, s.snap.OutSeq+1, now, body)

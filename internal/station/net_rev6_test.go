@@ -75,25 +75,20 @@ func (l *netLink) stepNoPayerAB() {
 	}
 }
 
-// TestRev6OwnSummaryUnbuildable: the peer's use spans more flows in one
-// period than a METER_SUMMARY may carry (MaxMeterLeaves 2048; the meter
-// takes 4096 keys). The payee's own summary of the period is never built:
-// it says so once, naming the cause, and the period, never recorded, lapses
-// the gate at its deadline (fail closed).
-func TestRev6OwnSummaryUnbuildable(t *testing.T) {
+// TestRev6MeterFullAtSummaryLimit: the peer's use spans one more flow than
+// a METER_SUMMARY may carry (MaxMeterLeaves). The meter takes no more keys
+// than that, so the payee's own summary of the period is always built; the
+// flow past the limit is not metered on this side, and the station says so
+// once.
+func TestRev6MeterFullAtSummaryLimit(t *testing.T) {
 	t.Parallel()
-	const sb, sw = 2, 1
-	l := newNetLink(t, func(c *contract.Contract) {
-		c.Enforcement.LapseAction = contract.LapseDrop
-		c.Enforcement.StaleWindows = sw
-		c.Enforcement.SettleBlocks = sb
-	})
+	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
 		t.Skip("lab keys")
 	}
 	q := l.ab.payee(t) // B meters A's use
 	var cum uint64
-	for i := 0; i < summary.MaxMeterLeaves+1; i++ {
+	for i := 0; i < summary.MaxMeterLeaves+2; i++ {
 		cum += 1000
 		r := netReading(l.ab.c, 1, 1000, 1000)
 		lf := r.Leaves[0].Leaf.(leaf.Flow5V1)
@@ -116,18 +111,14 @@ func TestRev6OwnSummaryUnbuildable(t *testing.T) {
 	l.clock.Set(end.Add(3 * time.Second))
 	l.period = 1
 	l.step()
-	for i := 0; i < sb*(1+sw)+1; i++ {
-		l.mine(1)
+	if n := countEvents(q, "meter_full", "not metered here"); n != 1 {
+		t.Fatalf("%d meter_full events", n)
 	}
-	st := l.stB.Paid.Gate().Status()
-	if st.State != enforce.StateLapsed || st.Action != enforce.ActionDropped {
-		t.Fatalf("not lapsed: %+v", st)
-	}
-	if n := countEvents(q, "summary_failed", "METER_SUMMARY cannot be built"); n != 1 {
+	if n := countEvents(q, "summary_failed", ""); n != 0 {
 		t.Fatalf("%d summary_failed events", n)
 	}
-	if n := len(l.stB.Ledger()); n != 0 {
-		t.Fatalf("%d periods recorded", n)
+	if n := countEvents(q, "meter_summary", fmt.Sprintf("period 1 closed: %d leaves", summary.MaxMeterLeaves)); n != 1 {
+		t.Fatalf("%d meter_summary events for a full period", n)
 	}
 }
 
