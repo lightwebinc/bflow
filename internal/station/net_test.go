@@ -130,7 +130,7 @@ func newNetLink(t *testing.T, mutate func(*contract.Contract)) *netLink {
 func (l *netLink) quiesce() {
 	l.t.Helper()
 	for _, h := range []*netHalf{l.ab, l.ba} {
-		deadline := time.Now().Add(30 * time.Second)
+		deadline := time.Now().Add(quiesceLimit)
 		for stable := 0; stable < 3; time.Sleep(3 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				l.t.Fatal("not quiescent")

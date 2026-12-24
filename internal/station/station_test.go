@@ -131,9 +131,14 @@ func (r *rig) start() {
 	r.step()
 }
 
+// quiesceLimit guards against a lane that never settles. It is not a wait:
+// tests run in parallel under the race detector, and on a busy runner a
+// lane can take most of a minute to drain.
+const quiesceLimit = 3 * time.Minute
+
 func (r *rig) quiesce() {
 	r.t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(quiesceLimit)
 	stable := 0
 	for time.Now().Before(deadline) {
 		p, q := r.link.Stats(), r.sv.ConnStats()
