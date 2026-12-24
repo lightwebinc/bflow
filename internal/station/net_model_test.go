@@ -6,9 +6,9 @@ package station
 // a model lane, driven through 20..40 periods of random traffic with
 // faults, then a quiet drain. It checks safety at every step and, when
 // both stations are honest, liveness at the end. BFLOW_MODEL_SEEDS=n runs
-// n seeds (default 100, 8 under the race detector), from
-// BFLOW_MODEL_BASE (default 1); BFLOW_MODEL_SEED=s runs one seed with its
-// trace.
+// n seeds (default 100; 8 under the race detector or -short, and CI runs
+// the 100 in a job of their own without it), from BFLOW_MODEL_BASE
+// (default 1); BFLOW_MODEL_SEED=s runs one seed with its trace.
 //
 // What the model stands in for: the half-channels' METER_SUMMARY exchange
 // and reconciliation (each station learns each period's reconciled floors
@@ -115,6 +115,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -160,15 +161,21 @@ func TestNetModel(t *testing.T) {
 		}
 		return
 	}
+	// Every seed is its own model (its own chain, clock, stations and
+	// state directory), so the seeds run side by side.
+	t.Parallel()
 	names := make([]string, 0, len(modelRegressions))
 	for n := range modelRegressions {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		if err := runModel(t, modelRegressions[n], false); err != nil {
-			t.Fatalf("regression %s: %v", n, err)
-		}
+		t.Run("regression "+n, func(t *testing.T) {
+			t.Parallel()
+			if err := runModel(t, modelRegressions[n], false); err != nil {
+				t.Fatalf("regression %s: %v", n, err)
+			}
+		})
 	}
 	seeds := 100
 	if testing.Short() || raceOn {
@@ -189,15 +196,18 @@ func TestNetModel(t *testing.T) {
 		}
 		base = b
 	}
-	failed := 0
+	var failed atomic.Int32
 	for s := base; s < base+uint64(seeds); s++ {
-		if err := runModel(t, s, false); err != nil {
-			failed++
-			t.Errorf("seed %d: %v", s, err)
-			if failed >= 5 {
-				t.FailNow()
+		t.Run(fmt.Sprintf("seed %d", s), func(t *testing.T) {
+			t.Parallel()
+			if failed.Load() >= 5 {
+				t.Skip("five seeds have failed: the rest are not run")
 			}
-		}
+			if err := runModel(t, s, false); err != nil {
+				failed.Add(1)
+				t.Errorf("seed %d: %v", s, err)
+			}
+		})
 	}
 }
 

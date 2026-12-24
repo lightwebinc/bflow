@@ -162,6 +162,7 @@ func (e *events) count(key string) int {
 // tip, so with no tip the wallet is not asked: a coin paid for a leg the
 // payee must refuse would be stuck.
 func TestWalletNotAskedWithoutATip(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	w := &countWallet{Wallet: r.pcfg.Wallet}
 	tc := &tipChain{Chain: r.client, tipErr: errors.New("header source down (injected)")}
@@ -199,6 +200,7 @@ func TestWalletNotAskedWithoutATip(t *testing.T) {
 // TestPolicyCheckedBeforeTheWallet: numbers no leg can be built from are
 // refused before the wallet is asked.
 func TestPolicyCheckedBeforeTheWallet(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	w := &countWallet{Wallet: r.pcfg.Wallet}
 	r.pcfg.Wallet = w
@@ -215,6 +217,7 @@ func TestPolicyCheckedBeforeTheWallet(t *testing.T) {
 // again, on any later step or after a restart, and is built from that coin
 // once it can be.
 func TestWalletPaysOncePerLeg(t *testing.T) {
+	t.Parallel()
 	for _, restart := range []bool{false, true} {
 		r := newRig(t, nil)
 		d := &legDeriver{Deriver: r.pcfg.Deriver}
@@ -285,6 +288,7 @@ func TestWalletPaysOncePerLeg(t *testing.T) {
 // stays in memory, no leg is built from it, and the wallet is not asked
 // again; once the state saves, the leg is built from that coin.
 func TestNoLegFromACoinNotOnFile(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	w := &countWallet{Wallet: r.pcfg.Wallet}
 	gone := filepath.Join(r.dir, "gone")
@@ -307,6 +311,7 @@ func TestNoLegFromACoinNotOnFile(t *testing.T) {
 // again of every wallet coin a leg was built from, so that a funding
 // transaction still to be sent has its parent at hand.
 func TestRestoreTellsTheChainOfItsCoins(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	w := &countWallet{Wallet: r.pcfg.Wallet}
 	r.pcfg.Wallet = w
@@ -329,6 +334,7 @@ func TestRestoreTellsTheChainOfItsCoins(t *testing.T) {
 // TestWalletBudgetBelowOneLeg: a budget that cannot fund one leg is refused
 // when the station is made.
 func TestWalletBudgetBelowOneLeg(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	need := r.pcfg.Policy.LegNeedSat()
 	if need != 100_000+100+ChangeFloorSat {
@@ -352,6 +358,7 @@ func TestWalletBudgetBelowOneLeg(t *testing.T) {
 // TestFundingEvidenceExpires: funding evidence the payee cannot check yet is
 // kept, said once, and dropped at the leg's refund lock time.
 func TestFundingEvidenceExpires(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.pcfg.Policy.RefundBlocks = 8
 	// The payee's header source counts the blocks and cannot show them.
@@ -455,6 +462,7 @@ func legStateOf(i Info, leg uint32) string {
 // FundedResend, until the payee settles the leg before; once the payee has
 // caught up it takes the funding and the channel moves to the new leg.
 func TestSuccessorFundingHealsAfterAFinalRefusal(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	w := &countWallet{Wallet: r.pcfg.Wallet}
 	qc := &capChain{Chain: r.client}
@@ -522,6 +530,7 @@ func TestSuccessorFundingHealsAfterAFinalRefusal(t *testing.T) {
 // TestLaterLegBuiltFromTheCoinOnFile: a later leg that could not be built
 // after the wallet paid is built from that coin at a later step.
 func TestLaterLegBuiltFromTheCoinOnFile(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	d := &legDeriver{Deriver: r.pcfg.Deriver, only: " fund 2"}
 	w := &countWallet{Wallet: r.pcfg.Wallet}
@@ -555,6 +564,7 @@ func TestLaterLegBuiltFromTheCoinOnFile(t *testing.T) {
 // TestFinalRefusalDropsWaitingEvidence: funding evidence that waited and
 // then fails for good is dropped, and refused once.
 func TestFinalRefusalDropsWaitingEvidence(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	tc := &tipChain{Chain: r.client, unshown: errors.New("not yet (injected)")}
 	var ev events
@@ -585,6 +595,7 @@ func TestFinalRefusalDropsWaitingEvidence(t *testing.T) {
 // acceptance. Past it the contract is dead: the wallet is never asked, and
 // a coin already paid is named once.
 func TestFirstLegWindow(t *testing.T) {
+	t.Parallel()
 	// No connection: not asked.
 	r := newRig(t, nil)
 	w := &countWallet{Wallet: r.pcfg.Wallet}
@@ -720,6 +731,7 @@ func (w *recWallet) Inputs(ctx context.Context, sats uint64) ([]settle.WalletInp
 // are in the state file before the wallet is asked, come back at a restart,
 // and a hold goes only when the operator says so.
 func TestWalletRecordOutlivesARestart(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	need := r.pcfg.Policy.LegNeedSat()
 	w := &recWallet{Wallet: r.pcfg.Wallet}
@@ -822,6 +834,7 @@ func TestWalletRecordOutlivesARestart(t *testing.T) {
 // in the state file, so a payee never holds a counter-signed refund for a
 // leg the payer would not find after a crash.
 func TestOpenOnFileBeforeItIsSent(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	var err error
 	if r.payer, err = NewPayer(r.pcfg); err != nil {
@@ -846,6 +859,7 @@ func TestOpenOnFileBeforeItIsSent(t *testing.T) {
 
 // TestLogOnce: a line is said once per site until the site is forgotten.
 func TestLogOnce(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	var ev events
 	r.pcfg.Log = ev.log
@@ -873,6 +887,7 @@ func TestLogOnce(t *testing.T) {
 // TestCloseNamesACoinLeftOnFile: a channel that closes with a wallet coin
 // on file says so once, with the coin's details.
 func TestCloseNamesACoinLeftOnFile(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	d := &legDeriver{Deriver: r.pcfg.Deriver, only: " fund 2"}
 	w := &countWallet{Wallet: r.pcfg.Wallet}
@@ -906,6 +921,7 @@ func TestCloseNamesACoinLeftOnFile(t *testing.T) {
 // counter-signed inside the window dies with the contract. Its coin is
 // named, and a counter-signature that arrives afterwards releases nothing.
 func TestDeadContractSendsNoFunding(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	w := &countWallet{Wallet: r.pcfg.Wallet}
 	// The payee cannot read its tip, so it does not counter-sign yet.
@@ -1010,6 +1026,7 @@ func (f *fundChain) set(fn func()) {
 // send was attempted, and the payee's counter-signature, are on file before
 // the first attempt.
 func TestFundingSentUntilItIsOut(t *testing.T) {
+	t.Parallel()
 	// Refused twice, then taken.
 	r := newRig(t, nil)
 	fc := &fundChain{Chain: r.client, t: t, statePath: r.pcfg.StatePath, refuse: 2}
@@ -1042,6 +1059,7 @@ func TestFundingSentUntilItIsOut(t *testing.T) {
 // keeps the contract alive past the first leg's window, and its refund is
 // taken once it matures.
 func TestNoVerdictFundingKeepsTheContractAlive(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.pcfg.Policy.RefundBlocks = 8
 	fc := &fundChain{Chain: r.client, t: t, statePath: r.pcfg.StatePath, noVerdict: true}
@@ -1087,6 +1105,7 @@ func TestNoVerdictFundingKeepsTheContractAlive(t *testing.T) {
 // TestLiveLegKeepsTheContractAlive: a contract whose leg's funding is out
 // does not die at the first leg's window.
 func TestLiveLegKeepsTheContractAlive(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.start()
 	r.clock.Set(r.clock.Now().Add(2 * DefaultUnfundedTTL))
@@ -1109,6 +1128,7 @@ func TestLiveLegKeepsTheContractAlive(t *testing.T) {
 // CHANNEL_OPEN leaves, at the open or at any later step, until a save
 // succeeds.
 func TestNoOpenWhileTheLegIsNotOnFile(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	home := filepath.Join(r.dir, "payer-home")
 	away := home + ".away"

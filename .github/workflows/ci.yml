@@ -21,9 +21,29 @@ jobs:
       runs-on: '["self-hosted", "lax"]'
       # Pinned here so the toolchain moves with this repository.
       go-version: "1.27.5"
-      # The station package runs about 6 min under -race here and longer on
-      # a busy runner.
-      test-timeout: 30m
+      # Under -race the station package runs a smoke set of the fault
+      # model's seeds (internal/station/net_model_test.go); the model job
+      # below runs the full set.
+      test-timeout: 15m
       gofmt: true
       tidy-check: true
       licences-check: true
+
+  # The seeded fault model's full seed set, on every pull request, without
+  # the race detector (which slows it about tenfold; the go job runs its
+  # smoke set under -race).
+  model:
+    name: fault model (all seeds)
+    runs-on: [self-hosted, lax]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: fault model
+        env:
+          GOWORK: "off"
+        run: go test -count=1 -timeout 12m -run '^TestNetModel$' ./internal/station/

@@ -198,6 +198,7 @@ func (r *rig) period(n uint64, bytes, bp uint64) {
 }
 
 func TestChannelRunsAndResumes(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.start()
 	pi := r.payer.Info()
@@ -245,6 +246,7 @@ func TestChannelRunsAndResumes(t *testing.T) {
 }
 
 func TestContractRejected(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.qcfg.Policy.AcceptContract = func(*contract.Contract) (string, *contract.Contract) { return "not_today", nil }
 	r.start()
@@ -316,6 +318,7 @@ func TestUnattributableRefusal(t *testing.T) {
 }
 
 func TestStateFileGuards(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	path := filepath.Join(t.TempDir(), "s.json")
 	cfg := r.pcfg
@@ -344,6 +347,7 @@ func TestStateFileGuards(t *testing.T) {
 }
 
 func TestLoopbackClients(t *testing.T) {
+	t.Parallel()
 	for _, a := range []string{"192.0.2.1:80", "localhost:80", "0.0.0.0:80"} {
 		if _, err := NewFaucetClient(a); !errors.Is(err, labchain.ErrNotLoopback) {
 			t.Errorf("faucet %s: %v", a, err)
@@ -372,6 +376,7 @@ func (f *fakeTee) Tee(_ context.Context, ch string, since uint64) (*TeeResponse,
 }
 
 func TestAgentVerifiesAndRefusesForgeries(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.start()
 	for n := uint64(1); n <= 3; n++ {
@@ -437,6 +442,7 @@ func TestAgentVerifiesAndRefusesForgeries(t *testing.T) {
 // TestAgentHoldsNoPrivateKey: nothing reachable from an Agent's own fields
 // is a private key or anything that can sign (design 3.8 done-check).
 func TestAgentHoldsNoPrivateKey(t *testing.T) {
+	t.Parallel()
 	bad := []reflect.Type{reflect.TypeOf(&ec.PrivateKey{}), reflect.TypeOf(&keys.LocalDeriver{})}
 	derIface := reflect.TypeOf((*keys.Deriver)(nil)).Elem()
 	signer := reflect.TypeOf((*lane.Signer)(nil)).Elem()
@@ -490,6 +496,7 @@ func (f *flakyChain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, er
 // TestSettlementBroadcastRetried: a settlement whose broadcast fails is
 // kept and retried on the next step, never dropped.
 func TestSettlementBroadcastRetried(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	flaky := &flakyChain{Chain: r.client}
 	r.qcfg.Chain = flaky
@@ -515,6 +522,7 @@ func TestSettlementBroadcastRetried(t *testing.T) {
 // payee settles at the refund-safety trigger; the payer verifies it, opens
 // the next leg from the settled cumulative, and the channel carries on.
 func TestRefundSafetySettlesAndChannelContinues(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.pcfg.Policy.RefundBlocks = 8
 	r.start()
@@ -565,6 +573,7 @@ func (downTee) Tee(context.Context, string, uint64) (*TeeResponse, error) {
 // TestAgentCaughtUp: an agent is caught up only once a Follow has read the
 // tee to its end; until then its process holds the feed.
 func TestAgentCaughtUp(t *testing.T) {
+	t.Parallel()
 	ex := summary.ExampleSchedule()
 	ref, _ := ex.Ref()
 	var ch keys.ChannelID

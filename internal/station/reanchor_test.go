@@ -83,6 +83,7 @@ func reasons(i Info) []string {
 // verify-only agent follows the payee across them, and the settlements
 // conserve the cumulative.
 func TestReanchorChannel(t *testing.T) {
+	t.Parallel()
 	r, w := reRig(t)
 	r.start()
 	var n uint64
@@ -170,6 +171,7 @@ func TestReanchorChannel(t *testing.T) {
 // the payer verifies that settlement and funds leg 2 with new coin, and the
 // channel carries on from the settled cumulative.
 func TestReanchorSilentPeer(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		payer    bool // the station whose message is lost
@@ -244,6 +246,7 @@ func TestReanchorSilentPeer(t *testing.T) {
 // the next message, restarts both stations from their state files, and lets
 // it run: the re-anchor completes from what is on file.
 func TestReanchorRestartAtEachStep(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		payer bool
@@ -294,6 +297,7 @@ func TestReanchorRestartAtEachStep(t *testing.T) {
 // TestReanchorBroadcastRetried: a re-anchor the chain does not take at once
 // is kept and sent again; the leg it carries serves meanwhile.
 func TestReanchorBroadcastRetried(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	flaky := &flakyChain{Chain: r.client}
 	r.qcfg.Chain = flaky
@@ -329,6 +333,7 @@ func TestReanchorBroadcastRetried(t *testing.T) {
 // with SETTLE_INTENT, and none at all when its policy says so; the payer
 // then funds its next leg.
 func TestReanchorOnlyWhenAsked(t *testing.T) {
+	t.Parallel()
 	t.Run("not asked", func(t *testing.T) {
 		r, _ := reRig(t)
 		r.start()
@@ -368,6 +373,7 @@ func TestReanchorOnlyWhenAsked(t *testing.T) {
 // TestReanchorNotWorthIt: with too little left to carry on, the payer
 // answers the settle intent with a newly funded leg.
 func TestReanchorNotWorthIt(t *testing.T) {
+	t.Parallel()
 	r, w := reRig(t)
 	r.pcfg.Policy.RollMarginSat = 99_000
 	r.start()

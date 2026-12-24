@@ -43,6 +43,7 @@ func payerBlindToSettlements(t *testing.T, r *rig) *pickyChain {
 // settlements are verified when their proofs show, and only then are the
 // legs settled on the payer's books.
 func TestLegRollNoLapse(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	pc := payerBlindToSettlements(t, r)
 	q := r.payee()
@@ -118,6 +119,7 @@ func resendSettled(r *rig, q *Station) {
 // commitment signed on it now would be refused and would stand in the way
 // of the move. When the word comes, the payer moves at once.
 func TestLegRollHoldsCommitments(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.pcfg.Policy.RollHold = time.Hour
 	payerBlindToSettlements(t, r)
@@ -146,6 +148,7 @@ func TestLegRollHoldsCommitments(t *testing.T) {
 // payer does not move on it: it waits for the settlement on chain, as it
 // always did, and carries on from there.
 func TestLegRollWaitsOnOlderCommitment(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	pc := payerBlindToSettlements(t, r)
 	q := r.payee()
@@ -181,6 +184,7 @@ func TestLegRollWaitsOnOlderCommitment(t *testing.T) {
 // payer's release: neither waits for the block, no commitment is refused
 // and the gate stays "funded".
 func TestReanchorNoLapse(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	pc := payerBlindToSettlements(t, r)
 	q := r.payee()
@@ -225,6 +229,7 @@ func TestReanchorNoLapse(t *testing.T) {
 // depth are kept one per leg, in leg order, and one leg's never displaces
 // another's.
 func TestPendingSettledKeptPerLeg(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.start()
 	body := func(leg, seq uint32) []byte {
@@ -317,6 +322,7 @@ func TestPendingSettledKeptPerLeg(t *testing.T) {
 // leg as settled by it, with what it paid; leg 2 keeps the base its
 // commitments were signed on.
 func TestLeftLegSettledByOlderSeq(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	qc := &pickyChain{Chain: r.client, refuse: func(*transaction.Transaction) bool { return true }}
 	r.qcfg.Chain = qc
@@ -389,6 +395,7 @@ func TestLeftLegSettledByOlderSeq(t *testing.T) {
 // moves to the next leg all the same, and books the settlement when it is
 // deep enough.
 func TestLegRollProofShortOfDepth(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, func(c *contract.Contract) { c.Settlement.ConfirmationDepth = 2 })
 	// The payee's settlement waits for the test's blocks; the payer signs
 	// nothing on leg 1 while the payee's word is held back.

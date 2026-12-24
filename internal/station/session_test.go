@@ -28,6 +28,7 @@ func dialAs(r *rig, d *keys.LocalDeriver) (*lane.Conn, error) {
 // TestSessionDefault: stations run on BRC-103 unless told otherwise, and
 // each side's session peer is the contract's counterparty.
 func TestSessionDefault(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.start()
 	r.period(1, 2_000_000, 10_000)
@@ -49,6 +50,7 @@ func TestSessionDefault(t *testing.T) {
 // TestSessionWrongPayee: a payer refuses a lane whose identity is not the
 // contract's payee, before it sends anything.
 func TestSessionWrongPayee(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.qcfg.Deriver = keys.LabDeriver("impostor")
 	sv, err := NewServer(r.ctx, r.qcfg, filepath.Join(r.dir, "impostor"))
@@ -139,6 +141,7 @@ func TestSessionForgeryStopsAtLane(t *testing.T) {
 // that arrives on a session whose proven peer is not the contract's
 // counterparty, and charges the connection.
 func TestSessionPeerBackstop(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.start()
 	q := r.payee()
@@ -190,6 +193,7 @@ func TestSessionPeerBackstop(t *testing.T) {
 // TestSessionNeedsWallet: BRC-103 refuses a deriver without a session
 // wallet at start; the plain lane takes it.
 func TestSessionNeedsWallet(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.pcfg.Deriver = &legDeriverNoSession{r.pcfg.Deriver}
 	if _, err := NewPayer(r.pcfg); !errors.Is(err, ErrConfig) {

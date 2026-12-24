@@ -164,6 +164,7 @@ func TestForgedResendCannotHijackLane(t *testing.T) {
 // the board, reports ErrTeeWrapped (never a silent nil), and holds: stale,
 // then throttled, never dropped.
 func TestAgentAfterRingWrap(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	r.start()
 	for n := uint64(1); n <= 3; n++ {
@@ -224,6 +225,7 @@ func (w *wrappedTee) Tee(_ context.Context, ch string, since uint64) (*TeeRespon
 // then; it does not stop the server: its gate is held on the snapshot, its
 // channel id is refused, and it is restored on retry once the chain is back.
 func TestRestoreDuringChainOutage(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	sw := &switchChain{Chain: r.client}
 	r.qcfg.Chain, r.pcfg.Chain = sw, sw
@@ -320,6 +322,7 @@ func stripProofs(t *testing.T, path string) {
 // while its chain tip is unknown; the payer resends CHANNEL_OPEN and the
 // leg opens once the tip is readable.
 func TestNoCounterSignatureWithoutTip(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	sw := &switchChain{Chain: r.client}
 	r.qcfg.Chain = sw
@@ -344,6 +347,7 @@ func TestNoCounterSignatureWithoutTip(t *testing.T) {
 // file, an accepted commitment is not answered and the gate does not move;
 // once a save succeeds the payer's resend is answered.
 func TestAcceptWaitsForDurability(t *testing.T) {
+	t.Parallel()
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
@@ -502,6 +506,7 @@ func TestProposalAdmission(t *testing.T) {
 // changes pricing; an explicit policy takes a listed schedule; a counter
 // that changes the parties is refused whatever the policy.
 func TestCounterProposalPolicy(t *testing.T) {
+	t.Parallel()
 	ex := summary.ExampleSchedule()
 	exRef, _ := ex.Ref()
 	alt := &summary.Schedule{Prices: map[string]summary.Price{"egress.bytes": {Per: 1000, Sat: 2}}, Rounding: summary.RoundingCeil, Schema: summary.SchemaRates}
@@ -544,6 +549,7 @@ func TestCounterProposalPolicy(t *testing.T) {
 // keeps its gate funded and off the board, and never reaches the durable
 // path, however long its payer's usage runs unpaid.
 func TestUnfundedNeverEscalates(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, nil)
 	esc := &enforce.RecordEscalator{}
 	r.qcfg.Escalator = esc
@@ -576,6 +582,7 @@ func (brokeWallet) Inputs(context.Context, uint64) ([]settle.WalletInput, *scrip
 // the control input reads stale, holds one credit window more, then
 // throttles, and stays throttled, never dropped.
 func TestExhaustedKeyWindowHoldsThenThrottles(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, func(c *contract.Contract) { c.Enforcement.LapseAction = contract.LapseDrop })
 	r.qcfg.Policy.KeyWindow = 4
 	r.start()

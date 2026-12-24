@@ -126,6 +126,7 @@ func (r *rig) count(n *int, st *Station) int {
 // payer's signature there, and the channel continues on the re-anchored
 // leg. The wallet pays once.
 func TestReanchorReleaseLost(t *testing.T) {
+	t.Parallel()
 	r, w := reRig(t)
 	r.start()
 	drop(r.payer, channel.TypeReanchorComplete)
@@ -169,6 +170,7 @@ func TestReanchorReleaseLost(t *testing.T) {
 // TestReanchorPayerBroadcastsFirst: the payer's signature on the settlement
 // is not released while the chain has not taken the payer's own copy.
 func TestReanchorPayerBroadcastsFirst(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	pc := &pickyChain{Chain: r.client, refuse: isReanchor}
 	r.pcfg.Chain = pc
@@ -214,6 +216,7 @@ func TestReanchorPayerBroadcastsFirst(t *testing.T) {
 // TestReanchorProofKept: the payee's signed REANCHOR_SIGNED envelope is in
 // the payer's journal, and verifies under the payee's key.
 func TestReanchorProofKept(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	r.start()
 	var n uint64
@@ -255,6 +258,7 @@ func TestReanchorProofKept(t *testing.T) {
 // deposit into a re-anchor. Above it the leg is settled and a new leg is
 // funded.
 func TestReanchorCap(t *testing.T) {
+	t.Parallel()
 	p := Policy{DepositSat: 100_000}
 	if got := p.ReanchorCapSat(); got != 10_000 {
 		t.Fatalf("default cap %d", got)
@@ -315,6 +319,7 @@ func nonceSig(priv []byte, digest []byte, nonce uint32) []byte {
 // not cover its output 2. The payer refuses it as the leg's settlement and
 // signs nothing more on the leg that rests on it.
 func TestReanchorRefusedStopsSigning(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	pc := &pickyChain{Chain: r.client, refuse: isReanchor}
 	r.pcfg.Chain = pc
@@ -386,6 +391,7 @@ func TestReanchorRefusedStopsSigning(t *testing.T) {
 // not there when the old leg's refund window opens, nothing more is counted
 // on the leg it made, until it is.
 func TestReanchorWatchedToDepth(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	r.pcfg.Policy.RefundBlocks = 30
 	qc := &pickyChain{Chain: r.client, hide: map[string]bool{}}
@@ -461,6 +467,7 @@ func TestReanchorWatchedToDepth(t *testing.T) {
 // TestReanchorOnFileFirst: no re-anchor message leaves, and no settlement
 // is broadcast, while the state it speaks for is not on file.
 func TestReanchorOnFileFirst(t *testing.T) {
+	t.Parallel()
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
@@ -591,6 +598,7 @@ func TestReanchorOnFileFirst(t *testing.T) {
 // sees the leg reach its refund window does not wait out the timer: it
 // settles with the commitment it holds while that can still be mined first.
 func TestReanchorGivenUpAtRefundWindow(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	r.pcfg.Policy.RefundBlocks = 30
 	r.start()
@@ -622,6 +630,7 @@ func TestReanchorGivenUpAtRefundWindow(t *testing.T) {
 // leaves the deposit in the old leg, and the payer takes it back with that
 // leg's refund at its lock time.
 func TestReanchoredLegRefunded(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	r.pcfg.Policy.RefundBlocks = 30
 	pc := &pickyChain{Chain: r.client, refuse: isReanchor}
@@ -656,6 +665,7 @@ func TestReanchoredLegRefunded(t *testing.T) {
 // commitment pays, and records it as the leg's settlement; nothing waits
 // for the chain for good.
 func TestReanchorBroadcastEarly(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	r.start()
 	drop(r.payer, channel.TypeOpen)
@@ -693,6 +703,7 @@ func TestReanchorBroadcastEarly(t *testing.T) {
 // at the chain first. The payer broadcast the settlement, so the leg is
 // settled by it, and the claim is of the leg it made.
 func TestClaimReanchorOnChain(t *testing.T) {
+	t.Parallel()
 	r, _ := reRig(t)
 	r.start()
 	drop(r.payer, channel.TypeReanchorComplete)
@@ -730,6 +741,7 @@ func TestClaimReanchorOnChain(t *testing.T) {
 // its books, and completes it once the view shows the spender. Both sides
 // end on the re-anchored leg.
 func TestReanchorRaceWithRelease(t *testing.T) {
+	t.Parallel()
 	r, w := reRig(t)
 	qc := &pickyChain{Chain: r.client, blind: true}
 	r.qcfg.Chain = qc

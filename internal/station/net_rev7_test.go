@@ -13,6 +13,7 @@ import (
 // twice inside half a credit window (the payer's never move). The second
 // NET_REFUSED follows an acknowledgment, so the payer answers it at once.
 func TestRev7SecondBlipAnswered(t *testing.T) {
+	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) {
 		c.Enforcement.LapseAction = contract.LapseDrop
 		c.Enforcement.StaleWindows = 1
