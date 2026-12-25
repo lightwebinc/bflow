@@ -378,3 +378,45 @@ func TestUsageTeePeriodMatch(t *testing.T) {
 		t.Fatalf("%d %v %+v", len(got), err, tee.Stats())
 	}
 }
+
+// TestUsageTeeQuietPeriods: stamped traffic, then zero-byte heartbeats and
+// a gap with no records, then traffic again: the quiet periods meter 0 and
+// the resumed period meters its own bytes, never the cumulative.
+func TestUsageTeeQuietPeriods(t *testing.T) {
+	ch := usageContract().ChannelID
+	rec := func(n, bytes, cum int, start, end string) map[string]any {
+		r := teeRec(n, ch, 1, cum, start, end)
+		r["bytes"] = bytes
+		return r
+	}
+	tee, _ := newTestTee(t,
+		rec(1, 100, 100, "2026-09-28T00:00:00Z", "2026-09-28T00:01:00Z"),
+		rec(2, 200, 300, "2026-09-28T00:01:00Z", "2026-09-28T00:02:00Z"),
+		rec(3, 0, 300, "2026-09-28T00:02:00Z", "2026-09-28T00:03:00Z"),
+		rec(4, 0, 300, "2026-09-28T00:03:00Z", "2026-09-28T00:04:00Z"),
+		// 00:04-00:06: linger over, no record at all.
+		rec(5, 50, 350, "2026-09-28T00:06:00Z", "2026-09-28T00:07:00Z"),
+	)
+	rs, err := tee.Poll(context.Background())
+	if err != nil || len(rs) != 5 {
+		t.Fatalf("%d %v", len(rs), err)
+	}
+	m, err := New(Config{Contract: usageContract(), MaxAhead: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last uint64
+	for i, want := range []uint64{100, 200, 0, 0, 50} {
+		if rs[i].Units != want {
+			t.Fatalf("period %d reading units %d, want %d", i+1, rs[i].Units, want)
+		}
+		if _, err := m.Ingest(rs[i]); err != nil {
+			t.Fatal(err)
+		}
+		sum := m.Units()["egress.bytes"]
+		if sum-last != want {
+			t.Fatalf("period %d metered %d, want %d", i+1, sum-last, want)
+		}
+		last = sum
+	}
+}
