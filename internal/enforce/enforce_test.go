@@ -618,3 +618,37 @@ func TestClosedGraceDefault(t *testing.T) {
 		t.Fatalf("payer past the grace: %+v %v", ps, err)
 	}
 }
+
+// An escalated stop holds while the payer is quiet. Its spend
+// estimate decays until owed plus lookahead falls under the best
+// commitment it already had, and the gate stays stopped; only a commitment
+// above the one held at the escalation lifts it. The floor survives a
+// restore.
+func TestStopHoldsUntilNewCommitment(t *testing.T) {
+	c := &clock{t0}
+	g := newGate(c, terms(contract.LapseThrottle, "suspend"), &RecordEscalator{})
+	g.Evaluate(c.add(time.Second), Inputs{BestSat: 3750, OwedSat: 3505, LookaheadSat: 300})
+	g.ControlSeen(c.add(181 * time.Second))
+	if st := g.Tick(c.t); st.State != StateDelinquent || st.Action != ActionDropped {
+		t.Fatalf("not stopped: %+v", st)
+	}
+	// Quiet: the lookahead decays, the old commitment covers owed.
+	for _, la := range []uint64{100, 27, 0} {
+		if st := g.Evaluate(c.add(5*time.Second), Inputs{BestSat: 3750, OwedSat: 3608, LookaheadSat: la}); st.Action != ActionDropped {
+			t.Fatalf("lifted by decay (lookahead %d): %+v", la, st)
+		}
+	}
+	re := NewGate(GateConfig{Channel: strings.Repeat("ab", 32), Payer: keys.PubKeyHex(keys.LabKey("payer").PubKey()),
+		Schema: contract.SchemaUsageV1, Subjects: []string{"cu_lab000000001"}, Terms: terms(contract.LapseThrottle, "suspend"), Now: c.now})
+	if err := re.Restore(g.Snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	for _, gg := range []*Gate{g, re} {
+		if st := gg.Evaluate(c.add(time.Second), Inputs{BestSat: 3750, OwedSat: 3608}); st.Action != ActionDropped {
+			t.Fatalf("lifted with no new commitment: %+v", st)
+		}
+		if st := gg.Evaluate(c.add(time.Second), Inputs{BestSat: 3751, OwedSat: 3608}); st.State != StateFunded {
+			t.Fatalf("a new commitment did not lift: %+v", st)
+		}
+	}
+}

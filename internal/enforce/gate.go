@@ -112,10 +112,14 @@ type Gate struct {
 	lapseSince  time.Time
 	lastControl time.Time
 	escalated   bool
-	stale       bool
-	in          Inputs
-	capSat      uint64
-	onChange    func(Status)
+	// escBest is the best commitment when the gate was escalated: a stop
+	// is lifted only by a commitment above it, never by a spend
+	// estimate that decays while the payer is quiet.
+	escBest  uint64
+	stale    bool
+	in       Inputs
+	capSat   uint64
+	onChange func(Status)
 }
 
 // NewGate starts a gate funded (nothing delivered, nothing owed) with its
@@ -251,7 +255,7 @@ func (g *Gate) applyLocked(now time.Time, fresh bool) (Status, bool, func(Status
 	// Never while the control input is stale: the payer may have paid in
 	// the silence.
 	if g.state == StateLapsed && !g.stale && !g.escalated && !g.lapseSince.IsZero() && now.Sub(g.lapseSince) >= g.cfg.Terms.DelinquentAfter() {
-		g.escalated = true
+		g.escalated, g.escBest = true, g.in.BestSat
 		act := g.cfg.Terms.lapseAction()
 		if g.cfg.Escalator != nil {
 			ev := Evidence{
@@ -284,7 +288,7 @@ func (g *Gate) staleAfter() time.Duration {
 }
 
 func (g *Gate) evaluateLocked(now time.Time) {
-	if Funded(g.in) {
+	if Funded(g.in) && (g.state != StateDelinquent || g.in.BestSat > g.escBest) {
 		if g.state != StateFunded || g.action != ActionFunded {
 			g.state, g.action, g.reason, g.since = StateFunded, ActionFunded, ReasonFunded, now
 			g.lapseSince, g.escalated = time.Time{}, false
@@ -370,6 +374,9 @@ func (g *Gate) Restore(s Snapshot) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.state, g.action, g.reason, g.since, g.lapseSince, g.escalated, g.in = s.State, s.Action, s.Reason, since, lapse, s.Escalated, s.Inputs
+	// The best commitment saved is the floor a restored stop is lifted
+	// above: no later commitment can have been seen before the save.
+	g.escBest = s.Inputs.BestSat
 	if !ctl.IsZero() {
 		g.lastControl = ctl
 	}

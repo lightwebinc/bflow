@@ -292,7 +292,10 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   in lapse; `closed`. A verified commitment that satisfies the predicate
   restores `funded` at once. The gate never escalates a throttle to a drop by
   itself: the `enforce.Escalator` decides from `delinquency_action` and
-  writes an evidence record (`-escalations`).
+  writes an evidence record (`-escalations`). An escalated gate holds its action until a
+  commitment above the best one it held at the escalation makes the
+  predicate true: a spend estimate that decays while the payer is quiet
+  never lifts it, nor does a restart.
 - **Fail functional:** a silent meter freezes owed; a stale control input
   (the agent's tee, or a payee that cannot save its state) holds the last
   state for `stale_windows` credit windows (a credit window is
