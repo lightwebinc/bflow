@@ -349,14 +349,15 @@ func TestUsageTeeAlignment(t *testing.T) {
 	if got, err = tee.Poll(context.Background()); err != nil || len(got) != 1 {
 		t.Fatalf("partial after reset: %d %v", len(got), err)
 	}
-	// A misaligned end is refused and alarms.
-	add(teeRec(8, ch, 2, 20, "2026-09-28T00:07:00Z", "2026-09-28T00:07:30Z"))
+	// A misaligned start and end is refused and alarms.
+	add(teeRec(8, ch, 2, 20, "2026-09-28T00:07:10Z", "2026-09-28T00:07:40Z"))
 	if got, err = tee.Poll(context.Background()); !errors.Is(err, ErrTeePeriod) || !strings.Contains(err.Error(), "not aligned") || len(got) != 0 {
 		t.Fatalf("misaligned end: %d %v", len(got), err)
 	}
-	// An aligned start and end two intervals apart is a length mismatch.
-	add(teeRec(9, ch, 2, 30, "2026-09-28T00:08:00Z", "2026-09-28T00:10:00Z"))
-	if got, err = tee.Poll(context.Background()); !errors.Is(err, ErrTeePeriod) || !strings.Contains(err.Error(), "2m0s") || len(got) != 0 {
+	// An aligned start and an unaligned end past one interval is a length
+	// mismatch.
+	add(teeRec(9, ch, 2, 30, "2026-09-28T00:08:00Z", "2026-09-28T00:09:30Z"))
+	if got, err = tee.Poll(context.Background()); !errors.Is(err, ErrTeePeriod) || !strings.Contains(err.Error(), "1m30s") || len(got) != 0 {
 		t.Fatalf("length mismatch: %d %v", len(got), err)
 	}
 	if s := tee.Stats(); s.PeriodMismatch != 4 || s.Refused != 4 {
@@ -418,5 +419,64 @@ func TestUsageTeeQuietPeriods(t *testing.T) {
 			t.Fatalf("period %d metered %d, want %d", i+1, sum-last, want)
 		}
 		last = sum
+	}
+}
+
+// TestUsageTeeFinalPartial: a last record that starts aligned and ends at
+// shutdown, short of the interval, counts.
+func TestUsageTeeFinalPartial(t *testing.T) {
+	ch := usageContract().ChannelID
+	tee, _ := newTestTee(t,
+		teeRec(1, ch, 1, 10, "2026-09-28T00:00:00Z", "2026-09-28T00:01:00Z"),
+		teeRec(2, ch, 1, 20, "2026-09-28T00:01:00Z", "2026-09-28T00:01:25Z"),
+		teeRec(3, ch, 2, 10, "2026-09-28T00:01:40Z", "2026-09-28T00:02:00Z"),
+	)
+	got, err := tee.Poll(context.Background())
+	if err != nil || len(got) != 3 || tee.Stats().PeriodMismatch != 0 {
+		t.Fatalf("%v %v %+v", recIDs(got), err, tee.Stats())
+	}
+}
+
+// TestUsageTeeLateTickSplit: a record covering three whole periods (a late
+// tick) is split evenly across them and meters its full volume once.
+func TestUsageTeeLateTickSplit(t *testing.T) {
+	ch := usageContract().ChannelID
+	late := teeRec(2, ch, 1, 110, "2026-09-28T00:01:00Z", "2026-09-28T00:04:00Z")
+	late["bytes"] = 100
+	late["packets"] = 3
+	late["packets_total"] = 4
+	tee, _ := newTestTee(t,
+		teeRec(1, ch, 1, 10, "2026-09-28T00:00:00Z", "2026-09-28T00:01:00Z"),
+		late,
+		teeRec(3, ch, 1, 120, "2026-09-28T00:04:00Z", "2026-09-28T00:05:00Z"),
+	)
+	rs, err := tee.Poll(context.Background())
+	if err != nil || len(rs) != 5 || tee.Stats().Split != 1 {
+		t.Fatalf("%v %v %+v", recIDs(rs), err, tee.Stats())
+	}
+	wantUnits := []uint64{10, 33, 33, 34, 10}
+	wantCum := []uint64{10, 43, 76, 110, 120}
+	for i, r := range rs {
+		if r.Units != wantUnits[i] || r.UnitsCum != wantCum[i] {
+			t.Fatalf("part %d: units %d cum %d", i, r.Units, r.UnitsCum)
+		}
+		if i > 0 && !r.PeriodStart.Equal(rs[i-1].PeriodEnd) {
+			t.Fatalf("part %d does not follow", i)
+		}
+	}
+	if rs[1].RecordID != "lab-edge-1/cu_lab000000001/2/0" {
+		t.Fatalf("record id %s", rs[1].RecordID)
+	}
+	m, err := New(Config{Contract: usageContract(), MaxAhead: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rs {
+		if _, err := m.Ingest(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := m.Units()["egress.bytes"]; got != 120 {
+		t.Fatalf("metered %d, want 120", got)
 	}
 }
