@@ -77,7 +77,7 @@ func TestGateMeter(t *testing.T) {
 		t.Fatal(err)
 	}
 	var full atomic.Bool
-	fullCtr, _ := rxmeter.New(rxmeter.Config{ConsumerID: subject, Interval: c.Period()})
+	fullCtr, _ := rxmeter.New(rxmeter.Config{ConsumerID: subject, Interval: c.Period(), Counts: rxmeter.AllCounts})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		if full.Load() {
 			fullCtr.ServeHTTP(w, q)

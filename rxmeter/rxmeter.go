@@ -37,8 +37,13 @@ const (
 	CountClasses = "classes"
 )
 
-// AllCounts is what a Counter counts unless Config.Counts says less.
+// AllCounts is every dimension a Counter can count.
 var AllCounts = []string{CountBytes, CountPackets, CountTxs, CountClasses}
+
+// DefaultCounts is what a Counter counts unless Config.Counts says more:
+// txs and classes are opt-in, declared only by an importer that counts
+// members (AddClass with real txs and class names).
+var DefaultCounts = []string{CountBytes, CountPackets}
 
 // DefaultClass is the class Add counts into.
 const DefaultClass = "tx"
@@ -102,7 +107,8 @@ type Config struct {
 	// Now is the clock (default time.Now).
 	Now func() time.Time
 	// Counts is what the counter counts and declares on its tee, a subset
-	// of AllCounts with bytes and packets always in it (default AllCounts).
+	// of AllCounts with bytes and packets always in it (default
+	// DefaultCounts: bytes and packets).
 	// Txs and classes outside it are not recorded.
 	Counts []string
 }
@@ -160,7 +166,7 @@ func New(cfg Config) (*Counter, error) {
 // canonCounts checks a Counts list and returns it in AllCounts order.
 func canonCounts(in []string) ([]string, error) {
 	if len(in) == 0 {
-		return append([]string(nil), AllCounts...), nil
+		return append([]string(nil), DefaultCounts...), nil
 	}
 	have := map[string]bool{}
 	for _, c := range in {

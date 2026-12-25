@@ -18,6 +18,9 @@ func newTest(t *testing.T, cfg Config) (*Counter, *clock) {
 	t.Helper()
 	clk := &clock{now: time.Unix(1_790_000_002, 500_000_000)}
 	cfg.ConsumerID, cfg.EdgeID, cfg.Interval, cfg.Now = "paid", "lab-edge-1", iv, clk.Now
+	if cfg.Counts == nil {
+		cfg.Counts = AllCounts
+	}
 	c, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -267,9 +270,17 @@ func TestCounts(t *testing.T) {
 	if len(d.Counts) != 2 || d.Counts[1] != "packets" {
 		t.Errorf("tee counts %s", w.Body.String())
 	}
-	full, _ := newTest(t, Config{})
-	if got := full.Counts(); len(got) != 4 {
+	def, _ := New(Config{ConsumerID: "x", Interval: iv})
+	if got := def.Counts(); len(got) != 2 || got[0] != "bytes" || got[1] != "packets" {
 		t.Errorf("default counts %v", got)
+	}
+	clk3 := &clock{now: time.Unix(1_790_000_000, 0)}
+	def, _ = New(Config{ConsumerID: "x", Interval: iv, Now: clk3.Now})
+	def.Add(10, 1, 4)
+	clk3.now = clk3.now.Add(iv)
+	def.Tick()
+	if r := all(def); r[0].Txs != 0 || r[0].Classes != nil {
+		t.Errorf("default counted txs or classes: %+v", r[0])
 	}
 	tx, clk2 := newTest(t, Config{Counts: []string{"bytes", "packets", "txs"}})
 	tx.AddClass("blk", 5, 1, 2)

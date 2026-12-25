@@ -8,17 +8,18 @@ It is never a copy of the edge's records.
 | Way in | Counts |
 |---|---|
 | `cmd/bflow-rxmeter` (UDP relay in front of the receiver) | bytes and packets, one aggregate: no txs, no classes |
-| this library, imported by the receiver (`Add`, `AddClass`) | bytes, packets, txs, per class, as the receiver counts them |
+| this library, imported by the receiver (`Add`, `AddClass`) | bytes and packets by default; txs and classes when `Config.Counts` opts in and the receiver counts members |
 
 The relay prices bytes. For tx or class pricing, import the library and
 count members yourself.
 
 Every tee response declares what the counter counts: `"counts"`, the relay
-`["bytes","packets"]`, the library `Config.Counts` (default all of bytes,
-packets, txs, classes). `bflow-payer` reads it before it reaches the payee
+`["bytes","packets"]`, the library `Config.Counts` (default bytes and
+packets; add txs and classes only when your software counts them). `bflow-payer` reads it before it reaches the payee
 and stops, before any commitment, when the contract prices a dimension the
 counter does not count (any ingress dimension included: a receive counter
-never counts ingress). The check stays on every later read.
+never counts ingress). The check stays on every later read: a counter that
+later declares less stalls the meter (its reads are refused).
 
 ## Shutdown and crashes
 

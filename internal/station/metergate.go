@@ -70,7 +70,7 @@ func checkCounts(priced, counts []string, declared bool) error {
 // a usage tee (the consumer's own receive counter) it reads the declared
 // counts and refuses (ErrMeterCounts) a counter that does not count every
 // priced dimension, and installs the same check on every later read, so a
-// counter replaced by a lesser one stops the meter. Other adapters, and
+// counter replaced by a lesser one stalls the meter (its reads are refused). Other adapters, and
 // other roles, pass. Any other error is the read's (retry it).
 func (s *Station) GateMeter(ctx context.Context, am meter.Adapter) error {
 	tee, ok := am.(*meter.UsageTee)
