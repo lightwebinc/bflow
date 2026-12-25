@@ -292,10 +292,13 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   in lapse; `closed`. A verified commitment that satisfies the predicate
   restores `funded` at once. The gate never escalates a throttle to a drop by
   itself: the `enforce.Escalator` decides from `delinquency_action` and
-  writes an evidence record (`-escalations`). An escalated gate holds its action until a
-  commitment above the best one it held at the escalation makes the
-  predicate true: a spend estimate that decays while the payer is quiet
-  never lifts it, nor does a restart.
+  writes an evidence record (`-escalations`); without an escalator the gate
+  still goes delinquent, keeping the lapse action. A commitment-backed
+  (prepay or agent) delinquent gate holds its action until a commitment
+  above the best one it held at the escalation makes the predicate true: a
+  spend estimate that decays while the payer is quiet never lifts it, nor
+  does a restart (the floor is saved with the gate). A net-settle gate
+  commits nothing ahead: it recovers when its overdue amount is settled.
 - **Fail functional:** a silent meter freezes owed; a stale control input
   (the agent's tee, or a payee that cannot save its state) holds the last
   state for `stale_windows` credit windows (a credit window is
@@ -537,10 +540,6 @@ is refused as an unknown key, and the refusal names it
   reads recorded files.
 - **Listener admission input.** A per-consumer admission input reading the
   funded-state feed belongs to the network side, not to bflow.
-- **Delinquency latch.** While a delinquent publisher is dropped, its
-  expected spend decays, so residual prepaid credit can restore `funded`
-  without a new commitment ([seams.md](seams.md#usage-taps-into-bflow)).
-  Whether delinquency should latch until a new commitment is open.
 - **Reconciliation of a meter that reads low.** Each side's delta is
   measured from the previous settled (lower) cumulative, so a payer meter
   that reads persistently low is flagged every period until the cumulatives

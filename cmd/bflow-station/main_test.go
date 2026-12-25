@@ -455,10 +455,14 @@ func TestStationClosesBoundPaid(t *testing.T) {
 func TestStationFeedAndMeter(t *testing.T) {
 	r := newRig(t)
 	cd := keys.LabDeriver("bflow-station c")
-	var polls sync.Map
+	var polls, sinces sync.Map
+	// The tap answers with cursor 7: an adapter kept across steps asks
+	// since 7 next; one made afresh each step would ask since 0 again and
+	// read every record twice.
 	tap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		polls.Store(req.URL.Path, true)
-		_, _ = w.Write([]byte(`{"cursor":0,"epoch":1,"records":[],"v":1}`))
+		sinces.Store(req.URL.Query().Get("since"), true)
+		_, _ = w.Write([]byte(`{"cursor":7,"epoch":1,"records":[],"v":1}`))
 	}))
 	t.Cleanup(tap.Close)
 	cfg := r.cfg
@@ -534,6 +538,19 @@ func TestStationFeedAndMeter(t *testing.T) {
 			t.Fatalf("exited %d: %s", code, d.log.String())
 		case <-time.After(200 * time.Millisecond):
 		}
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		if _, ok := sinces.Load("7"); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the meter adapter was not kept across steps: no read since the cursor")
+		}
+	}
+	n := 0
+	sinces.Range(func(k, _ any) bool { n++; return true })
+	if _, zero := sinces.Load("0"); n != 2 || !zero {
+		t.Fatalf("reads since %d distinct cursors, want 0 then 7 only", n)
 	}
 	if strings.Contains(d.log.String(), "neighbor c: meter") {
 		t.Fatalf("meter error: %s", d.log.String())

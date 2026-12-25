@@ -474,7 +474,7 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 	a.gate = enforce.NewGate(enforce.GateConfig{
 		Channel: ch.String(), Payer: keys.PubKeyHex(payer), Schema: c.Arrangement.LeafSchema,
 		Subjects: append([]string(nil), c.Arrangement.Subjects...), Terms: enforce.TermsOf(c),
-		Escalator: a.cfg.Escalator, StaleAfter: a.cfg.StaleAfter, Now: a.cfg.Now,
+		Escalator: a.cfg.Escalator, StaleAfter: a.cfg.StaleAfter, Now: a.cfg.Now, HoldStop: !c.NetSettle(),
 	})
 	a.gate.SetPrepayCap(c.Settlement.PrepayCapSat)
 	// The gate goes on the board with the first funded leg (onDescLocked):

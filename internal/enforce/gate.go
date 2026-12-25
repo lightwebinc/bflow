@@ -58,8 +58,16 @@ type GateConfig struct {
 	Subjects []string // contract subjects
 	Terms    Terms
 	// Escalator is the durable path; nil records nothing and keeps the lapse
-	// action (as "notify").
+	// action (as "notify"): the gate still goes delinquent past
+	// DelinquentAfter, with the lapse action, and HoldStop still applies.
 	Escalator Escalator
+	// HoldStop holds a delinquent gate until the payer commits more than it
+	// had at the escalation (a new payment update or a new channel): a
+	// spend estimate that decays while the payer is quiet never lifts it.
+	// For commitment-backed channels (prepay, agent). A net-settle channel
+	// commits nothing ahead and leaves it off: it recovers when its overdue
+	// amount is settled.
+	HoldStop bool
 	// StaleAfter is how long the control input may be silent before the
 	// gate holds its state (default one period). The hold lasts
 	// stale_windows credit windows (Terms.StaleHold); then a funded subject
@@ -99,6 +107,10 @@ type Snapshot struct {
 	LastControl string `json:"last_control,omitempty"`
 	Escalated   bool   `json:"escalated"`
 	Inputs      Inputs `json:"inputs"`
+	// EscBest is the best commitment at the escalation, set only when
+	// Escalated: the floor a held stop is lifted above. Absent in older
+	// snapshots, which fall back to Inputs.BestSat.
+	EscBest *uint64 `json:"esc_best,omitempty"`
 }
 
 // Gate is one channel's fast-path gate. Safe for concurrent use.
@@ -288,7 +300,7 @@ func (g *Gate) staleAfter() time.Duration {
 }
 
 func (g *Gate) evaluateLocked(now time.Time) {
-	if Funded(g.in) && (g.state != StateDelinquent || g.in.BestSat > g.escBest) {
+	if Funded(g.in) && (!g.cfg.HoldStop || g.state != StateDelinquent || g.in.BestSat > g.escBest) {
 		if g.state != StateFunded || g.action != ActionFunded {
 			g.state, g.action, g.reason, g.since = StateFunded, ActionFunded, ReasonFunded, now
 			g.lapseSince, g.escalated = time.Time{}, false
@@ -338,6 +350,10 @@ func (g *Gate) Snapshot() Snapshot {
 	if !g.lapseSince.IsZero() {
 		s.LapseSince = canon.FormatTime(g.lapseSince)
 	}
+	if g.escalated {
+		b := g.escBest
+		s.EscBest = &b
+	}
 	return s
 }
 
@@ -374,9 +390,13 @@ func (g *Gate) Restore(s Snapshot) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.state, g.action, g.reason, g.since, g.lapseSince, g.escalated, g.in = s.State, s.Action, s.Reason, since, lapse, s.Escalated, s.Inputs
-	// The best commitment saved is the floor a restored stop is lifted
-	// above: no later commitment can have been seen before the save.
+	// The floor a restored stop is lifted above: the one saved at the
+	// escalation, or for an older snapshot the best commitment saved (no
+	// later commitment can have been seen before the save).
 	g.escBest = s.Inputs.BestSat
+	if s.EscBest != nil {
+		g.escBest = *s.EscBest
+	}
 	if !ctl.IsZero() {
 		g.lastControl = ctl
 	}

@@ -57,7 +57,11 @@ type Config struct {
 	Throttle enforce.Throttle `json:"throttle"`
 	// Escalations, when set, records a delinquent channel's escalation
 	// (enforce.RecordEscalator), which applies the contract's
-	// delinquency_action. Without it a lapse is never escalated.
+	// delinquency_action. Without it a channel lapsed past
+	// max_unsettled_periods still goes delinquent, recorded nowhere, and
+	// keeps its lapse_action (for example throttled), never the
+	// delinquency_action; a prepay channel then stays there until a new
+	// commitment, as with it.
 	Escalations string     `json:"escalations"`
 	Neighbors   []Neighbor `json:"neighbors"`
 }
