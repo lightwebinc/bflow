@@ -55,7 +55,7 @@ Three rules hold for every command:
 
 | Flag | Default | Notes |
 | --- | --- | --- |
-| `-key-file` | none | identity private key: one line of 64 lowercase hex characters (32 bytes), file at most 256 bytes. Not on `bflow-agent`, which holds no private key |
+| `-key-file` | none | identity private key: one line of 64 lowercase hex characters (32 bytes), file at most 256 bytes, mode 0600 or tighter (a file group or others may read or write is refused). Not on `bflow-agent`, which holds no private key |
 | `-lab-key` | none | LAB ONLY: a deterministic lab identity from a label (`payer`, `payee`, ...). Give `-key-file` or `-lab-key`, never both, never neither. Not on `bflow-agent` |
 | `-chain` | `127.0.0.1:18332`; none on the agent | the lab chain API (`bflow-sim chain`). The payer also takes every deposit from its faucet (coinbase: only on the synthetic lab chain, for development and tests). Optional on the agent, where it is the header source for the refund window. Not with `-header-source` |
 | `-header-source`, `-regtest` | none | run on a real chain: see [A real chain](#a-real-chain) |
@@ -190,6 +190,60 @@ Exit status: `0` no finding; `1` findings, or a leaf that does not verify;
 `2` the audit could not run (a bad file, a schedule not held, a signature on
 a summary that does not verify, a chain that does not answer); `3` the
 state file records no settlement, so nothing was checked on chain.
+
+## bflow-station
+
+A station with many channels (`station.Host`): one payee lane for every
+channel a neighbor pays it on, its own payer half for each net-settle
+neighbor, and the net settlement step of every link each period. Lab chain
+only. `-config` names a JSON host file (unknown members are refused):
+
+```json
+{"lab_key":"station x","chain":"127.0.0.1:18332","listen":"127.0.0.1:9700",
+ "state_dir":"/var/lib/bflow-station","step":"1s","lab_mine":true,
+ "neighbors":[
+  {"name":"p1","key":"<33-byte hex>","relation":"peer",
+   "pays":{"contract":"x-p1.contract.json","state":"x-p1.json","addr":"127.0.0.1:9701"}},
+  {"name":"c","key":"<33-byte hex>","relation":"customer","standing":false}]}
+```
+
+`relation` is `customer`, `provider` or `peer`; a customer without
+`standing` prepays, every other neighbor net-settles and names `pays`, the
+payer half (its contract is proposed when its state file does not exist
+yet; otherwise the state file is restored). `schedule_ref` pins the rate a
+neighbor's contracts must carry; `key_file`, `session` and `schedules` are
+as for the other daemons (a key file must be mode 0600 or tighter). The
+payee channels live in `<state_dir>/payee`, locked while the daemon runs;
+each `pays.state` is locked exclusively too, as `bflow-payer` and
+`bflow-claim` lock theirs, so a second daemon or a payer on the same file
+is refused (exit 2), and it may not lie inside `<state_dir>/payee` (exit
+2). A `pays.state` that cannot be read for any reason but not existing
+exits 1; only a missing one is proposed anew.
+
+Changing a neighbor's channel: close the link (`bflow-station` has no
+close command yet: a link closes at its contract's `expires_at`, or
+through `Sovereign.Close` in a process that embeds the host), keep the daemon running on
+the old `pays.state` until every period on its ledger is final (a period
+sent and not yet mined, or awaiting the neighbor's proof, still settles
+on the old link), then stop it, point `pays.state` at a new path and
+`pays.contract` at the new contract, and start it. While a payer state
+file to the same neighbor beside `pays.state` still has a period not
+final, the daemon refuses to start (exit 2) with a message to wait until
+that channel settles; only the directory of `pays.state` is scanned, and
+paths are compared with symbolic links resolved, so a link to
+`pays.state` is `pays.state`. The host refuses the same replacement in
+the library (`Host.Attach`), and its admission refuses the neighbor's new
+net channel (`previous_channel_not_settled`) while the attached payer
+half, open or closed, has a period not final. The payer state file keeps
+the id of the paid channel it is paired with (`net_paid`) and the paid
+half's file the payer channel (`net_pays`), so a restart pairs each with
+the other only. An old payer state file to the neighbor that is not closed
+refuses the start (exit 2) even with nothing pending. At start, an old
+payer state file beside `pays.state` that is closed and final has its paid half closed if a crash left it open. The
+daemon logs a neighbor's last step error each time it changes. Each step's error is logged by neighbor; the
+other neighbors keep stepping. SIGINT or SIGTERM stops it (exit 0); a bad
+config exits 2. Meters are not wired: readings reach the channels through
+the meter seam.
 
 ## A real chain
 

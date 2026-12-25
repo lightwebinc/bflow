@@ -1,0 +1,594 @@
+package station
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
+)
+
+// A Host is a station with many channels, one neighbor each (providers
+// design build item 1): one payee Server holds every channel a neighbor
+// pays this station on, the station's own payer halves pay its neighbors,
+// and the host's step runs, per neighbor, the sovereign net settlement step
+// of each net-settle link. Each channel keeps its own lock, state file,
+// gate and ledger; a neighbor's failure, refusal or lapse touches only that
+// neighbor's channels (the feed is by payer, and each neighbor pays with
+// its own key).
+//
+// The relation sets a channel's terms, not its format (providers design
+// P7): net-settle by default, rates by relation (the schedule a neighbor's
+// contracts must pin), prepay for a customer with no standing.
+
+// Relations on a link, named as in RFC 9234.
+const (
+	RelationCustomer = "customer" // the neighbor is this station's customer
+	RelationProvider = "provider" // the neighbor is this station's provider
+	RelationPeer     = "peer"
+)
+
+// Neighbor is one neighbor of a Host.
+type Neighbor struct {
+	Name     string
+	Key      *ec.PublicKey // the neighbor's identity key
+	Relation string        // RelationCustomer, RelationProvider or RelationPeer
+	// Standing: a customer with standing net-settles; one without prepays
+	// (P7). Providers and peers always net-settle.
+	Standing bool
+	// ScheduleRef, when set, is the rate schedule every contract the
+	// neighbor proposes to this station must pin, segments included (rates
+	// by relation). "" leaves the choice to Policy.AcceptContract.
+	ScheduleRef string
+}
+
+// Discipline is the neighbor's channel discipline under P7.
+func (n Neighbor) Discipline() string {
+	if n.Relation == RelationCustomer && !n.Standing {
+		return contract.DisciplinePrepay
+	}
+	return contract.DisciplineNetSettle
+}
+
+// HostConfig configures a Host.
+type HostConfig struct {
+	// Payee is the configuration of the host's payee Server (role, net
+	// settle and the acceptance policy are set by the host; a
+	// Policy.AcceptContract given here runs after the host's own checks).
+	Payee     Config
+	StateDir  string // the Server's state directory
+	Neighbors []Neighbor
+}
+
+// hostNeighbor is a neighbor and the host's channels with it.
+type hostNeighbor struct {
+	Neighbor
+	key  string
+	pays *Station // this station pays the neighbor (net-settle only)
+	// stepMu serializes this neighbor's net steps (StepNeighbor).
+	stepMu sync.Mutex
+	err    error // the last step's error
+}
+
+// Host is a station with many channels. Safe for concurrent use; Step and
+// Run are serialized.
+type Host struct {
+	stepMu sync.Mutex
+	mu     sync.Mutex
+	sv     *Server
+	self   string
+	ns     []*hostNeighbor
+	byKey  map[string]*hostNeighbor
+	byName map[string]*hostNeighbor
+	// midStep, when set, runs inside StepNeighbor after the net step
+	// (tests).
+	midStep func(name string)
+}
+
+// Host refusal reasons (CONTRACT_REJECT reasons of the host's admission).
+const (
+	RefuseNotNeighbor     = "not_a_neighbor"
+	RefuseDiscipline      = "discipline_not_for_relation"
+	RefuseRate            = "rate_not_for_relation"
+	RefuseNeighborHasOpen = "neighbor_has_open_net_channel"
+	RefuseTermsNotMirror  = "terms_not_mirror_of_payer_half"
+	RefuseNotSettled      = "previous_channel_not_settled"
+)
+
+// NewHost checks the neighbors and starts the payee Server (restoring every
+// channel in StateDir). The caller listens (Host.Server().Listen) and
+// attaches each net-settle neighbor's payer half (Attach).
+func NewHost(ctx context.Context, cfg HostConfig) (*Host, error) {
+	if cfg.Payee.Deriver == nil {
+		return nil, fmt.Errorf("%w: no deriver", ErrConfig)
+	}
+	h := &Host{self: keys.PubKeyHex(cfg.Payee.Deriver.IdentityKey()), byKey: map[string]*hostNeighbor{}, byName: map[string]*hostNeighbor{}}
+	for _, n := range cfg.Neighbors {
+		if err := h.add(n); err != nil {
+			return nil, err
+		}
+	}
+	qcfg := cfg.Payee
+	qcfg.Role = contract.RolePayee
+	qcfg.NetSettle = true // the host runs the net step of every net-settle channel
+	next := qcfg.Policy.AcceptContract
+	qcfg.Policy.AcceptContract = func(c *contract.Contract) (string, *contract.Contract) {
+		if why := h.admit(c); why != "" {
+			return why, nil
+		}
+		if next != nil {
+			return next(c)
+		}
+		return "", nil
+	}
+	sv, err := NewServer(ctx, qcfg, cfg.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	h.sv = sv
+	return h, nil
+}
+
+func (h *Host) add(n Neighbor) error {
+	switch {
+	case n.Name == "":
+		return fmt.Errorf("%w: a neighbor needs a name", ErrConfig)
+	case n.Key == nil:
+		return fmt.Errorf("%w: neighbor %s has no key", ErrConfig, n.Name)
+	case n.Relation != RelationCustomer && n.Relation != RelationProvider && n.Relation != RelationPeer:
+		return fmt.Errorf("%w: neighbor %s: relation %q", ErrConfig, n.Name, n.Relation)
+	case n.Standing && n.Relation != RelationCustomer:
+		return fmt.Errorf("%w: neighbor %s: standing is a customer's", ErrConfig, n.Name)
+	}
+	k := keys.PubKeyHex(n.Key)
+	switch {
+	case k == h.self:
+		return fmt.Errorf("%w: neighbor %s is this station", ErrConfig, n.Name)
+	case h.byName[n.Name] != nil:
+		return fmt.Errorf("%w: neighbor %s named twice", ErrConfig, n.Name)
+	case h.byKey[k] != nil:
+		return fmt.Errorf("%w: neighbor %s has %s's key", ErrConfig, n.Name, h.byKey[k].Name)
+	}
+	hn := &hostNeighbor{Neighbor: n, key: k}
+	h.ns = append(h.ns, hn)
+	h.byKey[k], h.byName[n.Name] = hn, hn
+	return nil
+}
+
+// admit is the host's acceptance check of a proposal: the payer is a
+// neighbor, the discipline is its relation's, the rate its relation's, and
+// a net-settle neighbor has one open net channel to this station at most
+// (the paid half pairs with the payer half without ambiguity), and a net
+// channel shares the period terms of the payer half attached for that
+// neighbor (the two halves of one link net their periods together).
+func (h *Host) admit(c *contract.Contract) string {
+	h.mu.Lock()
+	n := h.byKey[c.Parties.Payer.IdentityKey]
+	var pays *Station
+	if n != nil {
+		pays = n.pays
+	}
+	h.mu.Unlock()
+	if n == nil {
+		return RefuseNotNeighbor
+	}
+	if c.Arrangement.Discipline != n.Discipline() {
+		return RefuseDiscipline
+	}
+	if n.ScheduleRef != "" {
+		if c.Pricing.RateScheduleRef != n.ScheduleRef {
+			return RefuseRate
+		}
+		for _, s := range c.Segments {
+			if s.RateScheduleRef != n.ScheduleRef {
+				return RefuseRate
+			}
+		}
+	}
+	if c.NetSettle() && pays != nil && !ledgerFinal(pays) {
+		// One channel per neighbor at a time: the attached payer half's
+		// link still has a period to settle, open or closed.
+		return RefuseNotSettled
+	}
+	if c.NetSettle() && len(h.openNet(n.key)) > 0 {
+		return RefuseNeighborHasOpen
+	}
+	if c.NetSettle() && pays != nil && !pays.Info().Closed && periodTermsDiffer(pays.Contract(), c) != "" {
+		return RefuseTermsNotMirror
+	}
+	return ""
+}
+
+// openNet lists the open net-settle channels the neighbor of key pays this
+// station on.
+func (h *Host) openNet(key string) []*Station {
+	var out []*Station
+	if h.sv == nil {
+		return nil
+	}
+	for _, st := range h.sv.Stations() {
+		st.mu.Lock()
+		ok := !st.gone && !st.snap.Closed && st.c.NetSettle() && st.c.Parties.Payer.IdentityKey == key
+		st.mu.Unlock()
+		if ok {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+// paidOpen reports whether the paid half a payer half is paired with is
+// still open.
+func (h *Host) paidOpen(pays *Station) bool {
+	pays.mu.Lock()
+	id := pays.snap.NetPaid
+	pays.mu.Unlock()
+	if id == "" {
+		return false
+	}
+	q := h.sv.Station(id)
+	return q != nil && !q.Info().Closed
+}
+
+// Server is the host's payee server (Listen, Addr, Close, the feed's board).
+func (h *Host) Server() *Server { return h.sv }
+
+// Attach sets the payer half this station pays a net-settle neighbor on: a
+// payer station (NewPayer or Restore) whose contract is net-settle and
+// names that neighbor as payee. A prepay neighbor is a customer with no
+// standing, which this station never pays. A neighbor's payer half is
+// replaced only once the one attached has closed and every period on its
+// ledger is final: the host steps one link per neighbor, so an earlier
+// link with a period still open (sent, or awaiting the neighbor's proof)
+// would never finish it.
+func (h *Host) Attach(name string, pays *Station) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := h.byName[name]
+	switch {
+	case n == nil:
+		return fmt.Errorf("%w: no neighbor %s", ErrConfig, name)
+	case pays == nil:
+		return fmt.Errorf("%w: neighbor %s: no payer station", ErrConfig, name)
+	case pays.role != contract.RolePayer:
+		return fmt.Errorf("%w: neighbor %s: not a payer station", ErrConfig, name)
+	case n.Discipline() != contract.DisciplineNetSettle:
+		return fmt.Errorf("%w: neighbor %s prepays this station; this station does not pay it", ErrConfig, name)
+	case !pays.Contract().NetSettle():
+		return fmt.Errorf("%w: neighbor %s: the payer half is not net-settle", ErrConfig, name)
+	case keys.PubKeyHex(pays.self) != h.self:
+		return fmt.Errorf("%w: neighbor %s: the payer half is another station's", ErrConfig, name)
+	case keys.PubKeyHex(pays.peer) != n.key:
+		return fmt.Errorf("%w: neighbor %s: the payer half pays another key", ErrConfig, name)
+	case n.pays != nil && n.pays != pays && !n.pays.Info().Closed:
+		return fmt.Errorf("%w: neighbor %s: an open payer half is attached", ErrConfig, name)
+	case n.pays != nil && n.pays != pays && !ledgerFinal(n.pays):
+		return fmt.Errorf("%w: neighbor %s: the attached half %s has periods not final; wait until the old channel settles", ErrConfig, name, n.pays.Channel())
+	case n.pays != nil && n.pays != pays && h.paidOpen(n.pays):
+		return fmt.Errorf("%w: neighbor %s: the paid half paired with %s is still open; step until it closes", ErrConfig, name, n.pays.Channel())
+	}
+	n.pays = pays
+	return nil
+}
+
+// pair returns the neighbor's sovereign link, or ErrNotYet while it
+// cannot be formed. The pairing is kept on both sides: the paid half
+// records its payer half (NetPays) and the payer half its paid half
+// (NetPaid), in that order, at the first pairing. Each pairs with the
+// recorded other half only, after a restart too: a paid half bound to
+// another payer half is never taken. A first pairing needs exactly one
+// open, unbound net channel from the neighbor; several are refused.
+func (h *Host) pair(n *hostNeighbor) (Sovereign, error) {
+	if n.pays == nil {
+		return Sovereign{}, fmt.Errorf("%w: no payer half attached", ErrNotYet)
+	}
+	pays := n.pays
+	me := pays.Channel().String()
+	pays.mu.Lock()
+	id := pays.snap.NetPaid
+	pays.mu.Unlock()
+	var paid *Station
+	if id != "" {
+		if paid = h.sv.Station(id); paid == nil {
+			// The server restored every channel it holds in NewHost.
+			return Sovereign{}, fmt.Errorf("%w: the paired channel %s is not held by this station", ErrConfig, short(id))
+		}
+		if b := boundTo(paid); b != "" && b != me {
+			return Sovereign{}, fmt.Errorf("%w: the paired channel %s is bound to payer half %s", ErrConfig, short(id), short(b))
+		}
+	} else {
+		var free []*Station
+		bound := ""
+		for _, st := range h.openNet(n.key) {
+			switch b := boundTo(st); b {
+			case "", me:
+				free = append(free, st)
+			default:
+				bound = b
+			}
+		}
+		switch len(free) {
+		case 0:
+			if bound != "" {
+				return Sovereign{}, fmt.Errorf("%w: the neighbor's open net channel is bound to payer half %s; that half must close it", ErrConfig, short(bound))
+			}
+			return Sovereign{}, fmt.Errorf("%w: the neighbor has no open net channel to this station", ErrNotYet)
+		case 1:
+			paid = free[0]
+		default:
+			return Sovereign{}, fmt.Errorf("%w: the neighbor has %d open net channels to this station", ErrConfig, len(free))
+		}
+	}
+	sv := Sovereign{Pays: pays, Paid: paid}
+	if err := sv.Check(); err != nil {
+		return Sovereign{}, err
+	}
+	if err := record(paid, func(sn *snapshot) *string { return &sn.NetPays }, me); err != nil {
+		return Sovereign{}, fmt.Errorf("record the pairing: %w", err)
+	}
+	if err := record(pays, func(sn *snapshot) *string { return &sn.NetPaid }, paid.Channel().String()); err != nil {
+		return Sovereign{}, fmt.Errorf("record the pairing: %w", err)
+	}
+	return sv, nil
+}
+
+// boundTo is the payer half a paid half is paired with ("" for none yet).
+func boundTo(st *Station) string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.snap.NetPays
+}
+
+// record sets one pairing field of a station's state to v and saves it,
+// once: a field already set is left as it is.
+func record(st *Station, field func(*snapshot) *string, v string) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	f := field(&st.snap)
+	switch *f {
+	case v:
+		return nil
+	case "":
+	default:
+		return fmt.Errorf("%w: channel %s is paired with %s, not %s", ErrConfig, st.ch, short(*f), short(v))
+	}
+	*f = v
+	if err := st.durableLocked(); err != nil {
+		*f = ""
+		return err
+	}
+	st.signalLocked()
+	return nil
+}
+
+// ClosePaidOf closes the open paid half bound to the payer half with
+// channel id payer, if any. The caller has seen that payer half closed
+// with every period final (a payer state file this station no longer
+// runs): a crash between the two halves' close saves leaves the paid half
+// open, and this finishes the close.
+func (h *Host) ClosePaidOf(payer string) bool {
+	if payer == "" {
+		return false
+	}
+	for _, st := range h.sv.Stations() {
+		st.mu.Lock()
+		ok := st.role == contract.RolePayee && !st.snap.Closed && st.snap.NetPays == payer
+		st.mu.Unlock()
+		if ok {
+			st.closePaidHalf("its payer half closed")
+			return true
+		}
+	}
+	return false
+}
+
+// recoverClose closes the neighbor's paid half when the attached payer
+// half has closed and every period on its ledger is final.
+func (h *Host) recoverClose(n *hostNeighbor) {
+	if n.pays == nil {
+		return
+	}
+	if n.pays.Info().Closed && ledgerFinal(n.pays) {
+		h.ClosePaidOf(n.pays.Channel().String())
+	}
+}
+
+// StepChannels runs the server's step (every channel a neighbor pays this
+// station on) and every attached payer half's step.
+func (h *Host) StepChannels(ctx context.Context) {
+	h.sv.Step(ctx)
+	h.mu.Lock()
+	var pays []*Station
+	for _, n := range h.ns {
+		if n.pays != nil {
+			pays = append(pays, n.pays)
+		}
+	}
+	h.mu.Unlock()
+	for _, p := range pays {
+		p.Step(ctx)
+	}
+}
+
+// StepNeighbor runs one net-settle neighbor's sovereign step. A prepay
+// neighbor has none (nil); a link not yet paired is ErrNotYet.
+func (h *Host) StepNeighbor(ctx context.Context, name string) error {
+	h.mu.Lock()
+	n := h.byName[name]
+	if n == nil {
+		h.mu.Unlock()
+		return fmt.Errorf("%w: no neighbor %s", ErrConfig, name)
+	}
+	if n.Discipline() != contract.DisciplineNetSettle {
+		n.err = nil
+		h.mu.Unlock()
+		return nil
+	}
+	h.mu.Unlock()
+	// One net step per neighbor at a time: two would step one link at once.
+	n.stepMu.Lock()
+	defer n.stepMu.Unlock()
+	h.mu.Lock()
+	sv, err := h.pair(n)
+	h.mu.Unlock()
+	if err == nil {
+		err = sv.Step(ctx)
+	}
+	h.mu.Lock()
+	h.recoverClose(n)
+	h.mu.Unlock()
+	if h.midStep != nil {
+		h.midStep(name)
+	}
+	h.mu.Lock()
+	n.err = err
+	h.mu.Unlock()
+	return err
+}
+
+// LedgerFinal reports whether every period on a net-settle payer half's
+// ledger is final (its channel needs no more net steps).
+func LedgerFinal(s *Station) bool { return ledgerFinal(s) }
+
+// ledgerFinal reports whether every period on a payer half's net ledger is
+// final.
+func ledgerFinal(s *Station) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.snap.Net) == 0
+}
+
+// Step is one period step of the whole station: every channel's step, then
+// each net-settle neighbor's sovereign step. One neighbor's error does not
+// stop the others: the errors are joined, each named by its neighbor, and
+// a link not yet paired is left out.
+func (h *Host) Step(ctx context.Context) error {
+	h.stepMu.Lock()
+	defer h.stepMu.Unlock()
+	h.StepChannels(ctx)
+	var errs []error
+	for _, name := range h.names() {
+		if err := h.StepNeighbor(ctx, name); err != nil && !errors.Is(err, ErrNotYet) {
+			errs = append(errs, fmt.Errorf("neighbor %s: %w", name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (h *Host) names() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, 0, len(h.ns))
+	for _, n := range h.ns {
+		out = append(out, n.Name)
+	}
+	return out
+}
+
+// Run is the station's daemon loop: Step every interval until ctx ends.
+// onErr, when set, sees each step's joined error.
+func (h *Host) Run(ctx context.Context, every time.Duration, onErr func(error)) error {
+	if every <= 0 {
+		return fmt.Errorf("%w: step interval %s", ErrConfig, every)
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		if err := h.Step(ctx); err != nil && onErr != nil {
+			onErr(err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// Link returns a net-settle neighbor's sovereign link once paired.
+func (h *Host) Link(name string) (Sovereign, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := h.byName[name]
+	if n == nil || n.Discipline() != contract.DisciplineNetSettle {
+		return Sovereign{}, false
+	}
+	sv, err := h.pair(n)
+	return sv, err == nil
+}
+
+// NeighborView is a neighbor as the host sees it.
+type NeighborView struct {
+	Name       string
+	Key        string
+	Relation   string
+	Discipline string
+	Pays       string   // channel id of this station's payer half ("" for none)
+	Paid       []string // ids of the open channels the neighbor pays this station on
+	LastErr    string
+}
+
+// Neighbors lists the neighbors by name.
+func (h *Host) Neighbors() []NeighborView {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]NeighborView, 0, len(h.ns))
+	sts := h.sv.Stations()
+	for _, n := range h.ns {
+		v := NeighborView{Name: n.Name, Key: n.key, Relation: n.Relation, Discipline: n.Discipline()}
+		if n.pays != nil {
+			v.Pays = n.pays.Channel().String()
+		}
+		for _, st := range sts {
+			if st.Contract().Parties.Payer.IdentityKey == n.key && !st.Info().Closed {
+				v.Paid = append(v.Paid, st.Channel().String())
+			}
+		}
+		if n.err != nil {
+			v.LastErr = n.err.Error()
+		}
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Close closes the host's server. The payer halves' links are the
+// caller's to close.
+func (h *Host) Close() { h.sv.Close() }
+
+// NetState is what StateNet reads from a station's state file.
+type NetState struct {
+	Role    contract.Role
+	Channel string // the channel id
+	Payee   string // the contract's payee identity key
+	Open    int    // periods on the net ledger not final yet
+	Closed  bool
+	NetPaid string // a payer half's paired paid half ("" for none)
+}
+
+// StateNet reads a station's state file without restoring it (a daemon
+// checks that no payer half to a neighbor is left behind with a period
+// still open, or with its paid half still open).
+func StateNet(path string) (NetState, error) {
+	sf, err := readState(path)
+	if err != nil {
+		return NetState{}, err
+	}
+	c, err := contract.Decode(sf.Contract)
+	if err != nil {
+		return NetState{}, fmt.Errorf("%w: %v", ErrState, err)
+	}
+	ch, err := c.Channel()
+	if err != nil {
+		return NetState{}, fmt.Errorf("%w: %v", ErrState, err)
+	}
+	return NetState{Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
+		Open: len(sf.Snap.Net), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
+}

@@ -50,7 +50,8 @@ func readSmall(path string, max int64) ([]byte, error) {
 }
 
 // LoadDeriver returns the daemon's identity: a 32-byte private key as
-// lowercase hex in keyFile, or, lab only, a deterministic lab key by label.
+// lowercase hex in keyFile (refused when group or others may read or write
+// it), or, lab only, a deterministic lab key by label.
 // Custody of real keys (hardware, the treasury, a BRC-100 wallet behind
 // keys.Deriver) is the commercial seam.
 func LoadDeriver(keyFile, labLabel string) (*keys.LocalDeriver, error) {
@@ -61,6 +62,13 @@ func LoadDeriver(keyFile, labLabel string) (*keys.LocalDeriver, error) {
 		return keys.LabDeriver(labLabel), nil
 	case keyFile == "":
 		return nil, errors.New("no identity key: -key-file or -lab-key")
+	}
+	fi, err := os.Stat(keyFile)
+	if err != nil {
+		return nil, err
+	}
+	if m := fi.Mode().Perm(); m&0o077 != 0 {
+		return nil, fmt.Errorf("key file %s is open to group or others (mode %04o): chmod 600 it", keyFile, m)
 	}
 	b, err := readSmall(keyFile, 256)
 	if err != nil {

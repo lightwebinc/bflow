@@ -1,0 +1,445 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/station"
+	"github.com/lightwebinc/bflow/internal/summary"
+)
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+func (s *syncBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+// rig is a lab chain and a host config for one daemon: station x with a
+// net-settle peer p (its payer half's lane at addr) and a prepay customer.
+type rig struct {
+	t      *testing.T
+	dir    string
+	chain  string
+	cfg    Config
+	cpath  string
+	stPath string
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	chain, err := labchain.New(labchain.Options{Seed: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(station.LabChainHandler(chain))
+	t.Cleanup(ts.Close)
+	r := &rig{t: t, dir: t.TempDir(), chain: strings.TrimPrefix(ts.URL, "http://")}
+	self, peer := keys.LabDeriver("bflow-station x"), keys.LabDeriver("bflow-station p")
+	c := summary.ExampleContractV4("bflow-station test", contract.SchemaFlow5V1, []string{"link-x-p"}, []string{contract.DirEgress})
+	c.Arrangement.Discipline = contract.DisciplineNetSettle
+	c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(self.IdentityKey()), Role: "station"}
+	c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(peer.IdentityKey()), Role: "station"}
+	cb, err := c.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cpath = filepath.Join(r.dir, "x-p.contract.json")
+	if err := os.WriteFile(r.cpath, cb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.stPath = filepath.Join(r.dir, "x-p.json")
+	r.cfg = Config{
+		LabKey: "bflow-station x", Chain: r.chain, Listen: "127.0.0.1:0",
+		StateDir: filepath.Join(r.dir, "state"), Step: "5ms", LabMine: true,
+		Neighbors: []Neighbor{
+			{Name: "p", Key: keys.PubKeyHex(peer.IdentityKey()), Relation: station.RelationPeer,
+				Pays: &Pays{Contract: r.cpath, State: r.stPath, Addr: "127.0.0.1:1"}},
+			{Name: "c", Key: keys.PubKeyHex(keys.LabDeriver("bflow-station c").IdentityKey()), Relation: station.RelationCustomer},
+		},
+	}
+	return r
+}
+
+// write writes cfg as a host config file.
+func (r *rig) write(name string, cfg Config) string {
+	r.t.Helper()
+	b, _ := json.Marshal(cfg)
+	path := filepath.Join(r.dir, name)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+	return path
+}
+
+// daemon is a running bflow-station.
+type daemon struct {
+	t      *testing.T
+	log    syncBuf
+	done   chan int
+	cancel context.CancelFunc
+}
+
+func start(t *testing.T, path string) *daemon {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	d := &daemon{t: t, done: make(chan int, 1), cancel: cancel}
+	go func() { d.done <- run(ctx, path, &d.log) }()
+	return d
+}
+
+// waitFor returns once the log holds want (no wall-clock bound: the run's
+// own deadline is the limit); an exit first fails the test.
+func (d *daemon) waitFor(want string) {
+	d.t.Helper()
+	for !strings.Contains(d.log.String(), want) {
+		select {
+		case code := <-d.done:
+			d.t.Fatalf("exited %d waiting for %q: %s", code, want, d.log.String())
+		default:
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// stop cancels the daemon and requires exit 0.
+func (d *daemon) stop() {
+	d.t.Helper()
+	d.cancel()
+	if code := <-d.done; code != 0 {
+		d.t.Fatalf("exit %d: %s", code, d.log.String())
+	}
+	if !strings.Contains(d.log.String(), "stopped") {
+		d.t.Fatalf("log: %s", d.log.String())
+	}
+}
+
+// TestStationStartsAndStops starts bflow-station on a temp config with one
+// net-settle neighbor (unreachable: its connect error is logged) and one
+// prepay customer, and stops it with its context: exit 0. Run again, it
+// resumes the same channel and proposes nothing new.
+func TestStationStartsAndStops(t *testing.T) {
+	r := newRig(t)
+	path := r.write("host.json", r.cfg)
+	d := start(t, path)
+	d.waitFor("neighbor p: connect")
+	d.waitFor("no open net channel to this station") // the last step error, logged as it changes
+	d.stop()
+	if !strings.Contains(d.log.String(), "listening on 127.0.0.1:") {
+		t.Fatalf("log: %s", d.log.String())
+	}
+	i := strings.Index(d.log.String(), "proposing channel ")
+	if i < 0 {
+		t.Fatalf("no proposal: %s", d.log.String())
+	}
+	id := d.log.String()[i+len("proposing channel ") : i+len("proposing channel ")+64]
+	if _, err := os.Stat(r.stPath); err != nil {
+		t.Fatalf("the payer half's state file: %v", err)
+	}
+	again := start(t, path)
+	again.waitFor("neighbor p: connect")
+	again.stop()
+	if !strings.Contains(again.log.String(), "resumed channel "+id) || strings.Contains(again.log.String(), "proposing") {
+		t.Fatalf("restart: %s", again.log.String())
+	}
+}
+
+// TestStationLocksPayerHalf: while a daemon runs, a second daemon (its own
+// state directory, the same pays.state) is refused, and so is the lock
+// bflow-payer and bflow-claim take on that file.
+func TestStationLocksPayerHalf(t *testing.T) {
+	r := newRig(t)
+	d := start(t, r.write("host.json", r.cfg))
+	d.waitFor("listening on")
+	other := r.cfg
+	other.StateDir = filepath.Join(r.dir, "state2")
+	var log syncBuf
+	if code := run(context.Background(), r.write("host2.json", other), &log); code != 2 || !strings.Contains(log.String(), "in use") {
+		t.Fatalf("second daemon: exit %d: %s", code, log.String())
+	}
+	if _, err := station.LockState(r.stPath); !errors.Is(err, station.ErrLocked) {
+		t.Fatalf("bflow-payer's lock: %v", err)
+	}
+	// bflow-payee -state-dir=<state_dir>/payee takes this lock first.
+	if _, err := station.LockStateDir(filepath.Join(r.cfg.StateDir, "payee")); !errors.Is(err, station.ErrLocked) {
+		t.Fatalf("bflow-payee's lock on the payee directory: %v", err)
+	}
+	d.stop()
+	release, err := station.LockState(r.stPath)
+	if err != nil {
+		t.Fatalf("after the daemon stopped: %v", err)
+	}
+	release()
+}
+
+// TestStationPaysStateRefusals: a pays.state inside the payee channels'
+// directory exits 2; one whose stat fails for any reason but not existing
+// exits 1, proposing nothing.
+func TestStationPaysStateRefusals(t *testing.T) {
+	r := newRig(t)
+	in := r.cfg
+	in.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	pays := *in.Neighbors[0].Pays
+	pays.State = filepath.Join(in.StateDir, "payee", "x-p.json")
+	in.Neighbors[0].Pays = &pays
+	var log syncBuf
+	if code := run(context.Background(), r.write("in.json", in), &log); code != 2 || !strings.Contains(log.String(), "inside") {
+		t.Fatalf("inside payee: exit %d: %s", code, log.String())
+	}
+	loop := filepath.Join(r.dir, "loop.json")
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+	bad := r.cfg
+	bad.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	p2 := *bad.Neighbors[0].Pays
+	p2.State = loop
+	bad.Neighbors[0].Pays = &p2
+	log = syncBuf{}
+	if code := run(context.Background(), r.write("loop-host.json", bad), &log); code != 1 || strings.Contains(log.String(), "proposing") {
+		t.Fatalf("stat error: exit %d: %s", code, log.String())
+	}
+}
+
+// editState rewrites a payer state file: closed sets the channel closed;
+// open sets one period on its net ledger not final (an await period), as
+// a closed channel can still hold one, and !open empties the ledger.
+func editState(t *testing.T, path string, closed, open bool) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	snap := m["snap"].(map[string]any)
+	if closed {
+		snap["closed"] = true
+	}
+	if !open {
+		delete(snap, "net")
+	} else {
+		snap["net"] = map[string]any{"1": map[string]any{"period": 1, "payer": "b", "state": "await", "doc": "", "root": ""}}
+	}
+	b, _ = json.Marshal(m)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestStationChangeGuards: changing a neighbor's channel. With the old
+// state file beside a new pays.state still holding a period not final,
+// the daemon refuses to start (exit 2, nothing proposed); once the old
+// ledger is final, the new half is proposed. A pays.state that is a
+// symbolic link to the old file is that file: a daemon resuming the old
+// channel through it starts.
+func TestStationChangeGuards(t *testing.T) {
+	r := newRig(t)
+	d := start(t, r.write("host.json", r.cfg))
+	d.waitFor("neighbor p: connect")
+	d.stop()
+	change := r.cfg
+	change.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	pays := *change.Neighbors[0].Pays
+	pays.State = filepath.Join(r.dir, "x-p-2.json")
+	change.Neighbors[0].Pays = &pays
+	editState(t, r.stPath, true, true)
+	var log syncBuf
+	if code := run(context.Background(), r.write("change.json", change), &log); code != 2 || !strings.Contains(log.String(), "wait until that channel settles") || strings.Contains(log.String(), "proposing") {
+		t.Fatalf("old channel not final: exit %d: %s", code, log.String())
+	}
+	if _, err := os.Stat(pays.State); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a new state file was written: %v", err)
+	}
+	link := filepath.Join(r.dir, "alias.json")
+	if err := os.Symlink(r.stPath, link); err != nil {
+		t.Fatal(err)
+	}
+	viaLink := r.cfg
+	viaLink.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	lp := *viaLink.Neighbors[0].Pays
+	lp.State = link
+	viaLink.Neighbors[0].Pays = &lp
+	resume := start(t, r.write("via-link.json", viaLink))
+	resume.waitFor("resumed channel")
+	resume.stop()
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	editState(t, r.stPath, true, false)
+	ok := start(t, r.write("change.json", change))
+	ok.waitFor("proposing channel")
+	ok.stop()
+}
+
+// TestStationInsideSymlink: a pays.state that reaches the payee channels'
+// directory through a symbolic link is refused.
+func TestStationInsideSymlink(t *testing.T) {
+	r := newRig(t)
+	payee := filepath.Join(r.cfg.StateDir, "payee")
+	if err := os.MkdirAll(payee, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(r.dir, "alias")
+	if err := os.Symlink(payee, link); err != nil {
+		t.Fatal(err)
+	}
+	cfg := r.cfg
+	cfg.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	pays := *cfg.Neighbors[0].Pays
+	pays.State = filepath.Join(link, "x-p.json")
+	cfg.Neighbors[0].Pays = &pays
+	var log syncBuf
+	if code := run(context.Background(), r.write("alias.json", cfg), &log); code != 2 || !strings.Contains(log.String(), "inside") {
+		t.Fatalf("exit %d: %s", code, log.String())
+	}
+}
+
+// TestStationRedials: the neighbor's station accepts the lane, then stops;
+// the daemon closes the finished link and dials again.
+func TestStationRedials(t *testing.T) {
+	r := newRig(t)
+	client, err := labchain.NewClient(r.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	peer, err := station.NewHost(context.Background(), station.HostConfig{
+		Payee:     station.Config{Deriver: keys.LabDeriver("bflow-station p"), Schedules: map[string]*summary.Schedule{ref: ex}, Chain: client},
+		Neighbors: []station.Neighbor{{Name: "x", Key: keys.LabDeriver("bflow-station x").IdentityKey(), Relation: station.RelationPeer}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.Server().Listen("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := r.cfg
+	cfg.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	pays := *cfg.Neighbors[0].Pays
+	pays.Addr = peer.Server().Addr()
+	cfg.Neighbors[0].Pays = &pays
+	d := start(t, r.write("host.json", cfg))
+	d.waitFor("neighbor p: connected to")
+	peer.Close()
+	d.waitFor("neighbor p: lane closed, redialing")
+	d.waitFor("neighbor p: connect: ")
+	d.stop()
+}
+
+// TestStationConfigRefused: a missing or incomplete config exits 2.
+func TestStationConfigRefused(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "bad.json")
+	_ = os.WriteFile(bad, []byte(`{"chain":"127.0.0.1:1","listen":"127.0.0.1:0"}`), 0o600)
+	unknown := filepath.Join(dir, "unknown.json")
+	_ = os.WriteFile(unknown, []byte(`{"chian":"x"}`), 0o600)
+	for _, p := range []string{"", filepath.Join(dir, "none.json"), bad, unknown} {
+		var log syncBuf
+		if code := run(context.Background(), p, &log); code != 2 {
+			t.Fatalf("%q: exit %d", p, code)
+		}
+	}
+}
+
+// TestStationOldPayerOpen: an old payer file to the neighbor that is not
+// closed is refused even with nothing pending on its ledger.
+func TestStationOldPayerOpen(t *testing.T) {
+	r := newRig(t)
+	d := start(t, r.write("host.json", r.cfg))
+	d.waitFor("neighbor p: connect")
+	d.stop()
+	change := r.cfg
+	change.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	pays := *change.Neighbors[0].Pays
+	pays.State = filepath.Join(r.dir, "x-p-2.json")
+	change.Neighbors[0].Pays = &pays
+	editState(t, r.stPath, false, false)
+	var log syncBuf
+	if code := run(context.Background(), r.write("change.json", change), &log); code != 2 || !strings.Contains(log.String(), "is not closed") {
+		t.Fatalf("old channel open: exit %d: %s", code, log.String())
+	}
+}
+
+// TestStationClosesBoundPaid: a crash left the old link's paid half open
+// after its payer half closed with every period final; the daemon started
+// on a new pays.state closes that paid half.
+func TestStationClosesBoundPaid(t *testing.T) {
+	r := newRig(t)
+	x := start(t, r.write("host.json", r.cfg))
+	x.waitFor("listening on ")
+	l := x.log.String()
+	i := strings.Index(l, "listening on ") + len("listening on ")
+	addr := l[i : i+strings.Index(l[i:], ",")]
+	// P pays X on the mirror contract, from its own daemon.
+	self, peer := keys.LabDeriver("bflow-station p"), keys.LabDeriver("bflow-station x")
+	c := summary.ExampleContractV4("bflow-station test", contract.SchemaFlow5V1, []string{"link-p-x"}, []string{contract.DirEgress})
+	c.Arrangement.Discipline = contract.DisciplineNetSettle
+	c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(self.IdentityKey()), Role: "station"}
+	c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(peer.IdentityKey()), Role: "station"}
+	cb, err := c.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdir := filepath.Join(r.dir, "p")
+	if err := os.MkdirAll(pdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cpath := filepath.Join(pdir, "p-x.contract.json")
+	if err := os.WriteFile(cpath, cb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pc := Config{
+		LabKey: "bflow-station p", Chain: r.chain, Listen: "127.0.0.1:0",
+		StateDir: filepath.Join(pdir, "state"), Step: "5ms", LabMine: true,
+		Neighbors: []Neighbor{{Name: "x", Key: keys.PubKeyHex(peer.IdentityKey()), Relation: station.RelationPeer,
+			Pays: &Pays{Contract: cpath, State: filepath.Join(pdir, "p-x.json"), Addr: addr}}},
+	}
+	p := start(t, r.write("p.json", pc))
+	for {
+		ns, err := station.StateNet(r.stPath)
+		if err == nil && ns.NetPaid != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	p.stop()
+	x.stop()
+	ns, err := station.StateNet(r.stPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	editState(t, r.stPath, true, false) // the payer half's close saved, the paid half's not
+	change := r.cfg
+	change.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	pays := *change.Neighbors[0].Pays
+	pays.State = filepath.Join(r.dir, "x-p-2.json")
+	change.Neighbors[0].Pays = &pays
+	again := start(t, r.write("change.json", change))
+	again.waitFor("closed the paid half paired with")
+	again.waitFor("proposing channel")
+	again.stop()
+	paid, err := os.ReadFile(filepath.Join(r.cfg.StateDir, "payee", ns.NetPaid+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(paid), `"closed":true`) {
+		t.Fatalf("the paid half is still open: %.300s", paid)
+	}
+}

@@ -1903,14 +1903,20 @@ func (sv Sovereign) closeIfPaid(ctx context.Context) {
 	if err := s.Close(ctx, reason); err != nil {
 		return
 	}
-	q := sv.Paid
+	sv.Paid.closePaidHalf(reason)
+}
+
+// closePaidHalf closes a net-settle paid half once its payer half has
+// closed (idempotent).
+func (q *Station) closePaidHalf(reason string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	defer q.finishLocked()
-	if !q.snap.Closed {
-		q.snap.Closed = true
-		q.gate.Close(q.now())
-		q.logLocked("close", "net-settle half closed (%s): this station's close completed", reason)
-		q.boardLocked()
+	if q.snap.Closed {
+		return
 	}
+	defer q.finishLocked()
+	q.snap.Closed = true
+	q.gate.Close(q.now())
+	q.logLocked("close", "net-settle half closed (%s): this station's close completed", reason)
+	q.boardLocked()
 }
