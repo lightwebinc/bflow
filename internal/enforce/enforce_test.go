@@ -517,7 +517,8 @@ func TestFeedChannelSchema(t *testing.T) {
 	id := strings.Repeat("cd", 32)
 	for name, bad := range map[string]string{
 		"channel id":    strings.Replace(string(doc), `"`+id+`":{"gate"`, `"`+id[:62]+`":{"gate"`, 1),
-		"gate":          strings.Replace(string(doc), `"gate":"lapsed","payer"`, `"gate":"open","payer"`, 1),
+		"gate":          strings.Replace(string(doc), `"gate":"lapsed","interval_sec"`, `"gate":"open","interval_sec"`, 1),
+		"interval_sec":  strings.Replace(string(doc), `"interval_sec":60,`, `"interval_sec":99999999999,`, 1),
 		"state":         strings.Replace(string(doc), `"stale_windows":1,"state":"throttled","subjects"`, `"stale_windows":1,"state":"slow","subjects"`, 1),
 		"stale_windows": strings.Replace(string(doc), `"stale_windows":1,"state":"throttled"`, `"stale_windows":5,"state":"throttled"`, 1),
 	} {
@@ -527,6 +528,32 @@ func TestFeedChannelSchema(t *testing.T) {
 		if _, err := DecodeFeed([]byte(bad)); err == nil {
 			t.Errorf("%s: a bad channel entry decoded", name)
 		}
+	}
+}
+
+// TestFeedIntervalSec: each channel entry carries its contract's
+// settlement.interval_sec, and a feed without the member (an older writer)
+// still decodes, read as 0.
+func TestFeedIntervalSec(t *testing.T) {
+	b, _ := boardFixture()
+	c := summary.ExampleContractV4("interval", contract.SchemaUsageV1, []string{"cu_lab000000009"}, []string{contract.DirEgress})
+	c.ChannelID = strings.Repeat("ef", 32)
+	c.Settlement.IntervalSec = 300
+	b.Add(NewGate(GateConfig{Channel: c.ChannelID, Payer: c.Parties.Payer.IdentityKey, Schema: c.Arrangement.LeafSchema,
+		Subjects: c.Arrangement.Subjects, Terms: TermsOf(c)}))
+	f := b.Feed()
+	if f.Channels[c.ChannelID].IntervalSec != 300 || f.Channels[strings.Repeat("cd", 32)].IntervalSec != 60 {
+		t.Fatalf("interval_sec: %+v", f.Channels)
+	}
+	doc, err := f.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := strings.ReplaceAll(string(doc), `"interval_sec":60,`, "")
+	old = strings.ReplaceAll(old, `"interval_sec":300,`, "")
+	back, err := DecodeFeed([]byte(old))
+	if err != nil || back.Channels[c.ChannelID].IntervalSec != 0 {
+		t.Fatalf("a feed without interval_sec: %v", err)
 	}
 }
 

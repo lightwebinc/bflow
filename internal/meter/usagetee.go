@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/internal/leaf"
@@ -37,7 +38,16 @@ var ErrTee = errors.New("meter: usage tee")
 // TeeStats are a usage tee adapter's counters.
 type TeeStats struct {
 	Polls, Records, Refused, GenerationResets uint64
+	// PeriodMismatch counts records refused because their period
+	// (period_end - period_start) is not the contract's interval_sec.
+	PeriodMismatch uint64
 }
+
+// ErrTeePeriod marks tee records whose period is not the contract's
+// interval_sec: the payee reconciles per contract period, so every such
+// period would dispute. The listener's -meter-period must equal the
+// contract's interval_sec.
+var ErrTeePeriod = fmt.Errorf("%w: record period is not the contract interval_sec", ErrTee)
 
 // UsageTee is an Adapter over the aggregator's usage tee. It holds its
 // cursor and the journal's generation in memory: a new generation (an
@@ -54,6 +64,9 @@ type UsageTee struct {
 	cursor   uint64
 	gen      uint64
 	stats    TeeStats
+	// alarmed is the mismatched period last reported (0: none), so a poll
+	// returns ErrTeePeriod once per change, not once per record.
+	alarmed time.Duration
 }
 
 // checkTeeURL allows plain http on loopback or https anywhere.
@@ -216,7 +229,9 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 	if pr.Cursor > t.cursor {
 		t.cursor = pr.Cursor
 	}
+	want := t.cfg.Contract.Period()
 	var out []Reading
+	var bad time.Duration
 	for i := range pr.Usage {
 		t.stats.Records++
 		r, ok, err := t.cfg.Map(&pr.Usage[i], pr.Generation)
@@ -224,9 +239,24 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 			t.stats.Refused++
 			continue
 		}
-		if ok {
-			out = append(out, r)
+		if !ok {
+			continue
 		}
+		if got := r.PeriodEnd.Sub(r.PeriodStart); got != want {
+			t.stats.Refused++
+			t.stats.PeriodMismatch++
+			bad = got
+			continue
+		}
+		out = append(out, r)
+	}
+	switch {
+	case bad != 0 && bad != t.alarmed:
+		t.alarmed = bad
+		return out, fmt.Errorf("%w: record period %s, contract interval_sec %d (%s); records refused (set the listener -meter-period to the contract interval)",
+			ErrTeePeriod, bad, uint64(want/time.Second), want)
+	case bad == 0 && len(out) > 0:
+		t.alarmed = 0 // matching again: a later mismatch alarms anew
 	}
 	return out, nil
 }

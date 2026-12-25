@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeTee serves the aggregator's tee contract: records past since, an
@@ -246,5 +247,70 @@ func TestUsageTeeBadRecordDoesNotWedge(t *testing.T) {
 	}
 	if tee.cursor != 9 || tee.Stats().Refused != 1 {
 		t.Fatalf("cursor %d refused %d", tee.cursor, tee.Stats().Refused)
+	}
+}
+
+// TestUsageTeePeriodMismatch: a record whose period is not the contract's
+// interval_sec is refused and alarms once per change; matching records
+// still count.
+func TestUsageTeePeriodMismatch(t *testing.T) {
+	c := usageContract()
+	if c.Period() != time.Minute {
+		t.Fatalf("fixture interval %s", c.Period())
+	}
+	rec := func(n int, start, end string) map[string]any {
+		return map[string]any{"consumer_id": "cu_lab000000001", "edge_id": "lab-edge-1", "bytes": 10, "packets": 1,
+			"bytes_total": 10 * n, "packets_total": n, "epoch": 1,
+			"record_id": fmt.Sprintf("lab-edge-1/cu_lab000000001/%d", n), "period_start": start, "period_end": end}
+	}
+	ft := &fakeTee{token: "tk", recs: []map[string]any{
+		rec(1, "2026-09-28T00:00:00Z", "2026-09-28T00:01:00Z"), // matches
+		rec(2, "2026-09-28T00:01:00Z", "2026-09-28T00:01:30Z"), // 30s
+		rec(3, "2026-09-28T00:01:30Z", "2026-09-28T00:02:00Z"), // 30s
+	}}
+	srv := httptest.NewServer(ft)
+	defer srv.Close()
+	tee, err := NewUsageTee(UsageTeeConfig{UsageRecordConfig: UsageRecordConfig{Contract: c}, URL: srv.URL + "/v1/usage/tee", Token: "tk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := tee.Poll(context.Background())
+	if !errors.Is(err, ErrTeePeriod) || !errors.Is(err, ErrTee) || !strings.Contains(err.Error(), "30s") {
+		t.Fatalf("mismatch not alarmed: %v", err)
+	}
+	if len(got) != 1 || got[0].RecordID != "lab-edge-1/cu_lab000000001/1" {
+		t.Fatalf("readings %+v", got)
+	}
+	if s := tee.Stats(); s.Refused != 2 || s.PeriodMismatch != 2 || s.Records != 3 {
+		t.Fatalf("stats %+v", s)
+	}
+	// The same mismatch again: refused, but no second alarm.
+	ft.mu.Lock()
+	ft.recs = append(ft.recs, rec(4, "2026-09-28T00:02:00Z", "2026-09-28T00:02:30Z"))
+	ft.mu.Unlock()
+	if got, err := tee.Poll(context.Background()); err != nil || len(got) != 0 || tee.Stats().PeriodMismatch != 3 {
+		t.Fatalf("repeat: %d %v %+v", len(got), err, tee.Stats())
+	}
+	// A different mismatch alarms anew.
+	ft.mu.Lock()
+	ft.recs = append(ft.recs, rec(5, "2026-09-28T00:02:30Z", "2026-09-28T00:04:30Z"))
+	ft.mu.Unlock()
+	if _, err := tee.Poll(context.Background()); !errors.Is(err, ErrTeePeriod) || !strings.Contains(err.Error(), "2m0s") {
+		t.Fatalf("changed mismatch: %v", err)
+	}
+}
+
+// TestUsageTeePeriodMatch: records on the contract interval count with no
+// alarm.
+func TestUsageTeePeriodMatch(t *testing.T) {
+	c := usageContract()
+	ft := &fakeTee{token: "tk"}
+	ft.load(t)
+	srv := httptest.NewServer(ft)
+	defer srv.Close()
+	tee, _ := NewUsageTee(UsageTeeConfig{UsageRecordConfig: UsageRecordConfig{Contract: c, EdgeID: "lab-edge-cfg"}, URL: srv.URL + "/v1/usage/tee", Token: "tk"})
+	got, err := tee.Poll(context.Background())
+	if err != nil || len(got) == 0 || tee.Stats().PeriodMismatch != 0 {
+		t.Fatalf("%d %v %+v", len(got), err, tee.Stats())
 	}
 }
