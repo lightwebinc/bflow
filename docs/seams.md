@@ -120,14 +120,12 @@ same bounds and key gate as `enforce.DecodeFeed`.
   commits. PoC simplification: the payer meters by the same
   tap. In production it counts at the publisher's own gateway (bgateway
   design 1.2).
-  The run also shows how the fast path treats residual credit. While a
-  delinquent publisher is dropped, the payee's expected spend decays with
-  no traffic (three periods), and the lookahead decays with it. The
-  predicate `best >= owed + lookahead` can then hold again on the prepaid
-  credit left, so the gate returns to funded without a new commitment
-  until that credit is spent. The drop is stable once owed passes the best
-  commitment. Whether delinquency should instead latch until a new
-  commitment is a question for the gate (the enforcement seam).
+  While a delinquent publisher is dropped, the payee's expected spend
+  decays with no traffic (three periods), and the lookahead decays with
+  it, so the predicate `best >= owed + lookahead` can hold again on the
+  prepaid credit left. The gate does not lift on that: a commitment-backed
+  delinquent gate returns to funded only on a commitment above the one it
+  held at the escalation ([architecture.md](architecture.md)).
 - **1BSV listener records.** `meter.UsageRecordConfig` maps the listener's
   metering record shape (egress per class, the aggregate as class `all`,
   ingress at rate zero). Daemons read recorded files with

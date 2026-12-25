@@ -517,11 +517,39 @@ func TestNetSettleUnpaid(t *testing.T) {
 	if st.State != enforce.StateLapsed || st.Action != enforce.ActionDropped || st.Reason != enforce.ReasonLapse || st.Inputs.OwedSat != l.view(l.stB, 1).Sat {
 		t.Fatalf("past the hold, unpaid: %+v", st)
 	}
+	// Lapsed max_unsettled_periods: escalated, delinquent. A net-settle
+	// gate holds no stop floor (it commits nothing ahead).
+	terms := enforce.TermsOf(l.ab.c)
+	l.clock.Set(l.clock.Now().Add(terms.DelinquentAfter() + time.Second))
+	l.step()
+	st = gate.Status()
+	if st.State != enforce.StateDelinquent || !st.Escalated {
+		t.Fatalf("lapsed past max_unsettled_periods: %+v", st)
+	}
+	snap := gate.Snapshot()
 	// The payer pays: funded once the proof checks.
 	l.stA.Pays.SetWithhold(l.ctx, false)
 	l.step()
-	if st := gate.Status(); st.Action != enforce.ActionFunded || st.State != enforce.StateFunded {
+	// The clock moved a period past the last net tip, so the control input
+	// may read stale (throttled); the stop is lifted either way.
+	st = gate.Status()
+	if st.State != enforce.StateFunded || st.Action == enforce.ActionDropped {
 		t.Fatalf("after the payment: %+v", st)
+	}
+	// A gate restored from the delinquent snapshot, as the station makes
+	// it for this contract, recovers on the same settled inputs.
+	re, err := newGateFor(l.ab.c, nil, l.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if re.Config().HoldStop || gate.Config().HoldStop {
+		t.Fatal("a net-settle gate holds a stop")
+	}
+	if err := re.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	if rs := re.Evaluate(l.clock.Now(), st.Inputs); rs.State != enforce.StateFunded {
+		t.Fatalf("restored after the payment: %+v (inputs %+v)", rs, st.Inputs)
 	}
 }
 

@@ -33,9 +33,14 @@ func (c *clock) now() time.Time                { return c.t }
 func (c *clock) add(d time.Duration) time.Time { c.t = c.t.Add(d); return c.t }
 
 func newGate(c *clock, tm Terms, esc Escalator) *Gate {
+	return newGateHold(c, tm, esc, false)
+}
+
+// newGateHold is newGate with GateConfig.HoldStop.
+func newGateHold(c *clock, tm Terms, esc Escalator, hold bool) *Gate {
 	return NewGate(GateConfig{
 		Channel: strings.Repeat("ab", 32), Payer: keys.PubKeyHex(keys.LabKey("payer").PubKey()),
-		Schema: contract.SchemaUsageV1, Subjects: []string{"cu_lab000000001"}, Terms: tm, Escalator: esc, Now: c.now,
+		Schema: contract.SchemaUsageV1, Subjects: []string{"cu_lab000000001"}, Terms: tm, Escalator: esc, Now: c.now, HoldStop: hold,
 	})
 }
 
@@ -616,5 +621,116 @@ func TestClosedGraceDefault(t *testing.T) {
 	ps, err := b.Payer(payer)
 	if err != nil || len(ps.Channels) != 1 || ps.Channels[0].Channel != nw.Config().Channel {
 		t.Fatalf("payer past the grace: %+v %v", ps, err)
+	}
+}
+
+// An escalated stop holds while the payer is quiet. Its spend
+// estimate decays until owed plus lookahead falls under the best
+// commitment it already had, and the gate stays stopped; only a commitment
+// above the one held at the escalation lifts it. The floor survives a
+// restore.
+func TestStopHoldsUntilNewCommitment(t *testing.T) {
+	for name, esc := range map[string]Escalator{"escalator": &RecordEscalator{}, "no escalator": nil} {
+		t.Run(name, func(t *testing.T) {
+			c := &clock{t0}
+			g := newGateHold(c, terms(contract.LapseThrottle, "suspend"), esc, true)
+			g.Evaluate(c.add(time.Second), Inputs{BestSat: 3750, OwedSat: 3505, LookaheadSat: 300})
+			g.ControlSeen(c.add(181 * time.Second))
+			// With an escalator the stop is the delinquency_action; with
+			// none the gate still goes delinquent, keeping the lapse action.
+			want := ActionDropped
+			if esc == nil {
+				want = ActionThrottled
+			}
+			if st := g.Tick(c.t); st.State != StateDelinquent || st.Action != want {
+				t.Fatalf("not delinquent with %s: %+v", want, st)
+			}
+			// Quiet: the lookahead decays, the old commitment covers owed.
+			for _, la := range []uint64{100, 27, 0} {
+				if st := g.Evaluate(c.add(5*time.Second), Inputs{BestSat: 3750, OwedSat: 3608, LookaheadSat: la}); st.Action != want {
+					t.Fatalf("lifted by decay (lookahead %d): %+v", la, st)
+				}
+			}
+			snap := g.Snapshot()
+			if snap.EscBest == nil || *snap.EscBest != 3750 {
+				t.Fatalf("snapshot floor %v", snap.EscBest)
+			}
+			re := newGateHold(c, terms(contract.LapseThrottle, "suspend"), esc, true)
+			if err := re.Restore(snap); err != nil {
+				t.Fatal(err)
+			}
+			for _, gg := range []*Gate{g, re} {
+				if st := gg.Evaluate(c.add(time.Second), Inputs{BestSat: 3750, OwedSat: 3608}); st.Action != want {
+					t.Fatalf("lifted with no new commitment: %+v", st)
+				}
+				if st := gg.Evaluate(c.add(time.Second), Inputs{BestSat: 3751, OwedSat: 3608}); st.State != StateFunded {
+					t.Fatalf("a new commitment did not lift: %+v", st)
+				}
+			}
+		})
+	}
+}
+
+// The snapshot saves the floor at the stop, not the best commitment seen
+// later, so a restored gate lifts exactly where the live one does.
+func TestStopFloorPersisted(t *testing.T) {
+	c := &clock{t0}
+	g := newGateHold(c, terms(contract.LapseThrottle, "suspend"), &RecordEscalator{}, true)
+	g.Evaluate(c.add(time.Second), Inputs{BestSat: 3750, OwedSat: 3505, LookaheadSat: 300})
+	g.ControlSeen(c.add(181 * time.Second))
+	g.Tick(c.t)
+	// A larger commitment that still does not cover owed: delinquent, and
+	// the floor stays the one at the stop.
+	if st := g.Evaluate(c.add(time.Second), Inputs{BestSat: 3800, OwedSat: 4000}); st.State != StateDelinquent {
+		t.Fatalf("%+v", st)
+	}
+	snap := g.Snapshot()
+	if snap.EscBest == nil || *snap.EscBest != 3750 {
+		t.Fatalf("snapshot floor %v, want 3750", snap.EscBest)
+	}
+	re := newGateHold(c, terms(contract.LapseThrottle, "suspend"), &RecordEscalator{}, true)
+	if err := re.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	// Owed falls back under 3800 (a refund of the meter): above the floor
+	// at the stop, so both lift, as the live gate does.
+	for _, gg := range []*Gate{g, re} {
+		if st := gg.Evaluate(c.add(time.Second), Inputs{BestSat: 3800, OwedSat: 3600}); st.State != StateFunded {
+			t.Fatalf("not lifted above the floor at the stop: %+v", st)
+		}
+	}
+	// An older snapshot with no floor falls back to the best saved.
+	snap.EscBest = nil
+	old := newGateHold(c, terms(contract.LapseThrottle, "suspend"), &RecordEscalator{}, true)
+	if err := old.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	if st := old.Evaluate(c.add(time.Second), Inputs{BestSat: 3800, OwedSat: 3600}); st.State != StateDelinquent {
+		t.Fatalf("an old snapshot lifted at its saved best: %+v", st)
+	}
+	// A gate never escalated saves no floor.
+	if s := newGateHold(c, terms(contract.LapseThrottle, "suspend"), nil, true).Snapshot(); s.EscBest != nil {
+		t.Fatalf("floor without an escalation: %v", *s.EscBest)
+	}
+}
+
+// A net-settle gate (no HoldStop) commits nothing ahead: it recovers when
+// its overdue amount is settled, live and restored.
+func TestNetSettleRecovers(t *testing.T) {
+	c := &clock{t0}
+	g := newGateHold(c, terms(contract.LapseThrottle, "suspend"), &RecordEscalator{}, false)
+	g.Evaluate(c.add(time.Second), Inputs{OwedSat: 900})
+	g.ControlSeen(c.add(181 * time.Second))
+	if st := g.Tick(c.t); st.State != StateDelinquent || st.Action != ActionDropped {
+		t.Fatalf("not stopped: %+v", st)
+	}
+	re := newGateHold(c, terms(contract.LapseThrottle, "suspend"), &RecordEscalator{}, false)
+	if err := re.Restore(g.Snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	for _, gg := range []*Gate{g, re} {
+		if st := gg.Evaluate(c.add(time.Second), Inputs{}); st.State != StateFunded {
+			t.Fatalf("settled, not funded: %+v", st)
+		}
 	}
 }

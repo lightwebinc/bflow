@@ -525,6 +525,21 @@ func TestAgentVerifiesAndRefusesForgeries(t *testing.T) {
 	if ai.BestCum != qi.BestCum || ai.BestSeq != qi.BestSeq || ai.Reconciled != qi.Reconciled || ai.ActiveLeg != qi.ActiveLeg {
 		t.Fatalf("agent %+v, payee %+v", ai, qi)
 	}
+	// Commitment-backed gates hold a stop until a new commitment: the
+	// agent's, the payee station's, and the payee's gate rebuilt from its
+	// state file.
+	if ag.gate == nil || !ag.gate.Config().HoldStop {
+		t.Fatal("the agent's prepay gate does not hold a stop")
+	}
+	if !q.Gate().Config().HoldStop {
+		t.Fatal("the payee's prepay gate does not hold a stop")
+	}
+	if q.cfg.StatePath == "" {
+		t.Fatal("the payee keeps no state file")
+	}
+	if g, _ := heldGate(q.cfg, q.cfg.StatePath); g == nil || !g.Config().HoldStop {
+		t.Fatal("the payee's restored prepay gate does not hold a stop")
+	}
 	// An agent pinned to another payee follows nothing.
 	ag2, _ := NewAgent(AgentConfig{Payee: keys.LabKey("someone else").PubKey(), Channel: ch, Schedules: map[string]*summary.Schedule{ref: ex},
 		Tee: &fakeTee{recs: recs}, Now: r.clock.Now})

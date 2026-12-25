@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/station"
 	"github.com/lightwebinc/bflow/internal/summary"
@@ -442,4 +446,214 @@ func TestStationClosesBoundPaid(t *testing.T) {
 	if !strings.Contains(string(paid), `"closed":true`) {
 		t.Fatalf("the paid half is still open: %.300s", paid)
 	}
+}
+
+// TestStationFeedAndMeter: a prepay customer's channel is fed from the
+// customer's meter (a flow5-v1 tap) and listed in the funded-state feed the
+// daemon serves, with the customer as its payer; the peer's meter, an
+// unknown kind, is refused at load.
+func TestStationFeedAndMeter(t *testing.T) {
+	r := newRig(t)
+	cd := keys.LabDeriver("bflow-station c")
+	var polls, sinces sync.Map
+	// The tap answers with cursor 7: an adapter kept across steps asks
+	// since 7 next; one made afresh each step would ask since 0 again and
+	// read every record twice.
+	tap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		polls.Store(req.URL.Path, true)
+		sinces.Store(req.URL.Query().Get("since"), true)
+		_, _ = w.Write([]byte(`{"cursor":7,"epoch":1,"records":[],"v":1}`))
+	}))
+	t.Cleanup(tap.Close)
+	cfg := r.cfg
+	cfg.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	cfg.Neighbors[1].Meter = "flow5-tap:" + tap.URL
+	cfg.HTTP = "127.0.0.1:0"
+	cfg.Throttle = enforce.Throttle{BytesPerSecond: 1000, PacketsPerSecond: 10}
+	cfg.Escalations = filepath.Join(r.dir, "escalations.jsonl")
+
+	bad := cfg
+	bad.Neighbors = append([]Neighbor(nil), cfg.Neighbors...)
+	bad.Neighbors[0].Meter = "carrier-pigeon:x"
+	var log syncBuf
+	if code := run(context.Background(), r.write("bad.json", bad), &log); code != 2 || !strings.Contains(log.String(), "unknown meter") {
+		t.Fatalf("unknown meter: exit %d: %s", code, log.String())
+	}
+
+	d := start(t, r.write("host.json", cfg))
+	d.waitFor("funded-state feed at http://")
+	d.waitFor("listening on ")
+	feedURL := between(d.log.String(), "funded-state feed at ", "\n")
+	lane := between(d.log.String(), "listening on ", ",")
+
+	client, err := labchain.NewClient(r.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	faucet, err := station.NewFaucetClient(r.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	cc := summary.ExampleContractV4("bflow-station customer", contract.SchemaFlow5V1, []string{"bgw-c-x", "bgw-x-c"}, []string{contract.DirEgress})
+	cc.Parties.Payer.IdentityKey = keys.PubKeyHex(cd.IdentityKey())
+	cc.Parties.Payee.IdentityKey = keys.PubKeyHex(keys.LabDeriver("bflow-station x").IdentityKey())
+	from := time.Now().UTC().Truncate(time.Minute)
+	cc.EffectiveFrom, cc.ExpiresAt = from.Format(time.RFC3339), from.Add(24*time.Hour).Format(time.RFC3339)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	py, err := station.NewPayer(station.Config{Role: contract.RolePayer, Deriver: cd, Schedules: map[string]*summary.Schedule{ref: ex}, Chain: client,
+		Contract: cc, StatePath: filepath.Join(r.dir, "c.json"), Wallet: &station.LabWallet{D: cd, F: faucet}, Policy: station.Policy{MineOnBroadcast: true},
+		Log: func(_ contract.Role, _ string, e station.Event) { t.Logf("customer %s %s", e.Kind, e.Detail) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := py.Connect(ctx, lane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	want := `"payer":"` + keys.PubKeyHex(cd.IdentityKey()) + `"`
+	deadline := time.Now().Add(20 * time.Second)
+	last := ""
+	for {
+		if time.Now().After(deadline) {
+			t.Fatalf("feed %s\nlog %s", last, d.log.String())
+		}
+		py.Step(ctx)
+		_, polled := polls.Load("/v1/bflow/usage")
+		resp, err := http.Get(feedURL)
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			last = string(b)
+			if polled && strings.Contains(string(b), cc.ChannelID) && strings.Contains(string(b), want) && strings.Contains(string(b), `"schema":"flow5-v1"`) &&
+				strings.Contains(string(b), `"throttle":{"bytes_per_second":1000,"packets_per_second":10}`) {
+				break
+			}
+		}
+		select {
+		case code := <-d.done:
+			t.Fatalf("exited %d: %s", code, d.log.String())
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		if _, ok := sinces.Load("7"); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the meter adapter was not kept across steps: no read since the cursor")
+		}
+	}
+	n := 0
+	sinces.Range(func(k, _ any) bool { n++; return true })
+	if _, zero := sinces.Load("0"); n != 2 || !zero {
+		t.Fatalf("reads since %d distinct cursors, want 0 then 7 only", n)
+	}
+	if strings.Contains(d.log.String(), "neighbor c: meter") {
+		t.Fatalf("meter error: %s", d.log.String())
+	}
+	d.stop()
+}
+
+// between is the text of s after the first from, up to the next to.
+func between(s, from, to string) string {
+	i := strings.Index(s, from)
+	if i < 0 {
+		return ""
+	}
+	s = s[i+len(from):]
+	if j := strings.Index(s, to); j >= 0 {
+		s = s[:j]
+	}
+	return s
+}
+
+// TestStationEscalates: with escalations set, a prepay customer that stops
+// paying while its meter grows lapses and, a period later, is escalated:
+// the record is written and its channel is dropped in the feed.
+func TestStationEscalates(t *testing.T) {
+	r := newRig(t)
+	cd := keys.LabDeriver("bflow-station c")
+	var mu sync.Mutex
+	var seq, cum uint64
+	tap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		seq++
+		cum += 200_000
+		end := time.Now().UTC().Truncate(time.Second)
+		start := end.Add(-time.Second)
+		leaf := fmt.Sprintf(`{"bytes_ab":200000,"bytes_ab_cumulative":%d,"bytes_ba":0,"bytes_ba_cumulative":0,"dport":0,"dst":"::","first_seen":%d,"last_seen":%d,"link":"bgw-c-x","packets_ab":1,"packets_ab_cumulative":%d,"packets_ba":0,"packets_ba_cumulative":0,"proto":0,"schema":"flow5-v1","sport":0,"src":"::"}`,
+			cum, start.Unix(), start.Unix(), seq)
+		_, _ = fmt.Fprintf(w, `{"cursor":%d,"epoch":1,"records":[{"leaves":[%s],"period_end":%q,"period_start":%q,"seq":%d}],"v":1}`,
+			seq, leaf, end.Format(time.RFC3339), start.Format(time.RFC3339), seq)
+	}))
+	t.Cleanup(tap.Close)
+	cfg := r.cfg
+	cfg.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	cfg.Neighbors[1].Meter = "flow5-tap:" + tap.URL
+	cfg.HTTP = "127.0.0.1:0"
+	cfg.Escalations = filepath.Join(r.dir, "escalations.jsonl")
+	d := start(t, r.write("host.json", cfg))
+	d.waitFor("listening on ")
+	feedURL := between(d.log.String(), "funded-state feed at ", "\n")
+	lane := between(d.log.String(), "listening on ", ",")
+	client, _ := labchain.NewClient(r.chain)
+	faucet, _ := station.NewFaucetClient(r.chain)
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	cc := summary.ExampleContractV4("bflow-station escalates", contract.SchemaFlow5V1, []string{"bgw-c-x"}, []string{contract.DirEgress})
+	cc.Parties.Payer.IdentityKey = keys.PubKeyHex(cd.IdentityKey())
+	cc.Parties.Payee.IdentityKey = keys.PubKeyHex(keys.LabDeriver("bflow-station x").IdentityKey())
+	cc.Settlement.IntervalSec, cc.Settlement.IntervalJitterPct, cc.Settlement.MaxUnsettledPeriods = 1, 0, 1
+	from := time.Now().UTC().Truncate(time.Minute)
+	cc.EffectiveFrom, cc.ExpiresAt = from.Format(time.RFC3339), from.Add(24*time.Hour).Format(time.RFC3339)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	py, err := station.NewPayer(station.Config{Role: contract.RolePayer, Deriver: cd, Schedules: map[string]*summary.Schedule{ref: ex}, Chain: client,
+		Contract: cc, StatePath: filepath.Join(r.dir, "c.json"), Wallet: &station.LabWallet{D: cd, F: faucet}, Policy: station.Policy{MineOnBroadcast: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := py.Connect(ctx, lane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	state := func() string {
+		resp, err := http.Get(feedURL)
+		if err != nil {
+			return ""
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var doc struct {
+			Channels map[string]struct {
+				State string `json:"state"`
+			} `json:"channels"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&doc)
+		return doc.Channels[cc.ChannelID].State
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for state() != "funded" {
+		if time.Now().After(deadline) {
+			t.Fatalf("never funded: %s", d.log.String())
+		}
+		py.Step(ctx)
+		time.Sleep(50 * time.Millisecond)
+	}
+	// The customer stops paying; its meter keeps growing.
+	for state() != "dropped" {
+		if time.Now().After(deadline) {
+			t.Fatalf("not escalated, state %q: %s", state(), d.log.String())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if b, err := os.ReadFile(cfg.Escalations); err != nil || !strings.Contains(string(b), cc.ChannelID) {
+		t.Fatalf("escalation record: %q %v", b, err)
+	}
+	d.stop()
 }

@@ -513,7 +513,7 @@ func newGateFor(c *contract.Contract, esc enforce.Escalator, now func() time.Tim
 	cfg := enforce.GateConfig{
 		Channel: ch.String(), Payer: keys.PubKeyHex(payerKey), Schema: c.Arrangement.LeafSchema,
 		Subjects: append([]string(nil), c.Arrangement.Subjects...), Terms: enforce.TermsOf(c),
-		Escalator: esc, Now: now,
+		Escalator: esc, Now: now, HoldStop: !c.NetSettle(),
 	}
 	if c.NetSettle() {
 		// The control input is the net transactions: last fresh at the end
