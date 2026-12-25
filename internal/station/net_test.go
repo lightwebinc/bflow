@@ -542,6 +542,9 @@ func TestNetSettleUnpaid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if re.Config().HoldStop || gate.Config().HoldStop {
+		t.Fatal("a net-settle gate holds a stop")
+	}
 	if err := re.Restore(snap); err != nil {
 		t.Fatal(err)
 	}
