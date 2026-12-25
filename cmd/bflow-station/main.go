@@ -300,9 +300,13 @@ func unsettled(h *station.Host, n Neighbor, say func(string, ...any)) int {
 			say("neighbor %s: %s pays this neighbor and has %d periods not final: wait until that channel settles (run with it as pays.state) before starting another", n.Name, f, ns.Open)
 			return 2
 		}
+		if !ns.Closed {
+			say("neighbor %s: %s pays this neighbor and is not closed: close that channel and wait until it settles (run with it as pays.state) before starting another", n.Name, f)
+			return 2
+		}
 		// Closed and final, but a crash between the two halves' close
 		// saves can leave its paid half open: finish that close.
-		if ns.Closed && h.ClosePaidOf(ns.Channel) {
+		if h.ClosePaidOf(ns.Channel) {
 			say("neighbor %s: closed the paid half paired with %s (its payer half closed)", n.Name, f)
 		}
 	}

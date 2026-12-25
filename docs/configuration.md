@@ -237,8 +237,9 @@ net channel (`previous_channel_not_settled`) while the attached payer
 half, open or closed, has a period not final. The payer state file keeps
 the id of the paid channel it is paired with (`net_paid`) and the paid
 half's file the payer channel (`net_pays`), so a restart pairs each with
-the other only. At start, an old payer state file beside `pays.state` that
-is closed and final has its paid half closed if a crash left it open. The
+the other only. An old payer state file to the neighbor that is not closed
+refuses the start (exit 2) even with nothing pending. At start, an old
+payer state file beside `pays.state` that is closed and final has its paid half closed if a crash left it open. The
 daemon logs a neighbor's last step error each time it changes. Each step's error is logged by neighbor; the
 other neighbors keep stepping. SIGINT or SIGTERM stops it (exit 0); a bad
 config exits 2. Meters are not wired: readings reach the channels through

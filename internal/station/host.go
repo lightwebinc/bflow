@@ -304,19 +304,19 @@ func (h *Host) pair(n *hostNeighbor) (Sovereign, error) {
 		}
 	} else {
 		var free []*Station
-		bound := 0
+		bound := ""
 		for _, st := range h.openNet(n.key) {
-			switch boundTo(st) {
+			switch b := boundTo(st); b {
 			case "", me:
 				free = append(free, st)
 			default:
-				bound++
+				bound = b
 			}
 		}
 		switch len(free) {
 		case 0:
-			if bound > 0 {
-				return Sovereign{}, fmt.Errorf("%w: the neighbor's open net channel is bound to an earlier payer half", ErrNotYet)
+			if bound != "" {
+				return Sovereign{}, fmt.Errorf("%w: the neighbor's open net channel is bound to payer half %s; that half must close it", ErrConfig, short(bound))
 			}
 			return Sovereign{}, fmt.Errorf("%w: the neighbor has no open net channel to this station", ErrNotYet)
 		case 1:
@@ -351,8 +351,12 @@ func record(st *Station, field func(*snapshot) *string, v string) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	f := field(&st.snap)
-	if *f != "" {
+	switch *f {
+	case v:
 		return nil
+	case "":
+	default:
+		return fmt.Errorf("%w: channel %s is paired with %s, not %s", ErrConfig, st.ch, short(*f), short(v))
 	}
 	*f = v
 	if err := st.durableLocked(); err != nil {

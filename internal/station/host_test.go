@@ -749,10 +749,24 @@ func TestHostRestartKeepsPairing(t *testing.T) {
 	if _, got, why := s.propose(s.x.h, s.p["p1"].d, renewed(t, s.in["p1"].c), nil); got != StatusRejected || why != RefuseNotSettled {
 		t.Fatalf("new channel before settling: %s %q", got, why)
 	}
+	// A closed link with a period still awaiting proof keeps stepping on
+	// the closed paid half named by net_paid, before and after a restart.
+	if !x.Paid.Info().Closed {
+		t.Fatal("the paid half should close with its payer half")
+	}
+	if err := s.x.h.StepNeighbor(s.ctx, "p1"); err != nil {
+		t.Fatalf("step after close: %v", err)
+	}
+	if sv, ok := s.x.h.Link("p1"); !ok || sv.Paid != x.Paid {
+		t.Fatal("the closed link lost its paid half")
+	}
 	s.restart()
 	x, ok := s.x.h.Link("p1")
-	if !ok || x.Paid.Channel() != oldPaid || state(x) != netAwait {
+	if !ok || x.Paid.Channel() != oldPaid || !x.Paid.Info().Closed || state(x) != netAwait {
 		t.Fatalf("after the restart: paired %v, %q", ok, state(x))
+	}
+	if err := s.x.h.StepNeighbor(s.ctx, "p1"); err != nil {
+		t.Fatalf("step after the restart: %v", err)
 	}
 	if _, err := s.chain.Mine(); err != nil {
 		t.Fatal(err)
@@ -1318,5 +1332,33 @@ func TestHostPairedMissing(t *testing.T) {
 	paid.mu.Unlock()
 	if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "bound to payer half") {
 		t.Fatalf("paid half bound elsewhere: %v", err)
+	}
+}
+
+// TestHostClosePaidOfScope: ClosePaidOf closes only the paid half bound to
+// the payer channel named; the current pair's open paid half and a paid
+// half bound to another payer are left alone. A pairing field already set
+// to another channel is refused.
+func TestHostClosePaidOfScope(t *testing.T) {
+	t.Parallel()
+	s := newStar(t, nil)
+	h := s.x.h
+	cur := s.in["p1"].paid(t)
+	other := s.in["p2"].paid(t)
+	other.mu.Lock()
+	other.snap.NetPays = strings.Repeat("ef", 32)
+	other.mu.Unlock()
+	if h.ClosePaidOf(strings.Repeat("01", 32)) || cur.Info().Closed || other.Info().Closed {
+		t.Fatal("closed a paid half bound to another payer")
+	}
+	if h.ClosePaidOf("") {
+		t.Fatal("closed on an empty id")
+	}
+	if !h.ClosePaidOf(strings.Repeat("ef", 32)) || !other.Info().Closed || cur.Info().Closed {
+		t.Fatal("ClosePaidOf did not close exactly the bound half")
+	}
+	err := record(cur, func(sn *snapshot) *string { return &sn.NetPays }, strings.Repeat("02", 32))
+	if !errors.Is(err, ErrConfig) {
+		t.Fatalf("re-recording another pairing: %v", err)
 	}
 }

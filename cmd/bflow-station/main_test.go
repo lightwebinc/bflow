@@ -357,3 +357,89 @@ func TestStationConfigRefused(t *testing.T) {
 		}
 	}
 }
+
+// TestStationOldPayerOpen: an old payer file to the neighbor that is not
+// closed is refused even with nothing pending on its ledger.
+func TestStationOldPayerOpen(t *testing.T) {
+	r := newRig(t)
+	d := start(t, r.write("host.json", r.cfg))
+	d.waitFor("neighbor p: connect")
+	d.stop()
+	change := r.cfg
+	change.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	pays := *change.Neighbors[0].Pays
+	pays.State = filepath.Join(r.dir, "x-p-2.json")
+	change.Neighbors[0].Pays = &pays
+	editState(t, r.stPath, false, false)
+	var log syncBuf
+	if code := run(context.Background(), r.write("change.json", change), &log); code != 2 || !strings.Contains(log.String(), "is not closed") {
+		t.Fatalf("old channel open: exit %d: %s", code, log.String())
+	}
+}
+
+// TestStationClosesBoundPaid: a crash left the old link's paid half open
+// after its payer half closed with every period final; the daemon started
+// on a new pays.state closes that paid half.
+func TestStationClosesBoundPaid(t *testing.T) {
+	r := newRig(t)
+	x := start(t, r.write("host.json", r.cfg))
+	x.waitFor("listening on ")
+	l := x.log.String()
+	i := strings.Index(l, "listening on ") + len("listening on ")
+	addr := l[i : i+strings.Index(l[i:], ",")]
+	// P pays X on the mirror contract, from its own daemon.
+	self, peer := keys.LabDeriver("bflow-station p"), keys.LabDeriver("bflow-station x")
+	c := summary.ExampleContractV4("bflow-station test", contract.SchemaFlow5V1, []string{"link-p-x"}, []string{contract.DirEgress})
+	c.Arrangement.Discipline = contract.DisciplineNetSettle
+	c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(self.IdentityKey()), Role: "station"}
+	c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(peer.IdentityKey()), Role: "station"}
+	cb, err := c.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdir := filepath.Join(r.dir, "p")
+	if err := os.MkdirAll(pdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cpath := filepath.Join(pdir, "p-x.contract.json")
+	if err := os.WriteFile(cpath, cb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pc := Config{
+		LabKey: "bflow-station p", Chain: r.chain, Listen: "127.0.0.1:0",
+		StateDir: filepath.Join(pdir, "state"), Step: "5ms", LabMine: true,
+		Neighbors: []Neighbor{{Name: "x", Key: keys.PubKeyHex(peer.IdentityKey()), Relation: station.RelationPeer,
+			Pays: &Pays{Contract: cpath, State: filepath.Join(pdir, "p-x.json"), Addr: addr}}},
+	}
+	p := start(t, r.write("p.json", pc))
+	for {
+		ns, err := station.StateNet(r.stPath)
+		if err == nil && ns.NetPaid != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	p.stop()
+	x.stop()
+	ns, err := station.StateNet(r.stPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	editState(t, r.stPath, true, false) // the payer half's close saved, the paid half's not
+	change := r.cfg
+	change.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	pays := *change.Neighbors[0].Pays
+	pays.State = filepath.Join(r.dir, "x-p-2.json")
+	change.Neighbors[0].Pays = &pays
+	again := start(t, r.write("change.json", change))
+	again.waitFor("closed the paid half paired with")
+	again.waitFor("proposing channel")
+	again.stop()
+	paid, err := os.ReadFile(filepath.Join(r.cfg.StateDir, "payee", ns.NetPaid+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(paid), `"closed":true`) {
+		t.Fatalf("the paid half is still open: %.300s", paid)
+	}
+}
