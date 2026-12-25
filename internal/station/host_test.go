@@ -688,6 +688,12 @@ func TestHostOneChannelAtATime(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := s.x.h
+	setBound := func(v string) {
+		old.mu.Lock()
+		old.snap.NetPays = v
+		old.mu.Unlock()
+	}
+	setBound("")
 	h.mu.Lock()
 	h.byName["p1"].pays = np
 	_, perr := h.pair(h.byName["p1"])
@@ -695,7 +701,15 @@ func TestHostOneChannelAtATime(t *testing.T) {
 	if !errors.Is(perr, ErrConfig) || !strings.Contains(perr.Error(), "2 open net channels") {
 		t.Fatalf("two open channels: %v", perr)
 	}
-	_ = py
+	// Bound to the old payer half, the old paid half is never taken by a
+	// fresh one: it pairs with the new paid half only.
+	setBound(pays.Channel().String())
+	h.mu.Lock()
+	sv, perr := h.pair(h.byName["p1"])
+	h.mu.Unlock()
+	if perr != nil || sv.Paid == old || sv.Paid.Channel() != py.Channel() {
+		t.Fatalf("fresh half paired with %v: %v", sv.Paid, perr)
+	}
 }
 
 // TestHostRestartKeepsPairing: P1's period-1 payment is not mined when both
@@ -1200,5 +1214,102 @@ func TestHostSoak(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestHostCloseCrashRecovers: a crash between the payer half's close save
+// and the paid half's leaves the paid half open. The next step closes it,
+// a fresh payer half is refused while it is open and never pairs with it,
+// and the neighbor's new channel is admitted and paired with the fresh
+// half; both pairings are on file at once, before any step.
+func TestHostCloseCrashRecovers(t *testing.T) {
+	t.Parallel()
+	s := newStar(t, nil)
+	h := s.x.h
+	x, ok := h.Link("p1")
+	if !ok {
+		t.Fatal("not paired")
+	}
+	oldPaid := x.Paid
+	x.Pays.mu.Lock()
+	x.Pays.snap.Closed, x.Pays.snap.Net = true, nil
+	if err := x.Pays.durableLocked(); err != nil {
+		t.Fatal(err)
+	}
+	x.Pays.mu.Unlock()
+	pc := s.out["p1"].pcfg
+	pc.Contract, pc.StatePath = renewed(t, s.out["p1"].c), filepath.Join(t.TempDir(), "np.json")
+	np, err := NewPayer(pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Attach("p1", np); err == nil || !strings.Contains(err.Error(), "still open") {
+		t.Fatalf("attach while the paid half is open: %v", err)
+	}
+	if _, got, why := s.propose(h, s.p["p1"].d, renewed(t, s.in["p1"].c), nil); got != StatusRejected || why != RefuseNeighborHasOpen {
+		t.Fatalf("propose while the paid half is open: %s %q", got, why)
+	}
+	s.restart() // its first step recovers
+	h = s.x.h
+	oldPaid = h.Server().Station(oldPaid.Channel().String())
+	if oldPaid == nil || !oldPaid.Info().Closed {
+		t.Fatal("the step after the restart did not close the paid half")
+	}
+	if err := h.Attach("p1", np); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.Link("p1"); ok {
+		t.Fatal("the fresh half paired with no open channel")
+	}
+	py, got, why := s.propose(h, s.p["p1"].d, renewed(t, s.in["p1"].c), nil)
+	if got != StatusAccepted {
+		t.Fatalf("new channel: %s %q", got, why)
+	}
+	sv, ok := h.Link("p1")
+	if !ok || sv.Paid == oldPaid || sv.Paid.Channel() != py.Channel() {
+		t.Fatalf("fresh half paired with %v", sv.Paid)
+	}
+	a, err := readState(pc.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := readState(sv.Paid.cfg.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Snap.NetPaid != py.Channel().String() || b.Snap.NetPays != np.Channel().String() {
+		t.Fatalf("pairing on file: %q %q", a.Snap.NetPaid, b.Snap.NetPays)
+	}
+}
+
+// TestHostPairedMissing: a payer half whose paired channel the server
+// does not hold is a real error, not ErrNotYet.
+func TestHostPairedMissing(t *testing.T) {
+	t.Parallel()
+	s := newStar(t, nil)
+	pays := s.out["p1"].payer
+	pays.mu.Lock()
+	keep := pays.snap.NetPaid
+	pays.snap.NetPaid = strings.Repeat("ab", 32)
+	pays.mu.Unlock()
+	err := s.x.h.StepNeighbor(s.ctx, "p1")
+	pays.mu.Lock()
+	pays.snap.NetPaid = keep
+	pays.mu.Unlock()
+	if !errors.Is(err, ErrConfig) || errors.Is(err, ErrNotYet) || !strings.Contains(err.Error(), "not held") {
+		t.Fatalf("missing paired channel: %v", err)
+	}
+	// A recorded paid half bound to another payer half is refused.
+	paid := s.in["p1"].paid(t)
+	paid.mu.Lock()
+	keep = paid.snap.NetPays
+	paid.snap.NetPays = strings.Repeat("cd", 32)
+	paid.mu.Unlock()
+	err = s.x.h.StepNeighbor(s.ctx, "p1")
+	paid.mu.Lock()
+	paid.snap.NetPays = keep
+	paid.mu.Unlock()
+	if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "bound to payer half") {
+		t.Fatalf("paid half bound elsewhere: %v", err)
 	}
 }

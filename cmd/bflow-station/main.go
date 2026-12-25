@@ -179,7 +179,7 @@ func run(ctx context.Context, path string, log io.Writer) int {
 			return 2
 		}
 		defer release()
-		if code := unsettled(n, say); code != 0 {
+		if code := unsettled(h, n, say); code != 0 {
 			return code
 		}
 		var st *station.Station
@@ -218,6 +218,7 @@ func run(ctx context.Context, path string, log io.Writer) int {
 	say("listening on %s, %d neighbors, step %s, signature backend %s", h.Server().Addr(), len(cfg.Neighbors), every, sigbackend.Name())
 	t := time.NewTicker(every)
 	defer t.Stop()
+	lastErr := map[string]string{}
 	for {
 		for _, x := range halves {
 			if x.link != nil {
@@ -241,6 +242,16 @@ func run(ctx context.Context, path string, log io.Writer) int {
 		if err := h.Step(ctx); err != nil {
 			say("%v", err)
 		}
+		for _, v := range h.Neighbors() {
+			if v.LastErr != lastErr[v.Name] {
+				if v.LastErr == "" {
+					say("neighbor %s: recovered", v.Name)
+				} else {
+					say("neighbor %s: %s", v.Name, v.LastErr)
+				}
+				lastErr[v.Name] = v.LastErr
+			}
+		}
 		select {
 		case <-ctx.Done():
 			say("stopped")
@@ -258,7 +269,7 @@ func run(ctx context.Context, path string, log io.Writer) int {
 // the directory pays.state is in (a file elsewhere is not seen), comparing
 // paths with symbolic links resolved, so a link to pays.state is
 // pays.state.
-func unsettled(n Neighbor, say func(string, ...any)) int {
+func unsettled(h *station.Host, n Neighbor, say func(string, ...any)) int {
 	k, err := keys.ParsePubKeyHex(n.Key)
 	if err != nil {
 		say("neighbor %s: %v", n.Name, err)
@@ -281,12 +292,19 @@ func unsettled(n Neighbor, say func(string, ...any)) int {
 		if e.IsDir() || !strings.HasSuffix(f, ".json") || err != nil || listed[r] {
 			continue
 		}
-		role, payee, open, err := station.StateNet(f)
-		if err != nil || role != contract.RolePayer || payee != key || open == 0 {
+		ns, err := station.StateNet(f)
+		if err != nil || ns.Role != contract.RolePayer || ns.Payee != key {
 			continue
 		}
-		say("neighbor %s: %s pays this neighbor and has %d periods not final: wait until that channel settles (run with it as pays.state) before starting another", n.Name, f, open)
-		return 2
+		if ns.Open > 0 {
+			say("neighbor %s: %s pays this neighbor and has %d periods not final: wait until that channel settles (run with it as pays.state) before starting another", n.Name, f, ns.Open)
+			return 2
+		}
+		// Closed and final, but a crash between the two halves' close
+		// saves can leave its paid half open: finish that close.
+		if ns.Closed && h.ClosePaidOf(ns.Channel) {
+			say("neighbor %s: closed the paid half paired with %s (its payer half closed)", n.Name, f)
+		}
 	}
 	return 0
 }

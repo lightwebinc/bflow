@@ -595,6 +595,11 @@ type snapshot struct {
 	// paid half it is paired with. Set once, at the first pairing, and kept:
 	// after a restart the half pairs with that channel only.
 	NetPaid string `json:"net_paid,omitempty"`
+	// NetPays: a net-settle paid half run by a Host, the channel id of the
+	// payer half it is paired with. Saved at the first pairing, before the
+	// payer half records it and before any period is netted, and kept: the
+	// paid half pairs with that payer half only, forever.
+	NetPays string `json:"net_pays,omitempty"`
 }
 
 func newSnapshot() snapshot {

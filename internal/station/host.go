@@ -223,6 +223,19 @@ func (h *Host) openNet(key string) []*Station {
 	return out
 }
 
+// paidOpen reports whether the paid half a payer half is paired with is
+// still open.
+func (h *Host) paidOpen(pays *Station) bool {
+	pays.mu.Lock()
+	id := pays.snap.NetPaid
+	pays.mu.Unlock()
+	if id == "" {
+		return false
+	}
+	q := h.sv.Station(id)
+	return q != nil && !q.Info().Closed
+}
+
 // Server is the host's payee server (Listen, Addr, Close, the feed's board).
 func (h *Host) Server() *Server { return h.sv }
 
@@ -257,58 +270,129 @@ func (h *Host) Attach(name string, pays *Station) error {
 		return fmt.Errorf("%w: neighbor %s: an open payer half is attached", ErrConfig, name)
 	case n.pays != nil && n.pays != pays && !ledgerFinal(n.pays):
 		return fmt.Errorf("%w: neighbor %s: the attached half %s has periods not final; wait until the old channel settles", ErrConfig, name, n.pays.Channel())
+	case n.pays != nil && n.pays != pays && h.paidOpen(n.pays):
+		return fmt.Errorf("%w: neighbor %s: the paid half paired with %s is still open; step until it closes", ErrConfig, name, n.pays.Channel())
 	}
 	n.pays = pays
 	return nil
 }
 
 // pair returns the neighbor's sovereign link, or ErrNotYet while it
-// cannot be formed. The payer half records the paid half it is paired
-// with in its own state (NetPaid) at the first pairing and pairs with that
-// channel only from then on, after a restart too. A first pairing needs
-// exactly one open net channel from the neighbor; several are refused.
+// cannot be formed. The pairing is kept on both sides: the paid half
+// records its payer half (NetPays) and the payer half its paid half
+// (NetPaid), in that order, at the first pairing. Each pairs with the
+// recorded other half only, after a restart too: a paid half bound to
+// another payer half is never taken. A first pairing needs exactly one
+// open, unbound net channel from the neighbor; several are refused.
 func (h *Host) pair(n *hostNeighbor) (Sovereign, error) {
 	if n.pays == nil {
 		return Sovereign{}, fmt.Errorf("%w: no payer half attached", ErrNotYet)
 	}
 	pays := n.pays
+	me := pays.Channel().String()
 	pays.mu.Lock()
 	id := pays.snap.NetPaid
 	pays.mu.Unlock()
 	var paid *Station
 	if id != "" {
 		if paid = h.sv.Station(id); paid == nil {
-			return Sovereign{}, fmt.Errorf("%w: the paired channel %s is not held", ErrNotYet, short(id))
+			// The server restored every channel it holds in NewHost.
+			return Sovereign{}, fmt.Errorf("%w: the paired channel %s is not held by this station", ErrConfig, short(id))
+		}
+		if b := boundTo(paid); b != "" && b != me {
+			return Sovereign{}, fmt.Errorf("%w: the paired channel %s is bound to payer half %s", ErrConfig, short(id), short(b))
 		}
 	} else {
-		open := h.openNet(n.key)
-		switch len(open) {
+		var free []*Station
+		bound := 0
+		for _, st := range h.openNet(n.key) {
+			switch boundTo(st) {
+			case "", me:
+				free = append(free, st)
+			default:
+				bound++
+			}
+		}
+		switch len(free) {
 		case 0:
+			if bound > 0 {
+				return Sovereign{}, fmt.Errorf("%w: the neighbor's open net channel is bound to an earlier payer half", ErrNotYet)
+			}
 			return Sovereign{}, fmt.Errorf("%w: the neighbor has no open net channel to this station", ErrNotYet)
 		case 1:
-			paid = open[0]
+			paid = free[0]
 		default:
-			return Sovereign{}, fmt.Errorf("%w: the neighbor has %d open net channels to this station", ErrConfig, len(open))
+			return Sovereign{}, fmt.Errorf("%w: the neighbor has %d open net channels to this station", ErrConfig, len(free))
 		}
 	}
 	sv := Sovereign{Pays: pays, Paid: paid}
 	if err := sv.Check(); err != nil {
 		return Sovereign{}, err
 	}
-	if id == "" {
-		pays.mu.Lock()
-		pays.snap.NetPaid = paid.Channel().String()
-		err := pays.durableLocked()
-		if err != nil {
-			pays.snap.NetPaid = ""
-		}
-		pays.signalLocked()
-		pays.mu.Unlock()
-		if err != nil {
-			return Sovereign{}, fmt.Errorf("record the pairing: %w", err)
-		}
+	if err := record(paid, func(sn *snapshot) *string { return &sn.NetPays }, me); err != nil {
+		return Sovereign{}, fmt.Errorf("record the pairing: %w", err)
+	}
+	if err := record(pays, func(sn *snapshot) *string { return &sn.NetPaid }, paid.Channel().String()); err != nil {
+		return Sovereign{}, fmt.Errorf("record the pairing: %w", err)
 	}
 	return sv, nil
+}
+
+// boundTo is the payer half a paid half is paired with ("" for none yet).
+func boundTo(st *Station) string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.snap.NetPays
+}
+
+// record sets one pairing field of a station's state to v and saves it,
+// once: a field already set is left as it is.
+func record(st *Station, field func(*snapshot) *string, v string) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	f := field(&st.snap)
+	if *f != "" {
+		return nil
+	}
+	*f = v
+	if err := st.durableLocked(); err != nil {
+		*f = ""
+		return err
+	}
+	st.signalLocked()
+	return nil
+}
+
+// ClosePaidOf closes the open paid half bound to the payer half with
+// channel id payer, if any. The caller has seen that payer half closed
+// with every period final (a payer state file this station no longer
+// runs): a crash between the two halves' close saves leaves the paid half
+// open, and this finishes the close.
+func (h *Host) ClosePaidOf(payer string) bool {
+	if payer == "" {
+		return false
+	}
+	for _, st := range h.sv.Stations() {
+		st.mu.Lock()
+		ok := st.role == contract.RolePayee && !st.snap.Closed && st.snap.NetPays == payer
+		st.mu.Unlock()
+		if ok {
+			st.closePaidHalf("its payer half closed")
+			return true
+		}
+	}
+	return false
+}
+
+// recoverClose closes the neighbor's paid half when the attached payer
+// half has closed and every period on its ledger is final.
+func (h *Host) recoverClose(n *hostNeighbor) {
+	if n.pays == nil {
+		return
+	}
+	if n.pays.Info().Closed && ledgerFinal(n.pays) {
+		h.ClosePaidOf(n.pays.Channel().String())
+	}
 }
 
 // StepChannels runs the server's step (every channel a neighbor pays this
@@ -352,6 +436,9 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 	if err == nil {
 		err = sv.Step(ctx)
 	}
+	h.mu.Lock()
+	h.recoverClose(n)
+	h.mu.Unlock()
 	if h.midStep != nil {
 		h.midStep(name)
 	}
@@ -472,18 +559,32 @@ func (h *Host) Neighbors() []NeighborView {
 // caller's to close.
 func (h *Host) Close() { h.sv.Close() }
 
-// StateNet reads a station's state file without restoring it: its role,
-// its contract's payee identity key, and how many periods on its net
-// ledger are not final yet (a daemon checks that no payer half to a
-// neighbor is left behind with a period still open).
-func StateNet(path string) (role contract.Role, payee string, open int, err error) {
+// NetState is what StateNet reads from a station's state file.
+type NetState struct {
+	Role    contract.Role
+	Channel string // the channel id
+	Payee   string // the contract's payee identity key
+	Open    int    // periods on the net ledger not final yet
+	Closed  bool
+	NetPaid string // a payer half's paired paid half ("" for none)
+}
+
+// StateNet reads a station's state file without restoring it (a daemon
+// checks that no payer half to a neighbor is left behind with a period
+// still open, or with its paid half still open).
+func StateNet(path string) (NetState, error) {
 	sf, err := readState(path)
 	if err != nil {
-		return "", "", 0, err
+		return NetState{}, err
 	}
 	c, err := contract.Decode(sf.Contract)
 	if err != nil {
-		return "", "", 0, fmt.Errorf("%w: %v", ErrState, err)
+		return NetState{}, fmt.Errorf("%w: %v", ErrState, err)
 	}
-	return contract.Role(sf.Role), c.Parties.Payee.IdentityKey, len(sf.Snap.Net), nil
+	ch, err := c.Channel()
+	if err != nil {
+		return NetState{}, fmt.Errorf("%w: %v", ErrState, err)
+	}
+	return NetState{Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
+		Open: len(sf.Snap.Net), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
 }

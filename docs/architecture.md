@@ -81,10 +81,18 @@ channel from one neighbor (`neighbor_has_open_net_channel`). It also
 refuses any new net channel from a neighbor while the attached payer half
 for that neighbor, open or closed, has a ledger not final
 (`previous_channel_not_settled`): one channel per neighbor at a time. The
-payer half records the id of the paid half it pairs with (`net_paid` in
-its state file) at the first pairing; after a restart it pairs with that
-channel only, never a newer one. With no id recorded, it pairs only when
-exactly one open net channel exists for the neighbor. Each channel keeps
+pairing is kept on both sides, each saved at the first pairing before any
+period is netted: the paid half records its payer half (`net_pays`), then
+the payer half records its paid half (`net_paid`). Each pairs with the
+recorded other half only, forever, after a restart too; a paid half bound
+to another payer half is never taken by a fresh one. With nothing
+recorded, a payer half pairs only when exactly one open, unbound net
+channel exists for the neighbor. A `net_paid` naming a channel the server
+does not hold is an error, not a wait. A crash between the two halves'
+close saves leaves the paid half open: each step closes the paid half of
+an attached payer half that is closed with every period final, and the
+daemon does the same for an old payer state file beside `pays.state`
+(`Host.ClosePaidOf`). Each channel keeps
 its own lock, state file, gate and ledger: one neighbor's step error is
 reported under its name and the others still step, and one neighbor's
 lapse throttles only that neighbor (the feed is by payer, and each
@@ -93,7 +101,7 @@ its payer half (`Sovereign.closeIfPaid`), so a period still sent or
 awaiting its proof finishes on that pair. A new net channel whose period
 terms differ from the attached, open payer half's is refused at the door
 (`terms_not_mirror_of_payer_half`). `Host.Attach` refuses to replace a
-payer half whose ledger is not final: changing channels is close, wait
+payer half whose ledger is not final, or whose paid half is still open: changing channels is close, wait
 until final, then attach a new half and admit the neighbor's new channel.
 One neighbor's net steps run one at a time.
 

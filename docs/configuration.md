@@ -235,8 +235,11 @@ paths are compared with symbolic links resolved, so a link to
 the library (`Host.Attach`), and its admission refuses the neighbor's new
 net channel (`previous_channel_not_settled`) while the attached payer
 half, open or closed, has a period not final. The payer state file keeps
-the id of the paid channel it is paired with (`net_paid`), so a restart
-pairs it with that channel only. Each step's error is logged by neighbor; the
+the id of the paid channel it is paired with (`net_paid`) and the paid
+half's file the payer channel (`net_pays`), so a restart pairs each with
+the other only. At start, an old payer state file beside `pays.state` that
+is closed and final has its paid half closed if a crash left it open. The
+daemon logs a neighbor's last step error each time it changes. Each step's error is logged by neighbor; the
 other neighbors keep stepping. SIGINT or SIGTERM stops it (exit 0); a bad
 config exits 2. Meters are not wired: readings reach the channels through
 the meter seam.
