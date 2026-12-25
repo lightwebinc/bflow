@@ -1,0 +1,250 @@
+package meter
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/internal/leaf"
+)
+
+// UsageTeeConfig is the live twin of the usagerecord adapter: it reads the
+// 1BSV site aggregator's read-only usage tee (GET /v1/usage/tee, 1bsv-ops
+// docs/design/service/edge-channel-mode.md section 1), which serves the
+// journal past a cursor without moving the ops puller's served mark.
+type UsageTeeConfig struct {
+	UsageRecordConfig
+	// URL is the tee endpoint: plain http on a loopback address (the edge
+	// agent), or https (the payee off the edge, over the mTLS seam; Client
+	// carries the client certificate).
+	URL string
+	// Token is the tee's own bearer token (the aggregator's -tee-token).
+	Token string
+	// Client, when set, is copied and used (TLS for the mTLS seam).
+	Client *http.Client
+}
+
+// ErrTee marks a tee URL or response bflow refuses.
+var ErrTee = errors.New("meter: usage tee")
+
+// TeeStats are a usage tee adapter's counters.
+type TeeStats struct {
+	Polls, Records, Refused, GenerationResets uint64
+}
+
+// UsageTee is an Adapter over the aggregator's usage tee. It holds its
+// cursor and the journal's generation in memory: a new generation (an
+// aggregator restart) re-reads from the start of the new journal, and the
+// generation mixes into each reading's epoch (Map), so the station reads it
+// as a reset of that source and record ids dedup what is re-sent. After a
+// restart of bflow itself the adapter reads the journal from its start, as
+// the usagerecord adapter does with a file.
+type UsageTee struct {
+	cfg      UsageTeeConfig
+	base     *url.URL
+	client   *http.Client
+	consumer string // one subject: filter at the tee
+	cursor   uint64
+	gen      uint64
+	stats    TeeStats
+}
+
+// checkTeeURL allows plain http on loopback or https anywhere.
+func checkTeeURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: url: %v", ErrTee, err)
+	}
+	if u.User != nil || u.RawQuery != "" {
+		return nil, fmt.Errorf("%w: url %q carries credentials or a query", ErrTee, raw)
+	}
+	switch u.Scheme {
+	case "https":
+		if u.Host == "" {
+			return nil, fmt.Errorf("%w: url %q has no host", ErrTee, raw)
+		}
+		return u, nil
+	case "http":
+		ip := net.ParseIP(u.Hostname())
+		if ip == nil || !ip.IsLoopback() {
+			return nil, fmt.Errorf("%w: plain http host %q is not a loopback address (use https over the mTLS seam)", ErrTee, u.Hostname())
+		}
+		return u, nil
+	}
+	return nil, fmt.Errorf("%w: url %q is not http or https", ErrTee, raw)
+}
+
+// NewUsageTee returns a live tee adapter.
+func NewUsageTee(cfg UsageTeeConfig) (*UsageTee, error) {
+	c := cfg.Contract
+	if c == nil || c.Arrangement.LeafSchema != leaf.SchemaUsageV1 {
+		return nil, fmt.Errorf("%w: needs a %s contract", ErrTee, leaf.SchemaUsageV1)
+	}
+	base, err := checkTeeURL(cfg.URL)
+	if err != nil {
+		return nil, err
+	}
+	cl := &http.Client{Timeout: DefaultTapTimeout}
+	if cfg.Client != nil {
+		cc := *cfg.Client
+		cl = &cc
+	}
+	cl.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }
+	t := &UsageTee{cfg: cfg, base: base, client: cl}
+	if len(c.Arrangement.Subjects) == 1 {
+		t.consumer = c.Arrangement.Subjects[0]
+	}
+	return t, nil
+}
+
+// Stats returns the counters.
+func (t *UsageTee) Stats() TeeStats { return t.stats }
+
+func (t *UsageTee) fetch(ctx context.Context, since uint64) (*PullResponse, error) {
+	u := *t.base
+	q := url.Values{}
+	q.Set("since", strconv.FormatUint(since, 10))
+	q.Set("limit", strconv.Itoa(MaxPullRecords))
+	if t.consumer != "" {
+		q.Set("consumer", t.consumer)
+	}
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if t.cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+t.cfg.Token)
+	}
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrTee, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: %s", ErrTee, resp.Status)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, MaxPullBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrTee, err)
+	}
+	if len(b) > MaxPullBytes {
+		return nil, fmt.Errorf("%w: response over %d bytes", ErrTee, MaxPullBytes)
+	}
+	pr, err := t.decode(b)
+	if err != nil {
+		return nil, err
+	}
+	if pr.Cursor < since && len(pr.Usage) > 0 {
+		return nil, fmt.Errorf("%w: cursor %d behind %d", ErrTee, pr.Cursor, since)
+	}
+	return pr, nil
+}
+
+// decode is DecodePullResponse, except that a record that does not decode
+// is counted in Refused and skipped rather than refusing the response: on a
+// live source a refused response is read again at the same cursor, so one
+// bad record would stop the meter for good.
+func (t *UsageTee) decode(b []byte) (*PullResponse, error) {
+	v, err := canon.ParseLoose(b, pullLimits)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrWire, err)
+	}
+	if v.Kind != canon.Object {
+		return nil, fmt.Errorf("%w: not an object", ErrWire)
+	}
+	pr := &PullResponse{}
+	c, ok := v.Get("cursor")
+	if !ok {
+		return nil, fmt.Errorf("%w: no cursor", ErrWire)
+	}
+	if pr.Cursor, err = c.Uint64(); err != nil {
+		return nil, fmt.Errorf("%w: cursor: %v", ErrWire, err)
+	}
+	if g, ok := v.Get("generation"); ok {
+		if pr.Generation, err = g.Uint64(); err != nil {
+			return nil, fmt.Errorf("%w: generation: %v", ErrWire, err)
+		}
+	}
+	u, ok := v.Get("usage")
+	if !ok || (u.Kind != canon.Array && u.Kind != canon.Null) {
+		return nil, fmt.Errorf("%w: usage is not an array", ErrWire)
+	}
+	if len(u.Elems) > MaxPullRecords {
+		return nil, fmt.Errorf("%w: %d records", ErrWire, len(u.Elems))
+	}
+	pr.Usage = make([]UsageWire, 0, len(u.Elems))
+	for _, e := range u.Elems {
+		w, err := decodeWireValue(e)
+		if err != nil {
+			t.stats.Refused++
+			continue
+		}
+		pr.Usage = append(pr.Usage, *w)
+	}
+	return pr, nil
+}
+
+// Poll implements Adapter: one read past the cursor (a second when the
+// journal's generation changed).
+func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	t.stats.Polls++
+	pr, err := t.fetch(ctx, t.cursor)
+	if err != nil {
+		return nil, err
+	}
+	if t.gen != 0 && pr.Generation != t.gen {
+		// The aggregator restarted: our cursor means nothing in the new
+		// journal. Re-read it from its start.
+		t.stats.GenerationResets++
+		if pr, err = t.fetch(ctx, 0); err != nil {
+			return nil, err
+		}
+		t.cursor = 0
+	}
+	t.gen = pr.Generation
+	if pr.Cursor > t.cursor {
+		t.cursor = pr.Cursor
+	}
+	var out []Reading
+	for i := range pr.Usage {
+		t.stats.Records++
+		r, ok, err := t.cfg.Map(&pr.Usage[i], pr.Generation)
+		if err != nil {
+			t.stats.Refused++
+			continue
+		}
+		if ok {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// ParseUsageTeeSpec splits a meter spec's rest, <url>[:<edge_id>]: the edge
+// id is what follows the last colon after the URL's path begins.
+func ParseUsageTeeSpec(rest string) (rawURL, edge string, err error) {
+	scheme := strings.Index(rest, "://")
+	if scheme < 0 {
+		return "", "", fmt.Errorf("%w: %q is not a URL", ErrTee, rest)
+	}
+	slash := strings.Index(rest[scheme+3:], "/")
+	if slash < 0 {
+		return "", "", fmt.Errorf("%w: %q has no path (want .../v1/usage/tee)", ErrTee, rest)
+	}
+	pathAt := scheme + 3 + slash
+	if c := strings.LastIndex(rest, ":"); c > pathAt {
+		return rest[:c], rest[c+1:], nil
+	}
+	return rest, "", nil
+}

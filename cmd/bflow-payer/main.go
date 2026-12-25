@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"github.com/lightwebinc/bcommon/sigbackend"
@@ -59,7 +60,7 @@ func run(args []string) int {
 	session := fs.String("session", lane.SessionBRC103, "payment lane session: brc103 (BRC-103 mutual authentication, the peer key must be the contract's counterparty) or plain")
 	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API and faucet (loopback); the faucet mints each deposit; coinbase: only on the synthetic lab chain (development and tests). Not with -header-source")
 	statePath := fs.String("state", "", "state file (required: the payer's deposits depend on it)")
-	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | bgw-tap:<url> | flow5-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
+	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | usage-tee:<loopback url>[:<edge>] (its own receive counter) | bgw-tap:<url> | flow5-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
 	var schedules station.Strings
 	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labeled example)")
 	tick := fs.Duration("tick", time.Second, "step interval")
@@ -190,6 +191,14 @@ func run(args []string) int {
 	} else {
 		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
 		return 1
+	}
+	// The payer meters what it received, never the edge's own records
+	// (1bsv-ops edge-channel-mode.md section 4, R250). Its usage-tee is the
+	// consumer's own receive counter on its own host (plain http, loopback);
+	// https is the operator's mTLS seam to the aggregator, which it refuses.
+	if strings.HasPrefix(*meterSpec, "usage-tee:https:") {
+		fmt.Fprintln(os.Stderr, "bflow-payer: meter: usage-tee over https is the operator's seam; a payer meters what it received, on loopback")
+		return 2
 	}
 	am, err := station.MeterSpec(*meterSpec, st.Contract(), time.Now)
 	if err != nil {

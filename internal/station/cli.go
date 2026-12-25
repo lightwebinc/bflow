@@ -2,9 +2,12 @@ package station
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -146,6 +149,9 @@ func (s *Strings) Set(v string) error { *s = append(*s, v); return nil }
 //
 //	none                                  no meter (a payer that only pays)
 //	usagerecord:<file>[:<edge_id>]        recorded 1BSV listener records, one JSON per line (design 5.2)
+//	usage-tee:<url>[:<edge_id>]           the site aggregator's live read-only usage tee (GET /v1/usage/tee);
+//	                                      bearer token from BFLOW_TEE_TOKEN; https takes a client certificate
+//	                                      from BFLOW_TEE_CERT, BFLOW_TEE_KEY and BFLOW_TEE_CA (the mTLS seam)
 //	bgw-tap:<url>                         the bgateway router's bflow tap over loopback (design 5.1)
 //	flow5-tap:<url>                       a bgateway site gateway's link meter over loopback (flow5-v1)
 //	flow5:<link>:<seed>[:<scale_bp>]      synthetic flow5-v1 readings, one period per contract period
@@ -163,6 +169,19 @@ func MeterSpec(spec string, c *contract.Contract, now func() time.Time) (meter.A
 			return nil, err
 		}
 		return meter.NewUsageRecordLines(f, meter.UsageRecordConfig{Contract: c, EdgeID: edge}), nil
+	case "usage-tee":
+		rawURL, edge, err := meter.ParseUsageTeeSpec(rest)
+		if err != nil {
+			return nil, err
+		}
+		cl, err := teeClient()
+		if err != nil {
+			return nil, err
+		}
+		return meter.NewUsageTee(meter.UsageTeeConfig{
+			UsageRecordConfig: meter.UsageRecordConfig{Contract: c, EdgeID: edge},
+			URL:               rawURL, Token: os.Getenv("BFLOW_TEE_TOKEN"), Client: cl,
+		})
 	case "bgw-tap", "flow5-tap":
 		want := contract.SchemaBgwV1
 		if kind == "flow5-tap" {
@@ -194,6 +213,33 @@ func MeterSpec(spec string, c *contract.Contract, now func() time.Time) (meter.A
 		return &perPeriod{inner: syn, c: c, now: now}, nil
 	}
 	return nil, fmt.Errorf("unknown meter %q", kind)
+}
+
+// teeClient builds the usage tee's mTLS client from BFLOW_TEE_CERT,
+// BFLOW_TEE_KEY and BFLOW_TEE_CA; none set is no client (plain loopback).
+func teeClient() (*http.Client, error) {
+	cert, key, ca := os.Getenv("BFLOW_TEE_CERT"), os.Getenv("BFLOW_TEE_KEY"), os.Getenv("BFLOW_TEE_CA")
+	if cert == "" && key == "" && ca == "" {
+		return nil, nil
+	}
+	if cert == "" || key == "" || ca == "" {
+		return nil, errors.New("usage-tee: BFLOW_TEE_CERT, BFLOW_TEE_KEY and BFLOW_TEE_CA go together")
+	}
+	pair, err := tls.LoadX509KeyPair(cert, key)
+	if err != nil {
+		return nil, err
+	}
+	pem, err := readSmall(ca, 1<<20)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, errors.New("usage-tee: no certificate in BFLOW_TEE_CA")
+	}
+	return &http.Client{Timeout: meter.DefaultTapTimeout, Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{Certificates: []tls.Certificate{pair}, RootCAs: pool, MinVersion: tls.VersionTLS13},
+	}}, nil
 }
 
 // perPeriod polls a synthetic one-period-per-poll source once per ended
