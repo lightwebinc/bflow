@@ -56,6 +56,7 @@ func (f *fakeTee) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (f *fakeTee) load(t *testing.T) {
 	t.Helper()
+	ch := usageContract().ChannelID
 	fh, err := os.Open("testdata/usage-records.jsonl")
 	if err != nil {
 		t.Fatal(err)
@@ -70,6 +71,7 @@ func (f *fakeTee) load(t *testing.T) {
 		// floats (the tee strips the aggregator's own rate_per_gb).
 		if d.Decode(&m) == nil && !strings.Contains(sc.Text(), "1.5") {
 			m["seq"] = json.Number(strconv.Itoa(len(f.recs) + 1))
+			m["channel_id"] = ch
 			f.recs = append(f.recs, m)
 		}
 	}
@@ -250,53 +252,115 @@ func TestUsageTeeBadRecordDoesNotWedge(t *testing.T) {
 	}
 }
 
-// TestUsageTeePeriodMismatch: a record whose period is not the contract's
-// interval_sec is refused and alarms once per change; matching records
-// still count.
-func TestUsageTeePeriodMismatch(t *testing.T) {
+// teeRec is one listener record for consumer cu_lab000000001 on edge
+// lab-edge-1; ch "" leaves it unstamped.
+func teeRec(n int, ch string, epoch, cum int, start, end string) map[string]any {
+	m := map[string]any{"consumer_id": "cu_lab000000001", "edge_id": "lab-edge-1", "bytes": 10, "packets": 1,
+		"bytes_total": cum, "packets_total": n, "epoch": epoch,
+		"record_id": fmt.Sprintf("lab-edge-1/cu_lab000000001/%d", n), "period_start": start, "period_end": end}
+	if ch != "" {
+		m["channel_id"] = ch
+	}
+	return m
+}
+
+func newTestTee(t *testing.T, recs ...map[string]any) (*UsageTee, *fakeTee) {
+	t.Helper()
+	ft := &fakeTee{token: "tk", recs: recs}
+	srv := httptest.NewServer(ft)
+	t.Cleanup(srv.Close)
+	tee, err := NewUsageTee(UsageTeeConfig{UsageRecordConfig: UsageRecordConfig{Contract: usageContract()}, URL: srv.URL + "/v1/usage/tee", Token: "tk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tee, ft
+}
+
+func recIDs(rs []Reading) []string {
+	var ids []string
+	for _, r := range rs {
+		ids = append(ids, r.RecordID)
+	}
+	return ids
+}
+
+// TestUsageTeeChannelFilter: only records stamped with the contract's
+// channel count; unstamped and other-channel records are skipped, counted,
+// and not refused.
+func TestUsageTeeChannelFilter(t *testing.T) {
+	ch := usageContract().ChannelID
+	other := strings.Repeat("ab", 32)
+	tee, _ := newTestTee(t,
+		teeRec(1, ch, 1, 10, "2026-09-28T00:00:00Z", "2026-09-28T00:01:00Z"),
+		teeRec(2, "", 1, 20, "2026-09-28T00:01:00Z", "2026-09-28T00:02:00Z"),
+		teeRec(3, other, 1, 30, "2026-09-28T00:02:00Z", "2026-09-28T00:03:00Z"),
+		teeRec(4, ch, 1, 40, "2026-09-28T00:03:00Z", "2026-09-28T00:04:00Z"),
+	)
+	got, err := tee.Poll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := recIDs(got); !reflect.DeepEqual(ids, []string{"lab-edge-1/cu_lab000000001/1", "lab-edge-1/cu_lab000000001/4"}) {
+		t.Fatalf("readings %v", ids)
+	}
+	if s := tee.Stats(); s.Unstamped != 1 || s.OtherChannel != 1 || s.Refused != 0 || s.Records != 4 {
+		t.Fatalf("stats %+v", s)
+	}
+}
+
+// TestUsageTeeAlignment: aligned full periods and an aligned partial
+// period after an epoch change count; a partial with no epoch change, a
+// misaligned end and a length mismatch are refused, alarming once per
+// change.
+func TestUsageTeeAlignment(t *testing.T) {
 	c := usageContract()
 	if c.Period() != time.Minute {
 		t.Fatalf("fixture interval %s", c.Period())
 	}
-	rec := func(n int, start, end string) map[string]any {
-		return map[string]any{"consumer_id": "cu_lab000000001", "edge_id": "lab-edge-1", "bytes": 10, "packets": 1,
-			"bytes_total": 10 * n, "packets_total": n, "epoch": 1,
-			"record_id": fmt.Sprintf("lab-edge-1/cu_lab000000001/%d", n), "period_start": start, "period_end": end}
-	}
-	ft := &fakeTee{token: "tk", recs: []map[string]any{
-		rec(1, "2026-09-28T00:00:00Z", "2026-09-28T00:01:00Z"), // matches
-		rec(2, "2026-09-28T00:01:00Z", "2026-09-28T00:01:30Z"), // 30s
-		rec(3, "2026-09-28T00:01:30Z", "2026-09-28T00:02:00Z"), // 30s
-	}}
-	srv := httptest.NewServer(ft)
-	defer srv.Close()
-	tee, err := NewUsageTee(UsageTeeConfig{UsageRecordConfig: UsageRecordConfig{Contract: c}, URL: srv.URL + "/v1/usage/tee", Token: "tk"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	ch := c.ChannelID
+	tee, ft := newTestTee(t,
+		teeRec(1, ch, 1, 10, "2026-09-28T00:00:20Z", "2026-09-28T00:01:00Z"), // partial, first of epoch 1
+		teeRec(2, ch, 1, 20, "2026-09-28T00:01:00Z", "2026-09-28T00:02:00Z"), // aligned full
+		teeRec(3, ch, 2, 10, "2026-09-28T00:02:30Z", "2026-09-28T00:03:00Z"), // partial after epoch change
+		teeRec(4, ch, 2, 20, "2026-09-28T00:03:00Z", "2026-09-28T00:04:00Z"), // aligned full
+	)
 	got, err := tee.Poll(context.Background())
-	if !errors.Is(err, ErrTeePeriod) || !errors.Is(err, ErrTee) || !strings.Contains(err.Error(), "30s") {
-		t.Fatalf("mismatch not alarmed: %v", err)
+	if err != nil || len(got) != 4 || tee.Stats().PeriodMismatch != 0 {
+		t.Fatalf("aligned: %v %v %+v", recIDs(got), err, tee.Stats())
 	}
-	if len(got) != 1 || got[0].RecordID != "lab-edge-1/cu_lab000000001/1" {
-		t.Fatalf("readings %+v", got)
+	add := func(r map[string]any) {
+		ft.mu.Lock()
+		ft.recs = append(ft.recs, r)
+		ft.mu.Unlock()
 	}
-	if s := tee.Stats(); s.Refused != 2 || s.PeriodMismatch != 2 || s.Records != 3 {
-		t.Fatalf("stats %+v", s)
+	// A partial period with no epoch change or reset is refused.
+	add(teeRec(5, ch, 2, 30, "2026-09-28T00:04:30Z", "2026-09-28T00:05:00Z"))
+	got, err = tee.Poll(context.Background())
+	if !errors.Is(err, ErrTeePeriod) || !errors.Is(err, ErrTee) || !strings.Contains(err.Error(), "no meter epoch change") || len(got) != 0 {
+		t.Fatalf("partial without epoch: %d %v", len(got), err)
 	}
-	// The same mismatch again: refused, but no second alarm.
-	ft.mu.Lock()
-	ft.recs = append(ft.recs, rec(4, "2026-09-28T00:02:00Z", "2026-09-28T00:02:30Z"))
-	ft.mu.Unlock()
-	if got, err := tee.Poll(context.Background()); err != nil || len(got) != 0 || tee.Stats().PeriodMismatch != 3 {
+	// The same misalignment again: refused, no second alarm.
+	add(teeRec(6, ch, 2, 40, "2026-09-28T00:05:30Z", "2026-09-28T00:06:00Z"))
+	if got, err = tee.Poll(context.Background()); err != nil || len(got) != 0 || tee.Stats().PeriodMismatch != 2 {
 		t.Fatalf("repeat: %d %v %+v", len(got), err, tee.Stats())
 	}
-	// A different mismatch alarms anew.
-	ft.mu.Lock()
-	ft.recs = append(ft.recs, rec(5, "2026-09-28T00:02:30Z", "2026-09-28T00:04:30Z"))
-	ft.mu.Unlock()
-	if _, err := tee.Poll(context.Background()); !errors.Is(err, ErrTeePeriod) || !strings.Contains(err.Error(), "2m0s") {
-		t.Fatalf("changed mismatch: %v", err)
+	// A partial after the cumulative fell (same epoch) counts.
+	add(teeRec(7, ch, 2, 10, "2026-09-28T00:06:40Z", "2026-09-28T00:07:00Z"))
+	if got, err = tee.Poll(context.Background()); err != nil || len(got) != 1 {
+		t.Fatalf("partial after reset: %d %v", len(got), err)
+	}
+	// A misaligned end is refused and alarms.
+	add(teeRec(8, ch, 2, 20, "2026-09-28T00:07:00Z", "2026-09-28T00:07:30Z"))
+	if got, err = tee.Poll(context.Background()); !errors.Is(err, ErrTeePeriod) || !strings.Contains(err.Error(), "not aligned") || len(got) != 0 {
+		t.Fatalf("misaligned end: %d %v", len(got), err)
+	}
+	// An aligned start and end two intervals apart is a length mismatch.
+	add(teeRec(9, ch, 2, 30, "2026-09-28T00:08:00Z", "2026-09-28T00:10:00Z"))
+	if got, err = tee.Poll(context.Background()); !errors.Is(err, ErrTeePeriod) || !strings.Contains(err.Error(), "2m0s") || len(got) != 0 {
+		t.Fatalf("length mismatch: %d %v", len(got), err)
+	}
+	if s := tee.Stats(); s.PeriodMismatch != 4 || s.Refused != 4 {
+		t.Fatalf("stats %+v", s)
 	}
 }
 
