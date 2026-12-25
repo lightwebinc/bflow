@@ -45,6 +45,13 @@ type UsageWire struct {
 	PeriodEnd           string                 `json:"period_end,omitempty"`
 	Classes             map[string]ClassVolume `json:"classes,omitempty"`
 	Seq                 uint64                 `json:"seq,omitempty"`
+	// ChannelID is the edge listener's stamp on a period it gated for a
+	// channel (64 hex); absent, the consumer was on the ordinary path.
+	ChannelID string `json:"channel_id,omitempty"`
+	// Fresh is the edge listener's mark on a consumer's first record after
+	// process start, a meter epoch change or a counter reset; absent, the
+	// record is not fresh.
+	Fresh bool `json:"fresh,omitempty"`
 }
 
 // ClassVolume is one frame class's share of a period (listener metering
