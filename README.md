@@ -21,6 +21,8 @@ signs cumulative commitments that the payee gates service on and settles
 on-chain with a spendable `PPF` commitment token: the payment output itself
 commits to an RFC 6962 Merkle root of the usage.
 
+![A payer and a payee meter the same service, agree on the lower count, and the payee settles on chain](docs/figures/pay-per-flow.svg)
+
 ```text
    bound mode: one channel, payer = consumer or publisher, payee = operator
 
