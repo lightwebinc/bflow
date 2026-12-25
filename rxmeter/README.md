@@ -11,8 +11,14 @@ It is never a copy of the edge's records.
 | this library, imported by the receiver (`Add`, `AddClass`) | bytes, packets, txs, per class, as the receiver counts them |
 
 The relay prices bytes. For tx or class pricing, import the library and
-count members yourself. `bflow-payer` on `usage-tee` refuses to start when
-the contract's schedule prices `egress.txs` or any per-class dimension.
+count members yourself.
+
+Every tee response declares what the counter counts: `"counts"`, the relay
+`["bytes","packets"]`, the library `Config.Counts` (default all of bytes,
+packets, txs, classes). `bflow-payer` reads it before it reaches the payee
+and stops, before any commitment, when the contract prices a dimension the
+counter does not count (any ingress dimension included: a receive counter
+never counts ingress). The check stays on every later read.
 
 ## Shutdown and crashes
 

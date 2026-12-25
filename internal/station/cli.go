@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +19,6 @@ import (
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
-	"github.com/lightwebinc/bflow/internal/leaf"
 	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -289,40 +287,4 @@ func Feed(ctx context.Context, a meter.Adapter, ingest func(meter.Reading) error
 		err = nil
 	}
 	return n, err
-}
-
-// ErrTeePricing marks a contract a payer's receive counter cannot meter.
-var ErrTeePricing = errors.New("receive counter cannot meter the contract's pricing")
-
-// CheckRxTeePricing refuses a contract whose schedules (the pricing and
-// every segment's) price egress.txs or any per-class dimension: a payer on
-// usage-tee meters its own receive counter (bflow-rxmeter), which counts
-// bytes and packets only, as one aggregate. A schedule not held here is
-// left to the station, which refuses it on its own.
-func CheckRxTeePricing(c *contract.Contract, sch map[string]*summary.Schedule) error {
-	refs := []string{c.Pricing.RateScheduleRef}
-	for _, sg := range c.Segments {
-		refs = append(refs, sg.RateScheduleRef)
-	}
-	for _, ref := range refs {
-		sc := sch[ref]
-		if sc == nil {
-			continue
-		}
-		dims := make([]string, 0, len(sc.Prices))
-		for d := range sc.Prices {
-			dims = append(dims, d)
-		}
-		sort.Strings(dims)
-		for _, d := range dims {
-			dir, field, class, err := summary.ParseDim(d)
-			if err != nil {
-				return fmt.Errorf("%w: %s: %v", ErrTeePricing, d, err)
-			}
-			if class != "" || (dir == leaf.DirEgress && field == leaf.FieldTxs) {
-				return fmt.Errorf("%w: schedule %s prices %s (the receive counter counts bytes and packets only; for tx or class pricing, count members in your own software with the rxmeter library)", ErrTeePricing, ref[:min(12, len(ref))], d)
-			}
-		}
-	}
-	return nil
 }

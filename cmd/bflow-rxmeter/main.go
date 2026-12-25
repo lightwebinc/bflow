@@ -7,7 +7,9 @@
 //
 // It counts bytes and packets only. A contract that prices transactions or
 // classes needs the counting done in the receiver's own software with the
-// rxmeter library; bflow-payer refuses such a contract on usage-tee.
+// rxmeter library. The tee declares "counts": ["bytes","packets"], and
+// bflow-payer stops before any commitment when the contract prices a
+// dimension the counter does not count.
 package main
 
 import (
@@ -125,7 +127,7 @@ func parse(args []string) (*relay, error) {
 	}
 	var err error
 	r.ctr, err = rxmeter.New(rxmeter.Config{ConsumerID: *consumer, EdgeID: *edge, ChannelID: *channel,
-		Interval: r.interval, ScaleBP: *scaleBP})
+		Interval: r.interval, ScaleBP: *scaleBP, Counts: []string{rxmeter.CountBytes, rxmeter.CountPackets}})
 	if err != nil {
 		return nil, err
 	}

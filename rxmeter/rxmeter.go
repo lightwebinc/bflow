@@ -27,6 +27,19 @@ import (
 	"time"
 )
 
+// Counted dimensions a Counter declares on its tee ("counts"): the payer
+// refuses a contract that prices a dimension its counter does not count.
+// Classes means per-class volumes; a counter never counts ingress.
+const (
+	CountBytes   = "bytes"
+	CountPackets = "packets"
+	CountTxs     = "txs"
+	CountClasses = "classes"
+)
+
+// AllCounts is what a Counter counts unless Config.Counts says less.
+var AllCounts = []string{CountBytes, CountPackets, CountTxs, CountClasses}
+
 // DefaultClass is the class Add counts into.
 const DefaultClass = "tx"
 
@@ -88,6 +101,10 @@ type Config struct {
 	AllowRemote bool
 	// Now is the clock (default time.Now).
 	Now func() time.Time
+	// Counts is what the counter counts and declares on its tee, a subset
+	// of AllCounts with bytes and packets always in it (default AllCounts).
+	// Txs and classes outside it are not recorded.
+	Counts []string
 }
 
 // Counter counts received traffic and serves the tee. Safe for concurrent use.
@@ -129,11 +146,56 @@ func New(cfg Config) (*Counter, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	counts, err := canonCounts(cfg.Counts)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Counts = counts
 	now := cfg.Now()
 	c := &Counter{cfg: cfg, channel: cfg.ChannelID, gen: uint64(now.UnixNano())}
 	c.begin(now, 0)
 	return c, nil
 }
+
+// canonCounts checks a Counts list and returns it in AllCounts order.
+func canonCounts(in []string) ([]string, error) {
+	if len(in) == 0 {
+		return append([]string(nil), AllCounts...), nil
+	}
+	have := map[string]bool{}
+	for _, c := range in {
+		ok := false
+		for _, a := range AllCounts {
+			ok = ok || a == c
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: counts %q is not one of %v", ErrConfig, c, AllCounts)
+		}
+		have[c] = true
+	}
+	if !have[CountBytes] || !have[CountPackets] {
+		return nil, fmt.Errorf("%w: counts must include bytes and packets", ErrConfig)
+	}
+	var out []string
+	for _, a := range AllCounts {
+		if have[a] {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func (c *Counter) counts(what string) bool {
+	for _, x := range c.cfg.Counts {
+		if x == what {
+			return true
+		}
+	}
+	return false
+}
+
+// Counts returns what the counter counts, as declared on its tee.
+func (c *Counter) Counts() []string { return append([]string(nil), c.cfg.Counts...) }
 
 // begin starts a new series at now. Caller holds mu (or owns c).
 func (c *Counter) begin(now time.Time, prevEpoch int64) {
@@ -163,6 +225,12 @@ func (c *Counter) AddBytes(bytes, packets int) { c.AddClass("", bytes, packets, 
 // After Flush nothing is counted until Reset.
 func (c *Counter) AddClass(class string, bytes, packets, txs int) {
 	b, p, t := uint64(max(bytes, 0)), uint64(max(packets, 0)), uint64(max(txs, 0))
+	if !c.counts(CountTxs) {
+		t = 0
+	}
+	if !c.counts(CountClasses) {
+		class = ""
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopped {
@@ -311,7 +379,8 @@ func (c *Counter) Records(since uint64, limit int, consumer string) ([]Record, u
 }
 
 // ServeHTTP serves the tee wire: GET ?since=<cursor>[&limit=n][&consumer=id]
-// -> {"usage":[...],"cursor":n,"generation":g}.
+// -> {"usage":[...],"cursor":n,"generation":g,"counts":[...]}. counts is
+// the counter's declared capability (Config.Counts).
 func (c *Counter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -349,7 +418,8 @@ func (c *Counter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Usage      []Record `json:"usage"`
 		Cursor     uint64   `json:"cursor"`
 		Generation uint64   `json:"generation"`
-	}{recs, cur, c.gen})
+		Counts     []string `json:"counts"`
+	}{recs, cur, c.gen, c.cfg.Counts})
 }
 
 func loopback(remote string) bool {

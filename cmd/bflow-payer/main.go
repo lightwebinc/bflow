@@ -200,12 +200,6 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payer: meter: usage-tee over https is the operator's seam; a payer meters what it received, on loopback")
 		return 2
 	}
-	if strings.HasPrefix(*meterSpec, "usage-tee:") {
-		if err := station.CheckRxTeePricing(st.Contract(), sch); err != nil {
-			fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)
-			return 2
-		}
-	}
 	am, err := station.MeterSpec(*meterSpec, st.Contract(), time.Now)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)
@@ -220,6 +214,10 @@ func run(args []string) int {
 	}()
 	started := time.Now()
 	closed, closeWaiting := false, false
+	// The meter is checked before the payee is reached, so before any
+	// commitment: a receive counter that does not count what the contract
+	// prices stops the payer here.
+	gated, gateWaiting := false, false
 	t := time.NewTicker(*tick)
 	defer t.Stop()
 	for {
@@ -227,6 +225,21 @@ func run(args []string) int {
 		case <-ctx.Done():
 			return 0
 		case <-t.C:
+		}
+		if !gated {
+			err := st.GateMeter(ctx, am)
+			switch {
+			case errors.Is(err, station.ErrMeterCounts) || errors.Is(err, station.ErrPolicy):
+				fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)
+				return 2
+			case err != nil:
+				if !gateWaiting {
+					fmt.Fprintln(os.Stderr, "bflow-payer: meter: waiting for the receive counter:", err)
+					gateWaiting = true
+				}
+				continue
+			}
+			gated = true
 		}
 		if link == nil || isDone(link) {
 			if link != nil {

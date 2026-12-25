@@ -244,3 +244,43 @@ func TestAddBytes(t *testing.T) {
 		t.Errorf("%+v", r)
 	}
 }
+
+func TestCounts(t *testing.T) {
+	c, clk := newTest(t, Config{Counts: []string{"packets", "bytes"}})
+	if got := c.Counts(); len(got) != 2 || got[0] != "bytes" || got[1] != "packets" {
+		t.Fatalf("counts %v", got)
+	}
+	c.Add(10, 1, 3)
+	clk.now = clk.now.Add(iv)
+	c.Tick()
+	if r := all(c); r[0].Txs != 0 || r[0].Classes != nil || r[0].Bytes != 10 {
+		t.Errorf("%+v", r[0])
+	}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "127.0.0.1:1"
+	c.ServeHTTP(w, req)
+	var d struct {
+		Counts []string `json:"counts"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &d)
+	if len(d.Counts) != 2 || d.Counts[1] != "packets" {
+		t.Errorf("tee counts %s", w.Body.String())
+	}
+	full, _ := newTest(t, Config{})
+	if got := full.Counts(); len(got) != 4 {
+		t.Errorf("default counts %v", got)
+	}
+	tx, clk2 := newTest(t, Config{Counts: []string{"bytes", "packets", "txs"}})
+	tx.AddClass("blk", 5, 1, 2)
+	clk2.now = clk2.now.Add(iv)
+	tx.Tick()
+	if r := all(tx); r[0].Txs != 2 || r[0].Classes != nil {
+		t.Errorf("txs without classes %+v", r[0])
+	}
+	for _, bad := range [][]string{{"bytes"}, {"bytes", "packets", "ingress"}, {"txs", "packets"}} {
+		if _, err := New(Config{ConsumerID: "x", Interval: iv, Counts: bad}); err == nil {
+			t.Errorf("accepted counts %v", bad)
+		}
+	}
+}

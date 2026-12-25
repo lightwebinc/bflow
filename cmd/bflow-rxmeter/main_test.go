@@ -216,4 +216,7 @@ func TestParseGrace(t *testing.T) {
 	if r, err = parse(append(base, "-grace", "1s")); err != nil || r.grace != time.Second {
 		t.Fatalf("grace: %v %v", r, err)
 	}
+	if got := r.ctr.Counts(); strings.Join(got, ",") != "bytes,packets" {
+		t.Errorf("relay counts %v", got)
+	}
 }
