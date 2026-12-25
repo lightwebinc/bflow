@@ -169,7 +169,7 @@ type Summary struct {
 //
 //	input 0 : leg funding outpoint, nSequence 0xFFFFFFFF, nLockTime 0
 //	out 0   : cumulative - settled_base -> the commitment token: payeeKey
-//	          and the PPF payload (settle.TokenLock)
+//	          and the MCH payload (settle.TokenLock)
 //	out 1   : deposit - out0 - settle_fee -> P2PKH(payer change), omitted when 0
 //
 // payeeKey is the payee's "<channel_id> <seq>" key, or its "<channel_id>

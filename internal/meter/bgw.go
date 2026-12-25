@@ -26,17 +26,17 @@ import (
 //
 //	GET /v1/bflow/usage?since=<seq>&limit=<n>
 //	 -> {"epoch":<router process start, unix>,"cursor":<last seq>,"records":[
-//	      {"seq":n,"period_start":"...","period_end":"...","leaves":[<bgw-v1 leaf>...]} ...]}
+//	      {"seq":n,"period_start":"...","period_end":"...","leaves":[<gateway-v1 leaf>...]} ...]}
 //
 // A reader that falls behind the router's bounded ring sees a gap in seq and
 // heals from the next record through the cumulatives. The leaves are
-// canonical bgw-v1 leaves whose _cumulative fields are the router's own
+// canonical gateway-v1 leaves whose _cumulative fields are the router's own
 // counters within the epoch; the Meter turns them into channel-local
 // cumulatives. An optional "v" member, when present, must be 1 (design
 // section 10 item 12 freezes the tap as format v 1).
 //
 // bgateway's site gateway serves the same document from its link meter
-// (bgateway internal/flowtap), with flow5-v1 leaves in place of bgw-v1
+// (bgateway internal/flowtap), with flow5-v1 leaves in place of gateway-v1
 // ones: one leaf per directed link, whose subject is the link id. Its epoch
 // is unix nanoseconds at the meter's start, compared only for equality, and
 // its periods are whole seconds aligned to the unix epoch. A flow5-v1 leaf
@@ -130,7 +130,7 @@ func DecodeTapResponse(data []byte) (*TapResponse, error) {
 	return &t, nil
 }
 
-// BgwTapConfig configures a tap reader for one bgw-v1 or flow5-v1 channel.
+// BgwTapConfig configures a tap reader for one gateway-v1 or flow5-v1 channel.
 type BgwTapConfig struct {
 	Contract *contract.Contract
 	// URL is the tap's base URL, http://<loopback address>:<port>. The host
@@ -151,7 +151,7 @@ type TapStats struct {
 // (NewBgwTapHTTP) or a recorded file of tap responses, one per line
 // (NewBgwTapLines). It yields one Reading per (record, subject) with
 // RecordID "<epoch>/<seq>/<subject>" and the tap's epoch. The subject is
-// the publisher (bgw-v1) or the link id (flow5-v1).
+// the publisher (gateway-v1) or the link id (flow5-v1).
 type BgwTap struct {
 	cfg      BgwTapConfig
 	schema   string
@@ -300,7 +300,7 @@ func (t *BgwTap) fetch(ctx context.Context) (*TapResponse, error) {
 }
 
 // Map turns one tap response into Readings. Each leaf is decoded strictly in
-// the contract's leaf schema; a bgw-v1 leaf must carry its record's period,
+// the contract's leaf schema; a gateway-v1 leaf must carry its record's period,
 // and a flow5-v1 leaf, which carries none, takes the record's. A leaf that
 // fails is counted and skipped (one bad leaf never stops the rest). Leaves
 // of subjects without a channel here are skipped.

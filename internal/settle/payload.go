@@ -12,7 +12,7 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 )
 
-// The PPF payload (design 3.10; frozen at first publish, design section 10
+// The MCH payload (design 3.10; frozen at first publish, design section 10
 // item 11).
 const (
 	// PayloadLen is the payload's length: DESIGN's field list sums to 104,
@@ -30,10 +30,10 @@ const (
 )
 
 // PayloadTag is the protocol tag.
-var PayloadTag = [3]byte{'P', 'P', 'F'}
+var PayloadTag = [3]byte{'M', 'C', 'H'}
 
 // ErrPayload refuses a malformed payload or commitment token lock.
-var ErrPayload = errors.New("settle: not a PPF payload")
+var ErrPayload = errors.New("settle: not a MCH payload")
 
 // Payload is the settlement commitment carried in output 0, the commitment
 // token.
@@ -44,7 +44,7 @@ type Payload struct {
 	SummaryHash  [32]byte // SHA-256 of the canonical usage summary
 }
 
-// Bytes is the 104-byte payload: "PPF", 0x03, contract hash, seq big-endian,
+// Bytes is the 104-byte payload: "MCH", 0x03, contract hash, seq big-endian,
 // usage root, summary hash.
 func (p Payload) Bytes() []byte {
 	b := make([]byte, PayloadLen)

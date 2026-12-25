@@ -19,8 +19,8 @@ import (
 // records, the second link quiet in the second period. Its epoch is unix
 // nanoseconds, its periods unix aligned, and its leaves carry no period.
 const (
-	flowLinkAB = "bgw-ad29f426b3aefd1607214acbc982df50"
-	flowLinkBA = "bgw-2888ae515305e0e713b47bbcf6d623b8"
+	flowLinkAB = "gw-ad29f426b3aefd1607214acbc982df50"
+	flowLinkBA = "gw-2888ae515305e0e713b47bbcf6d623b8"
 )
 
 func flow5TapContract(link string) *contract.Contract {
@@ -117,7 +117,7 @@ func TestFlow5TapEpochChange(t *testing.T) {
 	body := bytes.TrimSpace(raw)
 	const restarted = `{"cursor":1,"epoch":1790553725000000000,"records":[{"leaves":[{"bytes_ab":500,"bytes_ab_cumulative":500,` +
 		`"bytes_ba":0,"bytes_ba_cumulative":0,"dport":0,"dst":"::","first_seen":1790553725,"last_seen":1790553725,` +
-		`"link":"bgw-2888ae515305e0e713b47bbcf6d623b8","packets_ab":1,"packets_ab_cumulative":1,"packets_ba":0,` +
+		`"link":"gw-2888ae515305e0e713b47bbcf6d623b8","packets_ab":1,"packets_ab_cumulative":1,"packets_ba":0,` +
 		`"packets_ba_cumulative":0,"proto":0,"schema":"flow5-v1","sport":0,"src":"::"}],` +
 		`"period_end":"2026-09-28T00:03:00Z","period_start":"2026-09-28T00:02:00Z","seq":1}],"v":1}`
 	reads := 0

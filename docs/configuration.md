@@ -392,8 +392,8 @@ by label, the example schedule pinned, a fresh channel id, a 30-day term.
 
 | Flag | Default | Notes |
 | --- | --- | --- |
-| `-schema` | `usage-v1` | `usage-v1` (bound mode, egress and ingress metered), `flow5-v1` or `bgw-v1` (sovereign mode in the example, egress metered). Egress is billed |
-| `-subject` | `cu_lab000000001` | the metered subject: a consumer id, a link id, or for `bgw-v1` a publisher identity key (33-byte hex) |
+| `-schema` | `usage-v1` | `usage-v1` (bound mode, egress and ingress metered), `flow5-v1` or `gateway-v1` (sovereign mode in the example, egress metered). Egress is billed |
+| `-subject` | `cu_lab000000001` | the metered subject: a consumer id, a link id, or for `gateway-v1` a publisher identity key (33-byte hex) |
 | `-interval` | `60` | the period, in seconds |
 | `-in` | the next whole minute | effective this long from now, truncated to whole seconds |
 | `-payer-lab-key` | `payer` | the payer's lab key label |
@@ -412,7 +412,7 @@ must match the contract's `leaf_schema`.
 | --- | --- | --- |
 | `none` | any | no meter (a payer that only pays) |
 | `usagerecord:<file>[:<edge_id>]` | `usage-v1` | recorded 1BSV listener records, one JSON object per line; `<edge_id>` stands in for records that carry none. Records whose `consumer_id` is not a contract subject are skipped |
-| `bgw-tap:<url>` | `bgw-v1` | the bgateway router's tap, for example `bgw-tap:http://127.0.0.1:18790`; any path in the URL is replaced by the tap's `/v1/bflow/usage` |
+| `bgw-tap:<url>` | `gateway-v1` | the bgateway router's tap, for example `bgw-tap:http://127.0.0.1:18790`; any path in the URL is replaced by the tap's `/v1/bflow/usage` |
 | `flow5-tap:<url>` | `flow5-v1` | a bgateway site gateway's link meter, for example `flow5-tap:http://127.0.0.1:9751`; the same tap document as `bgw-tap`, one leaf per directed link, the record giving the period |
 | `flow5:<link>:<seed>[:<scale_bp>]` | `flow5-v1` | synthetic readings, one period per contract period: 8 flows, about 150,000 bytes per flow per period. Two meters with the same seed see the same true traffic; `<scale_bp>` reads it in basis points of the truth (`9990` reads 0.1% low; omitted or `0` reads exactly) |
 
@@ -483,8 +483,8 @@ its keys are lab keys):
 | `arrangement.discipline` | `prepay`, or `net-settle` (version 4, sovereign only: one net transaction per period, no deposit). `bflow-payer` and `bflow-payee` refuse a `net-settle` contract at start: no daemon runs the sovereign net step yet (it runs in `bflow-sim` and the tests) |
 | `arrangement.metered_directions` | non-empty, strictly ascending subset of `egress`, `ingress` |
 | `arrangement.billed_directions` | non-empty, strictly ascending subset of the metered directions |
-| `arrangement.leaf_schema` | `usage-v1`, `flow5-v1` or `bgw-v1` |
-| `arrangement.subjects` | 1 to 64, strictly ascending, each 1 to 128 bytes of printable ASCII without spaces; for `bgw-v1`, publisher identity keys that pass the strict key gate |
+| `arrangement.leaf_schema` | `usage-v1`, `flow5-v1` or `gateway-v1` |
+| `arrangement.subjects` | 1 to 64, strictly ascending, each 1 to 128 bytes of printable ASCII without spaces; for `gateway-v1`, publisher identity keys that pass the strict key gate |
 | `parties.payer.identity_key`, `parties.payee.identity_key` | 33-byte compressed keys, strict gate, and different |
 | `parties.*.role` | a token: 1 to 32 bytes of `[a-z0-9_-]`, starting with a letter |
 | `pricing.rate_schedule_ref` | SHA-256 of the pinned schedule's canonical bytes, 64 lowercase hex |

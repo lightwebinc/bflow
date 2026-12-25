@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif">
   <title id="t">bflow: pay-per-flow channels that settle what two meters agreed</title>
-  <desc id="d">A payer and a payee each meter the same service. The payer funds a channel and signs cumulative commitments over a payment lane; the payee reconciles to the lower count, gates the service and settles on chain. Each settlement is a PPF token that commits to the usage, a funded-state feed tells the service which flows are paid for, and a verify-only agent checks every signed record.</desc>
+  <desc id="d">A payer and a payee each meter the same service. The payer funds a channel and signs cumulative commitments over a payment lane; the payee reconciles to the lower count, gates the service and settles on chain. Each settlement is a MCH token that commits to the usage, a funded-state feed tells the service which flows are paid for, and a verify-only agent checks every signed record.</desc>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0L10 5L0 10z" fill="#9aa3b5"/>
@@ -65,7 +65,7 @@
 
   <rect class="box" x="700" y="40" width="236" height="76" rx="12"/>
   <text class="h" x="716" y="68">Chain</text>
-  <text class="s" x="716" y="88">each settlement is a PPF token</text>
+  <text class="s" x="716" y="88">each settlement is a MCH token</text>
   <text class="s" x="716" y="104">that commits to the usage</text>
 
   <rect class="box" x="700" y="162" width="236" height="76" rx="12"/>

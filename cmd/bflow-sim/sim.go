@@ -681,7 +681,7 @@ func (s *sim) restart() error {
 
 // auditSettlement plays a third-party auditor: it takes the first mined
 // periodic settlement, SPV-verifies it to depth against the lab chain's
-// headers, reads the PPF payload from the commitment token (output 0), and verifies one usage leaf
+// headers, reads the MCH payload from the commitment token (output 0), and verifies one usage leaf
 // by its Merkle path against the on-chain usage root alone.
 func (s *sim) auditSettlement(c *contract.Contract) error {
 	r := s.rep
@@ -728,7 +728,7 @@ func (s *sim) auditSettlement(c *contract.Contract) error {
 	}
 	chash, _ := c.Hash()
 	r.check(p.ContractHash == chash && p.Seq == st.Seq && hex.EncodeToString(p.SummaryHash[:]) == st.SummaryHash,
-		"settlement mined with PPF payload", "txid %s at height %d (%d confirmations): 104-byte payload, contract %x, seq %d, usage root %x",
+		"settlement mined with MCH payload", "txid %s at height %d (%d confirmations): 104-byte payload, contract %x, seq %d, usage root %x",
 		short(st.Txid), proof.BlockHeight, proof.Confirmations, chash[:6], p.Seq, p.UsageRoot[:6])
 	lp, err := s.payeeStation().Prove(st.Period, leaf.DirEgress)
 	if err != nil {

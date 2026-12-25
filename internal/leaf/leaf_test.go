@@ -52,9 +52,9 @@ func bgw(topic, dst string) BgwV1 {
 
 func samples() map[string]Leaf {
 	return map[string]Leaf{
-		"usage-v1": usage("cu_lab000000001", "edge-a", "tx", DirEgress, 12345),
-		"flow5-v1": flow("link-a", 0),
-		"bgw-v1":   bgw("tm_bgw_lab", "ff3e::/16"),
+		"usage-v1":   usage("cu_lab000000001", "edge-a", "tx", DirEgress, 12345),
+		"flow5-v1":   flow("link-a", 0),
+		"gateway-v1": bgw("tm_bgw_lab", "ff3e::/16"),
 	}
 }
 

@@ -54,7 +54,7 @@ const (
 type GateConfig struct {
 	Channel  string   // channel id, hex
 	Payer    string   // payer identity key, hex (already through the strict gate)
-	Schema   string   // leaf schema: the feed lists bgw-v1 subjects as publishers
+	Schema   string   // leaf schema: the feed lists gateway-v1 subjects as publishers
 	Subjects []string // contract subjects
 	Terms    Terms
 	// Escalator is the durable path; nil records nothing and keeps the lapse

@@ -11,7 +11,7 @@ func addLeafSeeds(f *testing.F) {
 	}
 	f.Add([]byte(`{}`))
 	f.Add([]byte(`{"schema":"usage-v1"}`))
-	f.Add([]byte(`{"schema":"bgw-v1","topic":"\u0000"}`))
+	f.Add([]byte(`{"schema":"gateway-v1","topic":"\u0000"}`))
 	f.Add([]byte(`[{"schema":"flow5-v1"}]`))
 }
 

@@ -136,7 +136,7 @@ func exampleContract(args []string) int {
 	fs := flag.NewFlagSet("bflow-sim contract", flag.ExitOnError)
 	payer := fs.String("payer-lab-key", "payer", "payer lab key label")
 	payee := fs.String("payee-lab-key", "payee", "payee lab key label")
-	schema := fs.String("schema", contract.SchemaUsageV1, "leaf schema: usage-v1, flow5-v1 or bgw-v1")
+	schema := fs.String("schema", contract.SchemaUsageV1, "leaf schema: usage-v1, flow5-v1 or gateway-v1")
 	subject := fs.String("subject", "cu_lab000000001", "the metered subject")
 	interval := fs.Uint64("interval", 60, "period in seconds")
 	in := fs.Duration("in", 0, "effective this long from now, in whole seconds (default: the next whole minute)")

@@ -60,7 +60,7 @@ func bgwBinaries(t *testing.T) (router, pub string) {
 // fund, mint: a home with a proven sheet, on any test chain; the router
 // runs -trust-any-root, so its chain's headers are not needed), and the
 // home's identity key: the publisher key of every batch bgw-pub writes, so
-// the payer key of a bgw-v1 channel that pays for them. The run spends the
+// the payer key of a gateway-v1 channel that pays for them. The run spends the
 // home's stamps (about four a second), or skips when it is not set.
 func bgwHome(t *testing.T) (string, *ec.PrivateKey) {
 	t.Helper()
@@ -180,7 +180,7 @@ func feedState(feedURL, subject string) enforce.Action {
 
 // channelState reads one channel's entry from the feed document, as the
 // router's door reads it: its state, when its payer is payer and its schema
-// bgw-v1, else "" (the door refuses it).
+// gateway-v1, else "" (the door refuses it).
 func channelState(feedURL, channel, payer string) enforce.Action {
 	resp, err := http.Get(feedURL)
 	if err != nil {
@@ -249,7 +249,7 @@ func runBgwSeam(t *testing.T, byChannel bool) {
 		t.Fatal(err)
 	}
 
-	// The contract: bgw-v1, bound mode (a key holder and an edge agent),
+	// The contract: gateway-v1, bound mode (a key holder and an edge agent),
 	// the publisher pays for itself. Periods align with the router's.
 	now := time.Now
 	c := summary.ExampleContract("seam bgw", contract.SchemaBgwV1, []string{pubHex}, []string{contract.DirEgress})
