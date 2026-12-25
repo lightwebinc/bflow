@@ -327,6 +327,8 @@ type Station struct {
 	// pendingSeen: the payer's pending COMMITMENT was already pending at a
 	// step (it is resent from the next step until answered).
 	pendingSeen bool
+	// behindSteps counts consecutive steps taken while behind (payer).
+	behindSteps int
 	// reSent: payer, when the re-anchor's message on file was last sent.
 	reSent time.Time
 	// watchSent: payee, when the re-anchor settlement being followed to
@@ -1212,10 +1214,15 @@ func (s *Station) reconcileLocked(ctx context.Context) {
 	for s.reconcileNextLocked() {
 		did = true
 	}
-	_, behind := s.snap.Own[s.rec.Last()+1]
-	if did && !behind && s.role == contract.RolePayer {
+	if did && !s.behindLocked() && s.role == contract.RolePayer {
 		s.commitLocked(ctx, "reconciled")
 	}
+}
+
+// behindLocked reports whether an own summary waits for the peer's.
+func (s *Station) behindLocked() bool {
+	_, ok := s.snap.Own[s.rec.Last()+1]
+	return ok
 }
 
 // reconcileNextLocked reconciles the next period if both summaries are held.
