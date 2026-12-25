@@ -57,12 +57,6 @@ type TeeStats struct {
 // interval_sec.
 var ErrTeePeriod = fmt.Errorf("%w: record period is not aligned to the contract interval_sec", ErrTee)
 
-// teeSource is the last meter epoch and cumulative seen from one source.
-type teeSource struct {
-	epoch int64
-	cum   uint64
-}
-
 // UsageTee is an Adapter over the aggregator's usage tee. It holds its
 // cursor and the journal's generation in memory: a new generation (an
 // aggregator restart) re-reads from the start of the new journal, and the
@@ -81,9 +75,6 @@ type UsageTee struct {
 	// alarmed is the misalignment last reported ("": none), so a poll
 	// returns ErrTeePeriod once per change, not once per record.
 	alarmed string
-	// sources holds each source's last epoch and cumulative, to tell an
-	// aligned partial period at a meter epoch or reset.
-	sources map[string]teeSource
 }
 
 // checkTeeURL allows plain http on loopback or https anywhere.
@@ -127,7 +118,7 @@ func NewUsageTee(cfg UsageTeeConfig) (*UsageTee, error) {
 		cl = &cc
 	}
 	cl.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }
-	t := &UsageTee{cfg: cfg, base: base, client: cl, sources: map[string]teeSource{}}
+	t := &UsageTee{cfg: cfg, base: base, client: cl}
 	if len(c.Arrangement.Subjects) == 1 {
 		t.consumer = c.Arrangement.Subjects[0]
 	}
@@ -261,12 +252,6 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 		if !ok {
 			continue
 		}
-		// Track every record of the source, stamped or not, so an epoch
-		// change is seen whichever path the consumer was on.
-		key := r.Subject + "\x00" + w.EdgeID
-		prev, seen := t.sources[key]
-		fresh := !seen || prev.epoch != w.Epoch || w.BytesTotal < prev.cum
-		t.sources[key] = teeSource{epoch: w.Epoch, cum: w.BytesTotal}
 		switch w.ChannelID {
 		case channel:
 		case "":
@@ -276,7 +261,7 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 			t.stats.OtherChannel++
 			continue
 		}
-		if why := misaligned(r.PeriodStart, r.PeriodEnd, want, fresh); why != "" {
+		if why := misaligned(r.PeriodStart, r.PeriodEnd, want, w.Fresh); why != "" {
 			t.stats.Refused++
 			t.stats.PeriodMismatch++
 			bad = why

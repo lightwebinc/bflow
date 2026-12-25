@@ -264,6 +264,13 @@ func teeRec(n int, ch string, epoch, cum int, start, end string) map[string]any 
 	return m
 }
 
+// fresh marks a tee record as the listener's first after a start, epoch
+// change or reset.
+func fresh(m map[string]any) map[string]any {
+	m["fresh"] = true
+	return m
+}
+
 func newTestTee(t *testing.T, recs ...map[string]any) (*UsageTee, *fakeTee) {
 	t.Helper()
 	ft := &fakeTee{token: "tk", recs: recs}
@@ -319,10 +326,10 @@ func TestUsageTeeAlignment(t *testing.T) {
 	}
 	ch := c.ChannelID
 	tee, ft := newTestTee(t,
-		teeRec(1, ch, 1, 10, "2026-09-28T00:00:20Z", "2026-09-28T00:01:00Z"), // partial, first of epoch 1
-		teeRec(2, ch, 1, 20, "2026-09-28T00:01:00Z", "2026-09-28T00:02:00Z"), // aligned full
-		teeRec(3, ch, 2, 10, "2026-09-28T00:02:30Z", "2026-09-28T00:03:00Z"), // partial after epoch change
-		teeRec(4, ch, 2, 20, "2026-09-28T00:03:00Z", "2026-09-28T00:04:00Z"), // aligned full
+		fresh(teeRec(1, ch, 1, 10, "2026-09-28T00:00:20Z", "2026-09-28T00:01:00Z")), // partial, first of epoch 1
+		teeRec(2, ch, 1, 20, "2026-09-28T00:01:00Z", "2026-09-28T00:02:00Z"),        // aligned full
+		fresh(teeRec(3, ch, 2, 10, "2026-09-28T00:02:30Z", "2026-09-28T00:03:00Z")), // partial after epoch change
+		teeRec(4, ch, 2, 20, "2026-09-28T00:03:00Z", "2026-09-28T00:04:00Z"),        // aligned full
 	)
 	got, err := tee.Poll(context.Background())
 	if err != nil || len(got) != 4 || tee.Stats().PeriodMismatch != 0 {
@@ -344,8 +351,8 @@ func TestUsageTeeAlignment(t *testing.T) {
 	if got, err = tee.Poll(context.Background()); err != nil || len(got) != 0 || tee.Stats().PeriodMismatch != 2 {
 		t.Fatalf("repeat: %d %v %+v", len(got), err, tee.Stats())
 	}
-	// A partial after the cumulative fell (same epoch) counts.
-	add(teeRec(7, ch, 2, 10, "2026-09-28T00:06:40Z", "2026-09-28T00:07:00Z"))
+	// A partial marked fresh after a counter reset (same epoch) counts.
+	add(fresh(teeRec(7, ch, 2, 10, "2026-09-28T00:06:40Z", "2026-09-28T00:07:00Z")))
 	if got, err = tee.Poll(context.Background()); err != nil || len(got) != 1 {
 		t.Fatalf("partial after reset: %d %v", len(got), err)
 	}
@@ -422,6 +429,20 @@ func TestUsageTeeQuietPeriods(t *testing.T) {
 	}
 }
 
+// TestUsageTeeFreshFlag: an unaligned-start partial counts only when the
+// listener marks it fresh; bflow does not infer freshness.
+func TestUsageTeeFreshFlag(t *testing.T) {
+	ch := usageContract().ChannelID
+	tee, _ := newTestTee(t, fresh(teeRec(1, ch, 1, 10, "2026-09-28T00:00:20Z", "2026-09-28T00:01:00Z")))
+	if got, err := tee.Poll(context.Background()); err != nil || len(got) != 1 {
+		t.Fatalf("fresh: %d %v", len(got), err)
+	}
+	tee, _ = newTestTee(t, teeRec(1, ch, 1, 10, "2026-09-28T00:00:20Z", "2026-09-28T00:01:00Z"))
+	if got, err := tee.Poll(context.Background()); !errors.Is(err, ErrTeePeriod) || len(got) != 0 {
+		t.Fatalf("not fresh: %d %v", len(got), err)
+	}
+}
+
 // TestUsageTeeFinalPartial: a last record that starts aligned and ends at
 // shutdown, short of the interval, counts.
 func TestUsageTeeFinalPartial(t *testing.T) {
@@ -429,7 +450,7 @@ func TestUsageTeeFinalPartial(t *testing.T) {
 	tee, _ := newTestTee(t,
 		teeRec(1, ch, 1, 10, "2026-09-28T00:00:00Z", "2026-09-28T00:01:00Z"),
 		teeRec(2, ch, 1, 20, "2026-09-28T00:01:00Z", "2026-09-28T00:01:25Z"),
-		teeRec(3, ch, 2, 10, "2026-09-28T00:01:40Z", "2026-09-28T00:02:00Z"),
+		fresh(teeRec(3, ch, 2, 10, "2026-09-28T00:01:40Z", "2026-09-28T00:02:00Z")),
 	)
 	got, err := tee.Poll(context.Background())
 	if err != nil || len(got) != 3 || tee.Stats().PeriodMismatch != 0 {
