@@ -77,24 +77,24 @@ schedule every contract from that neighbor must pin. The host's admission
 refuses a proposal from a key that is not a neighbor (`not_a_neighbor`),
 a discipline that is not the relation's (`discipline_not_for_relation`),
 another schedule (`rate_not_for_relation`), and a second open net-settle
-channel from one neighbor (`neighbor_has_open_net_channel`), so the paid
-half pairs with the payer half by the neighbor's key without ambiguity,
-again after a restart. Each channel keeps its own lock, state file, gate
-and ledger: one neighbor's step error is reported under its name and the
-others still step, and one neighbor's lapse throttles only that neighbor
-(the feed is by payer, and each neighbor pays with its own key). A paid
-half that closes alone stays paired while the attached payer half's
-ledger has a period not final (its close and last periods complete on
-it: a net-settle paid half closes only with its payer half,
-`Sovereign.closeIfPaid`, and a period still sent or awaiting its proof
-then finishes on that link); once that ledger is final and the neighbor
-opens a new net channel, it pairs without a restart. A paid half is
-paired only as the neighbor's one open net channel, never one of several
-that could mirror. A new net channel whose period terms differ from the
-attached, open payer half's is refused at the door
-(`terms_not_mirror_of_payer_half`). The host steps one link per
-neighbor, so `Host.Attach` refuses to replace a payer half whose ledger
-is not final: changing channels is close, wait until final, start new.
+channel from one neighbor (`neighbor_has_open_net_channel`). It also
+refuses any new net channel from a neighbor while the attached payer half
+for that neighbor, open or closed, has a ledger not final
+(`previous_channel_not_settled`): one channel per neighbor at a time. The
+payer half records the id of the paid half it pairs with (`net_paid` in
+its state file) at the first pairing; after a restart it pairs with that
+channel only, never a newer one. With no id recorded, it pairs only when
+exactly one open net channel exists for the neighbor. Each channel keeps
+its own lock, state file, gate and ledger: one neighbor's step error is
+reported under its name and the others still step, and one neighbor's
+lapse throttles only that neighbor (the feed is by payer, and each
+neighbor pays with its own key). A net-settle paid half closes only with
+its payer half (`Sovereign.closeIfPaid`), so a period still sent or
+awaiting its proof finishes on that pair. A new net channel whose period
+terms differ from the attached, open payer half's is refused at the door
+(`terms_not_mirror_of_payer_half`). `Host.Attach` refuses to replace a
+payer half whose ledger is not final: changing channels is close, wait
+until final, then attach a new half and admit the neighbor's new channel.
 One neighbor's net steps run one at a time.
 
 ## Stations

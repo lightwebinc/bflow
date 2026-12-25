@@ -591,6 +591,10 @@ type snapshot struct {
 	// settle_blocks*(1+stale_windows)+netBury above its own start (netRec
 	// GiveFrom) is final unsettled.
 	NetEnd *netEnd `json:"net_end,omitempty"`
+	// NetPaid: a net-settle payer half run by a Host, the channel id of the
+	// paid half it is paired with. Set once, at the first pairing, and kept:
+	// after a restart the half pairs with that channel only.
+	NetPaid string `json:"net_paid,omitempty"`
 }
 
 func newSnapshot() snapshot {

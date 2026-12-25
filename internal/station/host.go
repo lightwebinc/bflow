@@ -71,7 +71,6 @@ type hostNeighbor struct {
 	Neighbor
 	key  string
 	pays *Station // this station pays the neighbor (net-settle only)
-	paid string   // channel id of the paired paid half (net-settle)
 	// stepMu serializes this neighbor's net steps (StepNeighbor).
 	stepMu sync.Mutex
 	err    error // the last step's error
@@ -99,6 +98,7 @@ const (
 	RefuseRate            = "rate_not_for_relation"
 	RefuseNeighborHasOpen = "neighbor_has_open_net_channel"
 	RefuseTermsNotMirror  = "terms_not_mirror_of_payer_half"
+	RefuseNotSettled      = "previous_channel_not_settled"
 )
 
 // NewHost checks the neighbors and starts the payee Server (restoring every
@@ -191,6 +191,11 @@ func (h *Host) admit(c *contract.Contract) string {
 			}
 		}
 	}
+	if c.NetSettle() && pays != nil && !ledgerFinal(pays) {
+		// One channel per neighbor at a time: the attached payer half's
+		// link still has a period to settle, open or closed.
+		return RefuseNotSettled
+	}
 	if c.NetSettle() && len(h.openNet(n.key)) > 0 {
 		return RefuseNeighborHasOpen
 	}
@@ -253,32 +258,29 @@ func (h *Host) Attach(name string, pays *Station) error {
 	case n.pays != nil && n.pays != pays && !ledgerFinal(n.pays):
 		return fmt.Errorf("%w: neighbor %s: the attached half %s has periods not final; wait until the old channel settles", ErrConfig, name, n.pays.Channel())
 	}
-	if n.pays != pays {
-		n.paid = ""
-	}
 	n.pays = pays
 	return nil
 }
 
-// pair returns the neighbor's sovereign link, or ErrNotYet while the
-// neighbor has not opened its half. A paid half once paired stays paired
-// while it is open, and after it closes until the attached payer half's
-// ledger is final (the close and its last periods complete on it); then,
-// once the neighbor opens a new net channel, the payer half pairs with
-// that. A paid half is picked only as the neighbor's one open net channel
-// (admission keeps it to one): never one of several that could mirror.
+// pair returns the neighbor's sovereign link, or ErrNotYet while it
+// cannot be formed. The payer half records the paid half it is paired
+// with in its own state (NetPaid) at the first pairing and pairs with that
+// channel only from then on, after a restart too. A first pairing needs
+// exactly one open net channel from the neighbor; several are refused.
 func (h *Host) pair(n *hostNeighbor) (Sovereign, error) {
 	if n.pays == nil {
 		return Sovereign{}, fmt.Errorf("%w: no payer half attached", ErrNotYet)
 	}
+	pays := n.pays
+	pays.mu.Lock()
+	id := pays.snap.NetPaid
+	pays.mu.Unlock()
 	var paid *Station
-	if n.paid != "" {
-		paid = h.sv.Station(n.paid)
-	}
-	if paid != nil && paid.Info().Closed && len(h.openNet(n.key)) > 0 && ledgerFinal(n.pays) {
-		paid = nil // closed alone: the neighbor's new channel takes its place
-	}
-	if paid == nil {
+	if id != "" {
+		if paid = h.sv.Station(id); paid == nil {
+			return Sovereign{}, fmt.Errorf("%w: the paired channel %s is not held", ErrNotYet, short(id))
+		}
+	} else {
 		open := h.openNet(n.key)
 		switch len(open) {
 		case 0:
@@ -289,11 +291,23 @@ func (h *Host) pair(n *hostNeighbor) (Sovereign, error) {
 			return Sovereign{}, fmt.Errorf("%w: the neighbor has %d open net channels to this station", ErrConfig, len(open))
 		}
 	}
-	sv := Sovereign{Pays: n.pays, Paid: paid}
+	sv := Sovereign{Pays: pays, Paid: paid}
 	if err := sv.Check(); err != nil {
 		return Sovereign{}, err
 	}
-	n.paid = paid.Channel().String()
+	if id == "" {
+		pays.mu.Lock()
+		pays.snap.NetPaid = paid.Channel().String()
+		err := pays.durableLocked()
+		if err != nil {
+			pays.snap.NetPaid = ""
+		}
+		pays.signalLocked()
+		pays.mu.Unlock()
+		if err != nil {
+			return Sovereign{}, fmt.Errorf("record the pairing: %w", err)
+		}
+	}
 	return sv, nil
 }
 

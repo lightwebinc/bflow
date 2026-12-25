@@ -232,7 +232,11 @@ final, the daemon refuses to start (exit 2) with a message to wait until
 that channel settles; only the directory of `pays.state` is scanned, and
 paths are compared with symbolic links resolved, so a link to
 `pays.state` is `pays.state`. The host refuses the same replacement in
-the library (`Host.Attach`). Each step's error is logged by neighbor; the
+the library (`Host.Attach`), and its admission refuses the neighbor's new
+net channel (`previous_channel_not_settled`) while the attached payer
+half, open or closed, has a period not final. The payer state file keeps
+the id of the paid channel it is paired with (`net_paid`), so a restart
+pairs it with that channel only. Each step's error is logged by neighbor; the
 other neighbors keep stepping. SIGINT or SIGTERM stops it (exit 0); a bad
 config exits 2. Meters are not wired: readings reach the channels through
 the meter seam.

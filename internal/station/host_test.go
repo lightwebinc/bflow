@@ -625,54 +625,143 @@ func renewed(t *testing.T, c *contract.Contract) *contract.Contract {
 	return &c2
 }
 
-// TestHostRepairAfterPaidCloses: the paid half of P1's link closes alone.
-// The pairing holds it (the close completes on it) while P1 has no other
-// net channel; X refuses a new one whose period terms differ from its own
-// payer half's, accepts a mirror, and, once its payer half's ledger is
-// final, pairs its payer half with that without a restart. Neighbors lists only the open channel.
-func TestHostRepairAfterPaidCloses(t *testing.T) {
+// TestHostOneChannelAtATime: while X's payer half to P1 has a period not
+// final, open or closed, X refuses any new net channel from P1
+// (previous_channel_not_settled); the pairing is recorded in the payer
+// half's state and does not move to another channel. Once the ledger is
+// final, a new channel is admitted (and refused when its terms do not
+// mirror an open payer half). Two open net channels from one neighbor are
+// never paired.
+func TestHostOneChannelAtATime(t *testing.T) {
 	t.Parallel()
 	s := newStar(t, nil)
-	old := s.in["p1"].paid(t)
-	old.mu.Lock()
-	old.snap.Closed = true
-	old.mu.Unlock()
-	if sv, ok := s.x.h.Link("p1"); !ok || sv.Paid != old {
-		t.Fatal("the closed paid half is no longer paired while no other is open")
+	pays, old := s.out["p1"].payer, s.in["p1"].paid(t)
+	pays.mu.Lock()
+	rec := pays.snap.NetPaid
+	pays.mu.Unlock()
+	if rec != old.Channel().String() {
+		t.Fatalf("pairing on file %q, want %s", rec, old.Channel())
 	}
 	d := s.p["p1"].d
+	setNet := func(st *Station, open bool) {
+		st.mu.Lock()
+		st.snap.Net = nil
+		if open {
+			st.snap.Net = map[uint64]*netRec{1: {Period: 1, State: netAwait}}
+		}
+		st.mu.Unlock()
+	}
+	setClosed := func(st *Station, closed bool) {
+		st.mu.Lock()
+		st.snap.Closed = closed
+		st.mu.Unlock()
+	}
+	for _, closed := range []bool{false, true} {
+		setClosed(pays, closed)
+		setClosed(old, closed)
+		setNet(pays, true)
+		if _, got, why := s.propose(s.x.h, d, renewed(t, s.in["p1"].c), nil); got != StatusRejected || why != RefuseNotSettled {
+			t.Fatalf("closed %v, ledger not final: %s %q", closed, got, why)
+		}
+	}
+	setNet(pays, false)
 	bad := renewed(t, s.in["p1"].c)
 	bad.Settlement.IntervalSec *= 2
+	setClosed(pays, false)
 	if _, got, why := s.propose(s.x.h, d, bad, nil); got != StatusRejected || why != RefuseTermsNotMirror {
 		t.Fatalf("terms not mirrored: %s %q", got, why)
 	}
 	py, got, why := s.propose(s.x.h, d, renewed(t, s.in["p1"].c), nil)
 	if got != StatusAccepted {
-		t.Fatalf("mirror: %s %q", got, why)
+		t.Fatalf("mirror, ledger final: %s %q", got, why)
 	}
-	// While the attached payer half's ledger has a period not final, the
-	// closed paid half stays paired: its last periods complete on it.
-	pays := s.out["p1"].payer
-	pays.mu.Lock()
-	pays.snap.Net = map[uint64]*netRec{1: {Period: 1, State: netAwait}}
-	pays.mu.Unlock()
 	if sv, ok := s.x.h.Link("p1"); !ok || sv.Paid != old {
-		t.Fatal("re-paired while the attached ledger is not final")
+		t.Fatal("the pairing moved off the channel on file")
 	}
-	pays.mu.Lock()
-	pays.snap.Net = nil
-	pays.mu.Unlock()
-	if err := s.x.h.StepNeighbor(s.ctx, "p1"); err != nil {
+	// A payer half with no pairing on file and two open net channels from
+	// the neighbor pairs with neither.
+	setClosed(old, false)
+	pc := s.out["p1"].pcfg
+	pc.Contract, pc.StatePath = renewed(t, s.out["p1"].c), ""
+	np, err := NewPayer(pc)
+	if err != nil {
 		t.Fatal(err)
 	}
-	sv, ok := s.x.h.Link("p1")
-	if !ok || sv.Paid.Channel() != py.Channel() {
-		t.Fatalf("not paired with the new channel: %v", ok)
+	h := s.x.h
+	h.mu.Lock()
+	h.byName["p1"].pays = np
+	_, perr := h.pair(h.byName["p1"])
+	h.mu.Unlock()
+	if !errors.Is(perr, ErrConfig) || !strings.Contains(perr.Error(), "2 open net channels") {
+		t.Fatalf("two open channels: %v", perr)
 	}
-	for _, v := range s.x.h.Neighbors() {
-		if v.Name == "p1" && (len(v.Paid) != 1 || v.Paid[0] != py.Channel().String()) {
-			t.Fatalf("p1's open channels: %v", v.Paid)
+	_ = py
+}
+
+// TestHostRestartKeepsPairing: P1's period-1 payment is not mined when both
+// stations close the link (P1: sent, X: awaiting the proof). P1's new
+// channel is refused while X's ledger is not final. After a restart of
+// every process through NewHost and Restore, the old halves pair again
+// (from the pairing on file), the payment is mined and period 1 settles
+// on both; then P1's new channel is admitted.
+func TestHostRestartKeepsPairing(t *testing.T) {
+	t.Parallel()
+	s := newStar(t, nil)
+	p1in := s.in["p1"].payer
+	p1in.mu.Lock()
+	p1in.cfg.Policy.MineOnBroadcast = false
+	p1in.mu.Unlock()
+	s.next(map[string]uint64{"link-p1-x": 900_000}, 1_000_000)
+	x, _ := s.x.h.Link("p1")
+	q, _ := s.p["p1"].h.Link("x")
+	for _, sv := range []Sovereign{x, q} {
+		if err := sv.Close(s.ctx, "change"); err != nil {
+			t.Fatal(err)
 		}
+	}
+	s.next(map[string]uint64{}, 1_000_000)
+	state := func(sv Sovereign) string {
+		sv.Pays.mu.Lock()
+		defer sv.Pays.mu.Unlock()
+		if r := sv.Pays.snap.Net[1]; r != nil {
+			return r.State
+		}
+		return ""
+	}
+	if !x.Pays.Info().Closed || !q.Pays.Info().Closed || state(x) != netAwait || state(q) != netSent {
+		t.Fatalf("closed %v %v, X %q, P1 %q", x.Pays.Info().Closed, q.Pays.Info().Closed, state(x), state(q))
+	}
+	oldPaid := x.Paid.Channel()
+	if _, got, why := s.propose(s.x.h, s.p["p1"].d, renewed(t, s.in["p1"].c), nil); got != StatusRejected || why != RefuseNotSettled {
+		t.Fatalf("new channel before settling: %s %q", got, why)
+	}
+	s.restart()
+	x, ok := s.x.h.Link("p1")
+	if !ok || x.Paid.Channel() != oldPaid || state(x) != netAwait {
+		t.Fatalf("after the restart: paired %v, %q", ok, state(x))
+	}
+	if _, err := s.chain.Mine(); err != nil {
+		t.Fatal(err)
+	}
+	q, _ = s.p["p1"].h.Link("x")
+	for i := 0; i < 20 && (!LedgerFinal(x.Pays) || !LedgerFinal(q.Pays)); i++ {
+		s.mine(1)
+	}
+	for _, sv := range []Sovereign{x, q} {
+		sv.Pays.mu.Lock()
+		var st string
+		for _, r := range sv.Pays.snap.NetDone {
+			if r.Period == 1 {
+				st = r.State
+			}
+		}
+		sv.Pays.mu.Unlock()
+		if st != netSettled {
+			t.Fatalf("period 1: %q", st)
+		}
+	}
+	if _, got, why := s.propose(s.x.h, s.p["p1"].d, renewed(t, s.in["p1"].c), nil); got != StatusAccepted {
+		t.Fatalf("new channel once settled: %s %q", got, why)
 	}
 }
 
@@ -812,8 +901,18 @@ func TestHostStepErrors(t *testing.T) {
 	h.mu.Lock()
 	n := h.byName["p1"]
 	keep := n.pays
-	n.pays = s.out["p2"].payer // not the mirror of P1's half
+	other := s.out["p2"].payer
+	n.pays = other // not the mirror of P1's half
 	h.mu.Unlock()
+	other.mu.Lock()
+	keepPaid := other.snap.NetPaid
+	other.snap.NetPaid = s.in["p1"].paid(t).Channel().String()
+	other.mu.Unlock()
+	defer func() {
+		other.mu.Lock()
+		other.snap.NetPaid = keepPaid
+		other.mu.Unlock()
+	}()
 	if err := h.Step(s.ctx); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "neighbor p1") {
 		t.Fatalf("Step: %v", err)
 	}
