@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -72,6 +73,9 @@ type UsageTee struct {
 	cursor   uint64
 	gen      uint64
 	stats    TeeStats
+	// require, when set, checks the tee's declared counts on every read;
+	// its error refuses the read (SetRequire).
+	require func(counts []string, declared bool) error
 	// alarmed is the misalignment last reported ("": none), so a poll
 	// returns ErrTeePeriod once per change, not once per record.
 	alarmed string
@@ -125,14 +129,33 @@ func NewUsageTee(cfg UsageTeeConfig) (*UsageTee, error) {
 	return t, nil
 }
 
+// SetRequire installs a check of the tee's declared counts, run on every
+// read: an error refuses the read, so no reading passes a counter that does
+// not count what the contract prices.
+func (t *UsageTee) SetRequire(f func(counts []string, declared bool) error) { t.require = f }
+
+// ReadCounts reads the tee's declared counts without reading records or
+// moving the cursor.
+func (t *UsageTee) ReadCounts(ctx context.Context) ([]string, bool, error) {
+	pr, err := t.fetchLimit(ctx, math.MaxUint64, 1)
+	if err != nil {
+		return nil, false, err
+	}
+	return pr.Counts, pr.HasCounts, nil
+}
+
 // Stats returns the counters.
 func (t *UsageTee) Stats() TeeStats { return t.stats }
 
 func (t *UsageTee) fetch(ctx context.Context, since uint64) (*PullResponse, error) {
+	return t.fetchLimit(ctx, since, MaxPullRecords)
+}
+
+func (t *UsageTee) fetchLimit(ctx context.Context, since uint64, limit int) (*PullResponse, error) {
 	u := *t.base
 	q := url.Values{}
 	q.Set("since", strconv.FormatUint(since, 10))
-	q.Set("limit", strconv.Itoa(MaxPullRecords))
+	q.Set("limit", strconv.Itoa(limit))
 	if t.consumer != "" {
 		q.Set("consumer", t.consumer)
 	}
@@ -166,6 +189,11 @@ func (t *UsageTee) fetch(ctx context.Context, since uint64) (*PullResponse, erro
 	if pr.Cursor < since && len(pr.Usage) > 0 {
 		return nil, fmt.Errorf("%w: cursor %d behind %d", ErrTee, pr.Cursor, since)
 	}
+	if t.require != nil {
+		if err := t.require(pr.Counts, pr.HasCounts); err != nil {
+			return nil, err
+		}
+	}
 	return pr, nil
 }
 
@@ -192,6 +220,18 @@ func (t *UsageTee) decode(b []byte) (*PullResponse, error) {
 	if g, ok := v.Get("generation"); ok {
 		if pr.Generation, err = g.Uint64(); err != nil {
 			return nil, fmt.Errorf("%w: generation: %v", ErrWire, err)
+		}
+	}
+	if cv, ok := v.Get("counts"); ok {
+		if cv.Kind != canon.Array || len(cv.Elems) > maxCounts {
+			return nil, fmt.Errorf("%w: counts is not an array of at most %d", ErrWire, maxCounts)
+		}
+		pr.HasCounts = true
+		for _, e := range cv.Elems {
+			if e.Kind != canon.String || len(e.Text) > 16 {
+				return nil, fmt.Errorf("%w: counts member", ErrWire)
+			}
+			pr.Counts = append(pr.Counts, e.Text)
 		}
 	}
 	u, ok := v.Get("usage")
@@ -291,6 +331,9 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 	}
 	return out, nil
 }
+
+// maxCounts bounds a tee's declared counts.
+const maxCounts = 8
 
 // MaxTeeSplit bounds how many whole periods one late record may cover.
 const MaxTeeSplit = 64

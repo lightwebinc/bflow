@@ -70,6 +70,11 @@ type PullResponse struct {
 	Usage      []UsageWire `json:"usage"`
 	Cursor     uint64      `json:"cursor"`
 	Generation uint64      `json:"generation"`
+	// Counts is a consumer receive counter's declared capability (rxmeter
+	// "counts": bytes, packets, txs, classes); HasCounts is false when the
+	// tee declares none (the site aggregator's).
+	Counts    []string `json:"counts,omitempty"`
+	HasCounts bool     `json:"-"`
 }
 
 // Bounds on listener input, checked before a record is decoded.
