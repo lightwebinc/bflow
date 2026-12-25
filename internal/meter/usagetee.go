@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/internal/leaf"
@@ -37,7 +38,24 @@ var ErrTee = errors.New("meter: usage tee")
 // TeeStats are a usage tee adapter's counters.
 type TeeStats struct {
 	Polls, Records, Refused, GenerationResets uint64
+	// PeriodMismatch counts records refused because their period is not
+	// aligned to the contract's interval_sec (ErrTeePeriod).
+	PeriodMismatch uint64
+	// Unstamped counts records with no channel_id (the consumer was on the
+	// ordinary path that period, billed on its statement); OtherChannel
+	// counts records stamped with another channel. Both are skipped.
+	Unstamped, OtherChannel uint64
+	// Split counts late records covering several whole periods, each
+	// split evenly across them.
+	Split uint64
 }
+
+// ErrTeePeriod marks tee records whose period is not aligned to the
+// contract's interval_sec (the accepted shapes are listed at misaligned).
+// The payee reconciles per contract period, so every such period would
+// dispute. The listener's -meter-period must equal the contract's
+// interval_sec.
+var ErrTeePeriod = fmt.Errorf("%w: record period is not aligned to the contract interval_sec", ErrTee)
 
 // UsageTee is an Adapter over the aggregator's usage tee. It holds its
 // cursor and the journal's generation in memory: a new generation (an
@@ -54,6 +72,9 @@ type UsageTee struct {
 	cursor   uint64
 	gen      uint64
 	stats    TeeStats
+	// alarmed is the misalignment last reported ("": none), so a poll
+	// returns ErrTeePeriod once per change, not once per record.
+	alarmed string
 }
 
 // checkTeeURL allows plain http on loopback or https anywhere.
@@ -216,17 +237,148 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 	if pr.Cursor > t.cursor {
 		t.cursor = pr.Cursor
 	}
+	want := t.cfg.Contract.Period()
+	channel := t.cfg.Contract.ChannelID
 	var out []Reading
+	var bad string
 	for i := range pr.Usage {
 		t.stats.Records++
-		r, ok, err := t.cfg.Map(&pr.Usage[i], pr.Generation)
+		w := &pr.Usage[i]
+		r, ok, err := t.cfg.Map(w, pr.Generation)
 		if err != nil {
 			t.stats.Refused++
 			continue
 		}
-		if ok {
-			out = append(out, r)
+		if !ok {
+			continue
 		}
+		switch w.ChannelID {
+		case channel:
+		case "":
+			t.stats.Unstamped++
+			continue
+		default:
+			t.stats.OtherChannel++
+			continue
+		}
+		if why := misaligned(r.PeriodStart, r.PeriodEnd, want, w.Fresh); why != "" {
+			t.stats.Refused++
+			t.stats.PeriodMismatch++
+			bad = why
+			continue
+		}
+		if k := int(r.PeriodEnd.Sub(r.PeriodStart) / want); k > 1 {
+			// A late tick: whole periods in one record, split evenly so
+			// each contract period gets its share.
+			parts, err := t.splitPeriods(w, k, pr.Generation)
+			if err != nil {
+				t.stats.Refused++
+				continue
+			}
+			t.stats.Split++
+			out = append(out, parts...)
+			continue
+		}
+		out = append(out, r)
+	}
+	switch {
+	case bad != "" && bad != t.alarmed:
+		t.alarmed = bad
+		return out, fmt.Errorf("%w: %s, contract interval_sec %d (%s); records refused (set the listener -meter-period to the contract interval)",
+			ErrTeePeriod, bad, uint64(want/time.Second), want)
+	case bad == "" && len(out) > 0:
+		t.alarmed = "" // aligned again: a later misalignment alarms anew
+	}
+	return out, nil
+}
+
+// MaxTeeSplit bounds how many whole periods one late record may cover.
+const MaxTeeSplit = 64
+
+// misaligned returns why a record's period is not aligned to interval, or
+// "". It accepts:
+//   - a full period: start and end aligned, one interval long;
+//   - whole periods from a late tick: start and end aligned, a multiple of
+//     the interval up to MaxTeeSplit (the caller splits it);
+//   - a partial first period at a meter epoch or reset (fresh): start not
+//     aligned, end aligned, shorter than the interval;
+//   - a final partial period at shutdown: start aligned, end not aligned,
+//     shorter than the interval. Whether it is the source's last record
+//     is not known at read time, so any such record is accepted.
+func misaligned(start, end time.Time, interval time.Duration, fresh bool) string {
+	if interval <= 0 {
+		return "contract has no interval"
+	}
+	aligned := func(at time.Time) bool { return at.UnixNano()%int64(interval) == 0 }
+	got := end.Sub(start)
+	as, ae := aligned(start), aligned(end)
+	switch {
+	case got <= 0:
+		return fmt.Sprintf("record period %s", got)
+	case as && ae && got%interval == 0 && got/interval <= MaxTeeSplit:
+		return ""
+	case as && ae:
+		return fmt.Sprintf("record period %s", got)
+	case as && got < interval:
+		return "" // final partial at shutdown
+	case !as && ae && got < interval && fresh:
+		return ""
+	case !as && ae && got < interval:
+		return fmt.Sprintf("record partial period %s with no meter epoch change", got)
+	case !ae && !as:
+		return fmt.Sprintf("record period_start %s and period_end %s not aligned",
+			start.UTC().Format(time.RFC3339Nano), end.UTC().Format(time.RFC3339Nano))
+	}
+	return fmt.Sprintf("record period %s", got)
+}
+
+// splitPeriods maps a record covering k whole periods as k records, one per
+// period, with the deltas split evenly (the remainder in the last) and each
+// cumulative as it stood at that period's end.
+func (t *UsageTee) splitPeriods(w *UsageWire, k int, gen uint64) ([]Reading, error) {
+	start, err := parseWireTime(w.PeriodStart)
+	if err != nil {
+		return nil, err
+	}
+	end, err := parseWireTime(w.PeriodEnd)
+	if err != nil {
+		return nil, err
+	}
+	step := end.Sub(start) / time.Duration(k)
+	share := func(total uint64, j int) uint64 {
+		return total*uint64(j+1)/uint64(k) - total*uint64(j)/uint64(k)
+	}
+	// rest is what parts after j still add, so part j's cumulative is the
+	// record's cumulative less it.
+	rest := func(total uint64, j int) uint64 { return total - total*uint64(j+1)/uint64(k) }
+	out := make([]Reading, 0, k)
+	for j := 0; j < k; j++ {
+		p := *w
+		p.PeriodStart = start.Add(time.Duration(j) * step).UTC().Format(time.RFC3339Nano)
+		p.PeriodEnd = start.Add(time.Duration(j+1) * step).UTC().Format(time.RFC3339Nano)
+		if w.RecordID != "" {
+			p.RecordID = fmt.Sprintf("%s/%d", w.RecordID, j)
+		}
+		p.Bytes, p.BytesTotal = share(w.Bytes, j), w.BytesTotal-rest(w.Bytes, j)
+		p.Packets, p.PacketsTotal = share(w.Packets, j), w.PacketsTotal-rest(w.Packets, j)
+		p.Txs, p.TxsTotal = share(w.Txs, j), w.TxsTotal-rest(w.Txs, j)
+		p.IngressBytes, p.IngressBytesTotal = share(w.IngressBytes, j), w.IngressBytesTotal-rest(w.IngressBytes, j)
+		p.IngressPackets, p.IngressPacketsTotal = share(w.IngressPackets, j), w.IngressPacketsTotal-rest(w.IngressPackets, j)
+		p.IngressTxs, p.IngressTxsTotal = share(w.IngressTxs, j), w.IngressTxsTotal-rest(w.IngressTxs, j)
+		if w.Classes != nil {
+			p.Classes = make(map[string]ClassVolume, len(w.Classes))
+			for name, cv := range w.Classes {
+				p.Classes[name] = ClassVolume{Bytes: share(cv.Bytes, j), Packets: share(cv.Packets, j), Txs: share(cv.Txs, j)}
+			}
+		}
+		r, ok, err := t.cfg.Map(&p, gen)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: split part %d not mapped", ErrTee, j)
+		}
+		out = append(out, r)
 	}
 	return out, nil
 }

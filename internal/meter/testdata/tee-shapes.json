@@ -1,0 +1,167 @@
+{
+  "comment": "Channel tee shape vectors: bflow internal/meter misaligned(start, end, interval, fresh) and rating usage misaligned (a verbatim port). fresh is the record's own \"fresh\" flag, written by the listener on a consumer's first record after process start, an epoch change or a counter reset; neither side infers it. Identical copies in bflow internal/meter/testdata and 1bsv-ops services/rating/usage/testdata; change both. accept: misaligned returns \"\"; reason: a substring of the refusal.",
+  "vectors": [
+    {
+      "name": "full period",
+      "start": "2026-09-28T00:00:00Z",
+      "end": "2026-09-28T00:01:00Z",
+      "interval_sec": 60,
+      "fresh": false,
+      "accept": true
+    },
+    {
+      "name": "full period, fresh",
+      "start": "2026-09-28T00:00:00Z",
+      "end": "2026-09-28T00:01:00Z",
+      "interval_sec": 60,
+      "fresh": true,
+      "accept": true
+    },
+    {
+      "name": "two whole periods, late tick",
+      "start": "2026-09-28T00:00:00Z",
+      "end": "2026-09-28T00:02:00Z",
+      "interval_sec": 60,
+      "fresh": false,
+      "accept": true
+    },
+    {
+      "name": "64 whole periods, MaxTeeSplit",
+      "start": "2026-09-28T00:00:00Z",
+      "end": "2026-09-28T01:04:00Z",
+      "interval_sec": 60,
+      "fresh": false,
+      "accept": true
+    },
+    {
+      "name": "65 whole periods, past MaxTeeSplit",
+      "start": "2026-09-28T00:00:00Z",
+      "end": "2026-09-28T01:05:00Z",
+      "interval_sec": 60,
+      "fresh": false,
+      "accept": false,
+      "reason": "record period 1h5m0s"
+    },
+    {
+      "name": "final partial at shutdown",
+      "start": "2026-09-28T00:01:00Z",
+      "end": "2026-09-28T00:01:23Z",
+      "interval_sec": 60,
+      "fresh": false,
+      "accept": true
+    },
+    {
+      "name": "final partial at shutdown, fresh",
+      "start": "2026-09-28T00:01:00Z",
+      "end": "2026-09-28T00:01:23Z",
+      "interval_sec": 60,
+      "fresh": true,
+      "accept": true
+    },
+    {
+      "name": "final partial, sub-second",
+      "start": "2026-09-28T00:01:00Z",
+      "end": "2026-09-28T00:01:00.5Z",
+      "interval_sec": 60,
+      "fresh": false,
+      "accept": true
+    },
+    {
+      "name": "aligned start, longer than a period, end not aligned",
+      "start": "2026-09-28T00:01:00Z",
+      "end": "2026-09-28T00:02:30Z",
+      "interval_sec": 60,
+      "fresh": false,
+      "accept": false,
+      "reason": "record period 1m30s"
+    },
+    {
+      "name": "partial first period after an epoch change",
+      "start": "2026-09-28T00:00:20Z",
+      "end": "2026-09-28T00:01:00Z",
+      "interval_sec": 60,
+      "fresh": true,
+      "accept": true
+    },
+    {
+      "name": "partial first period, no epoch change",
+      "start": "2026-09-28T00:00:20Z",
+      "end": "2026-09-28T00:01:00Z",
+      "interval_sec": 60,
+      "fresh": false,
+      "accept": false,
+      "reason": "with no meter epoch change"
+    },
+    {
+      "name": "unaligned start, aligned end, longer than a period",
+      "start": "2026-09-28T00:00:20Z",
+      "end": "2026-09-28T00:02:00Z",
+      "interval_sec": 60,
+      "fresh": true,
+      "accept": false,
+      "reason": "record period 1m40s"
+    },
+    {
+      "name": "aligned at neither end",
+      "start": "2026-09-28T00:00:07Z",
+      "end": "2026-09-28T00:00:43Z",
+      "interval_sec": 60,
+      "fresh": false,
+      "accept": false,
+      "reason": "not aligned"
+    },
+    {
+      "name": "aligned at neither end, fresh",
+      "start": "2026-09-28T00:00:07Z",
+      "end": "2026-09-28T00:00:43Z",
+      "interval_sec": 60,
+      "fresh": true,
+      "accept": false,
+      "reason": "not aligned"
+    },
+    {
+      "name": "zero length",
+      "start": "2026-09-28T00:01:00Z",
+      "end": "2026-09-28T00:01:00Z",
+      "interval_sec": 60,
+      "fresh": false,
+      "accept": false,
+      "reason": "record period 0s"
+    },
+    {
+      "name": "negative length",
+      "start": "2026-09-28T00:02:00Z",
+      "end": "2026-09-28T00:01:00Z",
+      "interval_sec": 60,
+      "fresh": false,
+      "accept": false,
+      "reason": "record period -1m0s"
+    },
+    {
+      "name": "no interval",
+      "start": "2026-09-28T00:00:00Z",
+      "end": "2026-09-28T00:01:00Z",
+      "interval_sec": 0,
+      "fresh": false,
+      "accept": false,
+      "reason": "contract has no interval"
+    },
+    {
+      "name": "five-minute contract, one-minute record",
+      "start": "2026-09-28T00:00:00Z",
+      "end": "2026-09-28T00:01:00Z",
+      "interval_sec": 300,
+      "fresh": false,
+      "accept": true
+    },
+    {
+      "name": "five-minute contract, one-minute record not on the boundary",
+      "start": "2026-09-28T00:01:00Z",
+      "end": "2026-09-28T00:02:00Z",
+      "interval_sec": 300,
+      "fresh": false,
+      "accept": false,
+      "reason": "not aligned"
+    }
+  ]
+}

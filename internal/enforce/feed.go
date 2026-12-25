@@ -61,8 +61,14 @@ type PayerEntry struct {
 // channel and absent on any other: the blocks past a period's end its
 // payment's proof may take before the gate throttles, and stale_windows
 // times as many more before it lapses.
+//
+// IntervalSec is the contract's settlement.interval_sec, the period the
+// payee reconciles usage on: an additive member, always written by this
+// feed, so a portal or an edge can check its meter period against it. A
+// feed without it decodes to 0 (unknown).
 type ChannelEntry struct {
 	Gate         State    `json:"gate"`
+	IntervalSec  uint64   `json:"interval_sec,omitempty"`
 	Payer        string   `json:"payer"`
 	Schema       string   `json:"schema"`
 	SettleBlocks uint64   `json:"settle_blocks,omitempty"`
@@ -158,8 +164,8 @@ func DecodeFeed(b []byte) (*Feed, error) {
 		if !validState(e.Gate) || !validAction(e.State) {
 			return nil, fmt.Errorf("enforce: feed channel %.70s: gate %.20q state %.20q", id, e.Gate, e.State)
 		}
-		if e.StaleWindows > contract.MaxStaleWindows || e.SettleBlocks > contract.MaxSettleBlocks {
-			return nil, fmt.Errorf("enforce: feed channel %.70s: stale_windows %d, settle_blocks %d", id, e.StaleWindows, e.SettleBlocks)
+		if e.StaleWindows > contract.MaxStaleWindows || e.SettleBlocks > contract.MaxSettleBlocks || e.IntervalSec > contract.MaxIntervalSec {
+			return nil, fmt.Errorf("enforce: feed channel %.70s: stale_windows %d, settle_blocks %d, interval_sec %d", id, e.StaleWindows, e.SettleBlocks, e.IntervalSec)
 		}
 	}
 	return &f, nil
@@ -344,7 +350,7 @@ func (b *Board) Feed() *Feed {
 		if b.listed(st, now) {
 			pe.Channels = append(pe.Channels, st.Channel)
 			subjects := append([]string{}, st.Subjects...)
-			f.Channels[st.Channel] = ChannelEntry{Gate: st.State, Payer: st.Payer, Schema: st.Schema, Since: st.Since,
+			f.Channels[st.Channel] = ChannelEntry{Gate: st.State, IntervalSec: uint64(terms[i].Period / time.Second), Payer: st.Payer, Schema: st.Schema, Since: st.Since,
 				StaleWindows: max(terms[i].StaleWindows, 1), SettleBlocks: terms[i].SettleBlocks, State: st.Action, Subjects: subjects}
 		}
 		if pe.Channels == nil {
