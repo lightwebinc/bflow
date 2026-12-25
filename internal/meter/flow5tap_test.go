@@ -18,6 +18,9 @@ import (
 // at bgateway main 55f8812): a 60 s period, two directed links, two
 // records, the second link quiet in the second period. Its epoch is unix
 // nanoseconds, its periods unix aligned, and its leaves carry no period.
+// The link ids were captured under the old link domain and prefix; only
+// the prefix was edited to gw-. The meter treats a link id as opaque, so
+// the hex is still a fair sample; a recapture needs that run's topic and keys.
 const (
 	flowLinkAB = "gw-ad29f426b3aefd1607214acbc982df50"
 	flowLinkBA = "gw-2888ae515305e0e713b47bbcf6d623b8"

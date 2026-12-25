@@ -33,7 +33,7 @@ const (
 var PayloadTag = [3]byte{'M', 'C', 'H'}
 
 // ErrPayload refuses a malformed payload or commitment token lock.
-var ErrPayload = errors.New("settle: not a MCH payload")
+var ErrPayload = errors.New("settle: not an MCH payload")
 
 // Payload is the settlement commitment carried in output 0, the commitment
 // token.
