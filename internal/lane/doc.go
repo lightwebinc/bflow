@@ -7,7 +7,7 @@
 //     allocated (ReadFrame).
 //   - Envelope: canonical JSON {body, channel_id, lane_seq, nonce, sender,
 //     sig, ts, type, v}. Every message is signed by the sender's identity key
-//     over SHA-256("bflow-lane-v1" || canonical envelope without sig), key id
+//     over SHA-256("channel-lane-v1" || canonical envelope without sig), key id
 //     "<channel_id> lane", counterparty anyone (core/keys, frozen triple), so
 //     a verify-only edge agent, a claim service and a third-party auditor can
 //     all check it from the sender's identity key alone. Signed summaries and

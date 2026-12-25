@@ -53,7 +53,7 @@ const (
 
 	SchemaUsageV1 = "usage-v1"
 	SchemaFlow5V1 = "flow5-v1"
-	SchemaBgwV1   = "bgw-v1"
+	SchemaBgwV1   = "gateway-v1"
 
 	RoundingCeil = "ceil"
 
@@ -110,7 +110,7 @@ type Arrangement struct {
 	MeteredDirections []string `json:"metered_directions"`
 	Mode              string   `json:"mode"`
 	// Subjects are the meter subjects the channel pays for: consumer ids
-	// (usage-v1), publisher identity keys (bgw-v1) or link ids (flow5-v1).
+	// (usage-v1), publisher identity keys (gateway-v1) or link ids (flow5-v1).
 	// PoC addition (design 3.2).
 	Subjects []string `json:"subjects"`
 }
@@ -259,7 +259,7 @@ func (c *Contract) Encode() ([]byte, error) {
 }
 
 // Hash is SHA-256 of the canonical bytes: the contract_hash every commitment
-// and every PPF payload carries.
+// and every MCH payload carries.
 func (c *Contract) Hash() ([32]byte, error) {
 	b, err := c.Encode()
 	if err != nil {
@@ -488,7 +488,7 @@ func (a *Arrangement) validate() error {
 }
 
 // validSubject: 1 to MaxSubjectLen bytes of printable ASCII without spaces
-// (a subject appears inside leaf keys and key-bearing labels); a bgw-v1
+// (a subject appears inside leaf keys and key-bearing labels); a gateway-v1
 // subject is a publisher identity key and passes the strict gate.
 func validSubject(schema, s string) error {
 	if len(s) == 0 || len(s) > MaxSubjectLen {

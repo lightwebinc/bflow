@@ -44,7 +44,7 @@ func TestPayloadLayout(t *testing.T) {
 	if len(b) != PayloadLen || PayloadLen != 104 {
 		t.Fatalf("payload is %d bytes", len(b))
 	}
-	want := "505046" + "03" + hex.EncodeToString(p.ContractHash[:]) + "00000007" +
+	want := "4d4348" + "03" + hex.EncodeToString(p.ContractHash[:]) + "00000007" +
 		hex.EncodeToString(p.UsageRoot[:]) + hex.EncodeToString(p.SummaryHash[:])
 	if got := hex.EncodeToString(b); got != want {
 		t.Fatalf("payload\n got %s\nwant %s", got, want)
@@ -784,7 +784,7 @@ func TestNetPeriod(t *testing.T) {
 	}
 	const golden = `{"a":"02aa","a_to_b":{"channel_id":"ab01","owed_sat":10,"summary_hash":"11","usage_root":"22"},` +
 		`"b":"03bb","b_to_a":{"channel_id":"ba02","owed_sat":3,"summary_hash":"33","usage_root":"44"},` +
-		`"net_sat":7,"payer":"a","period":3,"schema":"bflow-net-v1"}`
+		`"net_sat":7,"payer":"a","period":3,"schema":"channel-net-v1"}`
 	if string(fb) != golden {
 		t.Fatalf("net period bytes:\n%s\nwant\n%s", fb, golden)
 	}

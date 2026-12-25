@@ -33,7 +33,7 @@ import (
 // byte-identical reconciled summaries, and the net payer pays the change in
 // the net position since the period before in one net transaction from its
 // own wallet, to the net payee's "<channel_id> net <period>" key on the net
-// payer's own half-channel: output 0 is the commitment token, whose PPF
+// payer's own half-channel: output 0 is the commitment token, whose MCH
 // payload commits to the document. A change below minimum_settlement_sat is carried forward to a
 // later period, and always paid in the contract's last period and in the
 // final period of a close.
@@ -803,7 +803,7 @@ func (s *Station) netRecAtLocked(p uint64) *netRec {
 	return nil
 }
 
-// netPayload is the PPF payload of period rec on the paying half st.
+// netPayload is the MCH payload of period rec on the paying half st.
 func netPayload(st *Station, rec netRec) (settle.Payload, error) {
 	doc, err := hash32Hex(rec.Doc)
 	if err != nil {

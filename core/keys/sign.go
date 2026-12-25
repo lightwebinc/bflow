@@ -17,7 +17,7 @@ import (
 // Digest domains (frozen, design section 10 item 3).
 const (
 	// LaneDomain prefixes the canonical lane envelope without its sig.
-	LaneDomain = "bflow-lane-v1"
+	LaneDomain = "channel-lane-v1"
 	// DescDomain prefixes a canonical LegDescriptor or key window.
 	DescDomain = "bflow-desc-v1"
 )

@@ -34,7 +34,7 @@ operator (or, for bgateway, the router). The operator's channel service is
 stand-in). The verify-only edge agent, `bflow-agent`, runs its own meter,
 reconciles the two signed summary streams itself and exposes its own gate,
 holding no private key. Leaf schemas: `usage-v1` (the 1BSV listener's usage
-record shape, subjects are consumer ids) and `bgw-v1` (the bgateway router's
+record shape, subjects are consumer ids) and `gateway-v1` (the bgateway router's
 usage tap, subjects are publisher identity keys).
 
 **Sovereign mode.** Two stations running identical software meter both
@@ -132,8 +132,8 @@ payee over TCP on loopback.
   (default 1 MiB).
 - **Envelopes:** canonical JSON `{body, channel_id, lane_seq, nonce, sender,
   sig, ts, type, v}`, signed by the sender's identity key under
-  `[2, "pay per flow"]`, key id `"<channel_id> lane"`, counterparty anyone,
-  over SHA-256(`"bflow-lane-v1"` || the canonical envelope without `sig`).
+  `[2, "metered channel"]`, key id `"<channel_id> lane"`, counterparty anyone,
+  over SHA-256(`"channel-lane-v1"` || the canonical envelope without `sig`).
   Anyone holding the sender's identity key can verify it, so signed
   summaries and contract signatures are dispute evidence.
 - **Session:** BRC-103 mutual authentication by default (go-sdk's
@@ -225,7 +225,7 @@ Stations never meter; they ingest `meter.Reading` values from a
 | Adapter | Schema | Source |
 | --- | --- | --- |
 | `meter.UsageRecordConfig` | `usage-v1` | the 1BSV listener's usage record shape, from recorded files |
-| `meter.BgwTap` | `bgw-v1` | the bgateway router's usage tap over loopback |
+| `meter.BgwTap` | `gateway-v1` | the bgateway router's usage tap over loopback |
 | `meter.Flow5Synth` | `flow5-v1` | synthetic link flows |
 
 A period closes at its end plus a grace (default 2 s). Each side then signs
@@ -247,7 +247,7 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   with new coin.
 - **Transaction:** output 0 is the commitment token: a PushDrop lock
   (BRC-48) that pays the payee's BRC-42 key `"<channel_id> <seq>"`
-  (`"<channel_id> close"` for the close) and carries the `PPF` payload. Its
+  (`"<channel_id> close"` for the close) and carries the `MCH` payload. Its
   value is the payment. Output 1 is change to the payer's derived change
   key (omitted when zero) or, in a re-anchor, the next leg's 2-of-2. Miner
   fees come out of the deposit.
@@ -256,7 +256,7 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   signature, when it collects the payment; that spend retires the token. No
   settlement output is unspendable, and settlements do not spend each
   other's tokens ([protocol.md](protocol.md#transaction-structure)).
-- **`PPF` payload** (104 bytes, design decision F1): `"PPF"`, version `0x03`,
+- **`MCH` payload** (104 bytes, design decision F1): `"MCH"`, version `0x03`,
   the contract hash (32), seq (4, big-endian), the usage root (32), the
   summary hash (32).
 - **Usage root:** each metered direction's leaf hashes, sorted by leaf-key
@@ -312,7 +312,7 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   its growing meter (design decision F8).
 - **Funded-state feed:** each payee and agent publishes its gate on a
   `Board`: `GET /v1/funded`, `?payer=<key>`, `?subject=<id>`, and an atomic
-  file (`-feed-file`). Subjects of a `bgw-v1` channel appear under
+  file (`-feed-file`). Subjects of a `gateway-v1` channel appear under
   `publishers`, other schemas under `subjects`, and each payer under
   `payers`. The format and its merge rules are in [seams.md](seams.md#the-funded-state-feed-for-bgateway-routers-and-a-1bsv-listener);
   the golden is `internal/enforce/testdata/feed-v1.json`.
@@ -460,7 +460,7 @@ proof of work, not on mainnet or the public testnet.
 
 **bgateway (built).** A bgateway router feeds bflow and is gated by it, with
 no Go import across the two repositories: its usage tap (`bgw-router
--usage-listen`) serves canonical `bgw-v1` leaves that a payee and an agent
+-usage-listen`) serves canonical `gateway-v1` leaves that a payee and an agent
 read with `-meter bgw-tap:<url>`, and the agent's funded-state feed gates
 the router's `funded` policy rule (`bgw-router -funded-feed`). A publisher
 that withholds commitments is throttled, then dropped, and forwarded again
@@ -493,11 +493,11 @@ Each stand-in and interface is in [seams.md](seams.md).
 | `core/canon` | canonical JSON: strict guarded parser, encoder, hashes |
 | `core/keys` | strict public-key gate, BRC-42/43 key ids, lane and descriptor signatures, lab keys |
 | `core/contract` | contract v3, validation, hash, segments, propose/accept/reject |
-| `internal/leaf`, `internal/summary` | usage leaves (usage-v1, flow5-v1, bgw-v1), Merkle trees and proofs, summaries, rating |
+| `internal/leaf`, `internal/summary` | usage leaves (usage-v1, flow5-v1, gateway-v1), Merkle trees and proofs, summaries, rating |
 | `internal/meter` | adapter contract; 1BSV usage records, bgateway usage tap, synthetic flow5 |
 | `internal/reconcile` | two-sided reconciliation on cumulatives, tolerance flags, disputes |
 | `internal/channel` | 2-of-2 legs, refunds, commitments, completion, cooperative re-anchor, close |
-| `internal/settle` | `PPF` payload, jittered triggers, SPV wrapper, net summary |
+| `internal/settle` | `MCH` payload, jittered triggers, SPV wrapper, net summary |
 | `internal/lane` | payment lane: framing, signed envelopes, replay window, descriptors |
 | `internal/enforce` | funded predicate, gate, escalator seam, funded-state feed |
 | `internal/station` | payer and payee stations, payee server, tee, verify-only agent, sovereign pairing, state files, the claim and the keyless audit |
@@ -521,7 +521,7 @@ comments.
 
 | Id | Decision | In bflow |
 | --- | --- | --- |
-| F1 | the `PPF` payload is 104 bytes (the protocol's field list sums to 104) | `settle.PayloadLen`; a test refuses 105 |
+| F1 | the `MCH` payload is 104 bytes (the protocol's field list sums to 104) | `settle.PayloadLen`; a test refuses 105 |
 | F2 | usage-root trees are RFC 6962 before any on-chain anchor | built on bcommon's `commit`; no leaf-count binding in the root ([protocol.md](protocol.md#usage-summary-and-merkle-tree)) |
 | F4 | rolling funding legs are a lab-only reading | built, and the default; the cooperative re-anchor used outside the lab is built behind the payer's `-reanchor`, with the rolling leg as its fallback |
 | F7 | a stale funded-state feed holds `stale_windows` credit windows (one for contract v3), then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; the feed's `channels` entry carries the contract's `stale_windows` for a router to apply (bgateway reads one window today) |

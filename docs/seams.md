@@ -19,7 +19,7 @@ deposits, fees, caps, throttle rates, windows) is a labeled example.
 | Benford value shaping | fixed example deposit per leg; jitter on trigger thresholds only | `station.Policy` (DepositSat, fees), `station.Wallet`, `settle.Trigger` | deposit sizing, change splits and timing drawn from the treasury's shaping sampler so the operator's on-chain footprint is unremarkable |
 | Rating and invoicing | a local `bflow-rates-v1` schedule file pinned by hash | `summary.Schedule`, the contract's `rate_schedule_ref`, `station.Settlement` records (leg, seq, txid, cumulative, output 0, period, summary hash) | the catalog's resolved plan as the pinned snapshot, settlement posting against invoice periods, prepaid deposits as unearned revenue, the return of prepaid headroom at close, drift monitors between rated and committed volume |
 | Pricing and terms acceptance | example rates, deposit, fees, `prepay_cap_sat`, throttle rates; a payee accepts any valid contract pinning a schedule it holds unless its policy says otherwise; a payer takes a counter-proposal only when its pricing, segments and enforcement equal its own proposal (never one that changes the channel, the parties or the arrangement) unless its operator lists the schedules it agrees to (`AcceptScheduleCounter`, `bflow-payer -accept-counter-schedule`) | contract fields; `station.Policy` (`AcceptContract`, `AcceptCounter`); `enforce.Throttle` | per-tier rates and credit windows, whether `unattributed` volume is priced, minimums, `min_deposit`, `max_channels`, fee policy, which proposals to accept or counter, and which counters a payer takes |
-| Subject ownership | first come, first held: a payee refuses a proposal naming a subject another payer's open channel holds; a bgw-v1 subject must be the payer's own key; across payers the feed merges a subject most restrictive | `station.Policy.SubjectAllowed` | the broker's record of which identity may pay for which consumer id, publisher key or link, including a network paying on a publisher's behalf (bgateway design 1.2, forwarding-service row) |
+| Subject ownership | first come, first held: a payee refuses a proposal naming a subject another payer's open channel holds; a gateway-v1 subject must be the payer's own key; across payers the feed merges a subject most restrictive | `station.Policy.SubjectAllowed` | the broker's record of which identity may pay for which consumer id, publisher key or link, including a network paying on a publisher's behalf (bgateway design 1.2, forwarding-service row) |
 | Admission control | per-server bounds on stations and unfunded contracts (per server, per payer, per connection) and expiry of contracts never funded (`station.Limits`, labeled values); an unfunded contract never reaches the feed or the durable path | `station.Limits`, `station.Policy.AcceptContract` | identity certificates or a proof of funds before a contract is accepted, rate limits by network origin, reputation |
 | Incentivization | none | the headroom and deposit policies (`Policy.HeadroomPeriods`, `DepositSat`), contract segments | discounts for prepayment depth, loyalty or volume segments, promotional free-egress states (an empty billed set), whatever the business designs |
 | Durable enforcement | `enforce.RecordEscalator` writes an evidence record and maps `delinquency_action` to an action | `enforce.Escalator` | notify through the operator notifier, suspend through the broker's reversible suspend primitive, close and revoke |
@@ -47,7 +47,7 @@ GET /v1/funded?subject=<id>      one subject's entry
 The document is canonical JSON, `v: 1`:
 
 ```json
-{"channels":{"<channel id>":{"gate":"funded","payer":"<key>","schema":"bgw-v1","since":"...","stale_windows":1,"state":"funded","subjects":["<id>"]}},
+{"channels":{"<channel id>":{"gate":"funded","payer":"<key>","schema":"gateway-v1","since":"...","stale_windows":1,"state":"funded","subjects":["<id>"]}},
  "credit_window_ms":60000,"generated_at":"2026-09-28T00:00:00Z",
  "payers":{"<key>":{"channels":["<channel id>"],"gate":"funded","since":"...","state":"funded"}},
  "publishers":{"<publisher key>":{"since":"...","state":"throttled"}},
@@ -61,7 +61,7 @@ term, 1 for a version 3 contract; an additive member a reader may ignore,
 and then holds one window): a consumer that admits a payer
 on one named channel (a door taking the channel id as its proof) reads it,
 never the payer's aggregate in `payers`, which an open second channel lifts,
-and checks the schema is the one it meters (a router: `bgw-v1`). A closed
+and checks the schema is the one it meters (a router: `gateway-v1`). A closed
 channel stays listed for a grace (`-closed-grace` on `bflow-payee` and
 `bflow-agent`, `Board.SetClosedGrace`; default one hour, a labeled example;
 0 takes the default), then is left out of `channels`, of its payer's list
@@ -101,7 +101,7 @@ same bounds and key gate as `enforce.DecodeFeed`.
 
 - **bgateway usage tap.** Built in bgateway: `bgw-router -usage-listen
   <loopback> -usage-period <contract interval>` serves the forwarded
-  traffic of each closed period, as canonical bgw-v1 leaves per
+  traffic of each closed period, as canonical gateway-v1 leaves per
   (publisher, topic, destination class) with the policy id. The same ring
   is served twice: `GET /v1/bflow/usage`, the tap document `meter.BgwTap`
   reads, and `GET /v1/usage`, the same leaves as JSON lines. Daemons
@@ -110,7 +110,7 @@ same bounds and key gate as `enforce.DecodeFeed`.
   `bgw-pub` binaries (their directory named by `BGW_SEAM_BIN`, and a
   `bgw-pub` home with a proven sheet by `BGW_SEAM_HOME`; skipped without
   them) against a payee server, a payer station and a verify-only agent on
-  a bound bgw-v1 channel whose payer is the publisher key, the home's
+  a bound gateway-v1 channel whose payer is the publisher key, the home's
   identity key. The router's tap feeds the payee and the agent, and the
   agent's feed gates the router: by its `publishers` member, or, with the
   channel registered in the router's `funded.channels`, by the router's
@@ -388,7 +388,7 @@ Known limits:
   spends a token: `bflow-claim` settles a channel, it does not collect what
   a settlement paid. The payee's wallet collects. It spends output 0 of the
   settlement with the PushDrop unlock, one signature `<DER || 0x41>`
-  (SIGHASH_ALL | FORKID) and no key, under protocol `[2, "pay per flow"]`
+  (SIGHASH_ALL | FORKID) and no key, under protocol `[2, "metered channel"]`
   with the payer as counterparty and the key id of the settlement:
   `"<channel_id> <seq>"` for a commitment or a re-anchor,
   `"<channel_id> close"` for the close, `"<channel_id> net <period>"` for a
@@ -458,5 +458,5 @@ view and a header source to one submit-and-prove interface
 (`realchain.Chain`), a BRC-100 wallet payment bounded by a budget
 (`realchain.Wallet`), the synthetic lab chain, canonical JSON (if a second
 application needs it), a compact Merkle proof serialization, and the atomic
-file writer. The `PPF` payload, the schemas and the key-id triples are
+file writer. The `MCH` payload, the schemas and the key-id triples are
 bflow's protocol and stay here.

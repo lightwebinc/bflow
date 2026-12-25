@@ -2,7 +2,7 @@
   "comment": "bflow derivation vectors (design 3.8): lab keys LabKey(\"payer\"), LabKey(\"payee\"); every pub is derived on both sides and must agree.",
   "protocol": [
     2,
-    "pay per flow"
+    "metered channel"
   ],
   "channel_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88",
   "payer_identity": "02540319a515c4f9133cc39774f82cdf5f63d03e54a4bf4d679fbcd1008112dec8",
@@ -12,85 +12,85 @@
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 fund 1",
       "owner": "payer",
       "purpose": "2-of-2 first key",
-      "pub": "037149518057af350a346a7d81fe1212e05c130c7ba7e9c4459038a4e2bf6e241c"
+      "pub": "0267ba84ef71f82f1716ae7999a2207a94494805d1872df2a263a776ab51897b16"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 fund 1",
       "owner": "payee",
       "purpose": "2-of-2 second key",
-      "pub": "034a3bd50b8ab1259bf159a9a4ece8b2e1839adae18e15aab7cd97ee6aef62642c"
+      "pub": "02d10be30c5259d7328fc7daa3ca8e13049df14fb89d984a8d4c14170728e1e516"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 change 1",
       "owner": "payer",
       "purpose": "commitment output 1",
-      "pub": "02b0ef11a2bdb75e2bd474d2f22f8548aec064876dc59ef9a86dc4b1d107b59d62"
+      "pub": "03613a9145eb131a82a1a6252063de57cea2802f2591cbeaebc71a4280bcac1fd0"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 refund 1",
       "owner": "payer",
       "purpose": "refund output",
-      "pub": "032a03ba55ef95c8da939370c08b9d43f90a3e0087bdb355eaf7b266b3b5d9b780"
+      "pub": "0304713d8748c098f87383ee25a9e9b961912a3c5881df5bb084cbff7dee9331b7"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 fund 2",
       "owner": "payer",
       "purpose": "2-of-2 first key",
-      "pub": "02bf786c94587abb52ae2512503002be3691dc0180416342df018050aa12a602b8"
+      "pub": "03972aebbfff9b9bcf48966eb4991262a1e30c0e4d43f385a0a608e2c25bb65c3c"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 fund 2",
       "owner": "payee",
       "purpose": "2-of-2 second key",
-      "pub": "0225d0c0939987e5c18c090af26cca9083c36a2228ba5f0b3f60c8189ef58ae89e"
+      "pub": "029fed649120ee9938f4decc5dcb7fccf4885d2adba1032a2dc43c8b093f4cf5d0"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 change 2",
       "owner": "payer",
       "purpose": "commitment output 1",
-      "pub": "0313d2a3f9072a205e2c2a4946faa86f33eeb2b11baec6ac42ac2f4565306adbcf"
+      "pub": "028388ee0c567741af1e8dd938e6b49b4efafe26c19f0bed46d868c869512c8d81"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 refund 2",
       "owner": "payer",
       "purpose": "refund output",
-      "pub": "031b5defd0fd4dee238168beb0b82d534b48bd603b8da98fdb86844236bdd86a1c"
+      "pub": "031bf36c3080e60c359f020c2d15440462ca22d6df6d1df31471d80fa224457eb9"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 1",
       "owner": "payee",
       "purpose": "settlement output 0",
-      "pub": "022e0f580d234130459777cbad4f8f25c0c9b7be1c73b5fa15435fd92a24d381b5"
+      "pub": "03e50ebfafa79b5b524e32c8706f73b4dfdae552e158c11ccf8137893bdad978d6"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 2",
       "owner": "payee",
       "purpose": "settlement output 0",
-      "pub": "02a3eb359ec2cf37fe24430c02e2a415b6f830de9561f71516fb9952c617d85e47"
+      "pub": "0329a82c5da98219c64901e18e300489ed40872e40b4ba94b6677c144bcfd90946"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 4294967294",
       "owner": "payee",
       "purpose": "settlement output 0",
-      "pub": "03f48499c0ac96b98b52154b6d0e1673c6121c80a0ed2d32b72aed25604673ccde"
+      "pub": "023f2108dfa66f23b2df483f7dcfe65205400a22cb36ec7e8fa582d755cb0e6e2e"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 close",
       "owner": "payee",
       "purpose": "close output 0",
-      "pub": "02bd65ce66935c2a80913b1f9238ae3f8ad80893a8290eb212dc2c42d8991dfda8"
+      "pub": "02158965049131a3eaae9fc24f0311fee85a362768c6220f8f03aaf6354bf40576"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 lane",
       "owner": "payer",
       "purpose": "lane and descriptor signatures, counterparty anyone",
-      "pub": "0362fa335441fad883140b0b1f1704a0505c0ace15f161e75a481ad3f6a560223d"
+      "pub": "029f42c25ecc5840ca254ab505a728f2843e450927885eded439f13e473629dd99"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 lane",
       "owner": "payee",
       "purpose": "lane and descriptor signatures, counterparty anyone",
-      "pub": "020a838934bab6a5b4b7334be3eab4ca55226df53c3ddfc946e9ab149e6543afc8"
+      "pub": "027e44bda91e0f34ad4c592924ab684f9f661fa73351d198ae2228c666188b8a0a"
     }
   ]
 }

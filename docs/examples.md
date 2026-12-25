@@ -238,7 +238,7 @@ that does not hold the pinned schedule rejects the proposal with
 
 `internal/seam` runs bgateway's own `bgw-router` and `bgw-pub` binaries
 against a payee server, a payer station and a verify-only agent on a bound
-`bgw-v1` channel: the router's usage tap feeds the payee and the agent, and
+`gateway-v1` channel: the router's usage tap feeds the payee and the agent, and
 the agent's feed gates the router. Two tests run it:
 `TestBgatewayRouterSeam` judges the publisher by the feed's `publishers`
 member, and `TestBgatewayChannelSeam` registers the publisher's channel in

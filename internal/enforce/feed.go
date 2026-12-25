@@ -48,7 +48,7 @@ type PayerEntry struct {
 // subjects, its gate and the action. A consumer that admits a payer on one
 // named channel (a door that takes the channel id as its proof) reads this,
 // never the payer's aggregate, which a second open channel would lift, and
-// checks the schema is the one it meters (a bgw-v1 channel for a router).
+// checks the schema is the one it meters (a gateway-v1 channel for a router).
 //
 // StaleWindows is the contract's enforcement.stale_windows (1 for a
 // version 3 contract): how many credit windows a consumer of this entry
@@ -108,7 +108,7 @@ const DefaultClosedGrace = time.Hour
 //	 "publishers":{<33-byte hex>:{"since":"...","state":"funded|throttled|dropped"}},
 //	 "subjects":{<id>:{...}},"throttle":{...},"v":1}
 //
-// "publishers" carries bgw-v1 subjects (the bgateway router's input, keyed
+// "publishers" carries gateway-v1 subjects (the bgateway router's input, keyed
 // by publisher key exactly as design 5.1 says); "subjects" carries every
 // other schema's subjects (usage-v1 consumer ids for a listener admission
 // input, flow5-v1 link ids for a station's interface); "payers" answers the

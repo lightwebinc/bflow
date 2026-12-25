@@ -11,7 +11,7 @@ import (
 // Proof is a single-leaf disclosure proof (design 3.5): the leaf bytes, its
 // index and its direction's leaf count (which shape the RFC 6962 path), its
 // sibling path, and the other metered directions' tree roots. It verifies
-// against the on-chain usage_root alone (the PPF payload of a mined
+// against the on-chain usage_root alone (the MCH payload of a mined
 // settlement) and reveals neither the summary, nor any aggregate, nor any
 // other leaf.
 type Proof struct {

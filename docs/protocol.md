@@ -51,7 +51,7 @@ The daemons run the same code as separate processes on loopback:
 | `internal/meter` | adapter contract, usagerecord, bgw tap, flow5 synthetic | Metering |
 | `internal/reconcile` | two-sided reconciliation on cumulatives | Metering (reconciliation) |
 | `internal/channel` | 2-of-2 legs, refunds, commitments, completion, close | Channels, Commitments, Close |
-| `internal/settle` | commitment token and PPF payload, triggers, SPV wrapper, net summary | Settlement engine |
+| `internal/settle` | commitment token and MCH payload, triggers, SPV wrapper, net summary | Settlement engine |
 | `internal/lane` | framing, signed envelopes, replay window, loopback connections, BRC-103 sessions, descriptors | Identity & session |
 | `internal/enforce` | funded predicate, gate, escalator seam, funded-state feed | Enforcement |
 | `internal/station` | payer and payee stations, payee server, verify-only agent, sovereign pairing, state files | Modes & architecture |
@@ -171,7 +171,7 @@ BRC-103 session is what binds each lane to the peer's identity.
 
 ## Identity and session
 
-DESIGN: in bound mode no handshake, every PPF message signed by the payment
+DESIGN: in bound mode no handshake, every MCH message signed by the payment
 identity key regardless of transport; in sovereign mode BRC-103/104.
 
 bflow's lane (`internal/lane`):
@@ -179,9 +179,9 @@ bflow's lane (`internal/lane`):
 - Frames: 4-byte big-endian length, bound checked before allocation
   (default 1 MiB).
 - Envelope: canonical JSON `{body, channel_id, lane_seq, nonce, sender, sig,
-  ts, type, v}`, signed by the sender's identity under `[2, "pay per flow"]`,
+  ts, type, v}`, signed by the sender's identity under `[2, "metered channel"]`,
   key id `"<channel_id> lane"`, counterparty anyone, over
-  SHA-256(`"bflow-lane-v1"` || canonical envelope without sig). Verifiable
+  SHA-256(`"channel-lane-v1"` || canonical envelope without sig). Verifiable
   from the identity key alone, so signed summaries and contract signatures
   are dispute evidence.
 - Session: BRC-103 mutual authentication by default (`brc103`), or the
@@ -238,7 +238,7 @@ bflow's lane (`internal/lane`):
   authenticated (an envelope signature from the peer, or a fresh payer_sig);
   a refusal is charged to the connection it arrived on.
 - Admission (payee server): a proposal is refused when it names a subject
-  another payer's open channel holds (`subject_held`), when a bgw-v1 subject
+  another payer's open channel holds (`subject_held`), when a gateway-v1 subject
   is not the payer's own key (`subject_not_payer`), or past the server's
   bounds on stations and unfunded contracts, per server, per payer and per
   connection (`station.Limits`); an accepted contract whose first leg is
@@ -386,7 +386,7 @@ funding output under leg k+1's keys, holding what is left of the deposit:
 ```text
 input 0 : leg k funding outpoint
 out 0   : cumulative - settled_base -> the commitment token: the payee key
-          "<channel_id> <seq>" and the PPF payload of the settled commitment
+          "<channel_id> <seq>" and the MCH payload of the settled commitment
 out 1   : deposit - out0 - settle_fee -> bare 2-of-2 of leg k+1's funding keys
 ```
 
@@ -665,7 +665,7 @@ duplicated-last tree would need the leaf count bound into a direction root,
 because `[a, b, c]` and `[a, b, c, c]` share a tree root under it. RFC 6962
 never duplicates a node and keeps leaves apart from interior nodes by
 prefix, so bflow binds no count into the root. The summary
-keeps `leaf_count` as a field under `usage_summary_hash`, which the `PPF`
+keeps `leaf_count` as a field under `usage_summary_hash`, which the `MCH`
 payload carries, and a meter summary whose declared count or root does not
 match its leaves is still refused for proofs.
 
@@ -675,7 +675,7 @@ and count give the side of each sibling, as RFC 6962's own verification
 does; the verifier refuses an index at or above the count and a path whose
 length is not the one they give. They are not bound into the root, so a
 proof proves the leaf is in the tree, not its position. The simulation plays
-an auditor: it SPV-verifies a mined settlement, reads the 104-byte PPF
+an auditor: it SPV-verifies a mined settlement, reads the 104-byte MCH
 payload from the commitment token in output 0, verifies one leaf's proof
 against the usage root there, and shows a tampered leaf refused.
 
@@ -691,7 +691,7 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
 1. Each half-channel exchanges signed `METER_SUMMARY` messages and
    reconciles every period exactly as in prepay (the lower meter settles).
 2. Once both halves have reconciled period n, each station builds the same
-   net document (`settle.NetPeriod`, schema `bflow-net-v1`, canonical JSON):
+   net document (`settle.NetPeriod`, schema `channel-net-v1`, canonical JSON):
    both identity keys, sides ordered by key bytes (side a sorts first), each
    half's channel id, reconciled cumulative floor, summary hash and usage
    root, the net payer and the net amount. Its SHA-256 is the period's net
@@ -710,7 +710,7 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
 5. The net payer builds one transaction from its own wallet's coins: output
    0 is the commitment token, which pays the net amount to the net payee's
    key `"<channel_id> net <period>"` on the net payer's half-channel and
-   carries the PPF payload (the paying half's contract hash, seq = the
+   carries the MCH payload (the paying half's contract hash, seq = the
    period, its reconciled usage root, and the net summary hash); output 1
    is change, left out when there is none.
    Every input is final (sequence `0xffffffff`). The wallet is asked once
@@ -892,7 +892,7 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
 ### Payment addresses
 
 Every settlement pays the payee's BRC-42 key `"<channel_id> <seq>"` under
-`[2, "pay per flow"]`, and the close pays its `"<channel_id> close"` key
+`[2, "metered channel"]`, and the close pays its `"<channel_id> close"` key
 (below); funding, change and refund keys add `fund`, `change` and `refund`
 key ids (design 3.8), and a net-settle period pays the net payee's
 `"<channel_id> net <period>"` key on the net payer's half-channel, a key id
@@ -924,7 +924,7 @@ A net transaction spends the net payer's own coins (DESIGN: "payer UTXOs
 first, one field), exactly 142 bytes, and its value is the payment:
 
 ```text
-0x21 <33-byte compressed payee key> OP_CHECKSIG OP_PUSHDATA1 0x68 <104-byte PPF payload> OP_DROP
+0x21 <33-byte compressed payee key> OP_CHECKSIG OP_PUSHDATA1 0x68 <104-byte MCH payload> OP_DROP
 ```
 
 The key is the payee's derived key for that seq, close or net period. The
@@ -941,7 +941,7 @@ this form under state version 2; a file of another version is refused when
 it is loaded (tested).
 
 The payload is 104 bytes, DESIGN's field list (design 3.12 R4, design
-decision F1): `"PPF"`, version `0x03`, the contract hash (32), seq (4,
+decision F1): `"MCH"`, version `0x03`, the contract hash (32), seq (4,
 big-endian), the usage root (32), the summary hash (32). A 105-byte payload
 is refused (tested).
 
@@ -979,7 +979,7 @@ broadcast fails is kept and retried every step, never dropped (tested).
 
 The payer sends `CLOSE {reason}` and a close commitment with seq
 `0xFFFFFFFF` (design 3.11) whose output 0 pays the payee's freshly derived
-BRC-42 key, key id `"<channel_id> close"` under `[2, "pay per flow"]`, the
+BRC-42 key, key id `"<channel_id> close"` under `[2, "metered channel"]`, the
 protocol id of the settlement keys (design decision F9, replacing design 3.12
 R10's reused `operator_output`: addresses are never reused). The payee
 accepts it with the same checks, rebuilding the transaction with that key,
@@ -1038,7 +1038,7 @@ settlements match what was metered:
    reconciled again from them, in order.
 2. Every settlement on file is read from the chain and SPV-verified to
    `confirmation_depth` (`settle.VerifyTx`).
-3. Its PPF payload must name the contract and the recorded seq, and seqs
+3. Its MCH payload must name the contract and the recorded seq, and seqs
    must rise.
 4. Its input must be output 1 of the re-anchor before it, or a funding
    transaction that is itself proven to depth. The deposit, the fee and the
@@ -1103,7 +1103,7 @@ Limits:
 - The funded-state feed: `GET /v1/funded`, `GET /v1/funded?payer=<key>`
   (strict gate on the key), `GET /v1/funded?subject=<id>`, and an atomic JSON
   file. Per-subject states use design 5.1's vocabulary
-  (`funded|throttled|dropped`); bgw-v1 subjects appear under `publishers`
+  (`funded|throttled|dropped`); gateway-v1 subjects appear under `publishers`
   exactly as design 5.1 specifies, other schemas under `subjects`, and each
   payer under `payers`. The golden is `internal/enforce/testdata/feed-v1.json`.
 - A channel reaches the feed with its first funded leg (a net-settle half,
@@ -1172,7 +1172,7 @@ reconciled period it covers, summary hash) as the input such posting needs.
 | Delivery fraud | Two-sided metering; the lower cumulative settles. |
 | Replay | BRC-103 message nonces per session (plain lane: an envelope nonce window); `lane_seq` and freshness on every envelope; commitment seq monotonic; `contract_hash + seq` in every payload. |
 | Channel-open floods | One unfunded leg at a time per channel; channel id unique per payer; bounded stations and unfunded contracts per server, payer and connection, with expiry of contracts never funded; unfunded channels stay off the feed. `min_deposit`, `max_channels` and admission proper are seams. |
-| Subject squatting | A proposal naming another payer's held subject is refused; bgw-v1 subjects must be the payer's key; the feed merges a subject most restrictive across payers. Ownership records are the broker seam. |
+| Subject squatting | A proposal naming another payer's held subject is refused; gateway-v1 subjects must be the payer's key; the feed merges a subject most restrictive across payers. Ownership records are the broker seam. |
 | Lane hijack by re-wrapped commitments | On BRC-103 the envelope sender must be the session's peer, whose key is proven by a verified signed message, and that peer the contract's counterparty; on both modes the sender must be the payer, an exact resend needs a verifying envelope signature, and `lane_seq` jumps are bounded. |
 | Invalid-commitment floods | Cheap checks first; the ban budget moves only for refusals whose envelope verifies; others are charged to the connection, which closes after its budget. |
 | Double spend of settlement | SPV to `confirmation_depth` before settled (payer and payee); the lab chain refuses double spends. |
@@ -1224,7 +1224,7 @@ periods; one dispute raised after three flagged periods; funded throughout
 while the payer's meter reads low within tolerance; a lapse throttles
 delivery and a top-up restores it; periodic settlements on jittered
 triggers with leg rolls; every settlement SPV-verified by the payer; a
-settlement mined with the PPF payload; one leaf proven to an auditor against
+settlement mined with the MCH payload; one leaf proven to an auditor against
 the on-chain usage root; a tampered leaf refused; the verify-only agent
 agrees with the payee every period; the agent holds and then throttles
 during a control outage and recovers; close with seq 0xFFFFFFFF to the

@@ -55,6 +55,8 @@ type listenerUsageWire struct {
 	PeriodStart         string                         `json:"period_start,omitempty"`
 	PeriodEnd           string                         `json:"period_end,omitempty"`
 	Classes             map[string]listenerClassVolume `json:"classes,omitempty"`
+	ChannelID           string                         `json:"channel_id,omitempty"`
+	Fresh               bool                           `json:"fresh,omitempty"`
 }
 
 // listenerClassVolume mirrors ClassVolume in the listener's
@@ -264,7 +266,7 @@ func TestBoundModeListenerRecords(t *testing.T) {
 		t.Fatal("no periodic settlement over a reconciled period in 10 periods")
 	}
 
-	// The auditor: SPV to depth against the lab chain's headers, the PPF
+	// The auditor: SPV to depth against the lab chain's headers, the MCH
 	// payload from output 1, and one listener leaf proven against the
 	// on-chain usage root alone.
 	txid, err := chainhash.NewHashFromHex(settled.Txid)

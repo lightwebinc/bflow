@@ -643,7 +643,7 @@ func (sv *Server) admit(conn *lane.Conn, c *contract.Contract) string {
 }
 
 // subjectAllowed is subject ownership at proposal time. Policy.SubjectAllowed
-// decides when set (the broker record seam); by default a bgw-v1 subject, a
+// decides when set (the broker record seam); by default a gateway-v1 subject, a
 // publisher key, must be the payer's own identity key (a network paying on a
 // publisher's behalf needs that seam), and other schemas' subjects are first
 // come, first held (subjectHeld).

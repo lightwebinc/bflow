@@ -9,7 +9,7 @@
 //     class, direction);
 //   - flow5-v1 (sovereign mode, station-to-station 5-tuple flows), key
 //     (link, src, dst, sport, dport, proto);
-//   - bgw-v1 (bgateway forwarding, R1.4), key (publisher, topic, dst_class,
+//   - gateway-v1 (bgateway forwarding, R1.4), key (publisher, topic, dst_class,
 //     policy).
 //
 // Every numeric unit field f is paired with f_cumulative, the channel-local
@@ -69,7 +69,7 @@ const (
 	FieldBatches = "batches"
 )
 
-// bgw-v1 coarse destination classes, from bgateway cmd/bgw-router/metrics.go
+// gateway-v1 coarse destination classes, from bgateway cmd/bgw-router/metrics.go
 // coarseNames. A batch whose packet 0 does not parse as an inner IP packet is
 // class "unparsed".
 var coarseClasses = map[string]bool{
@@ -86,9 +86,9 @@ const (
 	MaxIDLen = contract.MaxSubjectLen
 	// MaxClassLen bounds a usage-v1 class string.
 	MaxClassLen = 32
-	// MaxTopicLen bounds a bgw-v1 topic (bgateway: 1 to 64 bytes).
+	// MaxTopicLen bounds a gateway-v1 topic (bgateway: 1 to 64 bytes).
 	MaxTopicLen = 64
-	// MaxDstClassLen bounds a bgw-v1 dst_class (a prefix's text).
+	// MaxDstClassLen bounds a gateway-v1 dst_class (a prefix's text).
 	MaxDstClassLen = 64
 )
 
@@ -250,7 +250,7 @@ func ValidClass(s string) error {
 	return nil
 }
 
-// ValidTopic is the rule for a bgw-v1 topic: 1 to MaxTopicLen bytes of UTF-8
+// ValidTopic is the rule for a gateway-v1 topic: 1 to MaxTopicLen bytes of UTF-8
 // with no control characters (a topic reaches logs and terminals).
 func ValidTopic(s string) error {
 	if len(s) == 0 || len(s) > MaxTopicLen {
@@ -267,7 +267,7 @@ func ValidTopic(s string) error {
 	return nil
 }
 
-// ValidDstClass is the rule for a bgw-v1 dst_class: one of the router's five
+// ValidDstClass is the rule for a gateway-v1 dst_class: one of the router's five
 // coarse classes, or a policy prefix in its canonical text (masked, as
 // netip.Prefix.String writes it; bgateway newDstClasses).
 func ValidDstClass(s string) error {
@@ -593,7 +593,7 @@ func (f Flow5V1) With(other Leaf, _, _ string, units []Unit) (Leaf, error) {
 	return n, n.Validate()
 }
 
-// BgwV1 is a bgw-v1 leaf (new, bgateway R1.4; design 3.5). Every bgw-v1 leaf
+// BgwV1 is a gateway-v1 leaf (new, bgateway R1.4; design 3.5). Every gateway-v1 leaf
 // is egress: router to downstream.
 type BgwV1 struct {
 	Batches           uint64 `json:"batches"`

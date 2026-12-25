@@ -15,12 +15,12 @@ import (
 
 // ProtocolName is the BRC-43 protocol name (DESIGN "Payment addresses";
 // frozen at first publish, design section 10 item 1).
-const ProtocolName = "pay per flow"
+const ProtocolName = "metered channel"
 
-// Protocol is the BRC-43 protocol id [2, "pay per flow"].
+// Protocol is the BRC-43 protocol id [2, "metered channel"].
 var Protocol = wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: ProtocolName}
 
-// Invoice is the BRC-43 invoice number for keyID: "2-pay per flow-<keyID>".
+// Invoice is the BRC-43 invoice number for keyID: "2-metered channel-<keyID>".
 func Invoice(keyID string) string { return "2-" + ProtocolName + "-" + keyID }
 
 // ChannelID is 32 random bytes chosen by the proposer (design 3.2). Every key

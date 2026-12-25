@@ -503,7 +503,7 @@ func TestFeedChannelSchema(t *testing.T) {
 	pub := keys.PubKeyHex(keys.LabKey("publisher").PubKey())
 	e := f.Channels[strings.Repeat("cd", 32)]
 	if e.Schema != contract.SchemaBgwV1 || len(e.Subjects) != 1 || e.Subjects[0] != pub {
-		t.Fatalf("bgw-v1 channel %+v", e)
+		t.Fatalf("gateway-v1 channel %+v", e)
 	}
 	for id, e := range f.Channels {
 		if id != strings.Repeat("cd", 32) && (e.Schema == "" || e.Schema == contract.SchemaBgwV1) {
