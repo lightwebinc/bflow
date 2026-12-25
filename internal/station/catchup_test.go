@@ -8,6 +8,7 @@ import (
 
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/lane"
 	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -127,21 +128,32 @@ func TestOrdinaryCommitPerPeriod(t *testing.T) {
 // stepBehindHold steps, then commits anyway; caught up, it resets.
 func TestStepHoldsWhileBehind(t *testing.T) {
 	s := &Station{}
-	if !s.stepGate(false) {
+	if !s.stepGate(false, true) {
 		t.Fatal("not behind: held")
 	}
+	for i := 0; i < 5; i++ {
+		if s.stepGate(true, false) || s.behindSteps != 0 {
+			t.Fatalf("offline step %d: committed or counted (%d)", i, s.behindSteps)
+		}
+	}
 	for i := 1; i <= stepBehindHold; i++ {
-		if s.stepGate(true) {
+		if s.stepGate(true, true) {
 			t.Fatalf("behind step %d committed", i)
 		}
 	}
-	if !s.stepGate(true) {
+	if !s.stepGate(true, true) {
 		t.Fatal("behind past the hold: still held (stall)")
 	}
-	if !s.stepGate(false) || s.behindSteps != 0 {
+	if !s.stepGate(false, true) || s.behindSteps != 0 {
 		t.Fatal("caught up: not reset")
 	}
-	if s.stepGate(true) {
+	if s.stepGate(true, true) {
 		t.Fatal("hold did not restart after catching up")
+	}
+	s.behindSteps = stepBehindHold
+	s.attachLocked(nil)
+	s.attachLocked(&lane.Conn{})
+	if s.behindSteps != 0 {
+		t.Fatal("a new link did not zero the hold")
 	}
 }

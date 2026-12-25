@@ -1123,12 +1123,21 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 // stepMayCommitLocked counts a step taken while behind and reports whether
 // the step may commit: not behind, or behind for more than stepBehindHold
 // consecutive steps.
-func (s *Station) stepMayCommitLocked() bool { return s.stepGate(s.behindLocked()) }
+func (s *Station) stepMayCommitLocked() bool {
+	return s.stepGate(s.behindLocked(), s.connectedLocked())
+}
 
-func (s *Station) stepGate(behind bool) bool {
+// stepGate counts only connected steps: offline the payer is always behind
+// (nothing reaches it), so an outage must not use up the hold, and the
+// first steps after Connect (which zeroes the count) are held while the
+// payee's summaries catch up.
+func (s *Station) stepGate(behind, connected bool) bool {
 	if !behind {
 		s.behindSteps = 0
 		return true
+	}
+	if !connected {
+		return false
 	}
 	s.behindSteps++
 	return s.behindSteps > stepBehindHold

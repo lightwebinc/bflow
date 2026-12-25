@@ -931,7 +931,21 @@ func (s *Station) attachLocked(c *lane.Conn) bool {
 		return false
 	}
 	s.conn = c
+	s.behindSteps = 0 // a new link: the step hold starts again
 	return true
+}
+
+// connectedLocked reports whether the station has a live connection.
+func (s *Station) connectedLocked() bool {
+	if s.conn == nil {
+		return false
+	}
+	select {
+	case <-s.conn.Done():
+		return false
+	default:
+		return true
+	}
 }
 
 // sendLocked seals and queues a message. Without a connection the message is
