@@ -1112,8 +1112,39 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 	}
 	s.pendingSeen = len(s.snap.Pending) > 0
 	s.settleAskedLocked(ctx)
-	s.commitLocked(ctx, "step")
+	// Behind (an own summary waits for the payee's): hold the commitment for
+	// the catch-up's own, but at most stepBehindHold steps, so a payee that
+	// never answers does not stall commitments.
+	if s.stepMayCommitLocked() {
+		s.commitLocked(ctx, "step")
+	}
 }
+
+// stepMayCommitLocked counts a step taken while behind and reports whether
+// the step may commit: not behind, or behind for more than stepBehindHold
+// consecutive steps.
+func (s *Station) stepMayCommitLocked() bool {
+	return s.stepGate(s.behindLocked(), s.connectedLocked())
+}
+
+// stepGate counts only connected steps: offline the payer is always behind
+// (nothing reaches it), so an outage must not use up the hold, and the
+// first steps after Connect (which zeroes the count) are held while the
+// payee's summaries catch up.
+func (s *Station) stepGate(behind, connected bool) bool {
+	if !behind {
+		s.behindSteps = 0
+		return true
+	}
+	if !connected {
+		return false
+	}
+	s.behindSteps++
+	return s.behindSteps > stepBehindHold
+}
+
+// stepBehindHold is how many steps a behind payer holds its step commitment.
+const stepBehindHold = 2
 
 func satAdd(a, b uint64) uint64 {
 	s, c := bits.Add64(a, b, 0)

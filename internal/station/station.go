@@ -327,6 +327,8 @@ type Station struct {
 	// pendingSeen: the payer's pending COMMITMENT was already pending at a
 	// step (it is resent from the next step until answered).
 	pendingSeen bool
+	// behindSteps counts consecutive steps taken while behind (payer).
+	behindSteps int
 	// reSent: payer, when the re-anchor's message on file was last sent.
 	reSent time.Time
 	// watchSent: payee, when the re-anchor settlement being followed to
@@ -929,7 +931,21 @@ func (s *Station) attachLocked(c *lane.Conn) bool {
 		return false
 	}
 	s.conn = c
+	s.behindSteps = 0 // a new link: the step hold starts again
 	return true
+}
+
+// connectedLocked reports whether the station has a live connection.
+func (s *Station) connectedLocked() bool {
+	if s.conn == nil {
+		return false
+	}
+	select {
+	case <-s.conn.Done():
+		return false
+	default:
+		return true
+	}
 }
 
 // sendLocked seals and queues a message. Without a connection the message is
@@ -1201,14 +1217,36 @@ func (s *Station) reconcileSides(n uint64, seq uint32, payerEnv, payeeEnv json.R
 }
 
 // reconcileLocked reconciles every period for which both summaries are
-// held, in order.
+// held, in order. The payer signs one commitment once it has caught up
+// (no own summary waits for the payee's), not one per period: after a
+// restart the payee's summaries arrive one message at a time, and a
+// commitment on an early period re-issues a summary the payee has already
+// moved past (summary_mismatch). Step commits as well, so a payee that
+// never answers does not stop commitments.
 func (s *Station) reconcileLocked(ctx context.Context) {
-	for {
+	did := false
+	for s.reconcileNextLocked() {
+		did = true
+	}
+	if did && !s.behindLocked() && s.role == contract.RolePayer {
+		s.commitLocked(ctx, "reconciled")
+	}
+}
+
+// behindLocked reports whether an own summary waits for the peer's.
+func (s *Station) behindLocked() bool {
+	_, ok := s.snap.Own[s.rec.Last()+1]
+	return ok
+}
+
+// reconcileNextLocked reconciles the next period if both summaries are held.
+func (s *Station) reconcileNextLocked() bool {
+	{
 		n := s.rec.Last() + 1
 		own, okO := s.snap.Own[n]
 		peer, okP := s.snap.Peer[n]
 		if !okO || !okP {
-			return
+			return false
 		}
 		payerEnv, payeeEnv := own, peer
 		if s.role == contract.RolePayee {
@@ -1219,7 +1257,7 @@ func (s *Station) reconcileLocked(ctx context.Context) {
 		res, err := s.reconcileSides(n, uint32(n), payerEnv, payeeEnv)
 		if err != nil {
 			s.logLocked("error", "reconcile period %d: %v", n, err)
-			return
+			return false
 		}
 		s.journal(op{K: opReconcile, N: n, H: uint32(n), A: payerEnv, B: payeeEnv})
 		s.keepResult(res)
@@ -1265,9 +1303,7 @@ func (s *Station) reconcileLocked(ctx context.Context) {
 			s.snap.Spend.Observe(floor)
 		}
 		s.logLocked("reconciled", "period %d: floor %d sat, summary %x", n, floor, res.Hash[:6])
-		if s.role == contract.RolePayer {
-			s.commitLocked(ctx, "reconciled")
-		}
+		return true
 	}
 }
 
