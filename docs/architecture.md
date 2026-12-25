@@ -83,19 +83,19 @@ again after a restart. Each channel keeps its own lock, state file, gate
 and ledger: one neighbor's step error is reported under its name and the
 others still step, and one neighbor's lapse throttles only that neighbor
 (the feed is by payer, and each neighbor pays with its own key). A paid
-half that closes alone stays paired until the neighbor opens a new net
-channel, which then pairs without a restart; a new net channel whose
-period terms differ from the attached, open payer half's is refused at the
-door (`terms_not_mirror_of_payer_half`). At a re-pair the old link's last
-owed period settles by its own close: a net-settle paid half closes only
-with its payer half (`Sovereign.closeIfPaid`, once every period through
-the close's final period is recorded and none is still to be built), and
-a period still sent or awaiting its proof then finishes on the old link,
-which the host keeps stepping as retired (`NeighborView.Retired`, each
-with its open periods and their states) until its ledger is final; a
-process hands a retired half back after a restart with `Host.Retire`
-(`bflow-station`: `pays.retired`). One neighbor's net steps run one at a
-time.
+half that closes alone stays paired while the attached payer half's
+ledger has a period not final (its close and last periods complete on
+it: a net-settle paid half closes only with its payer half,
+`Sovereign.closeIfPaid`, and a period still sent or awaiting its proof
+then finishes on that link); once that ledger is final and the neighbor
+opens a new net channel, it pairs without a restart. A paid half is
+paired only as the neighbor's one open net channel, never one of several
+that could mirror. A new net channel whose period terms differ from the
+attached, open payer half's is refused at the door
+(`terms_not_mirror_of_payer_half`). The host steps one link per
+neighbor, so `Host.Attach` refuses to replace a payer half whose ledger
+is not final: changing channels is close, wait until final, start new.
+One neighbor's net steps run one at a time.
 
 ## Stations
 

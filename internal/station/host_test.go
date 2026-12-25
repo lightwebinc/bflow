@@ -73,9 +73,6 @@ type star struct {
 	custConn *Link
 	custCum  map[string]uint64
 	period   uint64
-	// retired: earlier payer halves to P1, X's and P1's, rotated out
-	// (TestHostRotation); started, restarted and retired with the star.
-	retired []*starHalf
 }
 
 var starPeers = []string{"p1", "p2"}
@@ -189,16 +186,6 @@ func (s *star) start() {
 			s.t.Fatal(err)
 		}
 	}
-	for _, hf := range s.retired {
-		var err error
-		if hf.conn, err = hf.payer.Connect(s.ctx, hf.to.h.Server().Addr()); err != nil {
-			s.t.Fatal(err)
-		}
-		s.t.Cleanup(hf.conn.Close)
-		if err := s.hostOf(hf).Retire(s.neighborOf(hf), hf.payer); err != nil {
-			s.t.Fatal(err)
-		}
-	}
 	var err error
 	if s.custConn, err = s.cust.Connect(s.ctx, s.x.h.Server().Addr()); err != nil {
 		s.t.Fatal(err)
@@ -207,26 +194,10 @@ func (s *star) start() {
 	s.step()
 }
 
-// hostOf is the host a payer half belongs to; neighborOf the neighbor name
-// it pays there.
-func (s *star) hostOf(hf *starHalf) *Host {
-	if hf.to == s.x {
-		return s.p["p1"].h
-	}
-	return s.x.h
-}
-
-func (s *star) neighborOf(hf *starHalf) string {
-	if hf.to == s.x {
-		return "x"
-	}
-	return hf.to.name
-}
-
 // restart stops every process and starts it again from its state files.
 func (s *star) restart() {
 	s.t.Helper()
-	for _, hf := range append(s.halves(), s.retired...) {
+	for _, hf := range s.halves() {
 		hf.conn.Close()
 	}
 	s.custConn.Close()
@@ -234,7 +205,7 @@ func (s *star) restart() {
 		n.h.Close()
 	}
 	var err error
-	for _, hf := range append(s.halves(), s.retired...) {
+	for _, hf := range s.halves() {
 		if hf.payer, err = Restore(s.ctx, hf.pcfg); err != nil {
 			s.t.Fatal(err)
 		}
@@ -282,7 +253,7 @@ func (s *star) quiesce() {
 		}
 		g.links = append(g.links, l)
 	}
-	for _, hf := range append(s.halves(), s.retired...) {
+	for _, hf := range s.halves() {
 		add(hf.conn, hf.to.h.Server())
 	}
 	add(s.custConn, s.x.h.Server())
@@ -657,8 +628,8 @@ func renewed(t *testing.T, c *contract.Contract) *contract.Contract {
 // TestHostRepairAfterPaidCloses: the paid half of P1's link closes alone.
 // The pairing holds it (the close completes on it) while P1 has no other
 // net channel; X refuses a new one whose period terms differ from its own
-// payer half's, accepts a mirror, and pairs its payer half with that
-// without a restart. Neighbors lists only the open channel.
+// payer half's, accepts a mirror, and, once its payer half's ledger is
+// final, pairs its payer half with that without a restart. Neighbors lists only the open channel.
 func TestHostRepairAfterPaidCloses(t *testing.T) {
 	t.Parallel()
 	s := newStar(t, nil)
@@ -679,6 +650,18 @@ func TestHostRepairAfterPaidCloses(t *testing.T) {
 	if got != StatusAccepted {
 		t.Fatalf("mirror: %s %q", got, why)
 	}
+	// While the attached payer half's ledger has a period not final, the
+	// closed paid half stays paired: its last periods complete on it.
+	pays := s.out["p1"].payer
+	pays.mu.Lock()
+	pays.snap.Net = map[uint64]*netRec{1: {Period: 1, State: netAwait}}
+	pays.mu.Unlock()
+	if sv, ok := s.x.h.Link("p1"); !ok || sv.Paid != old {
+		t.Fatal("re-paired while the attached ledger is not final")
+	}
+	pays.mu.Lock()
+	pays.snap.Net = nil
+	pays.mu.Unlock()
 	if err := s.x.h.StepNeighbor(s.ctx, "p1"); err != nil {
 		t.Fatal(err)
 	}
@@ -693,11 +676,12 @@ func TestHostRepairAfterPaidCloses(t *testing.T) {
 	}
 }
 
-// TestHostClosedHalfRetires: once both halves of P1's link have closed,
+// TestHostClosedHalfMirror: once both halves of P1's link have closed,
 // the closed payer half is no longer the mirror a new net channel must
-// match; a new payer half attached in its place retires the old link,
-// which the host keeps stepping while its ledger has a period not final.
-func TestHostClosedHalfRetires(t *testing.T) {
+// match. X does not replace its closed payer half while that half's
+// ledger has a period not final (the host would never step it again),
+// and does once it is final.
+func TestHostClosedHalfMirror(t *testing.T) {
 	t.Parallel()
 	s := newStar(t, nil)
 	oldPays, oldPaid := s.out["p1"].payer, s.in["p1"].paid(t)
@@ -708,16 +692,11 @@ func TestHostClosedHalfRetires(t *testing.T) {
 	}
 	other := renewed(t, s.in["p1"].c)
 	other.Settlement.IntervalSec *= 2
-	py, got, why := s.propose(s.x.h, s.p["p1"].d, other, nil)
-	if got != StatusAccepted {
+	if _, got, why := s.propose(s.x.h, s.p["p1"].d, other, nil); got != StatusAccepted {
 		t.Fatalf("terms after the payer half closed: %s %q", got, why)
 	}
-	// An open period on the old ledger keeps the old link stepping.
 	oldPays.mu.Lock()
-	if oldPays.snap.Net == nil {
-		oldPays.snap.Net = map[uint64]*netRec{}
-	}
-	oldPays.snap.Net[99] = &netRec{Period: 99, State: netAwait}
+	oldPays.snap.Net = map[uint64]*netRec{1: {Period: 1, State: netAwait}}
 	oldPays.mu.Unlock()
 	nc := renewed(t, s.out["p1"].c)
 	nc.Settlement.IntervalSec = other.Settlement.IntervalSec
@@ -727,117 +706,30 @@ func TestHostClosedHalfRetires(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := s.x.h.Attach("p1", np); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "wait until the old channel settles") {
+		t.Fatalf("replace a half not final: %v", err)
+	}
+	if sv, ok := s.x.h.Link("p1"); !ok || sv.Pays != oldPays || sv.Paid != oldPaid {
+		t.Fatal("a closed link not final no longer holds its paid half")
+	}
+	oldPays.mu.Lock()
+	oldPays.snap.Net = nil
+	oldPays.mu.Unlock()
 	if err := s.x.h.Attach("p1", np); err != nil {
 		t.Fatal(err)
 	}
-	retired := func() int {
-		for _, v := range s.x.h.Neighbors() {
-			if v.Name == "p1" {
-				return len(v.Retired)
-			}
-		}
-		return -1
-	}
-	if n := retired(); n != 1 {
-		t.Fatalf("retired %d", n)
-	}
-	oldPays.mu.Lock()
-	delete(oldPays.snap.Net, 99)
-	oldPays.mu.Unlock()
-	_ = s.x.h.StepNeighbor(s.ctx, "p1")
-	if n := retired(); n != 0 {
-		t.Fatalf("retired %d once final", n)
-	}
-	if sv, ok := s.x.h.Link("p1"); !ok || sv.Paid.Channel() != py.Channel() || sv.Pays != np {
+	if sv, ok := s.x.h.Link("p1"); !ok || sv.Pays != np || sv.Paid == oldPaid {
 		t.Fatal("the new halves are not paired")
 	}
 }
 
-// rotate replaces a payer half with a new one on a fresh channel and state
-// file, its contract effective from start (so the old and new links do not
-// mirror each other), attached where the old one was; the old half is kept
-// as retired.
-func (s *star) rotate(hf *starHalf, start time.Time) *starHalf {
-	s.t.Helper()
-	c := renewed(s.t, hf.c)
-	c.EffectiveFrom = canon.FormatTime(start)
-	pcfg := hf.pcfg
-	pcfg.Contract = c
-	pcfg.StatePath = strings.TrimSuffix(hf.pcfg.StatePath, ".json") + "-2.json"
-	py, err := NewPayer(pcfg)
-	if err != nil {
-		s.t.Fatal(err)
-	}
-	nh := &starHalf{link: hf.link, c: c, pcfg: pcfg, payer: py, to: hf.to}
-	if err := s.hostOf(hf).Attach(s.neighborOf(hf), py); err != nil {
-		s.t.Fatal(err)
-	}
-	s.retired = append(s.retired, hf)
-	return nh
-}
-
-// TestHostRotation: P1 pays its period-1 debt to X, and the payment is not
-// mined yet (P1: sent, X: awaiting the proof) when both close the link.
-// Each station rotates its payer half to a new channel; the old links are
-// retired. Eight concurrent net steps of one neighbor are safe; a retired
-// link added while a step holds the list is kept. After a restart of every
-// process, with the old halves retired from their state files, the
-// payment is mined and the old period settles on both stations through
-// the retired links' own steps.
-func TestHostRotation(t *testing.T) {
+// TestHostStepSerialized: eight net steps of one neighbor at once never
+// overlap. The hook holds each step inside for a while, watching for a
+// second one to arrive; with the per-neighbor lock none can. The bound
+// only ends the watch: a slow run can miss an overlap, never invent one.
+func TestHostStepSerialized(t *testing.T) {
 	t.Parallel()
 	s := newStar(t, nil)
-	p1in := s.in["p1"].payer
-	p1in.mu.Lock()
-	p1in.cfg.Policy.MineOnBroadcast = false
-	p1in.mu.Unlock()
-	s.next(map[string]uint64{"link-p1-x": 900_000}, 1_000_000)
-	x, _ := s.x.h.Link("p1")
-	q, _ := s.p["p1"].h.Link("x")
-	for _, sv := range []Sovereign{x, q} {
-		if err := sv.Close(s.ctx, "rotate"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	s.next(map[string]uint64{}, 1_000_000)
-	open := func(sv Sovereign) map[uint64]string {
-		sv.Pays.mu.Lock()
-		defer sv.Pays.mu.Unlock()
-		out := map[uint64]string{}
-		for p, r := range sv.Pays.snap.Net {
-			out[p] = r.State
-		}
-		return out
-	}
-	if !x.Pays.Info().Closed || !q.Pays.Info().Closed || open(x)[1] != netAwait || open(q)[1] != netSent {
-		t.Fatalf("before the rotation: closed %v %v, X %v, P1 %v", x.Pays.Info().Closed, q.Pays.Info().Closed, open(x), open(q))
-	}
-	start, _, _ := summary.PeriodBounds(s.out["p1"].c, s.period+1)
-	s.out["p1"] = s.rotate(s.out["p1"], start)
-	s.in["p1"] = s.rotate(s.in["p1"], start)
-	for _, hf := range []*starHalf{s.out["p1"], s.in["p1"]} {
-		var err error
-		if hf.conn, err = hf.payer.Connect(s.ctx, hf.to.h.Server().Addr()); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(hf.conn.Close)
-	}
-	s.quiesce()
-	view := func() []RetiredView {
-		for _, v := range s.x.h.Neighbors() {
-			if v.Name == "p1" {
-				return v.Retired
-			}
-		}
-		return nil
-	}
-	if rv := view(); len(rv) != 1 || rv[0].Open[1] != netAwait || rv[0].Pays != x.Pays.Channel().String() {
-		t.Fatalf("X's retired links: %+v", rv)
-	}
-	// Eight net steps of one neighbor at once: none overlaps another. The
-	// hook holds each step inside for a while, watching for a second one
-	// to arrive; with the per-neighbor lock none can. The bound only ends
-	// the watch: a slow run can miss an overlap, never invent one.
 	var inside, overlaps atomic.Int32
 	s.x.h.midStep = func(string) {
 		if inside.Add(1) > 1 {
@@ -864,153 +756,6 @@ func TestHostRotation(t *testing.T) {
 		t.Fatalf("%d net steps of one neighbor overlapped", n)
 	}
 	s.quiesce()
-	// A retired link added while a step holds the list is kept.
-	h := s.x.h
-	h.midStep = func(string) {
-		h.mu.Lock()
-		n := h.byName["p1"]
-		n.retired = append(n.retired, n.retired[0])
-		h.mu.Unlock()
-	}
-	_ = h.StepNeighbor(s.ctx, "p1")
-	h.midStep = nil
-	if rv := view(); len(rv) != 2 {
-		t.Fatalf("an addition during the step was lost: %d", len(rv))
-	}
-	h.mu.Lock()
-	h.byName["p1"].retired = h.byName["p1"].retired[:1]
-	h.mu.Unlock()
-	s.quiesce()
-
-	s.restart()
-	if rv := view(); len(rv) != 1 || rv[0].Open[1] != netAwait {
-		t.Fatalf("after the restart: %+v", rv)
-	}
-	if _, err := s.chain.Mine(); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 20 && (len(view()) > 0 || !LedgerFinal(s.retired[1].payer)); i++ {
-		s.mine(1)
-	}
-	if rv := view(); len(rv) != 0 {
-		t.Fatalf("the old period did not settle on X: %+v", rv)
-	}
-	if !LedgerFinal(s.retired[1].payer) {
-		t.Fatal("the old period did not settle on P1")
-	}
-	for _, hf := range s.retired {
-		hf.payer.mu.Lock()
-		var st string
-		for _, r := range hf.payer.snap.NetDone {
-			if r.Period == 1 {
-				st = r.State
-			}
-		}
-		hf.payer.mu.Unlock()
-		if st != netSettled {
-			t.Fatalf("%s: period 1 %q", hf.link, st)
-		}
-	}
-}
-
-// TestHostRetireGuards: Retire refuses a half that is the attached one,
-// open, another station's, a payee half, or one that pays another key; a
-// closed half whose ledger is final is not kept. The paid half it pairs
-// with excludes the one paired with the attached half and those other
-// retired links hold, and two mirrors left over are refused.
-func TestHostRetireGuards(t *testing.T) {
-	t.Parallel()
-	s := newStar(t, nil)
-	h := s.x.h
-	p1 := s.p["p1"].d
-	setClosed := func(st *Station) {
-		st.mu.Lock()
-		st.snap.Closed = true
-		st.mu.Unlock()
-	}
-	// half is a closed payer half of X to P1 mirroring P1's half, with a
-	// period not final unless final.
-	half := func(d *keys.LocalDeriver, final bool) *Station {
-		c := renewed(t, s.out["p1"].c)
-		c.Parties.Payer.IdentityKey = keys.PubKeyHex(d.IdentityKey())
-		pc := s.out["p1"].pcfg
-		pc.Deriver, pc.Contract, pc.StatePath = d, c, ""
-		pc.Wallet = &LabWallet{D: d, F: s.custCfg.Wallet.(*LabWallet).F}
-		st, err := NewPayer(pc)
-		if err != nil {
-			t.Fatal(err)
-		}
-		setClosed(st)
-		if !final {
-			st.mu.Lock()
-			if st.snap.Net == nil {
-				st.snap.Net = map[uint64]*netRec{}
-			}
-			st.snap.Net[1] = &netRec{Period: 1, State: netAwait}
-			st.mu.Unlock()
-		}
-		return st
-	}
-	retired := func() int {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return len(h.byName["p1"].retired)
-	}
-	refuse := func(name string, st *Station) {
-		t.Helper()
-		if err := h.Retire("p1", st); !errors.Is(err, ErrConfig) {
-			t.Fatalf("%s: %v", name, err)
-		}
-	}
-	// Final ledgers: each check alone stands between these and a quiet nil.
-	refuse("another station's half", half(keys.LabDeriver("star customer"), true))
-	refuse("a payee half", func() *Station { st := s.in["p1"].paid(t); setClosed(st); return st }())
-	setClosed(s.out["p2"].payer)
-	refuse("a half to another neighbor", s.out["p2"].payer)
-	if err := h.Retire("p1", half(s.x.d, true)); err != nil || retired() != 0 {
-		t.Fatalf("a final half: %v, %d retired", err, retired())
-	}
-	// P1's old paid half (paired with the attached half) is closed: P1
-	// may open another, which mirrors too.
-	propose := func() *Station {
-		t.Helper()
-		py, got, why := s.propose(h, p1, renewed(t, s.in["p1"].c), nil)
-		if got != StatusAccepted {
-			t.Fatalf("propose: %s %q", got, why)
-		}
-		return h.Server().Station(py.Channel().String())
-	}
-	second := propose()
-	// With a free mirror, only the guard refuses these.
-	open := half(s.x.d, false)
-	open.mu.Lock()
-	open.snap.Closed = false
-	open.mu.Unlock()
-	refuse("an open half", open)
-	attached := s.out["p1"].payer
-	setClosed(attached)
-	attached.mu.Lock()
-	attached.snap.Net = map[uint64]*netRec{1: {Period: 1, State: netAwait}}
-	attached.mu.Unlock()
-	refuse("the attached half", attached)
-	r1 := half(s.x.d, false)
-	if err := h.Retire("p1", r1); err != nil || retired() != 1 || h.byName["p1"].retired[0].Paid != second {
-		t.Fatalf("r1 pairs with the one free mirror: %v", err)
-	}
-	setClosed(second)
-	third := propose()
-	r2 := half(s.x.d, false)
-	if err := h.Retire("p1", r2); err != nil || retired() != 2 || h.byName["p1"].retired[1].Paid != third {
-		t.Fatalf("r2 pairs with the mirror r1 does not hold: %v", err)
-	}
-	setClosed(third)
-	propose()
-	h.mu.Lock()
-	h.byName["p1"].retired = nil // free second and third again
-	h.mu.Unlock()
-	if err := h.Retire("p1", half(s.x.d, false)); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "3 paid halves") {
-		t.Fatalf("several mirrors: %v", err)
-	}
 }
 
 // TestHostAttachFresh: on a host with nothing attached, Attach refuses

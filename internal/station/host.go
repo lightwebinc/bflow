@@ -72,9 +72,6 @@ type hostNeighbor struct {
 	key  string
 	pays *Station // this station pays the neighbor (net-settle only)
 	paid string   // channel id of the paired paid half (net-settle)
-	// retired: earlier links of this neighbor whose ledger still has a
-	// period not final (sent, awaiting a proof); stepped until it is.
-	retired []Sovereign
 	// stepMu serializes this neighbor's net steps (StepNeighbor).
 	stepMu sync.Mutex
 	err    error // the last step's error
@@ -90,8 +87,8 @@ type Host struct {
 	ns     []*hostNeighbor
 	byKey  map[string]*hostNeighbor
 	byName map[string]*hostNeighbor
-	// midStep, when set, runs inside StepNeighbor between taking the
-	// retired links and putting them back (tests).
+	// midStep, when set, runs inside StepNeighbor after the net step
+	// (tests).
 	midStep func(name string)
 }
 
@@ -228,7 +225,10 @@ func (h *Host) Server() *Server { return h.sv }
 // payer station (NewPayer or Restore) whose contract is net-settle and
 // names that neighbor as payee. A prepay neighbor is a customer with no
 // standing, which this station never pays. A neighbor's payer half is
-// replaced only once the one attached has closed.
+// replaced only once the one attached has closed and every period on its
+// ledger is final: the host steps one link per neighbor, so an earlier
+// link with a period still open (sent, or awaiting the neighbor's proof)
+// would never finish it.
 func (h *Host) Attach(name string, pays *Station) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -250,11 +250,10 @@ func (h *Host) Attach(name string, pays *Station) error {
 		return fmt.Errorf("%w: neighbor %s: the payer half pays another key", ErrConfig, name)
 	case n.pays != nil && n.pays != pays && !n.pays.Info().Closed:
 		return fmt.Errorf("%w: neighbor %s: an open payer half is attached", ErrConfig, name)
+	case n.pays != nil && n.pays != pays && !ledgerFinal(n.pays):
+		return fmt.Errorf("%w: neighbor %s: the attached half %s has periods not final; wait until the old channel settles", ErrConfig, name, n.pays.Channel())
 	}
 	if n.pays != pays {
-		if old := h.sv.Station(n.paid); n.pays != nil && old != nil && !ledgerFinal(n.pays) {
-			n.retired = append(n.retired, Sovereign{Pays: n.pays, Paid: old})
-		}
 		n.paid = ""
 	}
 	n.pays = pays
@@ -263,9 +262,11 @@ func (h *Host) Attach(name string, pays *Station) error {
 
 // pair returns the neighbor's sovereign link, or ErrNotYet while the
 // neighbor has not opened its half. A paid half once paired stays paired
-// while it is open, and after it closes while the neighbor has opened no
-// other net channel (the close completes on it); once the neighbor opens a
-// new one, the payer half pairs with that.
+// while it is open, and after it closes until the attached payer half's
+// ledger is final (the close and its last periods complete on it); then,
+// once the neighbor opens a new net channel, the payer half pairs with
+// that. A paid half is picked only as the neighbor's one open net channel
+// (admission keeps it to one): never one of several that could mirror.
 func (h *Host) pair(n *hostNeighbor) (Sovereign, error) {
 	if n.pays == nil {
 		return Sovereign{}, fmt.Errorf("%w: no payer half attached", ErrNotYet)
@@ -274,7 +275,7 @@ func (h *Host) pair(n *hostNeighbor) (Sovereign, error) {
 	if n.paid != "" {
 		paid = h.sv.Station(n.paid)
 	}
-	if paid != nil && paid.Info().Closed && len(h.openNet(n.key)) > 0 {
+	if paid != nil && paid.Info().Closed && len(h.openNet(n.key)) > 0 && ledgerFinal(n.pays) {
 		paid = nil // closed alone: the neighbor's new channel takes its place
 	}
 	if paid == nil {
@@ -328,13 +329,11 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 		return nil
 	}
 	h.mu.Unlock()
-	// One net step per neighbor at a time: two would step one link (a
-	// retired one too) at once and race on the retired list.
+	// One net step per neighbor at a time: two would step one link at once.
 	n.stepMu.Lock()
 	defer n.stepMu.Unlock()
 	h.mu.Lock()
 	sv, err := h.pair(n)
-	retired := append([]Sovereign(nil), n.retired...)
 	h.mu.Unlock()
 	if err == nil {
 		err = sv.Step(ctx)
@@ -342,90 +341,14 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 	if h.midStep != nil {
 		h.midStep(name)
 	}
-	var keep []Sovereign
-	for _, old := range retired {
-		if rerr := old.Step(ctx); rerr != nil && err == nil {
-			err = fmt.Errorf("retired link %s: %w", old.Pays.Channel(), rerr)
-		}
-		if !ledgerFinal(old.Pays) {
-			keep = append(keep, old)
-		}
-	}
 	h.mu.Lock()
 	n.err = err
-	// Only Attach and Retire add to the list while this step holds it, and
-	// only at its end: what they added meanwhile is kept.
-	n.retired = append(keep, n.retired[len(retired):]...)
 	h.mu.Unlock()
 	return err
 }
 
-// Retire hands the host an earlier payer half to a net-settle neighbor
-// whose ledger may still have a period not final (sent, or awaiting the
-// neighbor's proof): the host pairs it with the paid half it mirrors and
-// steps that link until its ledger is final. Only a closed half is
-// retired (a closed half stays closed), so a retired link is dropped once
-// it is closed and its ledger is final. A daemon that rotates a
-// neighbor's payer half to a new channel retires the old one here at every
-// start (bflow-station's pays.retired). A final ledger is not kept.
-func (h *Host) Retire(name string, pays *Station) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	n := h.byName[name]
-	switch {
-	case n == nil:
-		return fmt.Errorf("%w: no neighbor %s", ErrConfig, name)
-	case pays == nil:
-		return fmt.Errorf("%w: neighbor %s: no payer half", ErrConfig, name)
-	case pays.role != contract.RolePayer:
-		return fmt.Errorf("%w: neighbor %s: not a payer half", ErrConfig, name)
-	case !pays.Contract().NetSettle():
-		return fmt.Errorf("%w: neighbor %s: not a net-settle half", ErrConfig, name)
-	case keys.PubKeyHex(pays.self) != h.self:
-		return fmt.Errorf("%w: neighbor %s: the half is another station's", ErrConfig, name)
-	case keys.PubKeyHex(pays.peer) != n.key:
-		return fmt.Errorf("%w: neighbor %s: the half pays another key", ErrConfig, name)
-	case pays == n.pays:
-		return fmt.Errorf("%w: neighbor %s: the half is the attached one", ErrConfig, name)
-	case !pays.Info().Closed:
-		// An open half is never retired: it would go on signing and paying
-		// beside the attached one. Close the link first.
-		return fmt.Errorf("%w: neighbor %s: the half %s is open; only a closed half is retired", ErrConfig, name, pays.Channel())
-	}
-	for _, r := range n.retired {
-		if r.Pays == pays {
-			return nil
-		}
-	}
-	if ledgerFinal(pays) {
-		return nil
-	}
-	// The paid half it mirrors: this neighbor's, not the one paired with
-	// the attached payer half, not one another retired link holds.
-	used := map[*Station]bool{}
-	if n.paid != "" {
-		if st := h.sv.Station(n.paid); st != nil {
-			used[st] = true
-		}
-	}
-	for _, r := range n.retired {
-		used[r.Paid] = true
-	}
-	var match []*Station
-	for _, st := range h.sv.Stations() {
-		if !used[st] && st.Contract().Parties.Payer.IdentityKey == n.key && (Sovereign{Pays: pays, Paid: st}).Check() == nil {
-			match = append(match, st)
-		}
-	}
-	if len(match) != 1 {
-		return fmt.Errorf("%w: neighbor %s: %d paid halves mirror the retired half %s", ErrConfig, name, len(match), pays.Channel())
-	}
-	n.retired = append(n.retired, Sovereign{Pays: pays, Paid: match[0]})
-	return nil
-}
-
 // LedgerFinal reports whether every period on a net-settle payer half's
-// ledger is final (a retired half needs no more steps).
+// ledger is final (its channel needs no more net steps).
 func LedgerFinal(s *Station) bool { return ledgerFinal(s) }
 
 // ledgerFinal reports whether every period on a payer half's net ledger is
@@ -501,16 +424,9 @@ type NeighborView struct {
 	Key        string
 	Relation   string
 	Discipline string
-	Pays       string        // channel id of this station's payer half ("" for none)
-	Paid       []string      // ids of the open channels the neighbor pays this station on
-	Retired    []RetiredView // earlier links still stepped until their ledgers are final
+	Pays       string   // channel id of this station's payer half ("" for none)
+	Paid       []string // ids of the open channels the neighbor pays this station on
 	LastErr    string
-}
-
-// RetiredView is a retired link and its periods not yet final.
-type RetiredView struct {
-	Pays, Paid string            // channel ids
-	Open       map[uint64]string // period -> state (sent, await, ...)
 }
 
 // Neighbors lists the neighbors by name.
@@ -528,15 +444,6 @@ func (h *Host) Neighbors() []NeighborView {
 			if st.Contract().Parties.Payer.IdentityKey == n.key && !st.Info().Closed {
 				v.Paid = append(v.Paid, st.Channel().String())
 			}
-		}
-		for _, r := range n.retired {
-			rv := RetiredView{Pays: r.Pays.Channel().String(), Paid: r.Paid.Channel().String(), Open: map[uint64]string{}}
-			r.Pays.mu.Lock()
-			for p, rec := range r.Pays.snap.Net {
-				rv.Open[p] = rec.State
-			}
-			r.Pays.mu.Unlock()
-			v.Retired = append(v.Retired, rv)
 		}
 		if n.err != nil {
 			v.LastErr = n.err.Error()

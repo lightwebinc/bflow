@@ -220,24 +220,19 @@ is refused (exit 2), and it may not lie inside `<state_dir>/payee` (exit
 2). A `pays.state` that cannot be read for any reason but not existing
 exits 1; only a missing one is proposed anew.
 
-Rotating a neighbor's payer half to a new channel (after both stations
-closed the link): stop the daemon, move the old file's path from
-`pays.state` into `pays.retired`, point `pays.state` at a new path and
-`pays.contract` at the new contract (its `effective_from` differs from the
-old one's, so the old and new links do not mirror each other), and start
-it. Every `pays.retired` file is locked like `pays.state`, restored, paired
-with the paid half it mirrors and stepped, at every start, until every
-period on its ledger is final (a period sent and not yet mined, or
-awaiting the neighbor's proof); the new half is proposed only once all of
-them are final, and the log says when a retired file is final and may
-leave the list. A retired file must be a closed channel: an open one is
-refused (exit 2), and a file another process holds is refused too (exit
-2). A payer state file to the same neighbor in the directory of
-`pays.state` (only that directory is scanned) that is in neither member
-and has a period not final is refused (exit 2): list it in
-`pays.retired`. A symbolic link to a listed file counts as listed. `pays.retired` files may not
-lie inside `<state_dir>/payee` either; paths are compared with symbolic
-links resolved. Each step's error is logged by neighbor; the
+Changing a neighbor's channel: close the link (`bflow-station` has no
+close command yet: a link closes at its contract's `expires_at`, or
+through `Sovereign.Close` in a process that embeds the host), keep the daemon running on
+the old `pays.state` until every period on its ledger is final (a period
+sent and not yet mined, or awaiting the neighbor's proof, still settles
+on the old link), then stop it, point `pays.state` at a new path and
+`pays.contract` at the new contract, and start it. While a payer state
+file to the same neighbor beside `pays.state` still has a period not
+final, the daemon refuses to start (exit 2) with a message to wait until
+that channel settles; only the directory of `pays.state` is scanned, and
+paths are compared with symbolic links resolved, so a link to
+`pays.state` is `pays.state`. The host refuses the same replacement in
+the library (`Host.Attach`). Each step's error is logged by neighbor; the
 other neighbors keep stepping. SIGINT or SIGTERM stops it (exit 0); a bad
 config exits 2. Meters are not wired: readings reach the channels through
 the meter seam.

@@ -214,8 +214,8 @@ func TestStationPaysStateRefusals(t *testing.T) {
 }
 
 // editState rewrites a payer state file: closed sets the channel closed;
-// open adds one period on its net ledger not final (an await period), as
-// a rotation can leave one behind.
+// open sets one period on its net ledger not final (an await period), as
+// a closed channel can still hold one, and !open empties the ledger.
 func editState(t *testing.T, path string, closed, open bool) {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -230,7 +230,9 @@ func editState(t *testing.T, path string, closed, open bool) {
 	if closed {
 		snap["closed"] = true
 	}
-	if open {
+	if !open {
+		delete(snap, "net")
+	} else {
 		snap["net"] = map[string]any{"1": map[string]any{"period": 1, "payer": "b", "state": "await", "doc": "", "root": ""}}
 	}
 	b, _ = json.Marshal(m)
@@ -239,59 +241,49 @@ func editState(t *testing.T, path string, closed, open bool) {
 	}
 }
 
-// TestStationRotationGuards: after a rotation (pays.state moved to a new
-// path), a retired file that is an open channel is refused; a closed one
-// whose ledger is final is said so and the new half is proposed. A closed
-// old file with a period not final must be listed in pays.retired (exit 2
-// otherwise, nothing proposed; a symbolic link to it counts as listed);
-// listed, it must pair with a paid half (here none: exit 2, nothing
-// proposed); and a file another process holds is refused (exit 2).
-func TestStationRotationGuards(t *testing.T) {
+// TestStationChangeGuards: changing a neighbor's channel. With the old
+// state file beside a new pays.state still holding a period not final,
+// the daemon refuses to start (exit 2, nothing proposed); once the old
+// ledger is final, the new half is proposed. A pays.state that is a
+// symbolic link to the old file is that file: a daemon resuming the old
+// channel through it starts.
+func TestStationChangeGuards(t *testing.T) {
 	r := newRig(t)
 	d := start(t, r.write("host.json", r.cfg))
 	d.waitFor("neighbor p: connect")
 	d.stop()
-	rot := r.cfg
-	rot.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
-	pays := *rot.Neighbors[0].Pays
+	change := r.cfg
+	change.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	pays := *change.Neighbors[0].Pays
 	pays.State = filepath.Join(r.dir, "x-p-2.json")
-	rot.Neighbors[0].Pays = &pays
-	pays.Retired = []string{r.stPath}
-	expect := func(name string, code int, want string) {
-		t.Helper()
-		var log syncBuf
-		if got := run(context.Background(), r.write(name+".json", rot), &log); got != code || !strings.Contains(log.String(), want) || strings.Contains(log.String(), "proposing") {
-			t.Fatalf("%s: exit %d: %s", name, got, log.String())
-		}
-	}
-	expect("open", 2, "only a closed half is retired")
-	editState(t, r.stPath, true, false)
-	ok := start(t, r.write("final.json", rot))
-	ok.waitFor("proposing channel")
-	ok.stop()
-	if !strings.Contains(ok.log.String(), "is final: it may leave pays.retired") {
-		t.Fatalf("final retired: %s", ok.log.String())
-	}
-	if err := os.Remove(pays.State); err != nil {
-		t.Fatal(err)
-	}
+	change.Neighbors[0].Pays = &pays
 	editState(t, r.stPath, true, true)
-	pays.Retired = nil
-	expect("unlisted", 2, "list it in pays.retired")
-	link := filepath.Join(r.dir, "old-link.json")
+	var log syncBuf
+	if code := run(context.Background(), r.write("change.json", change), &log); code != 2 || !strings.Contains(log.String(), "wait until that channel settles") || strings.Contains(log.String(), "proposing") {
+		t.Fatalf("old channel not final: exit %d: %s", code, log.String())
+	}
+	if _, err := os.Stat(pays.State); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a new state file was written: %v", err)
+	}
+	link := filepath.Join(r.dir, "alias.json")
 	if err := os.Symlink(r.stPath, link); err != nil {
 		t.Fatal(err)
 	}
-	pays.Retired = []string{link}
-	expect("symlinked", 2, "paid halves mirror")
-	pays.Retired = []string{r.stPath}
-	expect("listed", 2, "paid halves mirror")
-	release, err := station.LockState(r.stPath)
-	if err != nil {
+	viaLink := r.cfg
+	viaLink.Neighbors = append([]Neighbor(nil), r.cfg.Neighbors...)
+	lp := *viaLink.Neighbors[0].Pays
+	lp.State = link
+	viaLink.Neighbors[0].Pays = &lp
+	resume := start(t, r.write("via-link.json", viaLink))
+	resume.waitFor("resumed channel")
+	resume.stop()
+	if err := os.Remove(link); err != nil {
 		t.Fatal(err)
 	}
-	expect("held", 2, "in use")
-	release()
+	editState(t, r.stPath, true, false)
+	ok := start(t, r.write("change.json", change))
+	ok.waitFor("proposing channel")
+	ok.stop()
 }
 
 // TestStationInsideSymlink: a pays.state that reaches the payee channels'
