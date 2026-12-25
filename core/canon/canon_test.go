@@ -232,8 +232,8 @@ func TestTime(t *testing.T) {
 }
 
 func TestDomainHash(t *testing.T) {
-	a := DomainHash("bflow-lane-v1", []byte("{}"))
-	b := Hash([]byte("bflow-lane-v1{}"))
+	a := DomainHash("channel-lane-v1", []byte("{}"))
+	b := Hash([]byte("channel-lane-v1{}"))
 	if a != b {
 		t.Fatal("DomainHash is not SHA-256(domain || doc)")
 	}

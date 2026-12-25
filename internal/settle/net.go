@@ -91,7 +91,7 @@ var ErrNet = errors.New("settle: invalid net settlement")
 
 // BuildNetTx builds and signs the net payer's settlement transaction:
 // out 0 the commitment token, NetSat locked to the recipient's derived net
-// key with the PPF payload (TokenLock), out 1 change to ChangeLock (omitted
+// key with the MCH payload (TokenLock), out 1 change to ChangeLock (omitted
 // when 0).
 func BuildNetTx(p NetParams) (*transaction.Transaction, error) {
 	switch {
@@ -178,7 +178,7 @@ func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat 
 }
 
 // NetPeriodSchema names the net period document.
-const NetPeriodSchema = "bflow-net-v1"
+const NetPeriodSchema = "channel-net-v1"
 
 // NetHalf is one half-channel's part of a net period: its channel, its
 // reconciled cumulative floor through the period (rate(summary)), and the

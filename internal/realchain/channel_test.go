@@ -295,7 +295,7 @@ func collect(t *testing.T, ctx context.Context, chain *Chain, d keys.Deriver, sr
 
 // audit checks the mined settlement from scratch, as a third party would:
 // Atomic BEEF from a chain that never saw the channel, SPV against the
-// header source, the PPF payload naming the contract.
+// header source, the MCH payload naming the contract.
 func (r *rig) audit(c *Chain, funding, settlement chainhash.Hash) (fund, set *settle.Proof) {
 	r.t.Helper()
 	var err error
@@ -329,7 +329,7 @@ func (r *rig) audit(c *Chain, funding, settlement chainhash.Hash) (fund, set *se
 		r.t.Fatal(err)
 	}
 	if pl.ContractHash != hash || pl.Seq != settle.SeqClose {
-		r.t.Fatalf("PPF payload names contract %x seq %d", pl.ContractHash, pl.Seq)
+		r.t.Fatalf("MCH payload names contract %x seq %d", pl.ContractHash, pl.Seq)
 	}
 	if got, want := set.Tx.Outputs[0].Satoshis, r.payee().Info().BestCum; got != want {
 		r.t.Fatalf("settlement pays %d sat, best commitment %d", got, want)

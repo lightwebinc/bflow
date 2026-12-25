@@ -9,7 +9,7 @@
 //     response. It never pulls a live aggregator: the aggregator's
 //     GET /v1/usage moves the journal's served mark, so a live agent needs a
 //     read-only tee first (design 5.2, an open question).
-//   - BgwTap (bgateway R1.4): the router's bgw-v1 usage tap, over loopback
+//   - BgwTap (bgateway R1.4): the router's gateway-v1 usage tap, over loopback
 //     HTTP or from a recorded file (design 5.1).
 //   - Flow5Synth (sovereign mode): deterministic synthetic flow5-v1
 //     readings. The eBPF/XDP meter is lever 8.7, not built.

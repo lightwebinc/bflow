@@ -451,7 +451,7 @@ func floodContract(payer, label, subj string) *contract.Contract {
 // TestProposalAdmission: unauthenticated proposers cannot make a payee
 // hold unbounded state (unfunded contracts are capped per server and per
 // payer, and expire), an unfunded contract names no subject in the feed,
-// another payer's subject is refused, and a bgw-v1 subject must be the
+// another payer's subject is refused, and a gateway-v1 subject must be the
 // payer's own key.
 func TestProposalAdmission(t *testing.T) {
 	r := newRig(t, nil)
@@ -464,7 +464,7 @@ func TestProposalAdmission(t *testing.T) {
 	bgw := summary.ExampleContract("bgw squat", contract.SchemaBgwV1, []string{keys.PubKeyHex(keys.LabKey("victim").PubKey())}, []string{contract.DirEgress})
 	bgw.Parties.Payer.IdentityKey = keys.PubKeyHex(keys.LabDeriver("mallory").IdentityKey())
 	if got := proposeAs(t, r, "mallory", bgw); got != "subject_not_payer" {
-		t.Fatalf("bgw-v1 subject of another key: %s", got)
+		t.Fatalf("gateway-v1 subject of another key: %s", got)
 	}
 	for i := 0; i < 2; i++ {
 		if got := proposeAs(t, r, "flood-a", floodContract("flood-a", fmt.Sprintf("a%d", i), fmt.Sprintf("cu_flood_a%d", i))); got != "accept" {

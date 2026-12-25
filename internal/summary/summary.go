@@ -291,7 +291,7 @@ func (s *Summary) DirectionRoots() (map[string][32]byte, error) {
 	return out, nil
 }
 
-// UsageRoot is the usage root the PPF payload carries (design 3.10).
+// UsageRoot is the usage root the MCH payload carries (design 3.10).
 func (s *Summary) UsageRoot() ([32]byte, error) {
 	roots, err := s.DirectionRoots()
 	if err != nil {

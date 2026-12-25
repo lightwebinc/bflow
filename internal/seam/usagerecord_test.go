@@ -264,7 +264,7 @@ func TestBoundModeListenerRecords(t *testing.T) {
 		t.Fatal("no periodic settlement over a reconciled period in 10 periods")
 	}
 
-	// The auditor: SPV to depth against the lab chain's headers, the PPF
+	// The auditor: SPV to depth against the lab chain's headers, the MCH
 	// payload from output 1, and one listener leaf proven against the
 	// on-chain usage root alone.
 	txid, err := chainhash.NewHashFromHex(settled.Txid)

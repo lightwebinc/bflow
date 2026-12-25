@@ -165,7 +165,7 @@ func TestDesignFact1(t *testing.T) {
 	if !a.PublicKey.IsEqual(b.PublicKey) || !a.PublicKey.IsEqual(child.PubKey()) {
 		t.Fatal("design fact 1 does not hold")
 	}
-	if Invoice(keyID) != "2-pay per flow-"+labChannel().String()+" 1" {
+	if Invoice(keyID) != "2-metered channel-"+labChannel().String()+" 1" {
 		t.Fatalf("invoice %q", Invoice(keyID))
 	}
 }
