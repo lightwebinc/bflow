@@ -1261,6 +1261,13 @@ func TestHostCloseCrashRecovers(t *testing.T) {
 	if _, ok := h.Link("p1"); ok {
 		t.Fatal("the fresh half paired with no open channel")
 	}
+	np2, err := NewPayer(func() Config { c := pc; c.Contract, c.StatePath = renewed(t, s.out["p1"].c), ""; return c }())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Attach("p1", np2); err == nil || !strings.Contains(err.Error(), "an open payer half is attached") {
+		t.Fatalf("attach over an open, unpaired half: %v", err)
+	}
 	py, got, why := s.propose(h, s.p["p1"].d, renewed(t, s.in["p1"].c), nil)
 	if got != StatusAccepted {
 		t.Fatalf("new channel: %s %q", got, why)

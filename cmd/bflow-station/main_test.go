@@ -136,6 +136,7 @@ func TestStationStartsAndStops(t *testing.T) {
 	path := r.write("host.json", r.cfg)
 	d := start(t, path)
 	d.waitFor("neighbor p: connect")
+	d.waitFor("no open net channel to this station") // the last step error, logged as it changes
 	d.stop()
 	if !strings.Contains(d.log.String(), "listening on 127.0.0.1:") {
 		t.Fatalf("log: %s", d.log.String())
