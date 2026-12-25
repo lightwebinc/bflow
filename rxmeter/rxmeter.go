@@ -155,7 +155,11 @@ func (c *Counter) SetChannel(id string) {
 // Add counts received traffic in class DefaultClass.
 func (c *Counter) Add(bytes, packets, txs int) { c.AddClass(DefaultClass, bytes, packets, txs) }
 
-// AddClass counts received traffic in class. Negative values count as zero.
+// AddBytes counts received bytes and packets as one aggregate: no txs and
+// no class (what a relay that cannot see inside a datagram knows).
+func (c *Counter) AddBytes(bytes, packets int) { c.AddClass("", bytes, packets, 0) }
+
+// AddClass counts received traffic in class ("" = the aggregate only). Negative values count as zero.
 // After Flush nothing is counted until Reset.
 func (c *Counter) AddClass(class string, bytes, packets, txs int) {
 	b, p, t := uint64(max(bytes, 0)), uint64(max(packets, 0)), uint64(max(txs, 0))
@@ -168,6 +172,9 @@ func (c *Counter) AddClass(class string, bytes, packets, txs int) {
 	c.b += b
 	c.p += p
 	c.t += t
+	if class == "" {
+		return
+	}
 	if c.cls == nil {
 		c.cls = map[string]ClassVolume{}
 	}

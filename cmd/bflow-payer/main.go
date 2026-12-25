@@ -200,6 +200,12 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payer: meter: usage-tee over https is the operator's seam; a payer meters what it received, on loopback")
 		return 2
 	}
+	if strings.HasPrefix(*meterSpec, "usage-tee:") {
+		if err := station.CheckRxTeePricing(st.Contract(), sch); err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)
+			return 2
+		}
+	}
 	am, err := station.MeterSpec(*meterSpec, st.Contract(), time.Now)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)

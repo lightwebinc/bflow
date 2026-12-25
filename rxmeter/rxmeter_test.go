@@ -233,3 +233,14 @@ func TestEdges(t *testing.T) {
 		t.Fatalf("emitted after Flush %+v", r)
 	}
 }
+
+func TestAddBytes(t *testing.T) {
+	c, clk := newTest(t, Config{})
+	c.AddBytes(100, 1)
+	clk.now = clk.now.Add(iv)
+	c.Tick()
+	r := all(c)
+	if len(r) != 1 || r[0].Bytes != 100 || r[0].Packets != 1 || r[0].Txs != 0 || r[0].TxsTotal != 0 || r[0].Classes != nil {
+		t.Errorf("%+v", r)
+	}
+}
