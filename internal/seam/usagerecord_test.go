@@ -55,6 +55,8 @@ type listenerUsageWire struct {
 	PeriodStart         string                         `json:"period_start,omitempty"`
 	PeriodEnd           string                         `json:"period_end,omitempty"`
 	Classes             map[string]listenerClassVolume `json:"classes,omitempty"`
+	ChannelID           string                         `json:"channel_id,omitempty"`
+	Fresh               bool                           `json:"fresh,omitempty"`
 }
 
 // listenerClassVolume mirrors ClassVolume in the listener's
