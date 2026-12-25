@@ -242,8 +242,17 @@ refuses the start (exit 2) even with nothing pending. At start, an old
 payer state file beside `pays.state` that is closed and final has its paid half closed if a crash left it open. The
 daemon logs a neighbor's last step error each time it changes. Each step's error is logged by neighbor; the
 other neighbors keep stepping. SIGINT or SIGTERM stops it (exit 0); a bad
-config exits 2. Meters are not wired: readings reach the channels through
-the meter seam.
+config exits 2.
+
+Meters, the feed and escalation (a transit station's channels, program 39
+S7 item 4):
+
+| Member | Default | Meaning |
+| --- | --- | --- |
+| `http` | none | a loopback IP literal and port: `GET /v1/funded`, the funded-state feed of every channel the neighbors pay this station on (its `channels` member names each channel's payer, schema and state), and `GET /v1/tee`. No feed is served until every channel is restored |
+| `throttle` | zero | the feed's bucket for a throttled payer, `bytes_per_second` and `packets_per_second` (LABELED EXAMPLE values; zero passes nothing while throttled) |
+| `escalations` | none | a file the delinquency evidence is appended to (as `bflow-payee -escalations`); with it a channel delinquent past `max_unsettled_periods` takes the contract's `delinquency_action` (for example a stop). Without it a lapse is never escalated |
+| `neighbors[].meter` | none | the meter of every channel with that neighbor, in `-meter`'s forms: `flow5-tap:<url>` for a bgateway transit station's or site's link meter, `bgw-tap:<url>` for a router's. One adapter per channel; a tap's reader keeps only the contract's subjects, so one tap may serve every neighbor |
 
 ## A real chain
 

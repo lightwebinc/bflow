@@ -6,8 +6,9 @@
 // The host config file (JSON) names the station's key, the lab chain, the
 // lane address, the state directory and the neighbors; a net-settle
 // neighbor names the payer half: its contract (proposed when there is no
-// state file yet), its state file and the neighbor's lane address. Meters
-// are not wired here: readings reach the channels through the meter seam.
+// state file yet), its state file and the neighbor's lane address. A
+// neighbor's meter, when named, feeds every channel with that neighbor; the
+// funded-state feed of the channels it is paid on is served on http.
 package main
 
 import (
@@ -19,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -31,21 +33,33 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/station"
 )
 
 // Config is the host config file.
 type Config struct {
-	LabKey    string     `json:"lab_key"`  // LAB ONLY: a deterministic lab identity by label
-	KeyFile   string     `json:"key_file"` // or a 32-byte private key as hex
-	Chain     string     `json:"chain"`    // lab chain API and faucet (loopback)
-	Listen    string     `json:"listen"`   // the station's payment lane
-	StateDir  string     `json:"state_dir"`
-	Step      string     `json:"step"` // step interval (default 1s)
-	Session   string     `json:"session"`
-	Schedules []string   `json:"schedules"`
-	LabMine   bool       `json:"lab_mine"`
-	Neighbors []Neighbor `json:"neighbors"`
+	LabKey    string   `json:"lab_key"`  // LAB ONLY: a deterministic lab identity by label
+	KeyFile   string   `json:"key_file"` // or a 32-byte private key as hex
+	Chain     string   `json:"chain"`    // lab chain API and faucet (loopback)
+	Listen    string   `json:"listen"`   // the station's payment lane
+	StateDir  string   `json:"state_dir"`
+	Step      string   `json:"step"` // step interval (default 1s)
+	Session   string   `json:"session"`
+	Schedules []string `json:"schedules"`
+	LabMine   bool     `json:"lab_mine"`
+	// HTTP serves GET /v1/funded (the channels the neighbors pay this
+	// station on) and GET /v1/tee, on a loopback IP literal; empty serves
+	// neither.
+	HTTP string `json:"http"`
+	// Throttle is the feed's bucket for a throttled payer (LABELED
+	// EXAMPLE values; zero passes nothing while throttled).
+	Throttle enforce.Throttle `json:"throttle"`
+	// Escalations, when set, records a delinquent channel's escalation
+	// (enforce.RecordEscalator), which applies the contract's
+	// delinquency_action. Without it a lapse is never escalated.
+	Escalations string     `json:"escalations"`
+	Neighbors   []Neighbor `json:"neighbors"`
 }
 
 // Neighbor is one neighbor in the host config file.
@@ -56,6 +70,10 @@ type Neighbor struct {
 	Standing    bool   `json:"standing"`
 	ScheduleRef string `json:"schedule_ref"`
 	Pays        *Pays  `json:"pays"`
+	// Meter is the meter of every channel with this neighbor, in
+	// station.MeterSpec's forms (bgw-tap:<url> or flow5-tap:<url> for a
+	// bgateway tap); a tap's reader keeps only the contract's subjects.
+	Meter string `json:"meter"`
 }
 
 // Pays is this station's payer half to a net-settle neighbor.
@@ -139,7 +157,14 @@ func run(ctx context.Context, path string, log io.Writer) int {
 	base := station.Config{Deriver: d, Schedules: sch, Chain: client, Session: cfg.Session,
 		Policy: station.Policy{MineOnBroadcast: cfg.LabMine}, Log: logEv}
 	hc := station.HostConfig{StateDir: payeeDir, Payee: base}
-	hc.Payee.Board = enforce.NewBoard(enforce.Throttle{}, time.Now)
+	board := enforce.NewBoard(cfg.Throttle, time.Now)
+	// No feed until every channel is restored: a feed served before would
+	// read restored channels as unfunded.
+	board.Hold()
+	hc.Payee.Board = board
+	if cfg.Escalations != "" {
+		hc.Payee.Escalator = &enforce.RecordEscalator{Path: cfg.Escalations}
+	}
 	for _, n := range cfg.Neighbors {
 		k, err := keys.ParsePubKeyHex(n.Key)
 		if err != nil {
@@ -154,6 +179,7 @@ func run(ctx context.Context, path string, log io.Writer) int {
 		return 2
 	}
 	defer h.Close()
+	board.Ready()
 	var halves []*half
 	defer func() {
 		for _, x := range halves {
@@ -215,11 +241,27 @@ func run(ctx context.Context, path string, log io.Writer) int {
 		say("%v", err)
 		return 2
 	}
+	if cfg.HTTP != "" {
+		ln, err := labchain.Listen(cfg.HTTP)
+		if err != nil {
+			say("http: %v", err)
+			return 2
+		}
+		mux := http.NewServeMux()
+		mux.Handle("/v1/funded", board.Handler())
+		mux.Handle("/v1/tee", h.Server().TeeHandler())
+		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		defer func() { _ = srv.Close() }()
+		go func() { _ = srv.Serve(ln) }()
+		say("funded-state feed at http://%s/v1/funded", ln.Addr())
+	}
 	say("listening on %s, %d neighbors, step %s, signature backend %s", h.Server().Addr(), len(cfg.Neighbors), every, sigbackend.Name())
 	t := time.NewTicker(every)
 	defer t.Stop()
 	lastErr := map[string]string{}
+	mt := newMeters(cfg.Neighbors, say)
 	for {
+		mt.feed(ctx, h.Server().Stations(), halves)
 		for _, x := range halves {
 			if x.link != nil {
 				select {
@@ -368,6 +410,68 @@ func load(path string) (*Config, error) {
 		if p := n.Pays; p != nil && (p.State == "" || p.Addr == "") {
 			return nil, fmt.Errorf("config: neighbor %s: pays needs state and addr", n.Name)
 		}
+		// The meter's kind is checked here; the rest against each
+		// channel's contract when the channel is first seen.
+		switch kind, _, _ := strings.Cut(n.Meter, ":"); kind {
+		case "", "none", "usagerecord", "bgw-tap", "flow5-tap", "flow5":
+		default:
+			return nil, fmt.Errorf("config: neighbor %s: unknown meter %q", n.Name, kind)
+		}
 	}
 	return &cfg, nil
+}
+
+// meters feeds each channel with a neighbor from that neighbor's meter: one
+// adapter per channel, made when the channel is first seen.
+type meters struct {
+	spec  map[string]string // neighbor key: meter spec
+	name  map[string]string // neighbor key: name
+	by    map[string]meter.Adapter
+	tried map[string]bool
+	say   func(string, ...any)
+}
+
+func newMeters(ns []Neighbor, say func(string, ...any)) *meters {
+	m := &meters{spec: map[string]string{}, name: map[string]string{}, by: map[string]meter.Adapter{}, tried: map[string]bool{}, say: say}
+	for _, n := range ns {
+		k, err := keys.ParsePubKeyHex(n.Key)
+		if err != nil || n.Meter == "" {
+			continue
+		}
+		m.spec[keys.PubKeyHex(k)], m.name[keys.PubKeyHex(k)] = n.Meter, n.Name
+	}
+	return m
+}
+
+// feed polls the meter of every channel a neighbor pays this station on
+// (keyed by its payer) and of every payer half (keyed by its payee).
+func (m *meters) feed(ctx context.Context, paid []*station.Station, halves []*half) {
+	if len(m.spec) == 0 {
+		return
+	}
+	for _, st := range paid {
+		m.one(ctx, st, st.Contract().Parties.Payer.IdentityKey)
+	}
+	for _, x := range halves {
+		m.one(ctx, x.st, x.st.Contract().Parties.Payee.IdentityKey)
+	}
+}
+
+func (m *meters) one(ctx context.Context, st *station.Station, neighbor string) {
+	spec, ok := m.spec[neighbor]
+	if !ok {
+		return
+	}
+	id := st.Channel().String()
+	if !m.tried[id] {
+		m.tried[id] = true
+		a, err := station.MeterSpec(spec, st.Contract(), time.Now)
+		if err != nil {
+			m.say("neighbor %s: meter for %.8s: %v", m.name[neighbor], id, err)
+		}
+		m.by[id] = a
+	}
+	if _, err := station.Feed(ctx, m.by[id], func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
+		m.say("neighbor %s: meter %.8s: %v", m.name[neighbor], id, err)
+	}
 }
