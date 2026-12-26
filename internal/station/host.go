@@ -452,6 +452,55 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 	return err
 }
 
+// CloseNeighbor closes a net-settle neighbor's link (Sovereign.Close):
+// this station names the final period of the close, the link settles the
+// net position through that period from the two halves' reconciled
+// summaries, and both halves close. It runs under the neighbor's step lock,
+// so a close never overlaps a host step or that neighbor's net step: a commitment in
+// flight (a period sent and not yet proven) stays on the ledger and
+// settles in later steps, and the close only fixes which period is final.
+// A prepay neighbor pays this station on a prepay channel this station
+// does not pay, so its close is the payer's (ErrConfig); a link not yet
+// paired is ErrNotYet.
+func (h *Host) CloseNeighbor(ctx context.Context, name, reason string) error {
+	if reason == "" {
+		reason = "operator"
+	}
+	h.mu.Lock()
+	n := h.byName[name]
+	if n == nil {
+		h.mu.Unlock()
+		return fmt.Errorf("%w: no neighbor %s", ErrConfig, name)
+	}
+	if n.Discipline() != contract.DisciplineNetSettle {
+		h.mu.Unlock()
+		return fmt.Errorf("%w: neighbor %s prepays: its payer closes the channel", ErrConfig, name)
+	}
+	h.mu.Unlock()
+	// The whole host's step lock first, as Step takes it, then the
+	// neighbor's: the close overlaps neither a host step (the payer half's
+	// own step) nor a net step of this neighbor.
+	h.stepMu.Lock()
+	defer h.stepMu.Unlock()
+	n.stepMu.Lock()
+	defer n.stepMu.Unlock()
+	h.mu.Lock()
+	sv, err := h.pair(n)
+	h.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if sv.Pays.Info().Closed {
+		return fmt.Errorf("%w: neighbor %s: channel %s is already closed", ErrNotYet, name, sv.Pays.Channel())
+	}
+	err = sv.Close(ctx, reason)
+	h.mu.Lock()
+	h.recoverClose(n)
+	n.err = err
+	h.mu.Unlock()
+	return err
+}
+
 // LedgerFinal reports whether every period on a net-settle payer half's
 // ledger is final (its channel needs no more net steps).
 func LedgerFinal(s *Station) bool { return ledgerFinal(s) }

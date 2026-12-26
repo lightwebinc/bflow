@@ -220,9 +220,27 @@ is refused (exit 2), and it may not lie inside `<state_dir>/payee` (exit
 2). A `pays.state` that cannot be read for any reason but not existing
 exits 1; only a missing one is proposed anew.
 
-Changing a neighbor's channel: close the link (`bflow-station` has no
-close command yet: a link closes at its contract's `expires_at`, or
-through `Sovereign.Close` in a process that embeds the host), keep the daemon running on
+Closing a net-settle neighbor's link: with `http` set, run
+`bflow-station close -http <http> -neighbor <name> [-reason <text>]`
+against the running daemon (it posts `{"neighbor":..,"reason":..}` to
+`POST /v1/close`, loopback only). The host runs the close under the
+neighbor's step lock (`Host.CloseNeighbor`, `Sovereign.Close`), never
+inside a step: this station names the final period (the current one,
+never one already recorded), both stations converge on the earlier final
+period, and the link pays the net of the two halves' reconciled summaries
+through it, the final period's change paid even below
+`pricing.minimum_settlement_sat`. A payment in flight (sent and not
+mined, or awaiting the neighbor's proof) stays on the ledger and settles
+in later steps; both halves close once the final period is recorded and
+paid. The neighbor's station closes too (its own close, or the close
+notice it adopts). The answer is JSON (`neighbor`, `channel`, `closed`):
+`closed` is false until the final period is recorded; `404` names an
+unknown neighbor; `409` a prepay customer (its payer closes the channel),
+a link not paired yet, or one already closed. The command exits 0 on
+`200`, 1 on any other answer, 2 on bad flags. Without a close, a link
+closes at its contract's `expires_at`.
+
+Changing a neighbor's channel: close the link (above), keep the daemon running on
 the old `pays.state` until every period on its ledger is final (a period
 sent and not yet mined, or awaiting the neighbor's proof, still settles
 on the old link), then stop it, point `pays.state` at a new path and

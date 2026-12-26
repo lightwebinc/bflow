@@ -657,3 +657,44 @@ func TestStationEscalates(t *testing.T) {
 	}
 	d.stop()
 }
+
+// TestStationCloseCommand: bflow-station close reaches a running daemon's
+// POST /v1/close. An unknown neighbor is 404, a prepay customer and a link
+// not paired yet are 409 (nothing closes), and the endpoint takes POST
+// only; the command needs -http and -neighbor. The close of a paired link
+// is station.TestHostCloseNeighbor.
+func TestStationCloseCommand(t *testing.T) {
+	r := newRig(t)
+	cfg := r.cfg
+	cfg.HTTP = "127.0.0.1:0"
+	d := start(t, r.write("host.json", cfg))
+	d.waitFor("funded-state feed at http://")
+	l := d.log.String()
+	i := strings.Index(l, "funded-state feed at http://") + len("funded-state feed at http://")
+	addr := l[i : i+strings.Index(l[i:], "/v1/funded")]
+	ctx := context.Background()
+	for _, c := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"-neighbor", "p"}, 2, "-http and -neighbor are required"},
+		{[]string{"-http", addr, "-neighbor", "nobody"}, 1, "404"},
+		{[]string{"-http", addr, "-neighbor", "c"}, 1, "prepays"},
+		{[]string{"-http", addr, "-neighbor", "p", "-reason", "change"}, 1, "409"},
+	} {
+		var out, errb bytes.Buffer
+		if code := closeCmd(ctx, c.args, &out, &errb); code != c.code || !strings.Contains(errb.String(), c.want) {
+			t.Fatalf("%v: exit %d, %q", c.args, code, errb.String())
+		}
+	}
+	resp, err := http.Get("http://" + addr + "/v1/close")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET: %s", resp.Status)
+	}
+	d.stop()
+}
