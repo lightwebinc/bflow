@@ -1311,8 +1311,11 @@ func (s *Station) resendLocked() {
 	}
 	sort.Slice(ns, func(i, j int) bool { return ns[i] < ns[j] })
 	for _, n := range ns {
-		if e, err := lane.Decode(s.snap.Own[n], 0); err == nil {
-			_ = s.sendLocked(lane.TypeMeterSummary, e.Body)
+		if n > s.sendLimitLocked() {
+			break // past what the peer keeps: flushOwnLocked sends it later
+		}
+		if e, err := lane.Decode(s.snap.Own[n], 0); err == nil && s.sendLocked(lane.TypeMeterSummary, e.Body) == nil && n > last {
+			s.sentThrough = max(s.sentThrough, n) // not sent again by flushOwnLocked
 		}
 	}
 	if s.role == contract.RolePayee {

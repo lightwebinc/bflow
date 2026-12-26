@@ -468,3 +468,47 @@ func TestCatchUpStepTime(t *testing.T) {
 		t.Fatalf("a step of %d periods held the lock %s / %s", DefaultCatchUpPeriods, q, p)
 	}
 }
+
+// TestPeerSummaryHugeSeq: a peer summary naming a period past the
+// contract's window (up to the largest uint64), or further ahead than this
+// side keeps, raises nothing: this side's send window does not wrap, its
+// summaries still go out and both sides go on reconciling.
+func TestPeerSummaryHugeSeq(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	q := r.payee()
+	q.mu.Lock()
+	e, err := lane.Decode(q.snap.Own[1], 0)
+	q.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms, err := summary.DecodeMeterSummary(e.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := r.payer
+	for _, seq := range []uint64{^uint64(0), ^uint64(0) - maxPeerAhead, 1 << 40, 1 + 2*maxPeerAhead} {
+		ms.Seq = seq
+		body, err := ms.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.mu.Lock()
+		p.onPeerSummaryLocked(r.ctx, &lane.Envelope{Body: body}, nil)
+		high, limit := p.peerHigh, p.sendLimitLocked()
+		_, held := p.snap.Peer[seq]
+		p.mu.Unlock()
+		if high > 1+maxPeerAhead || limit < p.Info().Reconciled+maxPeerAhead || held {
+			t.Fatalf("seq %d: peer high %d, send limit %d, kept %v", seq, high, limit, held)
+		}
+	}
+	for n := uint64(2); n <= 4; n++ {
+		r.period(n, 2_000_000, 10_000)
+	}
+	if pi, qi := p.Info(), q.Info(); pi.Reconciled != 4 || qi.Reconciled != 4 {
+		t.Fatalf("reconciled payer %d payee %d", pi.Reconciled, qi.Reconciled)
+	}
+}

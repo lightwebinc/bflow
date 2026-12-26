@@ -1163,7 +1163,7 @@ func (s *Station) closeBoundLocked() int {
 // and what this side has sent it: so sending up to peerHigh (or this
 // side's own reconciled period) plus maxPeerAhead is always kept.
 func (s *Station) sendLimitLocked() uint64 {
-	return max(s.peerHigh, s.rec.Last()) + maxPeerAhead
+	return satAdd(max(s.peerHigh, s.rec.Last()), maxPeerAhead)
 }
 
 // flushOwnLocked sends this side's closed summaries not yet sent on this
@@ -1295,14 +1295,13 @@ func (s *Station) onPeerSummaryLocked(ctx context.Context, e *lane.Envelope, raw
 		return
 	}
 	last := s.rec.Last()
-	if ms.Seq > s.peerHigh {
-		s.peerHigh = ms.Seq // the peer has closed this far
-		defer s.flushOwnLocked()
-	}
 	switch {
 	case ms.Seq <= last:
 		return // already reconciled (a resend)
-	case ms.Seq > last+maxPeerAhead:
+	case !s.inWindowLocked(ms.Seq):
+		s.logOnceLocked("peer period out of window", "lane_refused", "meter summary for period %d, outside the contract's window", ms.Seq)
+		return
+	case ms.Seq > satAdd(last, maxPeerAhead):
 		// Too far ahead to keep: the peer sends it again once this side
 		// has caught up (resendAheadLocked).
 		s.logOnceLocked(fmt.Sprintf("peer ahead %d", last), "lane_refused",
@@ -1316,7 +1315,22 @@ func (s *Station) onPeerSummaryLocked(ctx context.Context, e *lane.Envelope, raw
 	if s.role == contract.RolePayee {
 		s.teeLocked(teeEnv, raw)
 	}
+	if ms.Seq > s.peerHigh {
+		// Kept, so inside the window and at most maxPeerAhead past this
+		// side's reconciled period: the peer has closed this far.
+		s.peerHigh = ms.Seq
+		defer s.flushOwnLocked()
+	}
 	s.reconcileLocked(ctx)
+}
+
+// inWindowLocked reports whether period n is one of the contract's.
+func (s *Station) inWindowLocked(n uint64) bool {
+	if n == 0 {
+		return false
+	}
+	_, end, err := summary.PeriodBounds(s.c, n)
+	return err == nil && end.Before(s.c.End().Add(time.Second))
 }
 
 // reconcileSides runs the reconciler on two signed envelopes.
