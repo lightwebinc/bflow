@@ -1,9 +1,17 @@
-// Command bflow-rxmeter is a channel-mode consumer's receive counter as a UDP
+// Command bflow-rxmeter is a channel-mode consumer's receive counter as a
 // relay: run it in front of the receiver, without changing the receiver's
-// software. It listens on -listen, counts each datagram from an allowed
-// source into an rxmeter Counter (bytes and packets, one aggregate: no txs,
-// no classes), forwards it to -forward, and serves the usage tee on -tee for
+// software. It listens on -listen, counts what arrives from an allowed source
+// into an rxmeter Counter (bytes and packets, one aggregate: no txs, no
+// classes), forwards it to -forward, and serves the usage tee on -tee for
 // bflow-payer (-meter usage-tee:http://<tee>/v1/usage/tee:<edge>).
+//
+// -proto udp (default) relays datagrams: a packet is a datagram. -proto tcp
+// accepts connections and relays each one to its own connection to -forward,
+// as a byte stream in both directions. Only bytes from the edge toward the
+// receiver are counted; a packet is one read from the edge's connection (a
+// TCP segment train as the kernel hands it over, not an edge object), so a
+// contract for a TCP relay should price bytes only. -from applies to the
+// connecting peer.
 //
 // It counts bytes and packets only. A contract that prices transactions or
 // classes needs the counting done in the receiver's own software with the
@@ -17,6 +25,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -82,10 +91,12 @@ func (p prefixes) allows(a netip.Addr) bool {
 type relay struct {
 	ctr                  *rxmeter.Counter
 	listen, forward, tee string
+	proto                string   // udp | tcp
 	from                 prefixes // empty: every source (loopback -listen only)
 	interval, grace      time.Duration
 	forwarded, dropped   atomic.Uint64
 	forwardErrs          atomic.Uint64
+	conns                atomic.Uint64 // tcp: connections relayed
 	ready                chan struct{} // closed once the tee serves (tests)
 }
 
@@ -103,8 +114,9 @@ func run(args []string) error {
 func parse(args []string) (*relay, error) {
 	fs := flag.NewFlagSet("bflow-rxmeter", flag.ContinueOnError)
 	r := &relay{}
-	fs.StringVar(&r.listen, "listen", "", "UDP address the edge delivers to (host:port)")
-	fs.StringVar(&r.forward, "forward", "", "UDP address of the real receiver (host:port)")
+	fs.StringVar(&r.proto, "proto", "udp", "udp (datagram relay) or tcp (accept-and-forward byte relay)")
+	fs.StringVar(&r.listen, "listen", "", "address the edge delivers to (host:port)")
+	fs.StringVar(&r.forward, "forward", "", "address of the real receiver (host:port)")
 	fs.StringVar(&r.tee, "tee", "127.0.0.1:9710", "HTTP address of the usage tee and /metrics (loopback)")
 	fs.Var(&r.from, "from", "source address or prefix whose datagrams are counted and forwarded (repeatable); required when -listen is not loopback; others are dropped (bflow_rxmeter_dropped_total on /metrics)")
 	channel := fs.String("channel", "", "the consumer's contract channel_id (64 hex)")
@@ -118,6 +130,9 @@ func parse(args []string) (*relay, error) {
 	}
 	if r.listen == "" || r.forward == "" || *consumer == "" || *edge == "" {
 		return nil, errors.New("-listen, -forward, -consumer and -edge are required")
+	}
+	if r.proto != "udp" && r.proto != "tcp" {
+		return nil, fmt.Errorf("-proto %q: udp or tcp", r.proto)
 	}
 	if *scaleBP == 0 {
 		return nil, errors.New("-scale-bp must be positive")
@@ -159,20 +174,36 @@ func (r *relay) serve(ctx context.Context) error {
 	} else if !lb && len(r.from) == 0 {
 		return fmt.Errorf("-listen %s is not loopback: -from is required (the edge's source addresses)", r.listen)
 	}
-	in, err := net.ListenPacket("udp", r.listen)
-	if err != nil {
-		return err
+	var in io.Closer
+	var loop func(chan<- error)
+	var inAddr, dstAddr string
+	if r.proto == "tcp" {
+		ln, err := net.Listen("tcp", r.listen)
+		if err != nil {
+			return err
+		}
+		in, inAddr, dstAddr = ln, ln.Addr().String(), r.forward
+		loop = func(done chan<- error) { r.acceptLoop(ln, done) }
+	} else {
+		pc, err := net.ListenPacket("udp", r.listen)
+		if err != nil {
+			return err
+		}
+		dst, err := net.ResolveUDPAddr("udp", r.forward)
+		if err != nil {
+			_ = pc.Close()
+			return err
+		}
+		out, err := net.DialUDP("udp", nil, dst)
+		if err != nil {
+			_ = pc.Close()
+			return err
+		}
+		defer func() { _ = out.Close() }()
+		in, inAddr, dstAddr = pc, pc.LocalAddr().String(), dst.String()
+		loop = func(done chan<- error) { r.datagramLoop(pc, out, done) }
 	}
 	defer func() { _ = in.Close() }()
-	dst, err := net.ResolveUDPAddr("udp", r.forward)
-	if err != nil {
-		return err
-	}
-	out, err := net.DialUDP("udp", nil, dst)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = out.Close() }()
 	tl, err := net.Listen("tcp", r.tee)
 	if err != nil {
 		return err
@@ -186,7 +217,7 @@ func (r *relay) serve(ctx context.Context) error {
 	if r.ready != nil {
 		close(r.ready)
 	}
-	log.Printf("bflow-rxmeter: relay %s -> %s, from %s, tee http://%s/v1/usage/tee", in.LocalAddr(), dst, r.fromString(), tl.Addr())
+	log.Printf("bflow-rxmeter: %s relay %s -> %s, from %s, tee http://%s/v1/usage/tee", r.proto, inAddr, dstAddr, r.fromString(), tl.Addr())
 
 	go func() {
 		tk := time.NewTicker(min(r.interval/4, time.Second))
@@ -201,26 +232,7 @@ func (r *relay) serve(ctx context.Context) error {
 		}
 	}()
 	done := make(chan error, 1)
-	go func() {
-		buf := make([]byte, 65535)
-		for {
-			n, src, err := in.ReadFrom(buf)
-			if err != nil {
-				done <- err
-				return
-			}
-			if !r.admit(src) {
-				r.dropped.Add(1)
-				continue
-			}
-			r.ctr.AddBytes(n, 1)
-			if _, err := out.Write(buf[:n]); err != nil {
-				r.forwardErrs.Add(1)
-				continue
-			}
-			r.forwarded.Add(1)
-		}
-	}()
+	go loop(done)
 	select {
 	case <-ctx.Done():
 	case err := <-done:
@@ -235,16 +247,101 @@ func (r *relay) serve(ctx context.Context) error {
 	return hs.Shutdown(sctx)
 }
 
-// admit reports whether a datagram from src is counted and forwarded.
+// datagramLoop relays datagrams until the listener closes.
+func (r *relay) datagramLoop(in net.PacketConn, out *net.UDPConn, done chan<- error) {
+	buf := make([]byte, 65535)
+	for {
+		n, src, err := in.ReadFrom(buf)
+		if err != nil {
+			done <- err
+			return
+		}
+		if !r.admit(src) {
+			r.dropped.Add(1)
+			continue
+		}
+		r.ctr.AddBytes(n, 1)
+		if _, err := out.Write(buf[:n]); err != nil {
+			r.forwardErrs.Add(1)
+			continue
+		}
+		r.forwarded.Add(1)
+	}
+}
+
+// acceptLoop accepts the edge's connections until the listener closes. A
+// peer outside -from is closed at once, nothing read, and counted dropped.
+func (r *relay) acceptLoop(ln net.Listener, done chan<- error) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		if !r.admit(c.RemoteAddr()) {
+			r.dropped.Add(1)
+			_ = c.Close()
+			continue
+		}
+		go r.pipe(c)
+	}
+}
+
+// pipe relays one accepted connection to its own connection to -forward.
+// Bytes from the edge are counted as they are read, before the forward, as a
+// datagram is; the reverse direction is relayed and never counted. When the
+// receiver cannot be reached the edge's connection is closed unread, so
+// nothing is counted that was not received for forwarding.
+func (r *relay) pipe(c net.Conn) {
+	defer func() { _ = c.Close() }()
+	out, err := net.DialTimeout("tcp", r.forward, 5*time.Second)
+	if err != nil {
+		r.forwardErrs.Add(1)
+		return
+	}
+	defer func() { _ = out.Close() }()
+	r.conns.Add(1)
+	go func() {
+		_, _ = io.Copy(c, out) // the receiver's replies, uncounted
+		_ = c.Close()
+	}()
+	buf := make([]byte, 64<<10)
+	for {
+		n, err := c.Read(buf)
+		if n > 0 {
+			r.ctr.AddBytes(n, 1)
+			if _, werr := out.Write(buf[:n]); werr != nil {
+				r.forwardErrs.Add(1)
+				return
+			}
+			r.forwarded.Add(1)
+		}
+		if err != nil {
+			if tc, ok := out.(*net.TCPConn); ok {
+				_ = tc.CloseWrite()
+			}
+			return
+		}
+	}
+}
+
+// admit reports whether traffic from src is counted and forwarded.
 func (r *relay) admit(src net.Addr) bool {
 	if len(r.from) == 0 {
 		return true
 	}
-	ua, ok := src.(*net.UDPAddr)
-	if !ok || ua == nil {
-		return false
+	var ip net.IP
+	switch a := src.(type) {
+	case *net.UDPAddr:
+		if a != nil {
+			ip = a.IP
+		}
+	case *net.TCPAddr:
+		if a != nil {
+			ip = a.IP
+		}
 	}
-	a, ok := netip.AddrFromSlice(ua.IP)
+	a, ok := netip.AddrFromSlice(ip)
 	return ok && r.from.allows(a)
 }
 
@@ -262,9 +359,10 @@ func (r *relay) metrics(w http.ResponseWriter, _ *http.Request) {
 		name, help string
 		v          uint64
 	}{
-		{"bflow_rxmeter_forwarded_total", "Datagrams counted and forwarded.", r.forwarded.Load()},
-		{"bflow_rxmeter_dropped_total", "Datagrams from sources outside -from, dropped and not counted.", r.dropped.Load()},
-		{"bflow_rxmeter_forward_errors_total", "Datagrams counted whose forward failed.", r.forwardErrs.Load()},
+		{"bflow_rxmeter_forwarded_total", "Datagrams (udp) or reads (tcp) counted and forwarded.", r.forwarded.Load()},
+		{"bflow_rxmeter_dropped_total", "Datagrams (udp) or connections (tcp) from sources outside -from, dropped and not counted.", r.dropped.Load()},
+		{"bflow_rxmeter_forward_errors_total", "Forwards that failed (udp: datagrams counted; tcp: dials or writes).", r.forwardErrs.Load()},
+		{"bflow_rxmeter_connections_total", "Connections relayed (tcp).", r.conns.Load()},
 	} {
 		_, _ = fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", m.name, m.help, m.name, m.name, m.v)
 	}

@@ -220,3 +220,205 @@ func TestParseGrace(t *testing.T) {
 		t.Errorf("relay counts %v", got)
 	}
 }
+
+// tcpRelay starts a -proto tcp relay in front of a TCP receiver that echoes
+// "ack" for each read and keeps everything it received.
+func tcpRelay(t *testing.T, from []string, forward string) (*relay, *tcpSink, context.CancelFunc, chan error) {
+	t.Helper()
+	sink := newTCPSink(t)
+	if forward == "" {
+		forward = sink.addr
+	}
+	ctr, err := rxmeter.New(rxmeter.Config{ConsumerID: "paid", EdgeID: "e1", ChannelID: "ch", Interval: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &relay{ctr: ctr, proto: "tcp", listen: freePort(t, "tcp"), forward: forward, tee: freePort(t, "tcp"),
+		interval: time.Second, grace: 100 * time.Millisecond, ready: make(chan struct{})}
+	for _, f := range from {
+		if err := r.from.Set(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() { errc <- r.serve(ctx) }()
+	select {
+	case <-r.ready:
+	case err := <-errc:
+		t.Fatal(err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay not ready")
+	}
+	return r, sink, cancel, errc
+}
+
+type tcpSink struct {
+	addr string
+	got  chan int
+}
+
+func newTCPSink(t *testing.T) *tcpSink {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	s := &tcpSink{addr: l.Addr().String(), got: make(chan int, 16)}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				n, _ := io.Copy(io.Discard, io.TeeReader(c, writerFunc(func(p []byte) (int, error) {
+					_, _ = c.Write([]byte("ack"))
+					return len(p), nil
+				})))
+				s.got <- int(n)
+			}()
+		}
+	}()
+	return s
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// TestRelayTCP: a TCP relay forwards the edge's byte stream to the receiver,
+// counts exactly the bytes from the edge (not the receiver's replies), and
+// relays the replies back.
+func TestRelayTCP(t *testing.T) {
+	r, sink, cancel, errc := tcpRelay(t, nil, "")
+	// Into the first aligned period, so the shutdown flush emits a record
+	// (a first period that never reached an aligned end is not emitted).
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second + 50*time.Millisecond)))
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 300_000)
+	if _, err := c.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, err := c.Read(make([]byte, 16)); err != nil || n == 0 {
+		t.Fatalf("no reply relayed back: %d %v", n, err)
+	}
+	_ = c.(*net.TCPConn).CloseWrite()
+	select {
+	case n := <-sink.got:
+		if n != len(payload) {
+			t.Fatalf("receiver got %d bytes, want %d", n, len(payload))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("receiver got nothing")
+	}
+	_ = c.Close()
+	cancel()
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+	recs, _ := r.ctr.Records(0, 1000, "")
+	if len(recs) == 0 {
+		t.Fatal("no records")
+	}
+	last := recs[len(recs)-1]
+	if last.BytesTotal != uint64(len(payload)) || last.PacketsTotal == 0 || last.TxsTotal != 0 {
+		t.Errorf("counted %+v, want %d bytes from the edge only", last, len(payload))
+	}
+	if r.conns.Load() != 1 {
+		t.Errorf("connections %d", r.conns.Load())
+	}
+}
+
+// TestRelayTCPFrom: a peer outside -from is closed unread and not counted.
+func TestRelayTCPFrom(t *testing.T) {
+	r, sink, cancel, _ := tcpRelay(t, []string{"192.0.2.0/24"}, "")
+	defer cancel()
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.Write(make([]byte, 1000))
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Read(make([]byte, 16)); err == nil {
+		t.Error("an unlisted peer's connection stayed open")
+	}
+	select {
+	case n := <-sink.got:
+		t.Fatalf("forwarded %d bytes from an unlisted peer", n)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if r.dropped.Load() != 1 || r.conns.Load() != 0 {
+		t.Errorf("dropped %d conns %d", r.dropped.Load(), r.conns.Load())
+	}
+	r.ctr.Flush()
+	if recs, _ := r.ctr.Records(0, 100, ""); len(recs) > 0 && recs[len(recs)-1].BytesTotal != 0 {
+		t.Errorf("counted: %+v", recs)
+	}
+}
+
+// TestRelayTCPNoReceiver: with the receiver down the edge's connection is
+// closed unread and nothing is counted.
+func TestRelayTCPNoReceiver(t *testing.T) {
+	r, _, cancel, _ := tcpRelay(t, nil, freePort(t, "tcp")) // nothing listens there
+	defer cancel()
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.Write(make([]byte, 500))
+	_ = c.SetReadDeadline(time.Now().Add(6 * time.Second))
+	if _, err := c.Read(make([]byte, 16)); err == nil {
+		t.Error("connection stayed open with no receiver")
+	}
+	if r.forwardErrs.Load() != 1 {
+		t.Errorf("forward errors %d", r.forwardErrs.Load())
+	}
+	r.ctr.Flush()
+	if recs, _ := r.ctr.Records(0, 100, ""); len(recs) > 0 && recs[len(recs)-1].BytesTotal != 0 {
+		t.Errorf("counted with no receiver: %+v", recs)
+	}
+}
+
+func TestFlagsProto(t *testing.T) {
+	base := []string{"-listen", "127.0.0.1:1", "-forward", "127.0.0.1:2", "-consumer", "c", "-edge", "e", "-interval", "5s"}
+	if _, err := parse(append(base, "-proto", "sctp")); err == nil {
+		t.Error("accepted -proto sctp")
+	}
+	r, err := parse(append(base, "-proto", "tcp"))
+	if err != nil || r.proto != "tcp" {
+		t.Fatalf("tcp: %v %v", r, err)
+	}
+	if r, _ := parse(base); r.proto != "udp" {
+		t.Errorf("default proto %q", r.proto)
+	}
+	if err := run(append([]string{"-proto", "tcp", "-listen", "[::]:0"}, base[2:]...)); err == nil {
+		t.Error("tcp on a non-loopback listen without -from was accepted")
+	}
+}
+
+// TestRelayTCPFromListed: a peer inside -from is relayed.
+func TestRelayTCPFromListed(t *testing.T) {
+	r, sink, cancel, _ := tcpRelay(t, []string{"127.0.0.1"}, "")
+	defer cancel()
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.Write(make([]byte, 700))
+	_ = c.(*net.TCPConn).CloseWrite()
+	select {
+	case n := <-sink.got:
+		if n != 700 {
+			t.Fatalf("forwarded %d", n)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a listed peer was not relayed")
+	}
+	_ = c.Close()
+}
