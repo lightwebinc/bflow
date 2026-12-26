@@ -995,6 +995,18 @@ the close cumulative. Contract v3 carries no close output: DESIGN's
 Prepaid headroom left at close is at most `prepay_cap_sat`; returning it is
 an accounting matter (seams.md).
 
+A leg with nothing owed above its settled base (the floor and the best
+commitment at most the base, as on a leg just rolled to) still closes
+cooperatively, with no new message or format: the close commitment's
+cumulative is the base plus the close token, 21 sat (one above the 20 sat
+dust floor of `bflow-sweep`). Output 0 pays that token to the close key and
+output 1 the rest of the deposit less `settle_fee_sat` to the payer's change,
+signed and verified as any close. Only this exact close may exceed
+`floor + prepay_cap_sat`, and only by the token; the payee, the payer and
+the audit apply the same rule, and every other bound is unchanged. A lone
+21 sat token is below what a sweep spends after its fee: `bflow-sweep` leaves
+it for a later sweep with other tokens.
+
 ### Refund
 
 A leg whose refund has matured while unsettled (the payee missed its

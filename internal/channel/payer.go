@@ -379,7 +379,7 @@ func (p *Payer) signLocked(seq uint32, cum uint64, s Summary) (*Commitment, erro
 	if cum < s.FloorSat {
 		return nil, fmt.Errorf("%w: %d below floor %d", ErrBelowFloor, cum, s.FloorSat)
 	}
-	if cum-s.FloorSat > p.t.PrepayCapSat {
+	if cum-s.FloorSat > p.t.PrepayCapSat && !ZeroOwedClose(seq, cum, l.SettledBase, s.FloorSat, p.bestCum) {
 		return nil, fmt.Errorf("%w: %d above floor %d plus cap %d", ErrAboveCap, cum, s.FloorSat, p.t.PrepayCapSat)
 	}
 	key, err := p.payeeKey(seq)

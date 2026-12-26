@@ -432,7 +432,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 			switch {
 			case r.PaidSat < floor:
 				r.find("%s: %d sat paid through it, below the %d sat metered through period %d", name, r.PaidSat, floor, period)
-			case r.PaidSat-floor > a.c.Settlement.PrepayCapSat:
+			case r.PaidSat-floor > a.c.Settlement.PrepayCapSat && !zeroOwedCloseLine(p.Seq, r.PaidSat, line.Out0Sat, floor):
 				r.find("%s: %d sat paid through it, more than the %d sat metered through period %d plus the prepay cap %d", name, r.PaidSat, floor, period, a.c.Settlement.PrepayCapSat)
 			}
 		}
@@ -536,4 +536,16 @@ func AuditLeaf(ctx context.Context, chain AuditChain, c *contract.Contract, txid
 		Txid: txid, BlockHeight: pr.BlockHeight, Confirmations: pr.Confirmations, Seq: p.Seq,
 		UsageRoot: hex.EncodeToString(p.UsageRoot[:]), Direction: l.Direction(), Leaf: string(l.Encode()),
 	}, nil
+}
+
+// zeroOwedCloseLine reports whether a settlement paying out0 and bringing
+// the total paid to paid is the zero-owed close (R277): nothing metered
+// above what was paid before it, and output 0 the close token alone. It
+// may exceed the prepay cap by that token, and only it.
+func zeroOwedCloseLine(seq uint32, paid, out0, floor uint64) bool {
+	if out0 > paid {
+		return false
+	}
+	base := paid - out0
+	return channel.ZeroOwedClose(seq, paid, base, floor, base)
 }

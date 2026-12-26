@@ -3,6 +3,7 @@ package channel
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
@@ -320,4 +321,21 @@ func multisigUnlock(payerDER, payeeDER []byte) (*script.Script, error) {
 		}
 	}
 	return s, nil
+}
+
+// CloseTokenSat is output 0 of a zero-owed close: a leg with nothing owed
+// above its settled base still closes cooperatively, paying the payee this
+// minimal commitment token, one satoshi above the 20 sat dust floor
+// (internal/sweep.Dust), and the rest of the deposit less the settle fee to
+// the payer's change (R277). It is signed and verified as any close.
+const CloseTokenSat = 21
+
+// ZeroOwedClose reports whether a commitment of seq at cumulative is the
+// zero-owed close: the close, with nothing owed above the leg's settled base
+// (the floor and the best at most the base), paying exactly CloseTokenSat.
+// Only this case may exceed the prepay cap above the floor, and only by the
+// token.
+func ZeroOwedClose(seq uint32, cumulative, base, floor, best uint64) bool {
+	return seq == settle.SeqClose && floor <= base && best <= base && base <= math.MaxUint64-CloseTokenSat &&
+		cumulative == base+CloseTokenSat
 }

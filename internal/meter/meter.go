@@ -95,6 +95,8 @@ type Config struct {
 	// MaxAhead bounds how many periods past the open one a reading may
 	// land in (DefaultMaxAhead); a reading further ahead is refused.
 	MaxAhead uint64
+	// Now is the clock LatestEnd is clamped by (time.Now).
+	Now func() time.Time
 }
 
 // Stats count what Ingest did.
@@ -157,9 +159,11 @@ type Meter struct {
 	seenHead int
 	closed   uint64
 	stats    Stats
-	// latestEnd is the latest period_end of any reading taken (accepted,
-	// stale or before the channel): how far the source has reported.
+	// latestEnd is the latest in-channel period_end of any reading taken
+	// (accepted or stale), never past now plus one period: how far the
+	// source has reported.
 	latestEnd time.Time
+	now       func() time.Time
 }
 
 // New returns a Meter for c.
@@ -179,6 +183,10 @@ func New(cfg Config) (*Meter, error) {
 		maxAhead: cfg.MaxAhead,
 		keys:     map[string]*keyState{},
 		seen:     map[string]struct{}{},
+		now:      cfg.Now,
+	}
+	if m.now == nil {
+		m.now = time.Now
 	}
 	if m.maxKeys <= 0 || m.maxKeys > DefaultMaxKeys {
 		m.maxKeys = DefaultMaxKeys
@@ -203,9 +211,11 @@ func New(cfg Config) (*Meter, error) {
 // Stats returns the counters.
 func (m *Meter) Stats() Stats { return m.stats }
 
-// LatestEnd is the latest period_end of any reading the meter has taken
-// (zero before the first): the source has reported up to it, so a period
-// ending at or before it has its record here.
+// LatestEnd is the latest in-channel period_end of any reading the meter has
+// taken (zero before the first), clamped to now plus one period: the source
+// has reported up to it, so a period ending at or before it has its record
+// here. A reading outside the channel, or ending far in the future, does not
+// move it, so it cannot pin it and silence the settle delay.
 func (m *Meter) LatestEnd() time.Time { return m.latestEnd }
 
 // Closed is the last closed period (0 before the first).
@@ -248,8 +258,14 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 		return false, fmt.Errorf("%w: period %d is more than %d past the open period", ErrReading, n, m.maxAhead)
 	}
 	m.remember(r.RecordID)
-	if r.PeriodEnd.After(m.latestEnd) {
-		m.latestEnd = r.PeriodEnd
+	if inChannel {
+		end := r.PeriodEnd
+		if lim := m.now().Add(m.c.Period()); end.After(lim) {
+			end = lim
+		}
+		if end.After(m.latestEnd) {
+			m.latestEnd = end
+		}
 	}
 	used := false
 	for _, s := range r.Leaves {
