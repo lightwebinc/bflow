@@ -71,7 +71,7 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 	fs.Var(&txids, "txid", "with -periods: a transaction whose output 0 may be a net token of those periods (repeatable)")
 	periods := fs.String("periods", "", "recovery: a-b, net periods of the one -state payer half no longer listed in it")
 	to := fs.String("to", "", "the output's key, 33-byte hex (default: the station's key under \"bflow sweep <first input>\")")
-	feePerKB := fs.Uint64("fee-per-kb", 100, "fee, sat per 1000 bytes (at least 1)")
+	feePerKB := fs.Uint64("fee-per-kb", 100, "fee, sat per 1000 bytes (1 to 100000)")
 	minConf := fs.Uint("min-conf", 1, "confirmations a token needs (at least 1)")
 	logPath := fs.String("log", "", "the sweep log, appended and synced before each submit (default: bflow-sweep.log beside the first -state)")
 	dry := fs.Bool("dry-run", false, "build and sign, print, do not submit")
@@ -84,8 +84,8 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 	case len(states) == 0:
 		say("-state is required")
 		return 2
-	case *feePerKB < sweep.MinFeePerKB:
-		say("-fee-per-kb is at least %d", sweep.MinFeePerKB)
+	case *feePerKB < sweep.MinFeePerKB || *feePerKB > sweep.MaxFeePerKB:
+		say("-fee-per-kb is %d to %d", sweep.MinFeePerKB, sweep.MaxFeePerKB)
 		return 2
 	case *minConf < 1 || *minConf > 1<<20:
 		say("-min-conf is at least 1")

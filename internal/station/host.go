@@ -480,9 +480,15 @@ func (h *Host) CloseNeighbor(ctx context.Context, name, reason string) error {
 	// The whole host's step lock first, as Step takes it, then the
 	// neighbor's: the close overlaps neither a host step (the payer half's
 	// own step) nor a net step of this neighbor.
-	h.stepMu.Lock()
+	// Both waits end with ctx: a step that holds a lock does not make the
+	// close outlive its caller's limit.
+	if err := lockCtx(ctx, &h.stepMu); err != nil {
+		return err
+	}
 	defer h.stepMu.Unlock()
-	n.stepMu.Lock()
+	if err := lockCtx(ctx, &n.stepMu); err != nil {
+		return err
+	}
 	defer n.stepMu.Unlock()
 	h.mu.Lock()
 	sv, err := h.pair(n)
@@ -499,6 +505,20 @@ func (h *Host) CloseNeighbor(ctx context.Context, name, reason string) error {
 	n.err = err
 	h.mu.Unlock()
 	return err
+}
+
+// lockCtx locks mu, or returns ctx's error if ctx ends first.
+func lockCtx(ctx context.Context, mu *sync.Mutex) error {
+	t := time.NewTicker(5 * time.Millisecond)
+	defer t.Stop()
+	for !mu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	return nil
 }
 
 // LedgerFinal reports whether every period on a net-settle payer half's

@@ -228,7 +228,7 @@ the operator can close: the daemon makes a control token at
 `<host config>.token` (mode 0600; one readable by group or others refuses
 the start, exit 2) and the endpoint requires it as `Authorization: Bearer`,
 `Content-Type: application/json`, a loopback Host and no `Origin` header,
-so a web page cannot fire it. One close request runs for at most 30 s. The host runs the close under the
+so a web page cannot fire it. One close request runs for at most 30 s, its wait for the step locks included. The host runs the close under the
 neighbor's step lock (`Host.CloseNeighbor`, `Sovereign.Close`), never
 inside a step: this station names the final period (the current one,
 never one already recorded), both stations converge on the earlier final
@@ -241,7 +241,13 @@ paid. The neighbor's station closes too (its own close, or the close
 notice it adopts). The answer is JSON (`neighbor`, `channel`, `closed`):
 `closed` is false until the final period is recorded; `404` names an
 unknown neighbor; `409` a prepay customer (its payer closes the channel),
-a link not paired yet, or one already closed. The command exits 0 on
+a link not paired yet, or one already closed; `500` any other error,
+which may come after the close was recorded (a step of the close failed,
+or the 30 s ran out): the close then carries on in the daemon's later
+steps, so read the link's state (`closed`, the station's log) before
+asking again, and a second request for a link already closed answers
+`409`. A request waiting on a step in progress for the step locks gives
+up at the 30 s too. The command exits 0 on
 `200`, 1 on any other answer, 2 on bad flags. Without a close, a link
 closes at its contract's `expires_at`.
 
@@ -296,7 +302,7 @@ the neighbor paid after they leave its recent final periods
 | `-chain` | `127.0.0.1:18332` | the lab chain |
 | `-state` | none | a state file; repeatable |
 | `-to` | the default key | the output's key, 33-byte hex. Default: the station's own key under key id `"bflow sweep <txid>:<vout>"` of the sweep's first input, counterparty anyone: found again from the sweep transaction |
-| `-fee-per-kb` | `100` | fee in sat per 1000 bytes of the signed transaction; at least 1 |
+| `-fee-per-kb` | `100` | fee in sat per 1000 bytes of the signed transaction; 1 to 100000 (a fee that would overflow is refused) |
 | `-min-conf` | `1` | confirmations a token needs; at least 1 |
 | `-log` | `bflow-sweep.log` beside the first `-state` | the sweep log: mode 0600 (looser is refused), one JSON line per sweep (`txid`, `key_id`, amounts, `raw`, `swept`), appended and synced before the sweep is submitted |
 | `-periods a-b` | none | recovery, with one payer-half `-state`: net periods its file no longer lists. With `-txid` (repeatable) each period's key id is tried on output 0 of each transaction; without, each period's token key is printed (`<period> <key id> <key>`) to find the transactions by |

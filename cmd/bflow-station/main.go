@@ -602,7 +602,8 @@ func refuseControl(req *http.Request, token string) string {
 
 // closeToken is the control token in <config>.token: made (32 random
 // bytes, hex, mode 0600) when create is set and the file does not exist;
-// refused when readable by group or others.
+// refused when it is a symbolic link or not a regular file, readable by
+// group or others, or owned by another user.
 func closeToken(config string, create bool) (string, error) {
 	path := config + ".token"
 	if create {
@@ -610,7 +611,7 @@ func closeToken(config string, create bool) (string, error) {
 		if _, err := rand.Read(b[:]); err != nil {
 			return "", err
 		}
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 		if err == nil {
 			_, werr := f.WriteString(hex.EncodeToString(b[:]) + "\n")
 			if cerr := f.Close(); werr == nil {
@@ -623,14 +624,27 @@ func closeToken(config string, create bool) (string, error) {
 			return "", err
 		}
 	}
-	fi, err := os.Stat(path)
+	// The checks are on the file opened, never on the path: a link is not
+	// followed, and the file read is the one whose mode and owner passed.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%s: not a regular file", path)
 	}
 	if fi.Mode().Perm()&0o077 != 0 {
 		return "", fmt.Errorf("%s: mode %v, want 0600 or tighter", path, fi.Mode().Perm())
 	}
-	b, err := os.ReadFile(path)
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Getuid() {
+		return "", fmt.Errorf("%s: not owned by this user (uid %d)", path, os.Getuid())
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 4096))
 	if err != nil {
 		return "", err
 	}

@@ -401,6 +401,12 @@ Known limits:
   a BRC-100 wallet (internalizeAction) rather than a derived key, and
   pruning a payer half's kept tokens once swept (the station cannot see
   the spend; the sweeper skips spent ones, and the list is capped at 4096).
+  Each token dropped from the cap is logged once (`net_token_dropped`,
+  naming its period and transaction). A state file written before v0.5.0
+  kept no `net_tokens`: a period the neighbor paid that had already left
+  `NetDone` (the last 64 final periods) is not in the file, and is swept
+  only by naming it with `bflow-sweep -periods`, as is a token dropped from
+  the cap.
 
 ### The lab chain
 

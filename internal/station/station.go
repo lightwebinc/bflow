@@ -131,8 +131,13 @@ type Policy struct {
 	SubjectAllowed func(c *contract.Contract, subject string) bool
 
 	// Both.
-	Grace           time.Duration // a period closes at its end plus Grace (default 2s)
-	MineOnBroadcast bool          // lab: mine confirmation_depth blocks after each broadcast (net: at least 6)
+	Grace time.Duration // a period closes at its end plus Grace (default 2s)
+	// CatchUpPeriods: at most this many periods are closed and signed in
+	// one step (default DefaultCatchUpPeriods), so a station started long
+	// after its window opened catches up over several steps and its
+	// handlers are not held off for the whole catch-up.
+	CatchUpPeriods  int
+	MineOnBroadcast bool // lab: mine confirmation_depth blocks after each broadcast (net: at least 6)
 }
 
 // DefaultReanchorCapPct is Policy.ReanchorCapPct's default.
@@ -186,6 +191,9 @@ func (p *Policy) defaults(c *contract.Contract) {
 	}
 	if p.Grace <= 0 {
 		p.Grace = 2 * time.Second
+	}
+	if p.CatchUpPeriods <= 0 {
+		p.CatchUpPeriods = DefaultCatchUpPeriods
 	}
 	if c != nil {
 		if p.HeadroomPeriods == 0 {
@@ -329,6 +337,12 @@ type Station struct {
 	pendingSeen bool
 	// behindSteps counts consecutive steps taken while behind (payer).
 	behindSteps int
+	// catchingUp: more periods were due than one step closes; until the
+	// step that closes the last due one, the payer signs no commitment on a
+	// reconcile or a step (in memory: a restart works it out again).
+	catchingUp bool
+	// catchUpOwed: a period was reconciled mid catch-up and not committed.
+	catchUpOwed bool
 	// reSent: payer, when the re-anchor's message on file was last sent.
 	reSent time.Time
 	// watchSent: payee, when the re-anchor settlement being followed to
@@ -1099,15 +1113,40 @@ func (s *Station) Ingest(r meter.Reading) (bool, error) {
 	return ok, nil
 }
 
+// DefaultCatchUpPeriods is how many periods one step closes at most. It is
+// held to the meter's look-ahead: the peer takes a METER_SUMMARY at most
+// meter.DefaultMaxAhead+4 periods past its last reconciled one and refuses
+// (does not keep) one further ahead, so a side that closed many periods in
+// one step would send summaries the peer drops, and the two would never
+// reconcile while the lane stays up. At this bound a side one step ahead of
+// its peer stays inside that window; one period a second is still far
+// faster than periods end.
+const DefaultCatchUpPeriods = meter.DefaultMaxAhead
+
 // closePeriodsLocked closes every period whose end plus grace has passed,
-// sends this side's signed METER_SUMMARY for each, and reconciles what it
-// can.
+// at most Policy.CatchUpPeriods of them in one step, sends this side's
+// signed METER_SUMMARY for each, and reconciles what it can. More periods
+// still due are closed in later steps (catchingUp).
 func (s *Station) closePeriodsLocked(ctx context.Context) {
 	now := s.now()
-	for {
-		n := s.m.Closed() + 1
+	due := func(n uint64) bool {
 		_, end, err := summary.PeriodBounds(s.c, n)
-		if err != nil || now.Before(end.Add(s.cfg.Policy.Grace)) || !end.Before(s.c.End().Add(time.Second)) {
+		return err == nil && !now.Before(end.Add(s.cfg.Policy.Grace)) && end.Before(s.c.End().Add(time.Second))
+	}
+	limit := s.cfg.Policy.CatchUpPeriods
+	if limit > 0 && due(s.m.Closed()+uint64(limit)+1) && !s.catchingUp {
+		// More periods are due than one step closes: a catch-up of several
+		// steps, which commits once, at its end.
+		s.catchingUp = true
+		s.logLocked("catch_up", "periods due since period %d: closing at most %d a step", s.m.Closed()+1, limit)
+	}
+	for closed := 0; ; closed++ {
+		n := s.m.Closed() + 1
+		if !due(n) {
+			s.endCatchUpLocked(ctx)
+			return
+		}
+		if limit > 0 && closed >= limit {
 			return
 		}
 		leaves, err := s.m.Close(n)
@@ -1164,6 +1203,20 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		}
 		s.logLocked("meter_summary", "period %d closed: %d leaves, %d primary units", n, len(leaves), primary)
 		s.reconcileLocked(ctx)
+	}
+}
+
+// endCatchUpLocked ends a catch-up of several steps: what it reconciled
+// and did not commit is committed once, now.
+func (s *Station) endCatchUpLocked(ctx context.Context) {
+	if !s.catchingUp {
+		return
+	}
+	s.catchingUp = false
+	owed := s.catchUpOwed
+	s.catchUpOwed = false
+	if owed && !s.behindLocked() && s.role == contract.RolePayer {
+		s.commitLocked(ctx, "reconciled")
 	}
 }
 
@@ -1227,6 +1280,10 @@ func (s *Station) reconcileLocked(ctx context.Context) {
 	did := false
 	for s.reconcileNextLocked() {
 		did = true
+	}
+	if did && s.catchingUp {
+		s.catchUpOwed = true // committed once, when the catch-up ends
+		return
 	}
 	if did && !s.behindLocked() && s.role == contract.RolePayer {
 		s.commitLocked(ctx, "reconciled")
