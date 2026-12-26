@@ -28,3 +28,20 @@ func TestParseChannels(t *testing.T) {
 		}
 	}
 }
+
+// TestMeterRequired: no -meter refuses to start; none must be explicit.
+func TestMeterRequired(t *testing.T) {
+	if checkMeter("") == nil {
+		t.Fatal("an empty -meter was accepted")
+	}
+	for _, spec := range []string{"none", "usage-tee:http://127.0.0.1:9700/v1/usage/tee:e1"} {
+		if err := checkMeter(spec); err != nil {
+			t.Fatalf("%s: %v", spec, err)
+		}
+	}
+	key := "02" + strings.Repeat("cd", 32)
+	ch := strings.Repeat("ab", 32)
+	if rc := run([]string{"-payee-key", key, "-channel", ch, "-http", "127.0.0.1:0"}); rc != 2 {
+		t.Fatalf("no -meter: exit %d, want 2", rc)
+	}
+}

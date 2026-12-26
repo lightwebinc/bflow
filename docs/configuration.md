@@ -128,7 +128,9 @@ The verify-only edge agent. It has no flag that loads a private key.
 | Flag | Default | Notes |
 | --- | --- | --- |
 | `-payee-key` | none, **required** | the operator's payee identity key, 33-byte compressed hex, pinned and passed through the strict key gate |
-| `-channel` | none, **required** | the channel id, 64 hex |
+| `-channel` | none, **required** | a channel id, 64 hex; repeat it once per channel (at most 256): one feed lists them all |
+| `-meter` | none, **required** | the agent's own meter ([Meter specs](#meter-specs)); `none` must be given explicitly and verifies nothing owed. A channel whose contract the adapter cannot meter is held throttled (`no_meter`) |
+| `-follow-timeout` | `5s` | bound on one channel's tee read and meter poll per tick; channels are followed one after another, so N slow channels delay a tick by up to N times this (the feed ages: the listener holds, then throttles) |
 | `-tee` | `127.0.0.1:9601` | the payee's `-http` address |
 | `-http` | `127.0.0.1:9602` | the agent's own feed, `GET /v1/funded` |
 | `-feed-file` | none | also write the feed atomically every tick |
@@ -143,7 +145,11 @@ sends nothing and holds no coin.
 
 The agent builds its meter once the tee has shown it the contract. It keeps
 no state file: it rebuilds from the tee, whose ring holds 4,096 records per
-channel.
+channel. A channel it first meets after the ring wrapped is bound from the
+payee's pinned header and held throttled (`resync_needed`), never funded.
+The feed answers 503 until every channel has read the tee to its end, been
+found unknown to the tee (404: listed nowhere, asked again every tick), or
+been found past the ring.
 
 ## bflow-claim
 

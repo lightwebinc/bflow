@@ -61,7 +61,7 @@ func run(args []string) int {
 	chainAddr := fs.String("chain", "", "header source for the refund window (lab chain, loopback; optional). Not with -header-source")
 	httpAddr := fs.String("http", "127.0.0.1:9602", "funded-state feed (loopback)")
 	feedFile := fs.String("feed-file", "", "also write the funded-state feed atomically to this file every tick")
-	meterSpec := fs.String("meter", "none", "meter adapter: usagerecord:<file>[:<edge>] | usage-tee:<url>[:<edge>] | bgw-tap:<url> | flow5-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
+	meterSpec := fs.String("meter", "", "REQUIRED meter adapter (none: no meter, nothing owed is verified): usagerecord:<file>[:<edge>] | usage-tee:<url>[:<edge>] | bgw-tap:<url> | flow5-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
 	var schedules station.Strings
 	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labeled example)")
 	tick := fs.Duration("tick", time.Second, "follow interval")
@@ -74,6 +74,10 @@ func run(args []string) int {
 	var real realchain.Flags
 	real.Register(fs, false, false)
 	_ = fs.Parse(args)
+	if err := checkMeter(*meterSpec); err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-agent:", err)
+		return 2
+	}
 
 	if err := install(*backend); err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-agent:", err)
@@ -178,6 +182,19 @@ func run(args []string) int {
 			}
 		}
 	}
+}
+
+// checkMeter refuses an agent started without -meter: with no meter it
+// verifies nothing owed, so a gated channel would read funded for free.
+// -meter none stays possible, but only when asked for.
+func checkMeter(spec string) error {
+	if spec == "" {
+		return errors.New("-meter is required (an adapter, or none to verify nothing owed)")
+	}
+	if spec == "none" {
+		fmt.Fprintln(os.Stderr, "bflow-agent: WARNING -meter none: nothing owed is verified; do not gate delivery on this feed")
+	}
+	return nil
 }
 
 // maxChannels bounds the channels one agent follows.
