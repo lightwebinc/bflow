@@ -163,7 +163,12 @@ type Meter struct {
 	// (accepted or stale), never past now plus one period: how far the
 	// source has reported.
 	latestEnd time.Time
-	now       func() time.Time
+	// reached holds each open period (above closed) whose end an accepted
+	// in-channel reading covers: the source has reported through it. A
+	// reading wholly in a later period does not mark an earlier one (R290).
+	// Pruned on Close; bounded by maxAhead.
+	reached map[uint64]struct{}
+	now     func() time.Time
 }
 
 // New returns a Meter for c.
@@ -218,6 +223,15 @@ func (m *Meter) Stats() Stats { return m.stats }
 // move it, so it cannot pin it and silence the settle delay.
 func (m *Meter) LatestEnd() time.Time { return m.latestEnd }
 
+// Reached reports whether the source has reported through period n: an
+// accepted in-channel reading covers n's end (starts before it, ends at or
+// after it). Unlike LatestEnd, a reading wholly in period n+1 does not
+// reach n, so it cannot end the settle wait for n early (R290).
+func (m *Meter) Reached(n uint64) bool {
+	_, ok := m.reached[n]
+	return ok
+}
+
 // Closed is the last closed period (0 before the first).
 func (m *Meter) Closed() uint64 { return m.closed }
 
@@ -249,6 +263,7 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 		return false, nil
 	}
 	n, inChannel := summary.PeriodOf(m.c, r.PeriodEnd)
+	raw := n
 	if inChannel && n <= m.closed {
 		// Late: its volume lands in the open period (cumulatives carry it).
 		n = m.closed + 1
@@ -287,8 +302,36 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 		m.stats.Stale++
 		return false, nil
 	}
+	m.markReached(r, raw)
 	m.stats.Accepted++
 	return true, nil
+}
+
+// markReached marks every open period whose end the accepted reading r
+// covers (r.PeriodStart < end <= r.PeriodEnd, the end clamped to now plus
+// one period): the source has reported through it, aligned or not. A
+// reading starting at or after a period's end does not mark it (R290).
+// raw is r's period; the range is bounded by maxAhead.
+func (m *Meter) markReached(r Reading, raw uint64) {
+	end := r.PeriodEnd
+	if lim := m.now().Add(m.c.Period()); end.After(lim) {
+		end = lim
+	}
+	lo := uint64(1)
+	if q, ok := summary.PeriodOf(m.c, r.PeriodStart); ok {
+		lo = q
+	}
+	lo = max(lo, m.closed+1)
+	for q := lo; q <= raw; q++ {
+		_, pe, err := summary.PeriodBounds(m.c, q)
+		if err != nil || pe.After(end) || !r.PeriodStart.Before(pe) {
+			continue
+		}
+		if m.reached == nil {
+			m.reached = make(map[uint64]struct{})
+		}
+		m.reached[q] = struct{}{}
+	}
 }
 
 func (m *Meter) sample(r Reading, s Sample, n uint64, inChannel bool) (bool, error) {
@@ -463,6 +506,11 @@ func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
 		}
 		copy(st.emitted, st.local)
 		out = append(out, l)
+	}
+	for q := range m.reached {
+		if q <= n {
+			delete(m.reached, q)
+		}
 	}
 	m.closed = n
 	return out, nil

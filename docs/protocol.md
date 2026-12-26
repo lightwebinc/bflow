@@ -1004,8 +1004,15 @@ output 1 the rest of the deposit less `settle_fee_sat` to the payer's change,
 signed and verified as any close. Only this exact close may exceed
 `floor + prepay_cap_sat`, and only by the token; the payee, the payer and
 the audit apply the same rule, and every other bound is unchanged. A lone
-21 sat token is below what a sweep spends after its fee: `bflow-sweep` leaves
-it for a later sweep with other tokens.
+21 sat token needs a sweep of about 159 bytes: at the default 100 sat/kB its
+16 sat fee plus the dust floor is 36 sat, so `bflow-sweep` leaves it and
+reports `max_fee_per_kb`, the highest rate at which it sweeps alone (6 sat/kB).
+It sweeps at that rate, or with other tokens at any rate below 174 sat/kB
+(each further input adds about 115 bytes). From 174 sat/kB a 21 sat token is
+worth no more than its own input fee: it is held, reported as a skip, never
+spent at a loss, and a sweep holding every token still reports
+`max_fee_per_kb`. The token stays 21 sat: value is never stranded, and a payer with
+nothing owed pays no more.
 
 ### Refund
 

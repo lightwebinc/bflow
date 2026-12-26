@@ -213,3 +213,35 @@ func TestFeeForOverflow(t *testing.T) {
 		}
 	}
 }
+
+// TestSweepCloseToken (R289): a lone 21 sat zero-owed close token does not
+// cover fee plus dust at 100 sat/kB, and the error names the rate at which
+// it does; it sweeps alone at that rate, and with a paying token at 100.
+// Above its input fee it is held, never spent at a loss.
+func TestSweepCloseToken(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t)
+	tok := r.net(1, 21, true)
+	to, _ := settle.P2PKH(r.payee.IdentityKey())
+	res, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{tok}, To: to, FeePerKB: 100, DryRun: true})
+	if !errors.Is(err, ErrNothing) || res.MaxFeePerKB == 0 || res.MaxFeePerKB >= 100 {
+		t.Fatalf("lone token at 100 sat/kB: %+v %v", res, err)
+	}
+	alone, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{tok}, To: to, FeePerKB: res.MaxFeePerKB, DryRun: true})
+	if err != nil || alone.InSat != 21 || alone.OutSat < Dust {
+		t.Fatalf("lone token at %d sat/kB: %+v %v", res.MaxFeePerKB, alone, err)
+	}
+	pay := r.net(2, 5_000, true)
+	both, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{tok, pay}, To: to, FeePerKB: 100, DryRun: true})
+	if err != nil || both.Inputs != 2 || both.InSat != 5_021 {
+		t.Fatalf("with a paying token: %+v %v", both, err)
+	}
+	high, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{tok, pay}, To: to, FeePerKB: 174, DryRun: true})
+	if err != nil || high.Inputs != 1 || high.InSat != 5_000 || len(high.Skips) != 1 || !strings.HasPrefix(high.Skips[0].Reason, "held:") {
+		t.Fatalf("at 174 sat/kB the close token is not held: %+v %v", high, err)
+	}
+	only, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{tok}, To: to, FeePerKB: 174, DryRun: true})
+	if !errors.Is(err, ErrNothing) || only.MaxFeePerKB != res.MaxFeePerKB || len(only.Skips) != 1 {
+		t.Fatalf("all held: want the %d sat/kB hint: %+v %v", res.MaxFeePerKB, only, err)
+	}
+}

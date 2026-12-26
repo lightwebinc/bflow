@@ -415,3 +415,52 @@ func TestLatestEndInChannelClamped(t *testing.T) {
 		t.Fatalf("LatestEnd %s after a far reading, want clamped to %s", got, lim)
 	}
 }
+
+// TestReached (R290): a period is reached by an accepted reading that
+// covers its end (starts before it, ends at or after it), aligned or not,
+// and over a multi-period span; a reading wholly in the next period does
+// not reach it, nor does a stale reading; Close prunes.
+func TestReached(t *testing.T) {
+	c := usageContract()
+	c0 := c.Start()
+	p := int(c.Period() / time.Second)
+	fresh := func(rs ...Reading) *Meter {
+		t.Helper()
+		m, err := New(Config{Contract: c, Now: func() time.Time { return c0.Add(time.Hour) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rs {
+			if _, err := m.Ingest(r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return m
+	}
+	// R290: wholly in period 2 (starts at period 1's end): period 1 not reached.
+	m := fresh(epochReading(c0, p, 2*p, 1, 10, 10, "next"))
+	if m.Reached(1) || !m.Reached(2) {
+		t.Fatalf("a period 2 reading: reached(1)=%v reached(2)=%v", m.Reached(1), m.Reached(2))
+	}
+	// Stale (older than one already taken): reaches nothing more.
+	m = fresh(epochReading(c0, p, 2*p, 1, 10, 10, "next"), epochReading(c0, p/2, p+p/2, 1, 5, 5, "stale"))
+	if m.Stats().Stale != 1 || m.Reached(1) {
+		t.Fatalf("stale reading: %+v reached(1)=%v", m.Stats(), m.Reached(1))
+	}
+	// Unaligned (a source on its own boundaries): covers period 1's end.
+	m = fresh(epochReading(c0, p/2+7, p+p/2+7, 1, 10, 10, "unaligned"))
+	if !m.Reached(1) || m.Reached(2) {
+		t.Fatalf("unaligned: reached(1)=%v reached(2)=%v", m.Reached(1), m.Reached(2))
+	}
+	if _, err := m.Close(1); err != nil {
+		t.Fatal(err)
+	}
+	if m.Reached(1) {
+		t.Fatal("close did not prune period 1")
+	}
+	// A multi-period span reaches every end it covers, not one past it.
+	m = fresh(epochReading(c0, p-3, 3*p+5, 1, 10, 10, "span"))
+	if !m.Reached(1) || !m.Reached(2) || !m.Reached(3) || m.Reached(4) {
+		t.Fatalf("span: %v %v %v %v", m.Reached(1), m.Reached(2), m.Reached(3), m.Reached(4))
+	}
+}

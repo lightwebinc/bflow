@@ -1206,12 +1206,13 @@ func (s *Station) flushOwnLocked() {
 	}
 }
 
-// closeDelayLocked is how long after end the period ending at end
-// closes: Grace once the meter holds a reading ending at or after end,
-// else the larger of Grace and SettleDelay.
-func (s *Station) closeDelayLocked(end time.Time) time.Duration {
+// closeDelayLocked is how long after its end period n closes: Grace once
+// the meter holds a reading of period n itself ending at n's end, else the
+// larger of Grace and SettleDelay. A reading of a later period does not end
+// the wait for n (R290).
+func (s *Station) closeDelayLocked(n uint64) time.Duration {
 	g := s.cfg.Policy.Grace
-	if s.cfg.Policy.SettleDelay <= g || !s.m.LatestEnd().Before(end) {
+	if s.cfg.Policy.SettleDelay <= g || s.m.Reached(n) {
 		return g
 	}
 	return s.cfg.Policy.SettleDelay
@@ -1228,7 +1229,7 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 	for closed := 0; ; closed++ {
 		n := s.m.Closed() + 1
 		_, end, err := summary.PeriodBounds(s.c, n)
-		if err != nil || now.Before(end.Add(s.closeDelayLocked(end))) || !end.Before(s.c.End().Add(time.Second)) {
+		if err != nil || now.Before(end.Add(s.closeDelayLocked(n))) || !end.Before(s.c.End().Add(time.Second)) {
 			return
 		}
 		if closed >= limit {
