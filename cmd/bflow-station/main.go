@@ -168,7 +168,7 @@ func run(ctx context.Context, path string, log io.Writer) int {
 		say("%s %s %.8s %-20s %s", e.At, role, ch, e.Kind, e.Detail)
 	}
 	base := station.Config{Deriver: d, Schedules: sch, Chain: client, Session: cfg.Session,
-		Policy: station.Policy{MineOnBroadcast: cfg.LabMine}, Log: logEv}
+		Policy: station.Policy{MineOnBroadcast: cfg.LabMine, StepInterval: every}, Log: logEv}
 	hc := station.HostConfig{StateDir: payeeDir, Payee: base}
 	board := enforce.NewBoard(cfg.Throttle, time.Now)
 	// No feed until every channel is restored: a feed served before would

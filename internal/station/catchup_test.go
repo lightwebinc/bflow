@@ -8,6 +8,7 @@ import (
 
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/lane"
 	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/summary"
@@ -158,26 +159,71 @@ func TestStepHoldsWhileBehind(t *testing.T) {
 	}
 }
 
+// meterOn meters bytes of traffic in period n on both sides, unclosed.
+func (r *rig) meterOn(n, bytes uint64) {
+	r.t.Helper()
+	c := r.payer.Contract()
+	ps, pe, _ := summary.PeriodBounds(c, n)
+	for _, side := range []struct {
+		name string
+		st   *Station
+	}{{"payee", r.payee()}, {"payer", r.payer}} {
+		r.cum[side.name] += bytes
+		w := &meter.UsageWire{ConsumerID: subject, EdgeID: "lab-edge-1", Bytes: bytes, BytesTotal: r.cum[side.name], Epoch: 1,
+			RecordID: fmt.Sprintf("%s-%d", side.name, n), PeriodStart: canon.FormatTime(ps), PeriodEnd: canon.FormatTime(pe),
+			Classes: map[string]meter.ClassVolume{"tx": {Bytes: bytes}}}
+		rd, ok, err := meter.UsageRecordConfig{Contract: c, EdgeID: "lab-edge-1"}.Map(w, 0)
+		if err != nil || !ok {
+			r.t.Fatalf("map: %v", err)
+		}
+		if _, err := side.st.Ingest(rd); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+}
+
+// at sets the clock just past period n's close.
+func (r *rig) at(n uint64) {
+	_, end, _ := summary.PeriodBounds(r.payer.Contract(), n)
+	r.clock.Set(end.Add(3 * time.Second))
+}
+
+// gateFunded fails unless the payee's gate holds an honest payer funded.
+func (r *rig) gateFunded(when string) {
+	r.t.Helper()
+	if g := r.payee().Info().Gate; g == nil || g.Action != enforce.ActionFunded {
+		r.t.Fatalf("%s: the payee's gate is %+v", when, g)
+	}
+}
+
+// closedSeq is the periods a station's events say it closed, in order.
+func closedSeq(st *Station) []uint64 {
+	var seen []uint64
+	for _, e := range st.Events() {
+		var n uint64
+		if e.Kind == "meter_summary" {
+			if _, err := fmt.Sscanf(e.Detail, "period %d closed", &n); err == nil {
+				seen = append(seen, n)
+			}
+		}
+	}
+	return seen
+}
+
 // TestBoundedCatchUp: a station whose window opened long before it steps
 // closes at most Policy.CatchUpPeriods periods a step, so its handlers run
 // between steps mid-catch-up, and in the end it has closed every period
 // exactly once and in order, on both sides, with the same money as two
 // stations that stepped through every period live: the same reconciled
 // summaries and the same floor (what is owed), the best commitment at or
-// above it. Mid catch-up nothing is
-// committed on a reconcile or a step, after it at most once, and a restart
-// from the state files resumes where it stopped.
-//
-// Unbounded (the whole catch-up in one step) the run never reconciles: the
-// peer's summaries more than meter.DefaultMaxAhead+4 periods ahead of this
-// side's last reconciled one are refused and not sent again while the lane
-// stays up, which is why the bound is that small.
+// above it. Throughout, a catch-up far longer than the contract's
+// lookahead, the payee's gate holds the honest payer funded; nothing is
+// refused; a restart from the state files resumes where it stopped.
 func TestBoundedCatchUp(t *testing.T) {
 	t.Parallel()
 	const total = 40
 	type outcome struct {
 		cum, qcum, floor, qfloor uint64
-		paced                    int
 		last                     [2][32]byte
 	}
 	run := func(limit int, live bool) outcome {
@@ -186,40 +232,14 @@ func TestBoundedCatchUp(t *testing.T) {
 		r.start()
 		r.period(1, 2_000_000, 10_000)
 		r.period(2, 3_000_000, 9_990)
-		// Period 3's traffic is metered, then the stations stop stepping
-		// until period total has long ended (or, live, step each period).
-		c := r.payer.Contract()
-		ps, pe, _ := summary.PeriodBounds(c, 3)
-		for _, side := range []struct {
-			name string
-			st   *Station
-		}{{"payee", r.payee()}, {"payer", r.payer}} {
-			r.cum[side.name] += 1_500_000
-			w := &meter.UsageWire{ConsumerID: subject, EdgeID: "lab-edge-1", Bytes: 1_500_000, BytesTotal: r.cum[side.name], Epoch: 1,
-				RecordID: fmt.Sprintf("%s-3", side.name), PeriodStart: canon.FormatTime(ps), PeriodEnd: canon.FormatTime(pe),
-				Classes: map[string]meter.ClassVolume{"tx": {Bytes: 1_500_000}}}
-			rd, ok, err := meter.UsageRecordConfig{Contract: c, EdgeID: "lab-edge-1"}.Map(w, 0)
-			if err != nil || !ok {
-				t.Fatalf("map: %v", err)
-			}
-			if _, err := side.st.Ingest(rd); err != nil {
-				t.Fatal(err)
-			}
-		}
-		w0 := commitWhys(r.payer)
-		paced := func() int {
-			w := commitWhys(r.payer)
-			return w["reconciled"] + w["step"] - w0["reconciled"] - w0["step"]
-		}
+		r.meterOn(3, 1_500_000)
 		if live {
 			for n := uint64(3); n <= total; n++ {
-				_, end, _ := summary.PeriodBounds(c, n)
-				r.clock.Set(end.Add(3 * time.Second))
+				r.at(n)
 				r.step()
 			}
 		}
-		_, end, _ := summary.PeriodBounds(c, total)
-		r.clock.Set(end.Add(3 * time.Second))
+		r.at(total)
 		for i := 0; !live; i++ {
 			if i > 4*total {
 				t.Fatalf("limit %d: no catch-up in %d steps: payer %+v", limit, i, r.payer.Info())
@@ -240,8 +260,8 @@ func TestBoundedCatchUp(t *testing.T) {
 			}()
 			r.payer.Step(r.ctx)
 			<-done
-			// The payee's lane handlers take in the payer's summaries.
 			r.quiesce()
+			r.gateFunded(fmt.Sprintf("limit %d step %d", limit, i))
 			pi, qi := r.payer.Info(), r.payee().Info()
 			if pi.MeterClosed-pb > uint64(limit) || qi.MeterClosed-qb > uint64(limit) {
 				t.Fatalf("step %d closed %d (payer) %d (payee) periods, at most %d", i, pi.MeterClosed-pb, qi.MeterClosed-qb, limit)
@@ -249,31 +269,19 @@ func TestBoundedCatchUp(t *testing.T) {
 			if slow > 10*time.Second {
 				t.Fatalf("a handler waited %s mid-catch-up", slow)
 			}
-			if i == 0 && pi.MeterClosed >= total {
+			if i == 0 && limit < total && pi.MeterClosed >= total {
 				t.Fatalf("one step caught up: %+v", pi)
-			}
-			if pi.MeterClosed < total && paced() != 0 {
-				t.Fatalf("committed mid-catch-up at period %d: %v -> %v", pi.MeterClosed, w0, commitWhys(r.payer))
 			}
 			if pi.Reconciled == total && qi.Reconciled == total {
 				break
 			}
 		}
 		r.step()
+		r.gateFunded(fmt.Sprintf("limit %d after", limit))
 		pi, qi := r.payer.Info(), r.payee().Info()
 		for name, st := range map[string]*Station{"payer": r.payer, "payee": r.payee()} {
-			var seen []uint64
-			for _, e := range st.Events() {
-				var n uint64
-				if e.Kind == "meter_summary" {
-					if _, err := fmt.Sscanf(e.Detail, "period %d closed", &n); err == nil {
-						seen = append(seen, n)
-					}
-				}
-			}
-			// Periods 1 and 2 were closed before; the events kept are the
-			// last maxEvents.
-			if len(seen) < total-2 || seen[len(seen)-1] != total {
+			seen := closedSeq(st)
+			if len(seen) != total || seen[0] != 1 || seen[len(seen)-1] != total {
 				t.Fatalf("limit %d %s: closed %v, want 1..%d", limit, name, seen, total)
 			}
 			for i := 1; i < len(seen); i++ {
@@ -285,15 +293,15 @@ func TestBoundedCatchUp(t *testing.T) {
 		if pi.MeterClosed != total || qi.MeterClosed != total || pi.Reconciled != total || qi.Reconciled != total || pi.BestCum != qi.BestCum {
 			t.Fatalf("limit %d: payer %+v payee %+v", limit, pi, qi)
 		}
+		if pi.BestCum < pi.Floor {
+			t.Fatalf("limit %d: best commitment %d below the floor %d", limit, pi.BestCum, pi.Floor)
+		}
 		for _, e := range r.payer.Events() {
 			if e.Kind == "commitment_refused" || strings.Contains(e.Detail, "summary_mismatch") {
 				t.Errorf("limit %d payer: %s %s", limit, e.Kind, e.Detail)
 			}
 		}
-		if pi.BestCum < pi.Floor {
-			t.Fatalf("limit %d: best commitment %d below the floor %d", limit, pi.BestCum, pi.Floor)
-		}
-		out := outcome{cum: pi.BestCum, qcum: qi.BestCum, floor: pi.Floor, qfloor: qi.Floor, paced: paced()}
+		out := outcome{cum: pi.BestCum, qcum: qi.BestCum, floor: pi.Floor, qfloor: qi.Floor}
 		for i, n := range []uint64{total - 1, total} {
 			ph, ok := r.payer.Reconciled(n)
 			qh, ok2 := r.payee().Reconciled(n)
@@ -317,22 +325,146 @@ func TestBoundedCatchUp(t *testing.T) {
 		}
 		return out
 	}
-	bounded := run(5, false)
-	if bounded.paced > 1 {
-		t.Fatalf("%d reconciled or step commitments after the catch-up, want at most one", bounded.paced)
-	}
-	def := run(DefaultCatchUpPeriods, false)
 	live := run(DefaultCatchUpPeriods, true)
 	// What is owed (the floor, from the reconciled summaries) is the live
 	// run's; the best commitment above it is the floor plus headroom sized
-	// on the spend estimate when it was signed, so it is compared between
-	// the two catch-ups only.
-	for name, o := range map[string]outcome{"bound 5": bounded, "default bound": def} {
-		if o.floor != live.floor || o.qfloor != live.qfloor || o.last != live.last {
-			t.Fatalf("%s: %+v, live %+v", name, o, live)
+	// on the spend estimate when it was signed.
+	for _, limit := range []int{5, DefaultCatchUpPeriods} {
+		if o := run(limit, false); o.floor != live.floor || o.qfloor != live.qfloor || o.last != live.last {
+			t.Fatalf("limit %d: %+v, live %+v", limit, o, live)
 		}
 	}
-	if bounded.cum != def.cum || bounded.qcum != def.qcum {
-		t.Fatalf("bound 5 %+v, default bound %+v", bounded, def)
+}
+
+// TestCatchUpLongSteps: steps further apart than CatchUpPeriods periods
+// (StepInterval of five periods, bound two) still shrink a backlog to
+// nothing (the bound grows to the step's periods plus one), the
+// payer commits along the way and the payee's gate holds it funded.
+func TestCatchUpLongSteps(t *testing.T) {
+	t.Parallel()
+	const limit, gap = 2, 5
+	r := newRig(t, nil)
+	r.pcfg.Policy.CatchUpPeriods, r.qcfg.Policy.CatchUpPeriods = limit, limit
+	step := gap * time.Duration(r.c.Settlement.IntervalSec) * time.Second
+	r.pcfg.Policy.StepInterval, r.qcfg.Policy.StepInterval = step, step
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	seq0 := r.payer.Info().BestSeq
+	due := uint64(41)
+	r.at(due)
+	r.step()
+	backlog := due - r.payer.Info().MeterClosed
+	for i := 0; backlog > 0; i++ {
+		if i > 200 {
+			t.Fatalf("backlog %d after %d steps", backlog, i)
+		}
+		due += gap
+		// Traffic keeps coming, in the period each meter has open.
+		r.meterOn(min(r.payer.Info().MeterClosed, r.payee().Info().MeterClosed)+1, 20_000_000)
+		r.at(due)
+		r.step()
+		r.gateFunded(fmt.Sprintf("step %d", i))
+		pi, qi := r.payer.Info(), r.payee().Info()
+		if b := due - min(pi.MeterClosed, qi.MeterClosed); b >= backlog {
+			t.Fatalf("step %d: backlog %d -> %d (payer %d, payee %d closed)", i, backlog, b, pi.MeterClosed, qi.MeterClosed)
+		} else {
+			backlog = b
+		}
+	}
+	r.step()
+	pi, qi := r.payer.Info(), r.payee().Info()
+	if pi.Reconciled != due || qi.Reconciled != due || pi.BestSeq <= seq0 || pi.BestCum < pi.Floor {
+		t.Fatalf("caught up: payer %+v payee %+v (seq was %d)", pi, qi, seq0)
+	}
+}
+
+// TestCatchUpDifferentBacklogs: one side closes a long backlog (further
+// ahead than maxPeerAhead) while the other has not stepped, or started
+// later, over a lane that stays up. The side behind keeps what it can,
+// the side ahead sends the rest again, and both reconcile every period
+// without a reconnect.
+func TestCatchUpDifferentBacklogs(t *testing.T) {
+	t.Parallel()
+	const total = 2 + maxPeerAhead + 40
+	for _, ahead := range []string{"payer", "payee"} {
+		t.Run(ahead+" ahead", func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, nil)
+			r.start()
+			r.period(1, 2_000_000, 10_000)
+			r.period(2, 3_000_000, 9_990)
+			r.meterOn(3, 1_500_000)
+			r.at(total)
+			// The side ahead closes all of it at once (the behind side's
+			// lane takes it all in); the other is slow, a few a step.
+			fast, slow := r.payer, r.payee()
+			if ahead == "payee" {
+				fast, slow = slow, fast
+			}
+			fast.mu.Lock()
+			fast.cfg.Policy.CatchUpPeriods = 4 * total
+			fast.mu.Unlock()
+			slow.mu.Lock()
+			slow.cfg.Policy.CatchUpPeriods = 5
+			slow.mu.Unlock()
+			if ahead == "payer" {
+				r.payer.Step(r.ctx)
+			} else {
+				r.sv.Step(r.ctx)
+			}
+			r.quiesce()
+			for i := 0; r.payer.Info().Reconciled != total || r.payee().Info().Reconciled != total; i++ {
+				if i > 100 {
+					t.Fatalf("not reconciled: payer %+v payee %+v", r.payer.Info(), r.payee().Info())
+				}
+				r.step()
+			}
+			select {
+			case <-r.link.Done():
+				t.Fatal("the lane closed")
+			default:
+			}
+			if n := r.sv.liveConns(); n != 1 {
+				t.Fatalf("%d connections, want the one lane", n)
+			}
+			r.gateFunded("after")
+			for _, st := range []*Station{r.payer, r.payee()} {
+				seen := closedSeq(st)
+				for i := 1; i < len(seen); i++ {
+					if seen[i] != seen[i-1]+1 {
+						t.Fatalf("closed out of order or twice: %v", seen)
+					}
+				}
+			}
+			ph, _ := r.payer.Reconciled(total)
+			qh, _ := r.payee().Reconciled(total)
+			if ph != qh {
+				t.Fatal("the two sides reconciled different summaries")
+			}
+		})
+	}
+}
+
+// TestCatchUpStepTime measures one step closing DefaultCatchUpPeriods
+// periods (the lock it holds), on both sides.
+func TestCatchUpStepTime(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	r.at(1 + DefaultCatchUpPeriods)
+	t0 := time.Now()
+	r.sv.Step(r.ctx)
+	q := time.Since(t0)
+	r.quiesce()
+	t0 = time.Now()
+	r.payer.Step(r.ctx)
+	p := time.Since(t0)
+	if r.payer.Info().MeterClosed != 1+DefaultCatchUpPeriods {
+		t.Fatalf("closed %d", r.payer.Info().MeterClosed)
+	}
+	t.Logf("one step closing %d periods (race %v): payee %s, payer %s", DefaultCatchUpPeriods, raceOn, q, p)
+	if q > 10*time.Second || p > 10*time.Second {
+		t.Fatalf("a step of %d periods held the lock %s / %s", DefaultCatchUpPeriods, q, p)
 	}
 }

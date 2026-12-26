@@ -207,6 +207,15 @@ only. `-config` names a JSON host file (unknown members are refused):
   {"name":"c","key":"<33-byte hex>","relation":"customer","standing":false}]}
 ```
 
+`step` is how often the daemon steps its channels (default `1s`). A
+channel whose contract window opened long before the station started
+catches up over several steps: each step closes at most 64 periods, or the
+periods one step spans plus one when that is more, so the backlog always
+shrinks and requests are answered between steps. Summaries are sent no
+further ahead than the neighbor keeps (64 periods past what it has
+reconciled or closed); the rest follow as it catches up, without a
+reconnect.
+
 `relation` is `customer`, `provider` or `peer`; a customer without
 `standing` prepays, every other neighbor net-settles and names `pays`, the
 payer half (its contract is proposed when its state file does not exist

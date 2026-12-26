@@ -1115,9 +1115,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 	// Behind (an own summary waits for the payee's): hold the commitment for
 	// the catch-up's own, but at most stepBehindHold steps, so a payee that
 	// never answers does not stall commitments.
-	// Mid catch-up (periods still due) nothing is signed and the hold is
-	// not counted: the commitment comes once, after the catch-up.
-	if !s.catchingUp && s.stepMayCommitLocked() {
+	if s.stepMayCommitLocked() {
 		s.commitLocked(ctx, "step")
 	}
 }
