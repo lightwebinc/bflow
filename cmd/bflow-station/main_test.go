@@ -41,6 +41,14 @@ type rig struct {
 	cfg    Config
 	cpath  string
 	stPath string
+	from   time.Time // the link contracts' effective_from
+}
+
+// window starts c at from, a minute boundary near now, for a day: a
+// contract window long past would have each station close and sign every
+// period since (43,200 of them for the 30-day example), minutes under -race.
+func window(c *contract.Contract, from time.Time) {
+	c.EffectiveFrom, c.ExpiresAt = from.Format(time.RFC3339), from.Add(24*time.Hour).Format(time.RFC3339)
 }
 
 func newRig(t *testing.T) *rig {
@@ -54,6 +62,8 @@ func newRig(t *testing.T) *rig {
 	r := &rig{t: t, dir: t.TempDir(), chain: strings.TrimPrefix(ts.URL, "http://")}
 	self, peer := keys.LabDeriver("bflow-station x"), keys.LabDeriver("bflow-station p")
 	c := summary.ExampleContractV4("bflow-station test", contract.SchemaFlow5V1, []string{"link-x-p"}, []string{contract.DirEgress})
+	r.from = time.Now().UTC().Truncate(time.Minute)
+	window(c, r.from)
 	c.Arrangement.Discipline = contract.DisciplineNetSettle
 	c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(self.IdentityKey()), Role: "station"}
 	c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(peer.IdentityKey()), Role: "station"}
@@ -394,6 +404,7 @@ func TestStationClosesBoundPaid(t *testing.T) {
 	// P pays X on the mirror contract, from its own daemon.
 	self, peer := keys.LabDeriver("bflow-station p"), keys.LabDeriver("bflow-station x")
 	c := summary.ExampleContractV4("bflow-station test", contract.SchemaFlow5V1, []string{"link-p-x"}, []string{contract.DirEgress})
+	window(c, r.from)
 	c.Arrangement.Discipline = contract.DisciplineNetSettle
 	c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(self.IdentityKey()), Role: "station"}
 	c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(peer.IdentityKey()), Role: "station"}
@@ -416,12 +427,14 @@ func TestStationClosesBoundPaid(t *testing.T) {
 			Pays: &Pays{Contract: cpath, State: filepath.Join(pdir, "p-x.json"), Addr: addr}}},
 	}
 	p := start(t, r.write("p.json", pc))
-	for {
+	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		ns, err := station.StateNet(r.stPath)
 		if err == nil && ns.NetPaid != "" {
 			break
 		}
-		time.Sleep(5 * time.Millisecond)
+		if time.Now().After(deadline) {
+			t.Fatalf("the link never paired: %v\n%s", err, x.log.String())
+		}
 	}
 	p.stop()
 	x.stop()
