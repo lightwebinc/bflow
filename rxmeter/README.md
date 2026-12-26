@@ -7,8 +7,9 @@ It is never a copy of the edge's records.
 
 | Way in | Counts |
 |---|---|
-| `cmd/bflow-rxmeter` (UDP relay in front of the receiver) | bytes and packets, one aggregate: no txs, no classes |
-| this library, imported by the receiver (`Add`, `AddClass`) | bytes and packets by default; txs and classes when `Config.Counts` opts in and the receiver counts members |
+| `cmd/bflow-rxmeter -proto udp` (datagram relay in front of the receiver, the default) | bytes and packets (datagrams), one aggregate: no txs, no classes |
+| `cmd/bflow-rxmeter -proto tcp` (accept-and-forward byte relay, at most `-max-conns` at once, half-close honoured, no idle timeout: an idle peer holds its slot until it closes) | bytes from the edge only: counts `["bytes"]`, so `bflow-payer` refuses a contract that prices packets; the receiver's replies are relayed and not counted |
+| this library, imported by the receiver (`Add`, `AddClass`) | bytes and packets by default; txs and classes when `Config.Counts` opts in (bytes is the one dimension always counted) and the receiver counts members |
 
 The relay prices bytes. For tx or class pricing, import the library and
 count members yourself.
@@ -32,5 +33,6 @@ never overpaid; the payee's reconciliation flags the gap.
 ## Relay sources
 
 When `-listen` is not loopback, `-from` (an address or prefix, repeatable) is
-required. Datagrams from other sources are dropped, not counted and not
-forwarded; `bflow_rxmeter_dropped_total` on the tee's `/metrics` counts them.
+required. Datagrams (udp) or connections (tcp) from other sources are dropped,
+not counted and not forwarded; a tcp connection whose receiver cannot be
+reached is closed unread; `bflow_rxmeter_dropped_total` on the tee's `/metrics` counts them.

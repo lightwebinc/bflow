@@ -289,7 +289,18 @@ func TestCounts(t *testing.T) {
 	if r := all(tx); r[0].Txs != 2 || r[0].Classes != nil {
 		t.Errorf("txs without classes %+v", r[0])
 	}
-	for _, bad := range [][]string{{"bytes"}, {"bytes", "packets", "ingress"}, {"txs", "packets"}} {
+	// Bytes alone (a byte-stream relay): packets are not recorded.
+	bo, clk4 := newTest(t, Config{Counts: []string{"bytes"}})
+	bo.Add(10, 3, 0)
+	clk4.now = clk4.now.Add(iv)
+	bo.Tick()
+	if r := all(bo); r[0].Bytes != 10 || r[0].Packets != 0 || r[0].PacketsTotal != 0 {
+		t.Errorf("bytes-only counter recorded packets: %+v", r[0])
+	}
+	if got := bo.Counts(); len(got) != 1 || got[0] != "bytes" {
+		t.Errorf("bytes-only counts %v", got)
+	}
+	for _, bad := range [][]string{{"packets"}, {"bytes", "packets", "ingress"}, {"txs", "packets"}} {
 		if _, err := New(Config{ConsumerID: "x", Interval: iv, Counts: bad}); err == nil {
 			t.Errorf("accepted counts %v", bad)
 		}

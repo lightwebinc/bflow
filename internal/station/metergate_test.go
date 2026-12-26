@@ -170,3 +170,40 @@ func TestGateMeterPayeePasses(t *testing.T) {
 		t.Fatalf("payer on an undeclared tee: %v", err)
 	}
 }
+
+// TestGateMeterTCPRelay: a TCP relay counts bytes only. A bytes-priced
+// contract passes; a contract that prices egress packets is refused
+// (ErrMeterCounts) before anything is committed.
+func TestGateMeterTCPRelay(t *testing.T) {
+	r := newRig(t, nil)
+	p, err := NewPayer(r.pcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := p.Contract()
+	ctr, err := rxmeter.New(rxmeter.Config{ConsumerID: subject, EdgeID: "lab-edge-1", ChannelID: c.ChannelID,
+		Interval: c.Period(), Counts: []string{rxmeter.CountBytes}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(ctr)
+	defer srv.Close()
+	newTee := func() *meter.UsageTee {
+		tee, err := meter.NewUsageTee(meter.UsageTeeConfig{UsageRecordConfig: meter.UsageRecordConfig{Contract: c}, URL: srv.URL + "/v1/usage/tee"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tee
+	}
+	ctx := context.Background()
+	if err := p.GateMeter(ctx, newTee()); err != nil {
+		t.Fatalf("bytes-priced contract, TCP relay: %v", err)
+	}
+	ref := c.Pricing.RateScheduleRef
+	orig := p.cfg.Schedules[ref]
+	p.cfg.Schedules = map[string]*summary.Schedule{ref: {Prices: map[string]summary.Price{"egress.bytes": {Per: 1000, Sat: 1}, "egress.packets": {Per: 1, Sat: 1}},
+		Rounding: orig.Rounding, Schema: orig.Schema}}
+	if err := p.GateMeter(ctx, newTee()); !errors.Is(err, ErrMeterCounts) {
+		t.Fatalf("packets-priced contract, TCP relay: %v", err)
+	}
+}

@@ -107,9 +107,9 @@ type Config struct {
 	// Now is the clock (default time.Now).
 	Now func() time.Time
 	// Counts is what the counter counts and declares on its tee, a subset
-	// of AllCounts with bytes and packets always in it (default
-	// DefaultCounts: bytes and packets).
-	// Txs and classes outside it are not recorded.
+	// of AllCounts with bytes always in it (default DefaultCounts: bytes and
+	// packets). Packets, txs and classes outside it are not recorded (a
+	// byte-stream relay sees no packets the contract would mean).
 	Counts []string
 }
 
@@ -179,8 +179,8 @@ func canonCounts(in []string) ([]string, error) {
 		}
 		have[c] = true
 	}
-	if !have[CountBytes] || !have[CountPackets] {
-		return nil, fmt.Errorf("%w: counts must include bytes and packets", ErrConfig)
+	if !have[CountBytes] {
+		return nil, fmt.Errorf("%w: counts must include bytes", ErrConfig)
 	}
 	var out []string
 	for _, a := range AllCounts {
@@ -231,6 +231,9 @@ func (c *Counter) AddBytes(bytes, packets int) { c.AddClass("", bytes, packets, 
 // After Flush nothing is counted until Reset.
 func (c *Counter) AddClass(class string, bytes, packets, txs int) {
 	b, p, t := uint64(max(bytes, 0)), uint64(max(packets, 0)), uint64(max(txs, 0))
+	if !c.counts(CountPackets) {
+		p = 0
+	}
 	if !c.counts(CountTxs) {
 		t = 0
 	}
