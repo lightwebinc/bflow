@@ -277,6 +277,44 @@ S7 item 4):
 | `escalations` | none | a file the delinquency evidence is appended to (as `bflow-payee -escalations`); with it a channel lapsed past `max_unsettled_periods` goes delinquent and takes the contract's `delinquency_action` (for example a stop). Without it the channel still goes delinquent then, recorded nowhere, and keeps its `lapse_action` (for example throttled). Either way a prepay channel stays delinquent until the payer commits more than it had at the escalation (a new payment update or a new channel); a net-settle channel recovers when its overdue amount settles |
 | `neighbors[].meter` | none | the meter of every channel with that neighbor, in `-meter`'s forms: `flow5-tap:<url>` for a bgateway transit station's or site's link meter, `bgw-tap:<url>` for a router's. One adapter per channel; a tap's reader keeps only the contract's subjects, so one tap may serve every neighbor |
 
+## bflow-sweep
+
+Collects the settlement commitment tokens a station's state files record
+as paid to it into its wallet (lab chain only): one transaction spends
+every token still unspent to one P2PKH output, the total less the fee.
+Each `-state` is a payee's channel file (its commitments, re-anchors and
+close, each output 0 at `"<channel_id> <seq>"` or `"<channel_id> close"`)
+or a net-settle payer half (the periods the neighbor paid, output 0 at
+`"<paid half's channel_id> net <period>"`). State files are read, never
+written, so the daemons may keep running. A payer half keeps the periods
+the neighbor paid after they leave its recent final periods
+(`net_tokens`, the latest 4096), so a sweep missed for a while loses none.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-lab-key`, `-key-file` | none | the station's identity key |
+| `-chain` | `127.0.0.1:18332` | the lab chain |
+| `-state` | none | a state file; repeatable |
+| `-to` | the default key | the output's key, 33-byte hex. Default: the station's own key under key id `"bflow sweep <txid>:<vout>"` of the sweep's first input, counterparty anyone: found again from the sweep transaction |
+| `-fee-per-kb` | `100` | fee in sat per 1000 bytes of the signed transaction; at least 1 |
+| `-min-conf` | `1` | confirmations a token needs; at least 1 |
+| `-log` | `bflow-sweep.log` beside the first `-state` | the sweep log: mode 0600 (looser is refused), one JSON line per sweep (`txid`, `key_id`, amounts, `raw`, `swept`), appended and synced before the sweep is submitted |
+| `-periods a-b` | none | recovery, with one payer-half `-state`: net periods its file no longer lists. With `-txid` (repeatable) each period's key id is tried on output 0 of each transaction; without, each period's token key is printed (`<period> <key id> <key>`) to find the transactions by |
+| `-dry-run` | off | build and sign, print, do not submit or log |
+| `-every` | `0` (once) | sweep again at this interval until stopped |
+| `-lab-mine` | off | mine a block after the sweep (synthetic lab chain only) |
+
+A token is spent only when it has `-min-conf` confirmations, is unspent
+and is locked to the station's key under the key id named; any other is
+left out with its reason (`skips`). At most 64 tokens go in one sweep; the
+rest wait for the next. A total below the fee plus 20 sat is left for a
+later sweep. Running it again is safe: a token already spent is skipped.
+A log that cannot be written stops the sweep unsent. It prints one JSON
+line per sweep (`txid`, `key_id`, `inputs`, `in_sat`, `fee_sat`,
+`out_sat`, `sent`, `skips`, `swept`). Exit status: `0` swept or nothing to
+sweep, `1` a state file not read, the log not written or the chain refused
+the sweep, `2` bad flags.
+
 ## A real chain
 
 `-header-source` moves a daemon from the lab chain to a real chain. The

@@ -381,20 +381,26 @@ Known limits:
   payee's: those keys can be derived only by the two parties.
 - **The audit reads a whole state file.** There is no smaller evidence
   bundle to hand to a third party.
-- **Leftover coin is not swept.** A claimed or closed channel leaves the
-  payer's change at its derived keys, and each settlement's payment in its
-  commitment token at the payee's derived key.
-- **Collecting a commitment token is not built.** No daemon or command
-  spends a token: `bflow-claim` settles a channel, it does not collect what
-  a settlement paid. The payee's wallet collects. It spends output 0 of the
+- **The payer's leftover coin is not swept.** A claimed or closed channel
+  leaves the payer's change at its derived keys (the payee's tokens are
+  `bflow-sweep`'s).
+- **Collecting a commitment token: lab chain only.** `bflow-sweep` spends
+  the tokens a station's state files record as paid to it (a payee's
+  settlements and close, a net-settle payer half's periods the neighbor
+  paid) into one P2PKH output of the station's, checking each is mined,
+  unspent and locked to its key first. It spends output 0 of the
   settlement with the PushDrop unlock, one signature `<DER || 0x41>`
   (SIGHASH_ALL | FORKID) and no key, under protocol `[2, "metered channel"]`
   with the payer as counterparty and the key id of the settlement:
   `"<channel_id> <seq>"` for a commitment or a re-anchor,
   `"<channel_id> close"` for the close, `"<channel_id> net <period>"` for a
-  net payment (the channel is the net payer's half-channel). The library
-  calls are `settle.AddTokenInput` and `settle.SignTokenInput`; the live
-  tests collect with them. That spend retires the token.
+  net payment (the channel is the net payer's half-channel), through
+  `settle.AddTokenInput` and `settle.SignTokenInput` (`internal/sweep`).
+  That spend retires the token. Not built: the sweep on a real chain
+  (broadcaster and SPV, as `bflow-claim` takes them), handing the output to
+  a BRC-100 wallet (internalizeAction) rather than a derived key, and
+  pruning a payer half's kept tokens once swept (the station cannot see
+  the spend; the sweeper skips spent ones, and the list is capped at 4096).
 
 ### The lab chain
 

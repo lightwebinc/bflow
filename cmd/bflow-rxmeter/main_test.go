@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -643,4 +644,228 @@ func waitFor(t *testing.T, ok func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("condition not met")
+}
+
+// fakeIdle is an injectable clock and tick source for -idle. check hands the
+// watchdog one tick and returns once it was handled (an ack from the
+// idleChecked hook) or the watchdog has exited (its ticker cancel ran): no
+// timing-based waits.
+type fakeIdle struct {
+	mu   sync.Mutex
+	t    time.Time
+	tick chan time.Time
+	ack  chan struct{}
+	gone chan struct{}
+	once sync.Once
+}
+
+func newFakeIdle() *fakeIdle {
+	return &fakeIdle{t: time.Unix(1_000_000, 0), tick: make(chan time.Time),
+		ack: make(chan struct{}), gone: make(chan struct{})}
+}
+
+// install wires f into r with -idle d (one watched connection per test).
+func (f *fakeIdle) install(r *relay, d time.Duration) {
+	r.idle = d
+	r.now = func() time.Time { f.mu.Lock(); defer f.mu.Unlock(); return f.t }
+	r.idleTicks = func(time.Duration) (<-chan time.Time, func()) {
+		return f.tick, func() { f.once.Do(func() { close(f.gone) }) }
+	}
+	r.idleChecked = func() { f.ack <- struct{}{} }
+}
+
+func idleRelay(t *testing.T, idle time.Duration) (*relay, *tcpSink, *fakeIdle, context.CancelFunc, chan error) {
+	t.Helper()
+	f := newFakeIdle()
+	r, sink, cancel, errc := tcpRelay(t, nil, "", func(r *relay) { f.install(r, idle) })
+	return r, sink, f, cancel, errc
+}
+
+func (f *fakeIdle) advance(d time.Duration) { f.mu.Lock(); f.t = f.t.Add(d); f.mu.Unlock() }
+
+// check delivers one tick and waits until the watchdog handled it, or
+// returns at once if the watchdog has already exited.
+func (f *fakeIdle) check() {
+	select {
+	case f.tick <- time.Time{}:
+		<-f.ack
+	case <-f.gone:
+	}
+}
+
+// TestRelayTCPIdle: a connection quiet both ways for -idle is closed, the
+// bytes it sent before are counted and forwarded, the receiver sees an EOF,
+// and the slot frees.
+func TestRelayTCPIdle(t *testing.T) {
+	r, sink, f, cancel, errc := idleRelay(t, time.Minute)
+	// Into the first aligned period, so the shutdown flush emits a record.
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second + 50*time.Millisecond)))
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if _, err := c.Write(make([]byte, 1000)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return r.forwarded.Load() >= 1 })
+	f.advance(time.Minute - time.Nanosecond)
+	f.check()
+	if r.idleClosed.Load() != 0 {
+		t.Fatal("closed before -idle passed")
+	}
+	f.advance(time.Nanosecond)
+	f.check()
+	select {
+	case n := <-sink.got:
+		if n != 1000 {
+			t.Fatalf("receiver got %d bytes, want 1000", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the idle connection was not closed toward the receiver")
+	}
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadAll(c); err != nil {
+		t.Fatalf("edge side not closed: %v", err)
+	}
+	waitFor(t, func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.edges == 0 && len(r.live) == 0 })
+	if r.idleClosed.Load() != 1 {
+		t.Errorf("idle closed %d", r.idleClosed.Load())
+	}
+	cancel()
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+	r.ctr.Flush()
+	recs, _ := r.ctr.Records(0, 1000, "")
+	if len(recs) == 0 || recs[len(recs)-1].BytesTotal != 1000 {
+		t.Errorf("counted %+v, want 1000 bytes", recs)
+	}
+}
+
+// TestRelayTCPIdleActivity: a byte from the edge restarts the -idle wait
+// (the receiver never answers, so only the edge's bytes count as activity).
+func TestRelayTCPIdleActivity(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	got := make(chan int, 1)
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		n, _ := io.Copy(io.Discard, c)
+		got <- int(n)
+	}()
+	f := newFakeIdle()
+	r, _, cancel, _ := tcpRelay(t, nil, l.Addr().String(), func(r *relay) { f.install(r, time.Minute) })
+	defer cancel()
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	waitFor(t, func() bool { return r.conns.Load() == 1 })
+	f.advance(50 * time.Second)
+	if _, err := c.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return r.forwarded.Load() == 1 })
+	f.advance(50 * time.Second)
+	f.check()
+	if r.idleClosed.Load() != 0 {
+		t.Fatal("closed although bytes moved within -idle")
+	}
+	f.advance(10 * time.Second)
+	f.check()
+	waitFor(t, func() bool { return r.idleClosed.Load() == 1 })
+	select {
+	case n := <-got:
+		if n != 1 {
+			t.Fatalf("receiver got %d bytes", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("receiver not closed")
+	}
+}
+
+// TestRelayTCPIdleReply: bytes from the receiver alone keep a connection.
+func TestRelayTCPIdleReply(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	speak := make(chan struct{})
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		<-speak
+		_, _ = c.Write([]byte("hi"))
+		_, _ = io.Copy(io.Discard, c)
+	}()
+	f := newFakeIdle()
+	r, _, cancel, _ := tcpRelay(t, nil, l.Addr().String(), func(r *relay) { f.install(r, time.Minute) })
+	defer cancel()
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	waitFor(t, func() bool { return r.conns.Load() == 1 })
+	f.advance(50 * time.Second)
+	close(speak)
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(c, make([]byte, 2)); err != nil {
+		t.Fatal(err)
+	}
+	f.advance(50 * time.Second)
+	f.check()
+	if r.idleClosed.Load() != 0 {
+		t.Fatal("closed although the receiver sent within -idle")
+	}
+}
+
+// TestRelayTCPIdleShutdown: shutdown with a watched connection open returns
+// and leaves nothing tracked (the watchdog ends with its pipe).
+func TestRelayTCPIdleShutdown(t *testing.T) {
+	r, _, _, cancel, errc := idleRelay(t, time.Minute)
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	waitFor(t, func() bool { return r.conns.Load() == 1 })
+	cancel()
+	select {
+	case err := <-errc:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return")
+	}
+	if len(r.live) != 0 || r.edges != 0 || r.idleClosed.Load() != 0 {
+		t.Errorf("live %d edges %d idle %d", len(r.live), r.edges, r.idleClosed.Load())
+	}
+}
+
+func TestFlagsIdle(t *testing.T) {
+	base := []string{"-proto", "tcp", "-listen", "127.0.0.1:1", "-forward", "127.0.0.1:2", "-consumer", "c", "-edge", "e", "-interval", "5s"}
+	if r, err := parse(base); err != nil || r.idle != 0 {
+		t.Fatalf("default -idle %v %v", r, err)
+	}
+	if r, err := parse(append(base, "-idle", "90s")); err != nil || r.idle != 90*time.Second {
+		t.Fatalf("-idle 90s: %v %v", r, err)
+	}
+	if _, err := parse(append(base, "-idle", "-1s")); err == nil {
+		t.Error("accepted a negative -idle")
+	}
 }

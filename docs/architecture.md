@@ -508,6 +508,7 @@ Each stand-in and interface is in [seams.md](seams.md).
 | `cmd/bflow-sim` | the end-to-end simulation; `chain` serves the lab chain, `contract` prints an example proposal |
 | `cmd/bflow-payer`, `cmd/bflow-payee`, `cmd/bflow-agent` | the daemons |
 | `cmd/bflow-claim` | claims a channel's open leg for the payee from its state file |
+| `cmd/bflow-sweep` | collects the commitment tokens paid to a station into its wallet (`internal/sweep`) |
 | `cmd/bflow-audit` | keyless audit of a channel's settlements against the chain and the signed summaries; leaf proofs |
 | `cmd/bflow-lab` | not built: a stub that prints what replaces it and exits 2 |
 

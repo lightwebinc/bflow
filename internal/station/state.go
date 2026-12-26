@@ -552,7 +552,10 @@ type snapshot struct {
 	Net     map[uint64]*netRec `json:"net,omitempty"`
 	NetBase *netBase           `json:"net_base,omitempty"`
 	NetDone []*netRec          `json:"net_done,omitempty"` // the recent final periods
-	NetTips map[uint64]uint32  `json:"net_tips,omitempty"`
+	// NetTokens: a net-settle payer half's periods the peer paid that left
+	// NetDone, kept for the sweeper (bflow-sweep) up to maxNetTokens.
+	NetTokens []netToken        `json:"net_tokens,omitempty"`
+	NetTips   map[uint64]uint32 `json:"net_tips,omitempty"`
 	// NetClose: the sovereign close under way (net.go).
 	NetClose *netClose `json:"net_close,omitempty"`
 	// NetCloseNotice: a net-settle payee half, the peer's close notice (a

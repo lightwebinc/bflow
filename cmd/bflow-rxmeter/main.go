@@ -6,7 +6,8 @@
 // bflow-payer (-meter usage-tee:http://<tee>/v1/usage/tee:<edge>).
 //
 // -proto udp (default) relays datagrams: a packet is a datagram. -proto tcp
-// accepts connections (at most -max-conns at once) and relays each one to its
+// accepts connections (at most -max-conns at once; -idle closes one quiet
+// both ways that long) and relays each one to its
 // own connection to -forward, as a byte stream in both directions, honouring a
 // half-close either way. Only bytes from the edge toward the receiver are
 // counted, and only bytes: a byte stream has no packets the contract would
@@ -98,8 +99,13 @@ type relay struct {
 	interval, grace      time.Duration
 	forwarded, dropped   atomic.Uint64
 	forwardErrs          atomic.Uint64
-	conns                atomic.Uint64 // tcp: connections relayed
-	refused              atomic.Uint64 // tcp: connections refused at -max-conns
+	conns                atomic.Uint64                                  // tcp: connections relayed
+	refused              atomic.Uint64                                  // tcp: connections refused at -max-conns
+	idleClosed           atomic.Uint64                                  // tcp: connections closed after -idle with no bytes
+	idle                 time.Duration                                  // tcp: close a connection quiet both ways this long (0: never)
+	now                  func() time.Time                               // clock for -idle (tests); nil: time.Now
+	idleTicks            func(time.Duration) (<-chan time.Time, func()) // -idle check ticks (tests); nil: a time.Ticker
+	idleChecked          func()                                         // test hook: after each -idle tick is handled
 	mu                   sync.Mutex
 	live                 map[net.Conn]struct{} // tcp: open connections, both sides
 	pipes                sync.WaitGroup
@@ -125,7 +131,8 @@ func parse(args []string) (*relay, error) {
 	fs := flag.NewFlagSet("bflow-rxmeter", flag.ContinueOnError)
 	r := &relay{}
 	fs.StringVar(&r.proto, "proto", "udp", "udp (datagram relay) or tcp (accept-and-forward byte relay)")
-	fs.IntVar(&r.maxConns, "max-conns", 64, "tcp: live connections at most; more are closed unread (bflow_rxmeter_refused_total); no idle timeout, an idle peer keeps its slot until it closes")
+	fs.IntVar(&r.maxConns, "max-conns", 64, "tcp: live connections at most; more are closed unread (bflow_rxmeter_refused_total); see -idle")
+	fs.DurationVar(&r.idle, "idle", 0, "tcp: close a connection with no bytes in either direction for this long, freeing its -max-conns slot (bytes already read are forwarded first; a write stalled that long, a peer not reading, counts as idle too; bflow_rxmeter_idle_closed_total); 0 = never")
 	fs.StringVar(&r.listen, "listen", "", "address the edge delivers to (host:port)")
 	fs.StringVar(&r.forward, "forward", "", "address of the real receiver (host:port)")
 	fs.StringVar(&r.tee, "tee", "127.0.0.1:9710", "HTTP address of the usage tee and /metrics (loopback)")
@@ -147,6 +154,9 @@ func parse(args []string) (*relay, error) {
 	}
 	if r.proto == "tcp" && r.maxConns < 1 {
 		return nil, errors.New("-max-conns must be positive")
+	}
+	if r.idle < 0 {
+		return nil, errors.New("-idle must not be negative")
 	}
 	if *scaleBP == 0 {
 		return nil, errors.New("-scale-bp must be positive")
@@ -394,10 +404,21 @@ func (r *relay) pipe(c net.Conn) {
 		r.untrack(out, false)
 	}()
 	r.conns.Add(1)
+	var from io.Reader = out // a bare *net.TCPConn keeps io.Copy's splice
+	var act *activity
+	if r.idle > 0 {
+		act = &activity{}
+		act.touch(r.clock())
+		from = &touchReader{rd: out, act: act, now: r.clock}
+		stop := make(chan struct{})
+		watched := make(chan struct{})
+		go func() { defer close(watched); r.watchIdle(c, out, act, stop) }()
+		defer func() { close(stop); <-watched }() // runs before c and out close
+	}
 	back := make(chan struct{})
 	go func() {
 		defer close(back)
-		_, _ = io.Copy(c, out) // the receiver's replies, uncounted
+		_, _ = io.Copy(c, from) // the receiver's replies, uncounted
 		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -406,6 +427,9 @@ func (r *relay) pipe(c net.Conn) {
 	for {
 		n, err := c.Read(buf)
 		if n > 0 {
+			if act != nil {
+				act.touch(r.clock())
+			}
 			// Counted on receipt, before the forward, as a datagram is: these
 			// bytes reached the consumer's host. A forward that then fails is
 			// counted in forward errors and ends the pipe, so at most one read
@@ -426,6 +450,74 @@ func (r *relay) pipe(c net.Conn) {
 			}
 			<-back // the receiver finishes its side
 			return
+		}
+	}
+}
+
+// activity is the clock time of a connection's last byte, either way.
+type activity struct{ last atomic.Int64 }
+
+func (a *activity) touch(t time.Time) { a.last.Store(t.UnixNano()) }
+
+// touchReader marks activity on every read that returns bytes.
+type touchReader struct {
+	rd  io.Reader
+	act *activity
+	now func() time.Time
+}
+
+func (t *touchReader) Read(p []byte) (int, error) {
+	n, err := t.rd.Read(p)
+	if n > 0 {
+		t.act.touch(t.now())
+	}
+	return n, err
+}
+
+func (r *relay) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// watchIdle ends a pipe whose connection moved no bytes either way for
+// -idle. It interrupts only the reads (a read deadline in the past): a read
+// that already returned bytes is still counted and forwarded, then the pipe
+// takes its ordinary EOF path (CloseWrite both ways). Writes get -idle more to
+// drain, so a peer that also stopped reading cannot hold the pipe. It returns
+// at the first idle close or when stop closes.
+func (r *relay) watchIdle(c, out net.Conn, act *activity, stop <-chan struct{}) {
+	var tc <-chan time.Time
+	if r.idleTicks != nil {
+		var cancel func()
+		tc, cancel = r.idleTicks(r.idle)
+		defer cancel()
+	} else {
+		tk := time.NewTicker(max(r.idle/4, 10*time.Millisecond))
+		defer tk.Stop()
+		tc = tk.C
+	}
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tc:
+			quiet := r.clock().UnixNano()-act.last.Load() >= int64(r.idle)
+			if quiet {
+				r.idleClosed.Add(1)
+				past, drain := time.Unix(1, 0), time.Now().Add(r.idle)
+				for _, x := range []net.Conn{c, out} {
+					_ = x.SetReadDeadline(past)
+					_ = x.SetWriteDeadline(drain)
+				}
+			}
+			if r.idleChecked != nil {
+				r.idleChecked()
+			}
+			if quiet {
+				return
+			}
 		}
 	}
 }
@@ -469,6 +561,7 @@ func (r *relay) metrics(w http.ResponseWriter, _ *http.Request) {
 		{"bflow_rxmeter_forward_errors_total", "Forwards that failed (udp: datagrams counted; tcp: dials or writes).", r.forwardErrs.Load()},
 		{"bflow_rxmeter_connections_total", "Connections relayed (tcp).", r.conns.Load()},
 		{"bflow_rxmeter_refused_total", "Connections closed unread at -max-conns (tcp).", r.refused.Load()},
+		{"bflow_rxmeter_idle_closed_total", "Connections closed after -idle with no bytes either way (tcp).", r.idleClosed.Load()},
 	} {
 		_, _ = fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", m.name, m.help, m.name, m.name, m.v)
 	}
