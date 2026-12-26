@@ -107,6 +107,14 @@ type AgentConfig struct {
 	// throttled.
 	StaleAfter time.Duration
 	Grace      time.Duration // period close grace (default 2s)
+	// CatchUpPeriods: at most this many periods are closed in one Follow
+	// (default DefaultCatchUpPeriods), or StepInterval's periods plus one
+	// when that is more, so the backlog always shrinks (as the station's
+	// Policy.CatchUpPeriods). The rest close in later calls.
+	CatchUpPeriods int
+	// StepInterval is how often the caller runs Follow (0: unknown, the
+	// bound is CatchUpPeriods alone).
+	StepInterval time.Duration
 	// Tracker is the agent's header source (the BRC-135 header lane in
 	// bound mode); its tip keeps the verify-only payee's refund window
 	// current. Optional in the PoC.
@@ -177,6 +185,9 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	}
 	if cfg.Grace <= 0 {
 		cfg.Grace = 2 * time.Second
+	}
+	if cfg.CatchUpPeriods <= 0 {
+		cfg.CatchUpPeriods = DefaultCatchUpPeriods
 	}
 	dv, err := lane.NewDescVerifier(cfg.Payee, cfg.Channel)
 	if err != nil {
@@ -678,12 +689,34 @@ func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
 	a.logLocked("leg", "leg %d settled by seq %d (payee-signed LEG_SETTLED)", m.Leg, m.Seq)
 }
 
+// closeBoundLocked is how many periods one Follow may close: the
+// configured bound, or the periods ended in one step interval plus one when
+// that is more (as Station.closeBoundLocked).
+func (a *Agent) closeBoundLocked() int {
+	limit := a.cfg.CatchUpPeriods
+	iv := time.Duration(a.c.Settlement.IntervalSec) * time.Second
+	if st := a.cfg.StepInterval; st > 0 && iv > 0 {
+		if per := int(min((st+iv-1)/iv, 1<<20)) + 1; per > limit {
+			limit = per
+		}
+	}
+	return limit
+}
+
+// closePeriodsLocked closes every period whose end plus grace has passed,
+// at most closeBoundLocked of them in one call (the rest in later calls),
+// so a long backlog never holds the lock unbounded. Closing is local
+// bookkeeping only: nothing is signed or paid here.
 func (a *Agent) closePeriodsLocked() {
 	now := a.cfg.Now()
-	for {
+	limit := a.closeBoundLocked()
+	for closed := 0; ; closed++ {
 		n := a.m.Closed() + 1
 		_, end, err := summary.PeriodBounds(a.c, n)
 		if err != nil || now.Before(end.Add(a.cfg.Grace)) || !end.Before(a.c.End().Add(time.Second)) {
+			return
+		}
+		if closed >= limit {
 			return
 		}
 		if _, err := a.m.Close(n); err != nil {

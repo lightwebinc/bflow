@@ -114,6 +114,11 @@ type relay struct {
 	afterAccept          func()        // test hook: after an admitted accept, before track
 	afterDial            func()        // test hook: after the dial to -forward, before it is tracked
 	ready                chan struct{} // closed once the tee serves (tests)
+	// Bound sockets serve uses in place of -listen and -tee (tests: bound
+	// on :0 and kept open, so no other test can take the port between).
+	inLn  net.Listener
+	inPC  net.PacketConn
+	teeLn net.Listener
 }
 
 func run(args []string) error {
@@ -206,16 +211,22 @@ func (r *relay) serve(ctx context.Context) error {
 	var loop func(chan<- error)
 	var inAddr, dstAddr string
 	if r.proto == "tcp" {
-		ln, err := net.Listen("tcp", r.listen)
-		if err != nil {
-			return err
+		ln := r.inLn
+		if ln == nil {
+			var err error
+			if ln, err = net.Listen("tcp", r.listen); err != nil {
+				return err
+			}
 		}
 		in, inAddr, dstAddr = ln, ln.Addr().String(), r.forward
 		loop = func(done chan<- error) { r.acceptLoop(ln, done) }
 	} else {
-		pc, err := net.ListenPacket("udp", r.listen)
-		if err != nil {
-			return err
+		pc := r.inPC
+		if pc == nil {
+			var err error
+			if pc, err = net.ListenPacket("udp", r.listen); err != nil {
+				return err
+			}
 		}
 		dst, err := net.ResolveUDPAddr("udp", r.forward)
 		if err != nil {
@@ -232,9 +243,12 @@ func (r *relay) serve(ctx context.Context) error {
 		loop = func(done chan<- error) { r.datagramLoop(pc, out, done) }
 	}
 	defer func() { _ = in.Close() }()
-	tl, err := net.Listen("tcp", r.tee)
-	if err != nil {
-		return err
+	tl := r.teeLn
+	if tl == nil {
+		var err error
+		if tl, err = net.Listen("tcp", r.tee); err != nil {
+			return err
+		}
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/v1/usage/tee", r.ctr)
