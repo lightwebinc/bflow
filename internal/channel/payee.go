@@ -549,7 +549,7 @@ func (p *Payee) checkLocked(cm *Commitment, s Summary) (*Accepted, error) {
 	if cm.CumulativeSat < s.FloorSat {
 		return nil, fmt.Errorf("%w: %d below %d", ErrBelowFloor, cm.CumulativeSat, s.FloorSat)
 	}
-	if cm.CumulativeSat-s.FloorSat > p.t.PrepayCapSat {
+	if cm.CumulativeSat-s.FloorSat > p.t.PrepayCapSat && !ZeroOwedClose(cm.Seq, cm.CumulativeSat, l.SettledBase, s.FloorSat, p.bestCum) {
 		return nil, fmt.Errorf("%w: %d above %d plus %d", ErrAboveCap, cm.CumulativeSat, s.FloorSat, p.t.PrepayCapSat)
 	}
 	// 8. the signature, over the transaction paying the payee's key for the

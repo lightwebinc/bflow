@@ -457,7 +457,7 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 	if err != nil {
 		return err
 	}
-	m, err := meter.New(meter.Config{Contract: c})
+	m, err := meter.New(meter.Config{Contract: c, Now: a.cfg.Now})
 	if err != nil {
 		return err
 	}

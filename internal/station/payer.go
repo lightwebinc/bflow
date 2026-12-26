@@ -959,8 +959,12 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	}
 	_, best := s.payer.Best()
 	cum := max(best, floor)
-	if cum <= li.Base {
-		return fmt.Errorf("%w: nothing owed on leg %d; its refund returns the deposit", ErrNotYet, leg)
+	zero := cum <= li.Base
+	if zero {
+		// Nothing owed above the leg's base: the close still settles
+		// cooperatively, paying the payee the minimal commitment token and
+		// the payer the rest less the settle fee (R277).
+		cum = li.Base + channel.CloseTokenSat
 	}
 	if b, err := (&channel.Close{Reason: reason}).Encode(); err == nil {
 		_ = s.sendLocked(channel.TypeClose, b)
@@ -980,7 +984,11 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 		return err
 	}
 	s.snap.Pending = b
-	s.logLocked("close", "close commitment signed: cumulative %d over period %d (%s)", cum, period, reason)
+	if zero {
+		s.logLocked("close", "close commitment signed: nothing owed on leg %d, cumulative %d pays the %d sat close token over period %d (%s)", leg, cum, channel.CloseTokenSat, period, reason)
+	} else {
+		s.logLocked("close", "close commitment signed: cumulative %d over period %d (%s)", cum, period, reason)
+	}
 	return s.sendLocked(channel.TypeCommitment, b)
 }
 

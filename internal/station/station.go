@@ -479,6 +479,9 @@ func (s *Station) setContract(c *contract.Contract) error {
 		// session is what binds each lane to the peer's identity.
 		return fmt.Errorf("%w: a sovereign link needs session %s, not %s (plain is for bound mode only)", ErrConfig, lane.SessionBRC103, lane.SessionPlain)
 	}
+	if d := s.cfg.Policy.SettleDelay; d < 0 || d >= c.Period() {
+		return fmt.Errorf("%w: settle delay %s must be at least 0 and under the contract's period %s", ErrConfig, d, c.Period())
+	}
 	cb, err := c.Encode()
 	if err != nil {
 		return err
@@ -514,7 +517,7 @@ func (s *Station) setContract(c *contract.Contract) error {
 		}
 		sched[r] = sc
 	}
-	m, err := meter.New(meter.Config{Contract: c})
+	m, err := meter.New(meter.Config{Contract: c, Now: s.cfg.Now})
 	if err != nil {
 		return err
 	}
@@ -1334,9 +1337,14 @@ func (s *Station) echoOwnLocked(n uint64) {
 	if !ok {
 		return
 	}
-	s.echoedThrough = n
-	if e, err := lane.Decode(raw, 0); err == nil {
-		_ = s.sendLocked(lane.TypeMeterSummary, e.Body)
+	e, err := lane.Decode(raw, 0)
+	if err != nil {
+		return
+	}
+	// The marker moves only once the send succeeds: a failed echo is tried
+	// again when the peer next sends its own on this connection.
+	if s.sendLocked(lane.TypeMeterSummary, e.Body) == nil {
+		s.echoedThrough = n
 	}
 }
 

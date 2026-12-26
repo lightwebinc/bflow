@@ -381,3 +381,37 @@ func TestBoundedMembersCaseFold(t *testing.T) {
 		t.Fatalf("Unicode fold variant accepted: %v", err)
 	}
 }
+
+// TestLatestEndInChannelClamped: LatestEnd moves only on an in-channel
+// period_end and never past now plus one period, so a reading before the
+// channel or far in the future cannot pin it (and silence the station's
+// settle delay).
+func TestLatestEndInChannelClamped(t *testing.T) {
+	c := usageContract()
+	c0 := c.Start()
+	now := c0.Add(10 * time.Second)
+	m, err := New(Config{Contract: c, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := c.Period()
+	if _, err := m.Ingest(epochReading(c0, -int(2*p/time.Second), -int(p/time.Second), 1, 10, 10, "pre")); err != nil {
+		t.Fatal(err)
+	}
+	if !m.LatestEnd().IsZero() {
+		t.Fatalf("a reading before the channel moved LatestEnd to %s", m.LatestEnd())
+	}
+	if _, err := m.Ingest(epochReading(c0, 0, 10, 1, 20, 10, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.LatestEnd(); !got.Equal(c0.Add(10 * time.Second)) {
+		t.Fatalf("LatestEnd %s after an in-channel reading", got)
+	}
+	far := int(3 * p / time.Second)
+	if _, err := m.Ingest(epochReading(c0, far-10, far, 1, 30, 10, "far")); err != nil {
+		t.Fatal(err)
+	}
+	if got, lim := m.LatestEnd(), now.Add(p); !got.Equal(lim) {
+		t.Fatalf("LatestEnd %s after a far reading, want clamped to %s", got, lim)
+	}
+}
