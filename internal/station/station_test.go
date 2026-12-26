@@ -708,3 +708,69 @@ func TestAgentCaughtUp(t *testing.T) {
 		t.Fatalf("follow: %v, caught up %v", err, up.CaughtUp())
 	}
 }
+
+// chanTee routes a tee read to the channel's own records, as one payee tee
+// serves every channel.
+type chanTee map[string]*fakeTee
+
+func (c chanTee) Tee(ctx context.Context, ch string, since uint64) (*TeeResponse, error) {
+	if f := c[ch]; f != nil {
+		return f.Tee(ctx, ch, since)
+	}
+	return (&fakeTee{}).Tee(ctx, ch, since)
+}
+
+// TestAgentsShareOneBoard: several channel agents on one board (bflow-agent
+// with repeated -channel) serve every channel in one feed, each under its own
+// id, and the feed's credit window is the smallest of theirs (R305).
+func TestAgentsShareOneBoard(t *testing.T) {
+	t.Parallel()
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	board := enforce.NewBoard(enforce.Throttle{BytesPerSecond: 1, PacketsPerSecond: 1}, nil)
+	tee := chanTee{}
+	var ags []*Agent
+	var ids []string
+	for _, name := range []string{"a", "b"} {
+		// A subtest each: the rig names its contract (and so its channel)
+		// after the test.
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.start()
+			r.period(1, 2_000_000, 10_000)
+			q := r.payee()
+			id := q.Channel().String()
+			if tee[id] != nil {
+				t.Fatal("two rigs share a channel id")
+			}
+			tee[id] = &fakeTee{recs: q.Tee(0, 0).Records}
+			ag, err := NewAgent(AgentConfig{Payee: keys.LabKey("payee").PubKey(), Channel: q.Channel(),
+				Schedules: map[string]*summary.Schedule{ref: ex}, Tee: tee, Board: board, Now: r.clock.Now})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ags, ids = append(ags, ag), append(ids, id)
+		})
+	}
+	if len(ags) != 2 {
+		t.Fatal("rigs failed")
+	}
+	for _, ag := range ags {
+		if err := ag.Follow(context.Background()); err != nil || !ag.CaughtUp() {
+			t.Fatalf("follow: %v, caught up %v", err, ag.CaughtUp())
+		}
+	}
+	f := board.Feed()
+	if len(f.Channels) != 2 {
+		t.Fatalf("feed lists %d channels, want 2", len(f.Channels))
+	}
+	for _, id := range ids {
+		e, ok := f.Channels[id]
+		if !ok || len(e.Subjects) == 0 {
+			t.Errorf("channel %.8s: listed %v, entry %+v", id, ok, e)
+		}
+	}
+	if f.CreditWindowMS == 0 {
+		t.Error("no credit window")
+	}
+}

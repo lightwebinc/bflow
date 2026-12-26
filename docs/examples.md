@@ -107,6 +107,9 @@ bin/bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" -chain 127.0.0.1:183
     -meter flow5:link-a-b:7 -feed-file state/agent-funded.json 2> state/agent.log &
 ```
 
+`-channel` repeats: an edge with several channel consumers runs one agent
+with one `-channel` per channel, and its one feed lists them all.
+
 The payer proposes, the payee accepts, the payer funds leg 1 once the payee
 has counter-signed its refund, and commitments and summaries flow every
 period. Settlements appear in the payee's log as legs roll, and after 45
