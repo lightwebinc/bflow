@@ -659,33 +659,67 @@ func TestStationEscalates(t *testing.T) {
 }
 
 // TestStationCloseCommand: bflow-station close reaches a running daemon's
-// POST /v1/close. An unknown neighbor is 404, a prepay customer and a link
-// not paired yet are 409 (nothing closes), and the endpoint takes POST
-// only; the command needs -http and -neighbor. The close of a paired link
-// is station.TestHostCloseNeighbor.
+// POST /v1/close with the control token the daemon made next to its config
+// (mode 0600). An unknown neighbor is 404, a prepay customer and a link not
+// paired yet are 409 (nothing closes). A request with no token or a wrong
+// one, a body other than application/json, an Origin header or a Host
+// that is not loopback is refused before the close; GET is 405. The close
+// of a paired link is station.TestHostCloseNeighbor.
 func TestStationCloseCommand(t *testing.T) {
 	r := newRig(t)
 	cfg := r.cfg
 	cfg.HTTP = "127.0.0.1:0"
-	d := start(t, r.write("host.json", cfg))
+	path := r.write("host.json", cfg)
+	d := start(t, path)
 	d.waitFor("funded-state feed at http://")
 	l := d.log.String()
 	i := strings.Index(l, "funded-state feed at http://") + len("funded-state feed at http://")
 	addr := l[i : i+strings.Index(l[i:], "/v1/funded")]
+	fi, err := os.Stat(path + ".token")
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("token file: %v %v", fi, err)
+	}
 	ctx := context.Background()
 	for _, c := range []struct {
 		args []string
 		code int
 		want string
 	}{
-		{[]string{"-neighbor", "p"}, 2, "-http and -neighbor are required"},
-		{[]string{"-http", addr, "-neighbor", "nobody"}, 1, "404"},
-		{[]string{"-http", addr, "-neighbor", "c"}, 1, "prepays"},
-		{[]string{"-http", addr, "-neighbor", "p", "-reason", "change"}, 1, "409"},
+		{[]string{"-http", addr, "-neighbor", "p"}, 2, "-http, -config and -neighbor are required"},
+		{[]string{"-http", addr, "-config", path, "-neighbor", "nobody"}, 1, "404"},
+		{[]string{"-http", addr, "-config", path, "-neighbor", "c"}, 1, "prepays"},
+		{[]string{"-http", addr, "-config", path, "-neighbor", "p", "-reason", "change"}, 1, "409"},
 	} {
 		var out, errb bytes.Buffer
 		if code := closeCmd(ctx, c.args, &out, &errb); code != c.code || !strings.Contains(errb.String(), c.want) {
 			t.Fatalf("%v: exit %d, %q", c.args, code, errb.String())
+		}
+	}
+	tb, _ := os.ReadFile(path + ".token")
+	token := strings.TrimSpace(string(tb))
+	body := `{"neighbor":"p"}`
+	for _, c := range []struct {
+		name string
+		set  func(*http.Request)
+		code int
+	}{
+		{"no token", func(q *http.Request) { q.Header.Del("Authorization") }, http.StatusUnauthorized},
+		{"wrong token", func(q *http.Request) { q.Header.Set("Authorization", "Bearer "+strings.Repeat("0", len(token))) }, http.StatusUnauthorized},
+		{"text/plain", func(q *http.Request) { q.Header.Set("Content-Type", "text/plain") }, http.StatusForbidden},
+		{"origin", func(q *http.Request) { q.Header.Set("Origin", "http://evil.example") }, http.StatusForbidden},
+		{"host", func(q *http.Request) { q.Host = "evil.example" }, http.StatusForbidden},
+	} {
+		q, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/close", strings.NewReader(body))
+		q.Header.Set("Content-Type", "application/json")
+		q.Header.Set("Authorization", "Bearer "+token)
+		c.set(q)
+		resp, err := http.DefaultClient.Do(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != c.code {
+			t.Fatalf("%s: %s", c.name, resp.Status)
 		}
 	}
 	resp, err := http.Get("http://" + addr + "/v1/close")
@@ -697,4 +731,16 @@ func TestStationCloseCommand(t *testing.T) {
 		t.Fatalf("GET: %s", resp.Status)
 	}
 	d.stop()
+	// A token file readable by others refuses the start and the command.
+	if err := os.Chmod(path+".token", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if code := closeCmd(ctx, []string{"-http", addr, "-config", path, "-neighbor", "p"}, &out, &errb); code != 2 || !strings.Contains(errb.String(), "0600") {
+		t.Fatalf("loose token: exit %d %q", code, errb.String())
+	}
+	var log syncBuf
+	if code := run(ctx, path, &log); code != 2 || !strings.Contains(log.String(), "0600") {
+		t.Fatalf("loose token at start: exit %d %s", code, log.String())
+	}
 }

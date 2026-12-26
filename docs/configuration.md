@@ -221,9 +221,14 @@ is refused (exit 2), and it may not lie inside `<state_dir>/payee` (exit
 exits 1; only a missing one is proposed anew.
 
 Closing a net-settle neighbor's link: with `http` set, run
-`bflow-station close -http <http> -neighbor <name> [-reason <text>]`
-against the running daemon (it posts `{"neighbor":..,"reason":..}` to
-`POST /v1/close`, loopback only). The host runs the close under the
+`bflow-station close -http <http> -config <host config> -neighbor <name>
+[-reason <text>]` against the running daemon (it posts
+`{"neighbor":..,"reason":..}` to `POST /v1/close`, loopback only). Only
+the operator can close: the daemon makes a control token at
+`<host config>.token` (mode 0600; one readable by group or others refuses
+the start, exit 2) and the endpoint requires it as `Authorization: Bearer`,
+`Content-Type: application/json`, a loopback Host and no `Origin` header,
+so a web page cannot fire it. One close request runs for at most 30 s. The host runs the close under the
 neighbor's step lock (`Host.CloseNeighbor`, `Sovereign.Close`), never
 inside a step: this station names the final period (the current one,
 never one already recorded), both stations converge on the earlier final
