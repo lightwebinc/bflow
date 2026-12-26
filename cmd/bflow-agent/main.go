@@ -14,7 +14,11 @@
 // (one per channel consumer) and serves them all in one feed, so an edge
 // keeps one feed URL. Each channel has its own verifier, gate and meter
 // adapter (the adapter keeps only its own channel's records). The feed is
-// held until every channel has read the tee to its end once.
+// held until every channel has settled once: read the tee to its end, or
+// found unknown to the tee (listed nowhere, so the edge refuses it, and
+// asked again every tick), or found past the tee ring (held throttled). A
+// channel whose meter cannot be built is held throttled. Channels are
+// followed one after another each tick, each bounded by -follow-timeout.
 //
 // Fail functional: a tee it cannot read changes nothing at once; the gate
 // holds its last state for the contract's stale_windows credit windows (one
@@ -27,6 +31,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -60,6 +65,7 @@ func run(args []string) int {
 	var schedules station.Strings
 	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labeled example)")
 	tick := fs.Duration("tick", time.Second, "follow interval")
+	followTimeout := fs.Duration("follow-timeout", 5*time.Second, "bound on one channel's tee read and meter poll per tick, so a slow one cannot stall the others")
 	staleAfter := fs.Duration("stale-after", 0, "tee silence before the gate holds (default: one period)")
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
 	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELED EXAMPLE: the feed's throttle bytes per second")
@@ -144,6 +150,7 @@ func run(args []string) int {
 	go func() { _ = srv.Serve(ln) }()
 	fmt.Fprintf(os.Stderr, "bflow-agent: %d channel(s) %s, pinned payee %s, feed http://%s/v1/funded, signature backend %s (no private key held)\n",
 		len(chs), channelIDs.String(), keys.PubKeyHex(payee), ln.Addr(), sigbackend.Name())
+	ready := false
 	t := time.NewTicker(*tick)
 	defer t.Stop()
 	for {
@@ -154,28 +161,18 @@ func run(args []string) int {
 		}
 		all := true
 		for _, f := range fws {
-			if err := f.ag.Follow(ctx); err != nil {
-				fmt.Fprintf(os.Stderr, "bflow-agent: tee %.8s: %v\n", f.ch, err)
-			}
-			all = all && f.ag.CaughtUp()
-			if f.am == nil && *meterSpec != "none" {
-				if c := f.ag.Contract(); c != nil {
-					if f.am, err = station.MeterSpec(*meterSpec, c, time.Now); err != nil {
-						fmt.Fprintln(os.Stderr, "bflow-agent: meter:", err)
-						return 2
-					}
-				}
-			}
-			if _, err := station.Feed(ctx, f.am, f.ag.Ingest); err != nil {
-				fmt.Fprintf(os.Stderr, "bflow-agent: meter %.8s: %v\n", f.ch, err)
-			}
+			f.step(ctx, *followTimeout, *meterSpec)
+			all = all && f.ag.Settled()
 		}
-		// Ready only once every channel has read the tee to its end: a
-		// partial feed would refuse the channels not yet listed.
-		if all {
+		// Ready once every channel has settled: read the tee to its end, or
+		// found unknown to it (listed nowhere: refused), or found past the
+		// ring (held throttled). A partial feed would refuse the channels
+		// still loading; a tee that is down keeps the feed held.
+		if all && !ready {
+			ready = true
 			board.Ready()
 		}
-		if *feedFile != "" && all {
+		if *feedFile != "" && ready {
 			if err := board.WriteFile(*feedFile); err != nil {
 				fmt.Fprintln(os.Stderr, "bflow-agent: feed file:", err)
 			}
@@ -188,9 +185,58 @@ const maxChannels = 256
 
 // follower is one channel's verifier and its own meter adapter.
 type follower struct {
-	ch keys.ChannelID
-	ag *station.Agent
-	am meter.Adapter
+	ch       keys.ChannelID
+	ag       *station.Agent
+	am       meter.Adapter
+	teeErr   string // last tee error logged
+	meterErr string // last meter error logged
+}
+
+// step follows one channel once, bounded by timeout. A meter that cannot be
+// built for the channel's contract holds that channel throttled (never
+// funded: nothing owed could be verified) and is retried every tick; it
+// does not stop the agent or touch the other channels. Errors are logged
+// when they change.
+func (f *follower) step(ctx context.Context, timeout time.Duration, spec string) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err := f.ag.Follow(ctx)
+	f.teeErr = logChange("tee", f.ch, f.teeErr, err)
+	if f.am == nil && spec != "none" {
+		if c := f.ag.Contract(); c != nil {
+			am, err := station.MeterSpec(spec, c, time.Now)
+			if err == nil && am == nil {
+				err = errors.New("no meter adapter")
+			}
+			if err != nil {
+				f.ag.SetHold(enforce.ReasonNoMeter)
+				f.meterErr = logChange("meter (channel held throttled)", f.ch, f.meterErr, err)
+				return
+			}
+			f.am = am
+			f.ag.SetHold("")
+		}
+	}
+	if _, err := station.Feed(ctx, f.am, f.ag.Ingest); err != nil || f.meterErr != "" {
+		f.meterErr = logChange("meter", f.ch, f.meterErr, err)
+	}
+}
+
+// logChange logs err for channel ch when it differs from the last one
+// logged, and returns what is now the last.
+func logChange(what string, ch keys.ChannelID, last string, err error) string {
+	cur := ""
+	if err != nil {
+		cur = err.Error()
+	}
+	if cur != last {
+		if cur == "" {
+			fmt.Fprintf(os.Stderr, "bflow-agent: %s %.8s: ok again\n", what, ch)
+		} else {
+			fmt.Fprintf(os.Stderr, "bflow-agent: %s %.8s: %s\n", what, ch, cur)
+		}
+	}
+	return cur
 }
 
 // parseChannels parses the -channel values: at least one, each a channel

@@ -48,6 +48,13 @@ const (
 	ReasonDelinquent   = "delinquent"
 	ReasonControlStale = "control_stale"
 	ReasonClosed       = "closed"
+	// ReasonResync: the agent bound the channel from the payee's pinned
+	// header after the tee ring wrapped past it, so it has no verified
+	// commitment history and cannot show the channel funded.
+	ReasonResync = "resync_needed"
+	// ReasonNoMeter: the agent has no meter for the channel (its meter
+	// adapter could not be built), so nothing owed can be verified.
+	ReasonNoMeter = "no_meter"
 )
 
 // GateConfig describes one channel's gate.
@@ -132,6 +139,9 @@ type Gate struct {
 	in       Inputs
 	capSat   uint64
 	onChange func(Status)
+	// hold, when set, is a reason the gate may never show funded: a funded
+	// action is throttled instead (SetHold).
+	hold string
 }
 
 // NewGate starts a gate funded (nothing delivered, nothing owed) with its
@@ -201,6 +211,35 @@ func (g *Gate) Throttle(now time.Time) Status {
 		cb(st)
 	}
 	return st
+}
+
+// SetHold pins the gate at no better than throttled, with reason, until
+// SetHold(now, "") lifts it: a funded action becomes throttled; lapsed,
+// delinquent, closed or dropped stay as they are. Every later evaluation
+// keeps the pin.
+func (g *Gate) SetHold(now time.Time, reason string) Status {
+	g.mu.Lock()
+	prev := g.action
+	g.hold = reason
+	if reason == "" {
+		// Re-decide on the next fresh evaluation.
+		if g.reason == ReasonResync || g.reason == ReasonNoMeter {
+			g.reason = ReasonControlStale
+		}
+	}
+	g.clampLocked()
+	st, cb := g.statusLocked(), g.onChange
+	g.mu.Unlock()
+	if prev != st.Action && cb != nil {
+		cb(st)
+	}
+	return st
+}
+
+func (g *Gate) clampLocked() {
+	if g.hold != "" && g.action == ActionFunded {
+		g.action, g.reason = ActionThrottled, g.hold
+	}
 }
 
 // Tick re-applies the timers at now with the last inputs: control staleness
@@ -281,6 +320,7 @@ func (g *Gate) applyLocked(now time.Time, fresh bool) (Status, bool, func(Status
 		}
 		g.state, g.action, g.reason, g.since = StateDelinquent, act, ReasonDelinquent, now
 	}
+	g.clampLocked()
 	if g.state != prevState || g.action != prevAction {
 		if g.state != prevState {
 			g.since = now
@@ -301,7 +341,8 @@ func (g *Gate) staleAfter() time.Duration {
 
 func (g *Gate) evaluateLocked(now time.Time) {
 	if Funded(g.in) && (!g.cfg.HoldStop || g.state != StateDelinquent || g.in.BestSat > g.escBest) {
-		if g.state != StateFunded || g.action != ActionFunded {
+		held := g.hold != "" && g.state == StateFunded && g.reason == g.hold
+		if !held && (g.state != StateFunded || g.action != ActionFunded) {
 			g.state, g.action, g.reason, g.since = StateFunded, ActionFunded, ReasonFunded, now
 			g.lapseSince, g.escalated = time.Time{}, false
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -760,6 +761,9 @@ func TestAgentsShareOneBoard(t *testing.T) {
 			t.Fatalf("follow: %v, caught up %v", err, ag.CaughtUp())
 		}
 	}
+	// The second channel's meter fails once its contract is known: held
+	// throttled at once, the first unaffected.
+	ags[1].SetHold(enforce.ReasonNoMeter)
 	f := board.Feed()
 	if len(f.Channels) != 2 {
 		t.Fatalf("feed lists %d channels, want 2", len(f.Channels))
@@ -772,5 +776,82 @@ func TestAgentsShareOneBoard(t *testing.T) {
 	}
 	if f.CreditWindowMS == 0 {
 		t.Error("no credit window")
+	}
+	if e := f.Channels[ids[0]]; e.State != enforce.ActionFunded {
+		t.Errorf("first channel %q, want funded", e.State)
+	}
+	if e := f.Channels[ids[1]]; e.State != enforce.ActionThrottled {
+		t.Errorf("channel with no meter %q, want throttled", e.State)
+	}
+	if st := board.Gate(ids[1]).Status(); st.Reason != enforce.ReasonNoMeter {
+		t.Errorf("reason %q", st.Reason)
+	}
+}
+
+// unknownTee answers as a payee's tee for a channel it does not know.
+type unknownTee struct{}
+
+func (unknownTee) Tee(context.Context, string, uint64) (*TeeResponse, error) {
+	return nil, fmt.Errorf("%w: unknown channel", ErrTeeUnknown)
+}
+
+// TestAgentUnknownChannelSettles: a channel the payee's tee does not know
+// settles (it does not hold the feed for the others), lists nothing, and is
+// followed again once the tee knows it (R305).
+func TestAgentUnknownChannelSettles(t *testing.T) {
+	t.Parallel()
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	var ch keys.ChannelID
+	ch[0] = 7
+	board := enforce.NewBoard(enforce.Throttle{}, nil)
+	sw := &switchTee{cur: unknownTee{}}
+	ag, err := NewAgent(AgentConfig{Payee: keys.LabKey("payee").PubKey(), Channel: ch,
+		Schedules: map[string]*summary.Schedule{ref: ex}, Tee: sw, Board: board})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ag.Settled() {
+		t.Fatal("settled before any Follow")
+	}
+	if err := ag.Follow(context.Background()); !errors.Is(err, ErrTeeUnknown) || !ag.Settled() || ag.CaughtUp() {
+		t.Fatalf("unknown: %v, settled %v", err, ag.Settled())
+	}
+	if len(board.Feed().Channels) != 0 {
+		t.Fatal("an unknown channel is listed")
+	}
+	sw.cur = downTee{}
+	if err := ag.Follow(context.Background()); err == nil || ag.Settled() {
+		t.Fatalf("a tee that is down settles: %v", err)
+	}
+	sw.cur = &fakeTee{}
+	if err := ag.Follow(context.Background()); err != nil || !ag.CaughtUp() {
+		t.Fatalf("known again: %v", err)
+	}
+}
+
+type switchTee struct{ cur TeeSource }
+
+func (s *switchTee) Tee(ctx context.Context, ch string, since uint64) (*TeeResponse, error) {
+	return s.cur.Tee(ctx, ch, since)
+}
+
+// TestTeeClientUnknown: the tee client reads a 404 as ErrTeeUnknown and
+// any other failure as not.
+func TestTeeClientUnknown(t *testing.T) {
+	t.Parallel()
+	code := http.StatusNotFound
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "unknown channel", code) }))
+	defer ts.Close()
+	cl, err := NewTeeClient(strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cl.Tee(context.Background(), "c", 0); !errors.Is(err, ErrTeeUnknown) {
+		t.Fatalf("404: %v", err)
+	}
+	code = http.StatusServiceUnavailable
+	if _, err := cl.Tee(context.Background(), "c", 0); err == nil || errors.Is(err, ErrTeeUnknown) {
+		t.Fatalf("503: %v", err)
 	}
 }
