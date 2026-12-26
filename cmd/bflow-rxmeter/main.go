@@ -105,6 +105,7 @@ type relay struct {
 	idle                 time.Duration                                  // tcp: close a connection quiet both ways this long (0: never)
 	now                  func() time.Time                               // clock for -idle (tests); nil: time.Now
 	idleTicks            func(time.Duration) (<-chan time.Time, func()) // -idle check ticks (tests); nil: a time.Ticker
+	idleChecked          func()                                         // test hook: after each -idle tick is handled
 	mu                   sync.Mutex
 	live                 map[net.Conn]struct{} // tcp: open connections, both sides
 	pipes                sync.WaitGroup
@@ -131,7 +132,7 @@ func parse(args []string) (*relay, error) {
 	r := &relay{}
 	fs.StringVar(&r.proto, "proto", "udp", "udp (datagram relay) or tcp (accept-and-forward byte relay)")
 	fs.IntVar(&r.maxConns, "max-conns", 64, "tcp: live connections at most; more are closed unread (bflow_rxmeter_refused_total); see -idle")
-	fs.DurationVar(&r.idle, "idle", 0, "tcp: close a connection with no bytes in either direction for this long, freeing its -max-conns slot (bytes already read are forwarded first; bflow_rxmeter_idle_closed_total); 0 = never")
+	fs.DurationVar(&r.idle, "idle", 0, "tcp: close a connection with no bytes in either direction for this long, freeing its -max-conns slot (bytes already read are forwarded first; a write stalled that long, a peer not reading, counts as idle too; bflow_rxmeter_idle_closed_total); 0 = never")
 	fs.StringVar(&r.listen, "listen", "", "address the edge delivers to (host:port)")
 	fs.StringVar(&r.forward, "forward", "", "address of the real receiver (host:port)")
 	fs.StringVar(&r.tee, "tee", "127.0.0.1:9710", "HTTP address of the usage tee and /metrics (loopback)")
@@ -502,16 +503,21 @@ func (r *relay) watchIdle(c, out net.Conn, act *activity, stop <-chan struct{}) 
 		case <-stop:
 			return
 		case <-tc:
-			if r.clock().UnixNano()-act.last.Load() < int64(r.idle) {
-				continue
+			quiet := r.clock().UnixNano()-act.last.Load() >= int64(r.idle)
+			if quiet {
+				r.idleClosed.Add(1)
+				past, drain := time.Unix(1, 0), time.Now().Add(r.idle)
+				for _, x := range []net.Conn{c, out} {
+					_ = x.SetReadDeadline(past)
+					_ = x.SetWriteDeadline(drain)
+				}
 			}
-			r.idleClosed.Add(1)
-			past, drain := time.Unix(1, 0), time.Now().Add(r.idle)
-			for _, x := range []net.Conn{c, out} {
-				_ = x.SetReadDeadline(past)
-				_ = x.SetWriteDeadline(drain)
+			if r.idleChecked != nil {
+				r.idleChecked()
 			}
-			return
+			if quiet {
+				return
+			}
 		}
 	}
 }

@@ -646,35 +646,50 @@ func waitFor(t *testing.T, ok func() bool) {
 	t.Fatal("condition not met")
 }
 
-// fakeIdle is an injectable clock and tick source for -idle. A tick send
-// returns once the watchdog took it; the next send returns once that tick was
-// handled, so a test sees each check complete before it looks.
+// fakeIdle is an injectable clock and tick source for -idle. check hands the
+// watchdog one tick and returns once it was handled (an ack from the
+// idleChecked hook) or the watchdog has exited (its ticker cancel ran): no
+// timing-based waits.
 type fakeIdle struct {
 	mu   sync.Mutex
 	t    time.Time
 	tick chan time.Time
+	ack  chan struct{}
+	gone chan struct{}
+	once sync.Once
+}
+
+func newFakeIdle() *fakeIdle {
+	return &fakeIdle{t: time.Unix(1_000_000, 0), tick: make(chan time.Time),
+		ack: make(chan struct{}), gone: make(chan struct{})}
+}
+
+// install wires f into r with -idle d (one watched connection per test).
+func (f *fakeIdle) install(r *relay, d time.Duration) {
+	r.idle = d
+	r.now = func() time.Time { f.mu.Lock(); defer f.mu.Unlock(); return f.t }
+	r.idleTicks = func(time.Duration) (<-chan time.Time, func()) {
+		return f.tick, func() { f.once.Do(func() { close(f.gone) }) }
+	}
+	r.idleChecked = func() { f.ack <- struct{}{} }
 }
 
 func idleRelay(t *testing.T, idle time.Duration) (*relay, *tcpSink, *fakeIdle, context.CancelFunc, chan error) {
 	t.Helper()
-	f := &fakeIdle{t: time.Unix(1_000_000, 0), tick: make(chan time.Time)}
-	r, sink, cancel, errc := tcpRelay(t, nil, "", func(r *relay) {
-		r.idle = idle
-		r.now = func() time.Time { f.mu.Lock(); defer f.mu.Unlock(); return f.t }
-		r.idleTicks = func(time.Duration) (<-chan time.Time, func()) { return f.tick, func() {} }
-	})
+	f := newFakeIdle()
+	r, sink, cancel, errc := tcpRelay(t, nil, "", func(r *relay) { f.install(r, idle) })
 	return r, sink, f, cancel, errc
 }
 
 func (f *fakeIdle) advance(d time.Duration) { f.mu.Lock(); f.t = f.t.Add(d); f.mu.Unlock() }
 
-// check sends a tick and a second one, so the first has been handled. The
-// second may find the watchdog gone (it closed the pipe): that is fine.
+// check delivers one tick and waits until the watchdog handled it, or
+// returns at once if the watchdog has already exited.
 func (f *fakeIdle) check() {
-	f.tick <- time.Time{}
 	select {
 	case f.tick <- time.Time{}:
-	case <-time.After(200 * time.Millisecond):
+		<-f.ack
+	case <-f.gone:
 	}
 }
 
@@ -700,7 +715,7 @@ func TestRelayTCPIdle(t *testing.T) {
 		t.Fatal("closed before -idle passed")
 	}
 	f.advance(time.Nanosecond)
-	f.tick <- time.Time{}
+	f.check()
 	select {
 	case n := <-sink.got:
 		if n != 1000 {
@@ -746,12 +761,8 @@ func TestRelayTCPIdleActivity(t *testing.T) {
 		n, _ := io.Copy(io.Discard, c)
 		got <- int(n)
 	}()
-	f := &fakeIdle{t: time.Unix(1_000_000, 0), tick: make(chan time.Time)}
-	r, _, cancel, _ := tcpRelay(t, nil, l.Addr().String(), func(r *relay) {
-		r.idle = time.Minute
-		r.now = func() time.Time { f.mu.Lock(); defer f.mu.Unlock(); return f.t }
-		r.idleTicks = func(time.Duration) (<-chan time.Time, func()) { return f.tick, func() {} }
-	})
+	f := newFakeIdle()
+	r, _, cancel, _ := tcpRelay(t, nil, l.Addr().String(), func(r *relay) { f.install(r, time.Minute) })
 	defer cancel()
 	c, err := net.Dial("tcp", r.listen)
 	if err != nil {
@@ -800,12 +811,8 @@ func TestRelayTCPIdleReply(t *testing.T) {
 		_, _ = c.Write([]byte("hi"))
 		_, _ = io.Copy(io.Discard, c)
 	}()
-	f := &fakeIdle{t: time.Unix(1_000_000, 0), tick: make(chan time.Time)}
-	r, _, cancel, _ := tcpRelay(t, nil, l.Addr().String(), func(r *relay) {
-		r.idle = time.Minute
-		r.now = func() time.Time { f.mu.Lock(); defer f.mu.Unlock(); return f.t }
-		r.idleTicks = func(time.Duration) (<-chan time.Time, func()) { return f.tick, func() {} }
-	})
+	f := newFakeIdle()
+	r, _, cancel, _ := tcpRelay(t, nil, l.Addr().String(), func(r *relay) { f.install(r, time.Minute) })
 	defer cancel()
 	c, err := net.Dial("tcp", r.listen)
 	if err != nil {
