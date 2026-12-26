@@ -41,6 +41,14 @@ type rig struct {
 	cfg    Config
 	cpath  string
 	stPath string
+	from   time.Time // the link contracts' effective_from
+}
+
+// window starts c at from, a minute boundary near now, for a day: a
+// contract window long past would have each station close and sign every
+// period since (43,200 of them for the 30-day example), minutes under -race.
+func window(c *contract.Contract, from time.Time) {
+	c.EffectiveFrom, c.ExpiresAt = from.Format(time.RFC3339), from.Add(24*time.Hour).Format(time.RFC3339)
 }
 
 func newRig(t *testing.T) *rig {
@@ -54,6 +62,8 @@ func newRig(t *testing.T) *rig {
 	r := &rig{t: t, dir: t.TempDir(), chain: strings.TrimPrefix(ts.URL, "http://")}
 	self, peer := keys.LabDeriver("bflow-station x"), keys.LabDeriver("bflow-station p")
 	c := summary.ExampleContractV4("bflow-station test", contract.SchemaFlow5V1, []string{"link-x-p"}, []string{contract.DirEgress})
+	r.from = time.Now().UTC().Truncate(time.Minute)
+	window(c, r.from)
 	c.Arrangement.Discipline = contract.DisciplineNetSettle
 	c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(self.IdentityKey()), Role: "station"}
 	c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(peer.IdentityKey()), Role: "station"}
@@ -394,6 +404,7 @@ func TestStationClosesBoundPaid(t *testing.T) {
 	// P pays X on the mirror contract, from its own daemon.
 	self, peer := keys.LabDeriver("bflow-station p"), keys.LabDeriver("bflow-station x")
 	c := summary.ExampleContractV4("bflow-station test", contract.SchemaFlow5V1, []string{"link-p-x"}, []string{contract.DirEgress})
+	window(c, r.from)
 	c.Arrangement.Discipline = contract.DisciplineNetSettle
 	c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(self.IdentityKey()), Role: "station"}
 	c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(peer.IdentityKey()), Role: "station"}
@@ -416,12 +427,14 @@ func TestStationClosesBoundPaid(t *testing.T) {
 			Pays: &Pays{Contract: cpath, State: filepath.Join(pdir, "p-x.json"), Addr: addr}}},
 	}
 	p := start(t, r.write("p.json", pc))
-	for {
+	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		ns, err := station.StateNet(r.stPath)
 		if err == nil && ns.NetPaid != "" {
 			break
 		}
-		time.Sleep(5 * time.Millisecond)
+		if time.Now().After(deadline) {
+			t.Fatalf("the link never paired: %v\n%s", err, x.log.String())
+		}
 	}
 	p.stop()
 	x.stop()
@@ -656,4 +669,91 @@ func TestStationEscalates(t *testing.T) {
 		t.Fatalf("escalation record: %q %v", b, err)
 	}
 	d.stop()
+}
+
+// TestStationCloseCommand: bflow-station close reaches a running daemon's
+// POST /v1/close with the control token the daemon made next to its config
+// (mode 0600). An unknown neighbor is 404, a prepay customer and a link not
+// paired yet are 409 (nothing closes). A request with no token or a wrong
+// one, a body other than application/json, an Origin header or a Host
+// that is not loopback is refused before the close; GET is 405. The close
+// of a paired link is station.TestHostCloseNeighbor.
+func TestStationCloseCommand(t *testing.T) {
+	r := newRig(t)
+	cfg := r.cfg
+	cfg.HTTP = "127.0.0.1:0"
+	path := r.write("host.json", cfg)
+	d := start(t, path)
+	d.waitFor("funded-state feed at http://")
+	l := d.log.String()
+	i := strings.Index(l, "funded-state feed at http://") + len("funded-state feed at http://")
+	addr := l[i : i+strings.Index(l[i:], "/v1/funded")]
+	fi, err := os.Stat(path + ".token")
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("token file: %v %v", fi, err)
+	}
+	ctx := context.Background()
+	for _, c := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"-http", addr, "-neighbor", "p"}, 2, "-http, -config and -neighbor are required"},
+		{[]string{"-http", addr, "-config", path, "-neighbor", "nobody"}, 1, "404"},
+		{[]string{"-http", addr, "-config", path, "-neighbor", "c"}, 1, "prepays"},
+		{[]string{"-http", addr, "-config", path, "-neighbor", "p", "-reason", "change"}, 1, "409"},
+	} {
+		var out, errb bytes.Buffer
+		if code := closeCmd(ctx, c.args, &out, &errb); code != c.code || !strings.Contains(errb.String(), c.want) {
+			t.Fatalf("%v: exit %d, %q", c.args, code, errb.String())
+		}
+	}
+	tb, _ := os.ReadFile(path + ".token")
+	token := strings.TrimSpace(string(tb))
+	body := `{"neighbor":"p"}`
+	for _, c := range []struct {
+		name string
+		set  func(*http.Request)
+		code int
+	}{
+		{"no token", func(q *http.Request) { q.Header.Del("Authorization") }, http.StatusUnauthorized},
+		{"wrong token", func(q *http.Request) { q.Header.Set("Authorization", "Bearer "+strings.Repeat("0", len(token))) }, http.StatusUnauthorized},
+		{"text/plain", func(q *http.Request) { q.Header.Set("Content-Type", "text/plain") }, http.StatusForbidden},
+		{"origin", func(q *http.Request) { q.Header.Set("Origin", "http://evil.example") }, http.StatusForbidden},
+		{"host", func(q *http.Request) { q.Host = "evil.example" }, http.StatusForbidden},
+	} {
+		q, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/close", strings.NewReader(body))
+		q.Header.Set("Content-Type", "application/json")
+		q.Header.Set("Authorization", "Bearer "+token)
+		c.set(q)
+		resp, err := http.DefaultClient.Do(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != c.code {
+			t.Fatalf("%s: %s", c.name, resp.Status)
+		}
+	}
+	resp, err := http.Get("http://" + addr + "/v1/close")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET: %s", resp.Status)
+	}
+	d.stop()
+	// A token file readable by others refuses the start and the command.
+	if err := os.Chmod(path+".token", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if code := closeCmd(ctx, []string{"-http", addr, "-config", path, "-neighbor", "p"}, &out, &errb); code != 2 || !strings.Contains(errb.String(), "0600") {
+		t.Fatalf("loose token: exit %d %q", code, errb.String())
+	}
+	var log syncBuf
+	if code := run(ctx, path, &log); code != 2 || !strings.Contains(log.String(), "0600") {
+		t.Fatalf("loose token at start: exit %d %s", code, log.String())
+	}
 }

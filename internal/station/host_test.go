@@ -1362,3 +1362,120 @@ func TestHostClosePaidOfScope(t *testing.T) {
 		t.Fatalf("re-recording another pairing: %v", err)
 	}
 }
+
+// TestHostCloseNeighbor: the operator closes P1's link through the host
+// while period 1's net payment is in flight (broadcast, not mined) and
+// while a net step of P1 is running. The close waits for that step, the
+// in-flight payment stays on the ledger, both halves close, and once mined
+// every period through the final one settles on both stations at the net
+// of the reconciled summaries: nothing more, nothing less. P2's link and
+// the customer are untouched; a prepay neighbor, an unknown one and a
+// second close are refused.
+func TestHostCloseNeighbor(t *testing.T) {
+	t.Parallel()
+	s := newStar(t, nil)
+	if err := s.x.h.CloseNeighbor(s.ctx, "c", ""); !errors.Is(err, ErrConfig) {
+		t.Fatalf("prepay neighbor: %v", err)
+	}
+	if err := s.x.h.CloseNeighbor(s.ctx, "nobody", ""); !errors.Is(err, ErrConfig) {
+		t.Fatalf("unknown neighbor: %v", err)
+	}
+	s.next(map[string]uint64{"link-x-p1": 300_000, "link-p1-x": 1_000_000}, 1_000_000)
+	p1in := s.in["p1"].payer
+	p1in.mu.Lock()
+	p1in.cfg.Policy.MineOnBroadcast = false
+	p1in.mu.Unlock()
+	s.next(map[string]uint64{"link-p1-x": 900_000}, 1_000_000)
+	x, _ := s.x.h.Link("p1")
+	q, _ := s.p["p1"].h.Link("x")
+	inFlight := func(sv Sovereign) bool {
+		for _, v := range sv.Ledger() {
+			if v.State == netSent || v.State == netAwait {
+				return true
+			}
+		}
+		return false
+	}
+	if !inFlight(x) || !inFlight(q) {
+		t.Fatalf("no commitment in flight: %+v %+v", x.Ledger(), q.Ledger())
+	}
+	// A net step of P1 on X is running when the close arrives.
+	entered, release := make(chan struct{}), make(chan struct{})
+	s.x.h.midStep = func(string) {
+		select {
+		case entered <- struct{}{}:
+			<-release
+		default:
+		}
+	}
+	stepDone := make(chan error, 1)
+	go func() { stepDone <- s.x.h.StepNeighbor(s.ctx, "p1") }()
+	<-entered
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- s.x.h.CloseNeighbor(s.ctx, "p1", "change") }()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("the close ran inside a net step: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-stepDone; err != nil && !errors.Is(err, ErrNotYet) {
+		t.Fatal(err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	s.x.h.midStep = nil
+	if err := s.p["p1"].h.CloseNeighbor(s.ctx, "x", "change"); err != nil {
+		t.Fatalf("peer close: %v", err)
+	}
+	// The final period ends and is recorded; then both halves close.
+	s.next(map[string]uint64{}, 1_000_000)
+	if !x.Pays.Info().Closed || !q.Pays.Info().Closed || !x.Paid.Info().Closed {
+		t.Fatalf("closed: X pays %v, P1 pays %v, X paid %v", x.Pays.Info().Closed, q.Pays.Info().Closed, x.Paid.Info().Closed)
+	}
+	if err := s.x.h.CloseNeighbor(s.ctx, "p1", ""); !errors.Is(err, ErrNotYet) {
+		t.Fatalf("second close: %v", err)
+	}
+	p1in.mu.Lock()
+	p1in.cfg.Policy.MineOnBroadcast = true
+	p1in.mu.Unlock()
+	if _, err := s.chain.Mine(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 30 && (!LedgerFinal(x.Pays) || !LedgerFinal(q.Pays)); i++ {
+		s.mine(1)
+	}
+	if !LedgerFinal(x.Pays) || !LedgerFinal(q.Pays) {
+		t.Fatalf("ledgers not final: %+v %+v", x.Ledger(), q.Ledger())
+	}
+	// Every period through the last recorded one settled on both, and the
+	// final cumulative position is the net of the reconciled summaries.
+	var last uint64
+	for _, v := range x.Ledger() {
+		last = max(last, v.Period)
+	}
+	if last == 0 {
+		t.Fatal("no period on the ledger")
+	}
+	s.settledThrough("p1", last)
+	sum, err := x.Net(last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pos int64
+	for _, v := range x.Ledger() {
+		if v.Period == last {
+			pos = v.Pos
+		}
+	}
+	if abs := uint64(max(pos, -pos)); abs != sum.NetSat {
+		t.Fatalf("final position %d, the net of the summaries %+v", pos, sum)
+	}
+	if v, ok := s.x.h.Link("p2"); !ok || v.Pays.Info().Closed {
+		t.Fatal("P2's link closed with P1's")
+	}
+	if s.custPaid().Info().Closed {
+		t.Fatal("the customer's channel closed with P1's link")
+	}
+}

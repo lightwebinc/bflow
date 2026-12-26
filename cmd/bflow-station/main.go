@@ -14,13 +14,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -49,8 +54,9 @@ type Config struct {
 	Schedules []string `json:"schedules"`
 	LabMine   bool     `json:"lab_mine"`
 	// HTTP serves GET /v1/funded (the channels the neighbors pay this
-	// station on) and GET /v1/tee, on a loopback IP literal; empty serves
-	// neither.
+	// station on), GET /v1/tee and POST /v1/close (the operator closes a
+	// net-settle neighbor's link: bflow-station close), on a loopback IP
+	// literal; empty serves none of them.
 	HTTP string `json:"http"`
 	// Throttle is the feed's bucket for a throttled payer (LABELED
 	// EXAMPLE values; zero passes nothing while throttled).
@@ -90,6 +96,9 @@ type Pays struct {
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if len(os.Args) > 1 && os.Args[1] == "close" {
+		os.Exit(closeCmd(ctx, os.Args[2:], os.Stdout, os.Stderr))
+	}
 	fs := flag.NewFlagSet("bflow-station", flag.ExitOnError)
 	path := fs.String("config", "", "host config file (JSON)")
 	_ = fs.Parse(os.Args[1:])
@@ -254,6 +263,12 @@ func run(ctx context.Context, path string, log io.Writer) int {
 		mux := http.NewServeMux()
 		mux.Handle("/v1/funded", board.Handler())
 		mux.Handle("/v1/tee", h.Server().TeeHandler())
+		token, err := closeToken(path, true)
+		if err != nil {
+			say("close token: %v", err)
+			return 2
+		}
+		mux.Handle("/v1/close", closeHandler(h, token, say))
 		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		defer func() { _ = srv.Close() }()
 		go func() { _ = srv.Serve(ln) }()
@@ -478,4 +493,196 @@ func (m *meters) one(ctx context.Context, st *station.Station, neighbor string) 
 	if _, err := station.Feed(ctx, m.by[id], func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
 		m.say("neighbor %s: meter %.8s: %v", m.name[neighbor], id, err)
 	}
+}
+
+// closeRequest is the body of POST /v1/close.
+type closeRequest struct {
+	Neighbor string `json:"neighbor"`
+	Reason   string `json:"reason"`
+}
+
+// closeReply is its answer.
+type closeReply struct {
+	Neighbor string `json:"neighbor"`
+	Channel  string `json:"channel,omitempty"` // this station's payer half
+	Closed   bool   `json:"closed"`            // the payer half has closed
+	Error    string `json:"error,omitempty"`
+}
+
+// closeHandler serves POST /v1/close: the host closes the named
+// neighbor's link (station.Host.CloseNeighbor), which names the final
+// period and settles the net position through it; the link closes once
+// that period is recorded and paid, in the daemon's later steps. 404 for
+// an unknown neighbor, 409 for one that cannot close (a prepay neighbor,
+// a link not paired yet, a link already closed).
+//
+// Only the operator may close: the request must carry the token in the
+// 0600 file next to the config (<config>.token) as a bearer, compared in
+// constant time; a body other than application/json, a Host that is not a
+// loopback IP literal and any Origin header are refused before it is
+// read, so a web page cannot fire it (cross-site request forgery). The
+// close runs with the request's context bounded by closeTimeout, so a
+// hung peer cannot hold the host's steps.
+func closeHandler(h *station.Host, token string, say func(string, ...any)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		if why := refuseControl(req, token); why != "" {
+			code := http.StatusForbidden
+			if why == "token" {
+				code = http.StatusUnauthorized
+			}
+			http.Error(w, why, code)
+			return
+		}
+		ctx, cancel := context.WithTimeout(req.Context(), closeTimeout)
+		defer cancel()
+		var cr closeRequest
+		dec := json.NewDecoder(io.LimitReader(req.Body, 4096))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&cr); err != nil || cr.Neighbor == "" {
+			http.Error(w, "body: {\"neighbor\": name, \"reason\": text}", http.StatusBadRequest)
+			return
+		}
+		rep := closeReply{Neighbor: cr.Neighbor}
+		code := http.StatusOK
+		known := false
+		for _, v := range h.Neighbors() {
+			if v.Name == cr.Neighbor {
+				known, rep.Channel = true, v.Pays
+			}
+		}
+		if !known {
+			code, rep.Error = http.StatusNotFound, "no neighbor "+cr.Neighbor
+		} else if err := h.CloseNeighbor(ctx, cr.Neighbor, cr.Reason); err != nil {
+			code, rep.Error = http.StatusConflict, err.Error()
+			if !errors.Is(err, station.ErrConfig) && !errors.Is(err, station.ErrNotYet) {
+				code = http.StatusInternalServerError
+			}
+		}
+		if sv, ok := h.Link(cr.Neighbor); ok {
+			rep.Channel, rep.Closed = sv.Pays.Channel().String(), sv.Pays.Info().Closed
+		}
+		if rep.Error == "" {
+			say("neighbor %s: close requested (%s): the link closes once its final period is recorded and paid", cr.Neighbor, cr.Reason)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(rep)
+	})
+}
+
+// closeTimeout bounds one close request.
+const closeTimeout = 30 * time.Second
+
+// refuseControl is why a control request is refused, or "".
+func refuseControl(req *http.Request, token string) string {
+	if req.Header.Get("Origin") != "" {
+		return "origin"
+	}
+	if mt, _, _ := strings.Cut(req.Header.Get("Content-Type"), ";"); strings.TrimSpace(strings.ToLower(mt)) != "application/json" {
+		return "content type"
+	}
+	host, _, err := net.SplitHostPort(req.Host)
+	if err != nil {
+		host = req.Host
+	}
+	if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err != nil || !ip.IsLoopback() {
+		return "host"
+	}
+	got, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+		return "token"
+	}
+	return ""
+}
+
+// closeToken is the control token in <config>.token: made (32 random
+// bytes, hex, mode 0600) when create is set and the file does not exist;
+// refused when readable by group or others.
+func closeToken(config string, create bool) (string, error) {
+	path := config + ".token"
+	if create {
+		var b [32]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return "", err
+		}
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			_, werr := f.WriteString(hex.EncodeToString(b[:]) + "\n")
+			if cerr := f.Close(); werr == nil {
+				werr = cerr
+			}
+			if werr != nil {
+				return "", werr
+			}
+		} else if !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("%s: mode %v, want 0600 or tighter", path, fi.Mode().Perm())
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	t := strings.TrimSpace(string(b))
+	if len(t) < 32 {
+		return "", fmt.Errorf("%s: token too short", path)
+	}
+	return t, nil
+}
+
+// closeCmd is bflow-station close: it asks a running station (its http
+// address) to close a neighbor's link.
+func closeCmd(ctx context.Context, args []string, out, log io.Writer) int {
+	fs := flag.NewFlagSet("bflow-station close", flag.ContinueOnError)
+	fs.SetOutput(log)
+	addr := fs.String("http", "", "the running station's http address (its config's http)")
+	config := fs.String("config", "", "the running station's host config (its control token is <config>.token)")
+	name := fs.String("neighbor", "", "the neighbor whose link closes")
+	reason := fs.String("reason", "operator", "the close reason, recorded on the channel")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *addr == "" || *name == "" || *config == "" {
+		_, _ = fmt.Fprintln(log, "bflow-station close: -http, -config and -neighbor are required")
+		return 2
+	}
+	token, err := closeToken(*config, false)
+	if err != nil {
+		_, _ = fmt.Fprintf(log, "bflow-station close: %v\n", err)
+		return 2
+	}
+	body, _ := json.Marshal(closeRequest{Neighbor: *name, Reason: *reason})
+	cctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost, "http://"+*addr+"/v1/close", bytes.NewReader(body))
+	if err != nil {
+		_, _ = fmt.Fprintf(log, "bflow-station close: %v\n", err)
+		return 2
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		_, _ = fmt.Fprintf(log, "bflow-station close: %v\n", err)
+		return 1
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode != http.StatusOK {
+		_, _ = fmt.Fprintf(log, "bflow-station close: %s: %s", resp.Status, b)
+		return 1
+	}
+	_, _ = out.Write(b)
+	return 0
 }
