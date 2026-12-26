@@ -8,7 +8,7 @@ It is never a copy of the edge's records.
 | Way in | Counts |
 |---|---|
 | `cmd/bflow-rxmeter -proto udp` (datagram relay in front of the receiver, the default) | bytes and packets (datagrams), one aggregate: no txs, no classes |
-| `cmd/bflow-rxmeter -proto tcp` (accept-and-forward byte relay, at most `-max-conns` at once, half-close honoured) | bytes from the edge only: counts `["bytes"]`, so `bflow-payer` refuses a contract that prices packets; the receiver's replies are relayed and not counted |
+| `cmd/bflow-rxmeter -proto tcp` (accept-and-forward byte relay, at most `-max-conns` at once, half-close honoured, no idle timeout: an idle peer holds its slot until it closes) | bytes from the edge only: counts `["bytes"]`, so `bflow-payer` refuses a contract that prices packets; the receiver's replies are relayed and not counted |
 | this library, imported by the receiver (`Add`, `AddClass`) | bytes and packets by default; txs and classes when `Config.Counts` opts in (bytes is the one dimension always counted) and the receiver counts members |
 
 The relay prices bytes. For tx or class pricing, import the library and

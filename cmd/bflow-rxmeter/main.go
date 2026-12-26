@@ -104,6 +104,9 @@ type relay struct {
 	live                 map[net.Conn]struct{} // tcp: open connections, both sides
 	pipes                sync.WaitGroup
 	edges                int           // tcp: live edge connections (under mu)
+	closing              bool          // tcp: shutdown began, nothing more is tracked (under mu)
+	afterAccept          func()        // test hook: after an admitted accept, before track
+	afterDial            func()        // test hook: after the dial to -forward, before it is tracked
 	ready                chan struct{} // closed once the tee serves (tests)
 }
 
@@ -122,7 +125,7 @@ func parse(args []string) (*relay, error) {
 	fs := flag.NewFlagSet("bflow-rxmeter", flag.ContinueOnError)
 	r := &relay{}
 	fs.StringVar(&r.proto, "proto", "udp", "udp (datagram relay) or tcp (accept-and-forward byte relay)")
-	fs.IntVar(&r.maxConns, "max-conns", 64, "tcp: live connections at most; more are closed unread (bflow_rxmeter_refused_total)")
+	fs.IntVar(&r.maxConns, "max-conns", 64, "tcp: live connections at most; more are closed unread (bflow_rxmeter_refused_total); no idle timeout, an idle peer keeps its slot until it closes")
 	fs.StringVar(&r.listen, "listen", "", "address the edge delivers to (host:port)")
 	fs.StringVar(&r.forward, "forward", "", "address of the real receiver (host:port)")
 	fs.StringVar(&r.tee, "tee", "127.0.0.1:9710", "HTTP address of the usage tee and /metrics (loopback)")
@@ -250,12 +253,14 @@ func (r *relay) serve(ctx context.Context) error {
 	go loop(done)
 	select {
 	case <-ctx.Done():
+		_ = in.Close()
+		<-done // the accept loop has returned: no connection is tracked after closeLive
 	case err := <-done:
 		log.Printf("bflow-rxmeter: listen: %v", err)
 	}
 	_ = in.Close()
 	// tcp: close every live connection and wait for its pipe, so nothing is
-	// counted after the flush.
+	// counted after the flush. closeLive also refuses any later registration.
 	r.closeLive()
 	r.pipes.Wait()
 	r.ctr.Flush()
@@ -303,6 +308,9 @@ func (r *relay) acceptLoop(ln net.Listener, done chan<- error) {
 			_ = c.Close()
 			continue
 		}
+		if r.afterAccept != nil {
+			r.afterAccept()
+		}
 		if !r.track(c) {
 			r.refused.Add(1)
 			_ = c.Close()
@@ -313,14 +321,15 @@ func (r *relay) acceptLoop(ln net.Listener, done chan<- error) {
 	}
 }
 
-// track registers an accepted edge connection; false at -max-conns.
+// track registers an accepted edge connection; false at -max-conns or once
+// shutdown began (the caller closes it).
 func (r *relay) track(c net.Conn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.live == nil {
 		r.live = map[net.Conn]struct{}{}
 	}
-	if r.edges >= r.maxConns {
+	if r.closing || r.edges >= r.maxConns {
 		return false
 	}
 	r.edges++
@@ -341,10 +350,12 @@ func (r *relay) untrack(c net.Conn, edge bool) {
 	}
 }
 
-// closeLive closes every live connection, both sides (shutdown).
+// closeLive closes every live connection, both sides, and refuses every
+// later registration (shutdown).
 func (r *relay) closeLive() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.closing = true
 	for c := range r.live {
 		_ = c.Close()
 	}
@@ -367,7 +378,15 @@ func (r *relay) pipe(c net.Conn) {
 		r.forwardErrs.Add(1)
 		return
 	}
+	if r.afterDial != nil {
+		r.afterDial()
+	}
 	r.mu.Lock()
+	if r.closing { // shutdown began during the dial: close it, never tracked
+		r.mu.Unlock()
+		_ = out.Close()
+		return
+	}
 	r.live[out] = struct{}{}
 	r.mu.Unlock()
 	defer func() {

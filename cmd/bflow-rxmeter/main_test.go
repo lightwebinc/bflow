@@ -224,7 +224,7 @@ func TestParseGrace(t *testing.T) {
 
 // tcpRelay starts a -proto tcp relay in front of a TCP receiver that echoes
 // "ack" for each read and keeps everything it received.
-func tcpRelay(t *testing.T, from []string, forward string) (*relay, *tcpSink, context.CancelFunc, chan error) {
+func tcpRelay(t *testing.T, from []string, forward string, opts ...func(*relay)) (*relay, *tcpSink, context.CancelFunc, chan error) {
 	t.Helper()
 	sink := newTCPSink(t)
 	if forward == "" {
@@ -240,6 +240,9 @@ func tcpRelay(t *testing.T, from []string, forward string) (*relay, *tcpSink, co
 		if err := r.from.Set(f); err != nil {
 			t.Fatal(err)
 		}
+	}
+	for _, o := range opts {
+		o(r)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
@@ -540,6 +543,94 @@ func TestRelayTCPShutdownClosesLive(t *testing.T) {
 	defer r.mu.Unlock()
 	if len(r.live) != 0 || r.edges != 0 {
 		t.Errorf("still tracked: %d conns, %d edges", len(r.live), r.edges)
+	}
+}
+
+// TestRelayTCPShutdownWaitsForAccept holds a just-accepted connection
+// before track while shutdown starts: serve must wait for the accept loop,
+// so the connection is closed and nothing stays tracked.
+func TestRelayTCPShutdownWaitsForAccept(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	r, _, cancel, errc := tcpRelay(t, nil, "", func(r *relay) {
+		r.afterAccept = func() { close(entered); <-release }
+	})
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	<-entered
+	cancel()
+	select {
+	case <-errc:
+		t.Fatal("serve returned while the accept loop still held a connection")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-errc:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return")
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Read(make([]byte, 64)); err != nil {
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			t.Fatal("the late connection was left open after shutdown")
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.live) != 0 || r.edges != 0 {
+		t.Errorf("still tracked: %d conns, %d edges", len(r.live), r.edges)
+	}
+}
+
+// TestRelayTCPShutdownDuringDial finishes the dial to -forward only after
+// closeLive ran: the new connection must be closed at once, never tracked
+// or relayed.
+func TestRelayTCPShutdownDuringDial(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	r, _, cancel, errc := tcpRelay(t, nil, "", func(r *relay) {
+		r.afterDial = func() { close(entered); <-release }
+	})
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	<-entered
+	cancel()
+	waitFor(t, func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.closing })
+	close(release)
+	select {
+	case err := <-errc:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return")
+	}
+	if n := r.conns.Load(); n != 0 {
+		t.Errorf("relayed %d connections after shutdown began", n)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.live) != 0 || r.edges != 0 {
+		t.Errorf("still tracked: %d conns, %d edges", len(r.live), r.edges)
+	}
+}
+
+// TestTrackAfterCloseLive: once shutdown began nothing more is tracked.
+func TestTrackAfterCloseLive(t *testing.T) {
+	r := &relay{maxConns: 64}
+	r.closeLive()
+	a, b := net.Pipe()
+	defer func() { _ = a.Close(); _ = b.Close() }()
+	if r.track(a) {
+		t.Fatal("tracked a connection after closeLive")
 	}
 }
 
