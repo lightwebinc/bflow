@@ -1007,10 +1007,11 @@ the audit apply the same rule, and every other bound is unchanged. A lone
 21 sat token needs a sweep of about 159 bytes: at the default 100 sat/kB its
 16 sat fee plus the dust floor is 36 sat, so `bflow-sweep` leaves it and
 reports `max_fee_per_kb`, the highest rate at which it sweeps alone (6 sat/kB).
-It sweeps at that rate, or at any rate with other tokens (each further input
-adds about 115 bytes). A token not worth more than its own input fee (a
-21 sat token from 174 sat/kB) is held, reported as a skip, never spent at a
-loss. The token stays 21 sat: value is never stranded, and a payer with
+It sweeps at that rate, or with other tokens at any rate below 174 sat/kB
+(each further input adds about 115 bytes). From 174 sat/kB a 21 sat token is
+worth no more than its own input fee: it is held, reported as a skip, never
+spent at a loss, and a sweep holding every token still reports
+`max_fee_per_kb`. The token stays 21 sat: value is never stranded, and a payer with
 nothing owed pays no more.
 
 ### Refund

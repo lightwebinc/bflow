@@ -42,6 +42,10 @@ const Dust = 20
 // 112 to 114 bytes, the PushDrop unlock with one signature), rounded up.
 const InputBytes = 115
 
+// BaseBytes is the rest of a signed sweep (version, counts, the one P2PKH
+// output, lock time): a one-input sweep measures 159 bytes.
+const BaseBytes = 45
+
 // inputFee is the fee one token input adds at perKB, rounded up.
 func inputFee(perKB uint64) uint64 { return (InputBytes*perKB + 999) / 1000 }
 
@@ -146,6 +150,7 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	var ins []settle.WalletInput
 	idx := []int{}
 	seen := map[string]bool{}
+	var heldSat, held uint64
 	skip := func(t station.TokenRef, why string) {
 		res.Skips = append(res.Skips, Skip{Txid: t.Txid, KeyID: t.KeyID, Reason: why})
 	}
@@ -200,6 +205,7 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 			return Result{}, errors.New("sweep: inputs above the money supply")
 		}
 		if sat <= inputFee(p.FeePerKB) {
+			heldSat, held = heldSat+sat, held+1
 			// Spending it would lower the output: keep it, unspent and the
 			// payee's, for a sweep at a lower rate (R289). A zero-owed close
 			// token (21 sat) is held only from 174 sat/kB.
@@ -214,6 +220,10 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	}
 	res.Inputs = len(ins)
 	if len(ins) == 0 {
+		if held > 0 {
+			res.MaxFeePerKB = maxRate(heldSat, BaseBytes+held*InputBytes)
+			return res, fmt.Errorf("%w: %d tokens held, %d sat; they sweep at up to %d sat/kB", ErrNothing, held, heldSat, res.MaxFeePerKB)
+		}
 		return res, ErrNothing
 	}
 	to := p.To

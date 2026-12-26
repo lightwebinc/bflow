@@ -229,8 +229,9 @@ Stations never meter; they ingest `meter.Reading` values from a
 | `meter.Flow5Synth` | `flow5-v1` | synthetic link flows |
 
 A period closes at its end plus a grace (default 2 s), once the meter holds
-a reading of that period ending at the period's end (a reading of a later
-period does not count); without one it waits up to
+an accepted reading covering the period's end (starting before it and
+ending at or after it, aligned or not; a reading wholly in a later period
+does not count); without one it waits up to
 a settle delay (`bflow-payee -settle-delay`, 30 s) for the record to come
 through a delayed meter path. Each side then signs
 its own `METER_SUMMARY`, and both reconcile on cumulatives

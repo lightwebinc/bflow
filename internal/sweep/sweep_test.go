@@ -240,4 +240,8 @@ func TestSweepCloseToken(t *testing.T) {
 	if err != nil || high.Inputs != 1 || high.InSat != 5_000 || len(high.Skips) != 1 || !strings.HasPrefix(high.Skips[0].Reason, "held:") {
 		t.Fatalf("at 174 sat/kB the close token is not held: %+v %v", high, err)
 	}
+	only, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{tok}, To: to, FeePerKB: 174, DryRun: true})
+	if !errors.Is(err, ErrNothing) || only.MaxFeePerKB != res.MaxFeePerKB || len(only.Skips) != 1 {
+		t.Fatalf("all held: want the %d sat/kB hint: %+v %v", res.MaxFeePerKB, only, err)
+	}
 }
