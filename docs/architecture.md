@@ -228,7 +228,10 @@ Stations never meter; they ingest `meter.Reading` values from a
 | `meter.BgwTap` | `gateway-v1` | the bgateway router's usage tap over loopback |
 | `meter.Flow5Synth` | `flow5-v1` | synthetic link flows |
 
-A period closes at its end plus a grace (default 2 s). Each side then signs
+A period closes at its end plus a grace (default 2 s), once the meter holds
+a reading ending at or after the period's end; without one it waits up to
+a settle delay (`bflow-payee -settle-delay`, 30 s) for the record to come
+through a delayed meter path. Each side then signs
 its own `METER_SUMMARY`, and both reconcile on cumulatives
 (`internal/reconcile`): the lower cumulative settles, a divergence beyond
 `reconciliation_tolerance_bp` flags the period, and three consecutive flagged

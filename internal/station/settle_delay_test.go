@@ -1,0 +1,187 @@
+package station
+
+import (
+	"fmt"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/internal/enforce"
+	"github.com/lightwebinc/bflow/internal/lane"
+	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/summary"
+)
+
+// ingestSide meters period n on one side ("payer" or "payee") only.
+func (r *rig) ingestSide(name string, n, bytes uint64) {
+	r.t.Helper()
+	c := r.payer.Contract()
+	ps, pe, _ := summary.PeriodBounds(c, n)
+	st := r.payer
+	if name == "payee" {
+		st = r.payee()
+	}
+	r.cum[name] += bytes
+	w := &meter.UsageWire{
+		ConsumerID: subject, EdgeID: "lab-edge-1", Bytes: bytes, BytesTotal: r.cum[name], Epoch: 1,
+		RecordID: fmt.Sprintf("%s-%d", name, n), PeriodStart: canon.FormatTime(ps), PeriodEnd: canon.FormatTime(pe),
+		Classes: map[string]meter.ClassVolume{"tx": {Bytes: bytes}},
+	}
+	rd, ok, err := meter.UsageRecordConfig{Contract: c, EdgeID: "lab-edge-1"}.Map(w, 0)
+	if err != nil || !ok {
+		r.t.Fatalf("map: %v", err)
+	}
+	if _, err := st.Ingest(rd); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// latePeriod meters period n on the payer at once and on the payee lag
+// after the period's end (the edge's record through a scraped aggregator),
+// stepping at end+3 s and again once the payee's record is in.
+func (r *rig) latePeriod(n, bytes uint64, lag time.Duration) {
+	r.t.Helper()
+	_, pe, _ := summary.PeriodBounds(r.payer.Contract(), n)
+	r.ingestSide("payer", n, bytes)
+	r.clock.Set(pe.Add(3 * time.Second))
+	r.step()
+	r.clock.Set(pe.Add(lag))
+	r.ingestSide("payee", n, bytes)
+	r.clock.Set(pe.Add(lag + time.Second))
+	r.step()
+}
+
+// R275: the payee's meter is fed through a site aggregator scraped every
+// 15 s, so the edge's record for a period lands up to 15 s after its end.
+// Closed 2 s after the end, the payee's period misses it and every period
+// is flagged; with a settle delay the payee waits for the record.
+func TestSettleDelayWaitsForTheRecord(t *testing.T) {
+	t.Parallel()
+	const lag = 15 * time.Second
+
+	t.Run("no delay flags every period", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t, nil)
+		r.start()
+		for n := uint64(1); n <= 3; n++ {
+			r.latePeriod(n, 2_000_000, lag)
+		}
+		if qi := r.payee().Info(); qi.Reconciled < 2 || qi.Flagged == 0 {
+			t.Fatalf("expected the lagging record to be flagged without a settle delay: %+v", qi)
+		}
+	})
+
+	t.Run("late within the delay", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t, nil)
+		r.qcfg.Policy.SettleDelay = 30 * time.Second
+		r.start()
+		for n := uint64(1); n <= 4; n++ {
+			_, pe, _ := summary.PeriodBounds(r.payer.Contract(), n)
+			r.ingestSide("payer", n, 2_000_000)
+			r.clock.Set(pe.Add(3 * time.Second))
+			r.step()
+			if got := r.payee().Info().Reconciled; got != n-1 {
+				t.Fatalf("period %d: the payee closed before its record was in (reconciled %d)", n, got)
+			}
+			if a := r.payee().Info().Gate.Action; a != enforce.ActionFunded {
+				t.Fatalf("period %d: gate %s while the payee waits", n, a)
+			}
+			r.clock.Set(pe.Add(lag))
+			r.ingestSide("payee", n, 2_000_000)
+			r.clock.Set(pe.Add(lag + time.Second))
+			r.step()
+		}
+		pi, qi := r.payer.Info(), r.payee().Info()
+		if qi.Reconciled != 4 || pi.Reconciled != 4 || qi.Flagged != 0 || qi.Disputes != 0 || pi.Flagged != 0 {
+			t.Fatalf("late records within the delay: payer %+v payee %+v", pi, qi)
+		}
+		if pi.BestCum != qi.BestCum || qi.Gate.Action != enforce.ActionFunded {
+			t.Fatalf("after 4 periods: payer %+v payee %+v", pi, qi)
+		}
+	})
+
+	t.Run("missing past the delay", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t, nil)
+		r.qcfg.Policy.SettleDelay = 30 * time.Second
+		r.start()
+		r.latePeriod(1, 2_000_000, lag)
+		// Periods 2 to 4: the payee's record never comes in. Each closes 30 s
+		// after its end without it, and is flagged; the third raises a dispute.
+		for n := uint64(2); n <= 4; n++ {
+			_, pe, _ := summary.PeriodBounds(r.payer.Contract(), n)
+			r.ingestSide("payer", n, 2_000_000)
+			r.clock.Set(pe.Add(3 * time.Second))
+			r.step()
+			r.clock.Set(pe.Add(29 * time.Second))
+			r.step()
+			if got := r.payee().Info().Reconciled; got != n-1 {
+				t.Fatalf("period %d: closed before the settle delay (reconciled %d)", n, got)
+			}
+			r.clock.Set(pe.Add(31 * time.Second))
+			r.step()
+			if got := r.payee().Info().Reconciled; got != n {
+				t.Fatalf("period %d: not closed past the settle delay (reconciled %d)", n, got)
+			}
+		}
+		qi := r.payee().Info()
+		if !slices.Equal(qi.FlaggedN, []uint64{2, 3, 4}) || qi.Disputes != 1 {
+			t.Fatalf("missing records: flagged %v, disputes %d", qi.FlaggedN, qi.Disputes)
+		}
+	})
+}
+
+// A payer's own summaries for periods 3 to 6 are lost with a connection
+// that dies after the payee's own for them came in: the payer reconciles
+// through 6 and the payee stays at 2. After a reconnect the payee gets
+// every own summary it lacks (kept below the payer's reconciled period)
+// and both sides reconcile through 6 and beyond, to the same summaries.
+func TestLostSummaryBelowReconciledHeals(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.start()
+	for n := uint64(1); n <= 2; n++ {
+		r.period(n, 2_000_000, 10_000)
+	}
+	var dying atomic.Bool
+	dying.Store(true)
+	r.payer.mu.Lock()
+	r.payer.sendDrop = func(typ string) bool { return dying.Load() && typ == lane.TypeMeterSummary }
+	r.payer.closeDrop = dying.Load
+	r.payer.mu.Unlock()
+	for n := uint64(3); n <= 6; n++ {
+		r.period(n, 2_000_000, 10_000)
+	}
+	if pi, qi := r.payer.Info(), r.payee().Info(); pi.Reconciled != 6 || qi.Reconciled != 2 {
+		t.Fatalf("before the reconnect: payer reconciled %d, payee %d", pi.Reconciled, qi.Reconciled)
+	}
+	// The connection dies; a new one.
+	r.link.Close()
+	dying.Store(false)
+	var err error
+	if r.link, err = r.payer.Connect(r.ctx, r.sv.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	r.t.Cleanup(r.link.Close)
+	for i := 0; i < 3; i++ {
+		r.step()
+	}
+	if pi, qi := r.payer.Info(), r.payee().Info(); pi.Reconciled != 6 || qi.Reconciled != 6 {
+		t.Fatalf("after the reconnect: payer reconciled %d, payee %d", pi.Reconciled, qi.Reconciled)
+	}
+	r.period(7, 2_000_000, 10_000)
+	pi, qi := r.payer.Info(), r.payee().Info()
+	if pi.Reconciled != 7 || qi.Reconciled != 7 || qi.Flagged != 0 || pi.BestCum != qi.BestCum {
+		t.Fatalf("after period 7: payer %+v payee %+v", pi, qi)
+	}
+	for n := uint64(3); n <= 7; n++ {
+		ph, _ := r.payer.Reconciled(n)
+		qh, _ := r.payee().Reconciled(n)
+		if ph != qh {
+			t.Fatalf("period %d: the two sides reconciled different summaries", n)
+		}
+	}
+}

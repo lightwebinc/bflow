@@ -79,6 +79,7 @@ feed and the tee. It holds the payee key (the claim and treasury stand-in).
 | `-escalations` | none | append escalation records (the durable-path seam) to this file, one canonical JSON line each |
 | `-throttle-bps` | `8333` | LABELED EXAMPLE: the feed's throttle, bytes per second (the packet rate is fixed at 10 per second) |
 | `-lab-mine` | `true` | LAB ONLY: mine `confirmation_depth` blocks after each broadcast (coinbase: only on the synthetic lab chain, for development and tests). Off on a real chain, where setting it is refused |
+| `-settle-delay` | `30s` | how long after its end a period waits for the meter's record (a reading ending at or after the period's end) before it closes without it. With the record in, the period closes at its end plus the 2 s grace. Keep it above the meter path's delay (an aggregator tee scraped every 15 s): a period closed before its record is in moves that use into the next period and every period is flagged. Only the close and the summary wait; the feed is decided on the live meter |
 | `-no-reanchor` | off | sign no cooperative re-anchor: every leg is settled once the payer has funded the next one with new coin |
 | `-settle`, `-chain-view` | none | with `-header-source`: see [A real chain](#a-real-chain) |
 

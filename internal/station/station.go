@@ -132,6 +132,16 @@ type Policy struct {
 
 	// Both.
 	Grace time.Duration // a period closes at its end plus Grace (default 2s)
+	// SettleDelay, when more than Grace, is how long after its end a
+	// period waits for its own source's record (a reading ending at or
+	// after the period's end) before it closes without it. With the record
+	// in, it closes at its end plus Grace. For a meter fed through a
+	// delayed path (an aggregator scraped every 15 s): a period closed
+	// before its record is in pushes that use into the next period, and
+	// every period then differs from the peer's. It delays only the
+	// period's close and summary; the gate is decided on the live meter.
+	// 0: close at its end plus Grace (no wait).
+	SettleDelay time.Duration
 	// CatchUpPeriods: at most this many periods are closed and signed in
 	// one step (default DefaultCatchUpPeriods), or StepInterval's periods
 	// plus one when that is more (so a backlog always shrinks), so a
@@ -308,6 +318,9 @@ type Station struct {
 	// sendDrop, when set and true for a message type, loses that message
 	// after it is sealed (tests: a peer that hears nothing).
 	sendDrop func(typ string) bool
+	// closeDrop, when set and true, loses the summary sent as a period
+	// closes (tests).
+	closeDrop func() bool
 	// sendTap, when set, takes each message instead of the lane (tests: a
 	// model lane); true means it was taken.
 	sendTap func(typ string, body []byte) bool
@@ -353,6 +366,9 @@ type Station struct {
 	// again at the second such step).
 	resendAt uint64
 	stalled  bool
+	// echoedThrough: the highest already reconciled own summary sent again
+	// on this connection because the peer sent its own (echoOwnLocked).
+	echoedThrough uint64
 	// reSent: payer, when the re-anchor's message on file was last sent.
 	reSent time.Time
 	// watchSent: payee, when the re-anchor settlement being followed to
@@ -957,6 +973,7 @@ func (s *Station) attachLocked(c *lane.Conn) bool {
 	s.conn = c
 	s.behindSteps = 0 // a new link: the step hold starts again
 	s.sentThrough = 0 // nothing sent on it yet (flushOwnLocked)
+	s.echoedThrough = 0
 	return true
 }
 
@@ -1186,6 +1203,17 @@ func (s *Station) flushOwnLocked() {
 	}
 }
 
+// closeDelayLocked is how long after end the period ending at end
+// closes: Grace once the meter holds a reading ending at or after end,
+// else the larger of Grace and SettleDelay.
+func (s *Station) closeDelayLocked(end time.Time) time.Duration {
+	g := s.cfg.Policy.Grace
+	if s.cfg.Policy.SettleDelay <= g || !s.m.LatestEnd().Before(end) {
+		return g
+	}
+	return s.cfg.Policy.SettleDelay
+}
+
 // closePeriodsLocked closes every period whose end plus grace has passed,
 // at most closeBoundLocked of them in one step (the rest in later steps),
 // sends this side's signed METER_SUMMARY for each, reconciles what it can,
@@ -1197,7 +1225,7 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 	for closed := 0; ; closed++ {
 		n := s.m.Closed() + 1
 		_, end, err := summary.PeriodBounds(s.c, n)
-		if err != nil || now.Before(end.Add(s.cfg.Policy.Grace)) || !end.Before(s.c.End().Add(time.Second)) {
+		if err != nil || now.Before(end.Add(s.closeDelayLocked(end))) || !end.Before(s.c.End().Add(time.Second)) {
 			return
 		}
 		if closed >= limit {
@@ -1252,7 +1280,7 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		// Sent now unless it is further ahead than the peer keeps (then
 		// flushOwnLocked sends it as the peer moves; this side cannot
 		// reconcile it before, the peer's own for it not being here).
-		if s.conn != nil && n <= s.sendLimitLocked() && s.conn.Send(env) == nil {
+		if s.conn != nil && n <= s.sendLimitLocked() && s.sendClosedLocked(env) == nil {
 			s.sent++
 			s.sentThrough = max(s.sentThrough, n)
 		}
@@ -1287,6 +1315,40 @@ func (s *Station) resendAheadLocked() {
 	s.flushOwnLocked()
 }
 
+// ownKeep is how many own summaries at or below the reconciled period a
+// station keeps: the peer may not have reconciled them (this side's own
+// was lost with a connection that died after the peer's arrived), and
+// one is sent again when the peer sends its own for the period
+// (echoOwnLocked). A peer further behind than this is not healed.
+const ownKeep = 64
+
+// echoOwnLocked sends this side's own summary for period n, already
+// reconciled here, once on this connection: the peer sent its own for n,
+// so it may not hold this side's. Once a connection, ascending, so two
+// stations never echo each other's resends back and forth.
+func (s *Station) echoOwnLocked(n uint64) {
+	if s.conn == nil || n <= s.echoedThrough {
+		return
+	}
+	raw, ok := s.snap.Own[n]
+	if !ok {
+		return
+	}
+	s.echoedThrough = n
+	if e, err := lane.Decode(raw, 0); err == nil {
+		_ = s.sendLocked(lane.TypeMeterSummary, e.Body)
+	}
+}
+
+// sendClosedLocked sends the summary of the period just closed on the
+// connection (tests may lose it: closeDrop).
+func (s *Station) sendClosedLocked(env *lane.Envelope) error {
+	if s.closeDrop != nil && s.closeDrop() {
+		return nil // lost on the way
+	}
+	return s.conn.Send(env)
+}
+
 // onPeerSummaryLocked stores the peer's signed METER_SUMMARY.
 func (s *Station) onPeerSummaryLocked(ctx context.Context, e *lane.Envelope, raw []byte) {
 	ms, err := summary.DecodeMeterSummary(e.Body)
@@ -1297,7 +1359,12 @@ func (s *Station) onPeerSummaryLocked(ctx context.Context, e *lane.Envelope, raw
 	last := s.rec.Last()
 	switch {
 	case ms.Seq <= last:
-		return // already reconciled (a resend)
+		// Already reconciled here. The peer sends a summary only while it
+		// has not reconciled the period or just after a new connection: it
+		// may lack this side's own (lost with a connection that died), so
+		// that is sent once more on this connection.
+		s.echoOwnLocked(ms.Seq)
+		return
 	case !s.inWindowLocked(ms.Seq):
 		s.logOnceLocked("peer period out of window", "lane_refused", "meter summary for period %d, outside the contract's window", ms.Seq)
 		return
@@ -1404,7 +1471,7 @@ func (s *Station) reconcileNextLocked() bool {
 		s.keepResult(res)
 		delete(s.snap.Peer, n)
 		for k := range s.snap.Own {
-			if k+2 < n {
+			if k+ownKeep < n {
 				delete(s.snap.Own, k)
 			}
 		}
