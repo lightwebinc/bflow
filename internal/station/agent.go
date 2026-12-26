@@ -37,6 +37,11 @@ import (
 // cannot restart mid-stream.
 var ErrTeeWrapped = errors.New("station: the tee ring wrapped past this agent; resync needed")
 
+// ErrTeeUnknown: the payee's tee does not know the channel (404): no
+// proposal yet, expired unfunded, or a wrong id. The agent lists nothing for
+// it (the edge refuses its consumer) and keeps asking.
+var ErrTeeUnknown = errors.New("station: the payee's tee does not know this channel")
+
 // TeeSource is where a verify-only agent reads the payee's tee.
 type TeeSource interface {
 	Tee(ctx context.Context, channel string, since uint64) (*TeeResponse, error)
@@ -77,6 +82,9 @@ func (t *TeeClient) Tee(ctx context.Context, channel string, since uint64) (*Tee
 	b, err := io.ReadAll(io.LimitReader(resp.Body, MaxTeeBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%w: %.128s", ErrTeeUnknown, bytes.TrimSpace(b))
 	}
 	if resp.StatusCode != http.StatusOK || len(b) > MaxTeeBytes {
 		return nil, fmt.Errorf("station: tee: %d %.128s", resp.StatusCode, bytes.TrimSpace(b))
@@ -159,6 +167,38 @@ type Agent struct {
 	keyGap    bool
 	wrapped   bool
 	caughtUp  bool // a Follow has read the tee to its end
+	unknown   bool // the last Follow found the channel unknown to the tee
+	// coldWrap: the agent first met the channel after its ring wrapped and
+	// bound it from the pinned header, with no commitment history.
+	coldWrap bool
+	hold     string // the caller's hold reason (SetHold)
+	held     string // the hold last applied to the gate
+}
+
+// Settled reports whether the agent's channel no longer needs to hold its
+// process's feed: it has read the tee to its end, or the tee does not know
+// the channel (listed nowhere, so refused), or the ring wrapped past it (its
+// gate held throttled). Every case keeps following.
+func (a *Agent) Settled() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.caughtUp || a.unknown || a.wrapped
+}
+
+// SetHold pins the channel's gate at no better than throttled with reason
+// (enforce.ReasonNoMeter when its meter could not be built); "" lifts it.
+func (a *Agent) SetHold(reason string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.hold = reason
+	want := reason
+	if a.coldWrap {
+		want = enforce.ReasonResync
+	}
+	if a.gate != nil && want != a.held {
+		a.gate.SetHold(a.cfg.Now(), want)
+		a.held = want
+	}
 }
 
 // CaughtUp reports whether a Follow has read the tee to its end without an
@@ -250,8 +290,14 @@ func (a *Agent) Follow(ctx context.Context) error {
 	for page := 0; page < 64; page++ {
 		var resp *TeeResponse
 		if resp, err = src.Tee(ctx, a.cfg.Channel.String(), since); err != nil {
+			a.mu.Lock()
+			a.unknown = errors.Is(err, ErrTeeUnknown)
+			a.mu.Unlock()
 			break
 		}
+		a.mu.Lock()
+		a.unknown = false
+		a.mu.Unlock()
 		a.mu.Lock()
 		err = a.applyLocked(ctx, resp)
 		since = a.since
@@ -269,6 +315,14 @@ func (a *Agent) Follow(ctx context.Context) error {
 	defer a.mu.Unlock()
 	now := a.cfg.Now()
 	if a.gate != nil {
+		want := a.hold
+		if a.coldWrap {
+			want = enforce.ReasonResync
+		}
+		if want != a.held {
+			a.gate.SetHold(now, want)
+			a.held = want
+		}
 		if err == nil && !a.keyGap {
 			a.gate.ControlSeen(now)
 		}
@@ -295,8 +349,10 @@ func (a *Agent) applyLocked(ctx context.Context, resp *TeeResponse) error {
 		if !a.wrapped {
 			a.wrapped = true
 			if a.c == nil {
+				a.coldWrap = true
 				// Bind the contract (and install the funded legs) from the
-				// pinned header, so the subject stays on the board, held.
+				// pinned header, so the subject stays on the board, held
+				// throttled (never funded: there is no verified history).
 				for _, r := range resp.Pinned {
 					switch r.Kind {
 					case teeEnv:
@@ -488,6 +544,14 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 		Escalator: a.cfg.Escalator, StaleAfter: a.cfg.StaleAfter, Now: a.cfg.Now, HoldStop: !c.NetSettle(),
 	})
 	a.gate.SetPrepayCap(c.Settlement.PrepayCapSat)
+	// A hold applies before the gate can reach the board (onDescLocked).
+	if want := a.hold; a.coldWrap || want != "" {
+		if a.coldWrap {
+			want = enforce.ReasonResync
+		}
+		a.gate.SetHold(a.cfg.Now(), want)
+		a.held = want
+	}
 	// The gate goes on the board with the first funded leg (onDescLocked):
 	// an unfunded contract names no subject in the feed.
 	for _, r := range a.pendingR {

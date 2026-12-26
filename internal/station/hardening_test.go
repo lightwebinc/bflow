@@ -161,8 +161,9 @@ func TestForgedResendCannotHijackLane(t *testing.T) {
 
 // TestAgentAfterRingWrap: an agent that starts after the payee's tee ring
 // dropped the contract binds it from the pinned header, puts its gate on
-// the board, reports ErrTeeWrapped (never a silent nil), and holds: stale,
-// then throttled, never dropped.
+// the board, reports ErrTeeWrapped (never a silent nil), and holds it
+// throttled (never funded: it has no verified history, R305), never
+// dropped. It counts as settled, so it does not hold its process's feed.
 func TestAgentAfterRingWrap(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
@@ -189,8 +190,14 @@ func TestAgentAfterRingWrap(t *testing.T) {
 	if !ai.Following || board.Gate(q.Channel().String()) == nil {
 		t.Fatalf("the pinned header did not bind the contract or board the gate: %+v %v", ai, ag.Events())
 	}
-	if got := board.Feed().Subjects[subject].State; got != enforce.ActionFunded {
-		t.Fatalf("held subject %q", got)
+	if got := board.Feed().Subjects[subject].State; got != enforce.ActionThrottled {
+		t.Fatalf("a cold-wrapped subject reads %q, want throttled", got)
+	}
+	if st := board.Gate(q.Channel().String()).Status(); st.Reason != enforce.ReasonResync {
+		t.Fatalf("reason %q", st.Reason)
+	}
+	if !ag.Settled() || ag.CaughtUp() {
+		t.Fatalf("settled %v, caught up %v", ag.Settled(), ag.CaughtUp())
 	}
 	r.clock.Set(r.clock.Now().Add(10 * time.Minute))
 	if err := ag.Follow(r.ctx); !errors.Is(err, ErrTeeWrapped) {

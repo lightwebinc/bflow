@@ -107,6 +107,11 @@ bin/bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" -chain 127.0.0.1:183
     -meter flow5:link-a-b:7 -feed-file state/agent-funded.json 2> state/agent.log &
 ```
 
+`-channel` repeats: an edge with several channel consumers runs one agent
+with one `-channel` per channel, and its one feed lists them all. `-meter`
+is required; `-meter none` (as in the real-chain example below, where
+nothing is gated) verifies nothing owed.
+
 The payer proposes, the payee accepts, the payer funds leg 1 once the payee
 has counter-signed its refund, and commitments and summaries flow every
 period. Settlements appear in the payee's log as legs roll, and after 45
@@ -414,7 +419,7 @@ bin/bflow-payer -lab-key payer -contract state/real/proposal.json -state state/r
 CHANNEL=$(sed -n 's/.*"channel_id":"\([0-9a-f]*\)".*/\1/p' state/real/proposal.json)
 PAYEE_KEY=$(sed -n 's/.*identity \([0-9a-f]*\),.*/\1/p' state/real/payee.log)
 bin/bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" -header-source http://127.0.0.1:8090 -regtest \
-    -feed-file state/real/agent-funded.json 2> state/real/agent.log &
+    -meter none -feed-file state/real/agent-funded.json 2> state/real/agent.log &
 ```
 
 The payer asks the wallet for the leg's coin, sends the funding transaction
