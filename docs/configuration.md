@@ -254,6 +254,39 @@ S7 item 4):
 | `escalations` | none | a file the delinquency evidence is appended to (as `bflow-payee -escalations`); with it a channel lapsed past `max_unsettled_periods` goes delinquent and takes the contract's `delinquency_action` (for example a stop). Without it the channel still goes delinquent then, recorded nowhere, and keeps its `lapse_action` (for example throttled). Either way a prepay channel stays delinquent until the payer commits more than it had at the escalation (a new payment update or a new channel); a net-settle channel recovers when its overdue amount settles |
 | `neighbors[].meter` | none | the meter of every channel with that neighbor, in `-meter`'s forms: `flow5-tap:<url>` for a bgateway transit station's or site's link meter, `bgw-tap:<url>` for a router's. One adapter per channel; a tap's reader keeps only the contract's subjects, so one tap may serve every neighbor |
 
+## bflow-sweep
+
+Collects the settlement commitment tokens a station's state files record
+as paid to it into its wallet (lab chain only): one transaction spends
+every token still unspent to one P2PKH output, the total less the fee.
+Each `-state` is a payee's channel file (its commitments, re-anchors and
+close, each output 0 at `"<channel_id> <seq>"` or `"<channel_id> close"`)
+or a net-settle payer half (the final periods the neighbor paid, output 0
+at `"<paid half's channel_id> net <period>"`). State files are read, never
+written, so the daemons may keep running.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-lab-key`, `-key-file` | none | the station's identity key |
+| `-chain` | `127.0.0.1:18332` | the lab chain |
+| `-state` | none | a state file; repeatable |
+| `-to` | a new key | the output's key, 33-byte hex. Default: the station's own key under key id `"bflow sweep <UTC time>"`, counterparty anyone, new each sweep and printed as `key_id` |
+| `-fee-per-kb` | `100` | fee in sat per 1000 bytes of the signed transaction |
+| `-dry-run` | off | build and sign, print, do not submit |
+| `-every` | `0` (once) | sweep again at this interval until stopped |
+| `-lab-mine` | off | mine a block after the sweep (synthetic lab chain only) |
+
+A token is spent only when it is mined, unspent and locked to the
+station's key under the key id named; any other is left out with its
+reason (`skips`). At most 64 tokens go in one sweep; the rest wait for the
+next. A total below the fee plus 20 sat is left for a later sweep.
+Running it again is safe: a token already spent is skipped. A net-settle
+payer half keeps only its 64 most recent final periods, so sweep it at
+least that often. It prints one JSON line per sweep (`txid`, `inputs`,
+`in_sat`, `fee_sat`, `out_sat`, `sent`, `skips`, `swept`, `key_id`).
+Exit status: `0` swept or nothing to sweep, `1` a state file not read or
+the chain refused the sweep, `2` bad flags.
+
 ## A real chain
 
 `-header-source` moves a daemon from the lab chain to a real chain. The

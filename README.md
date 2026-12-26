@@ -137,6 +137,7 @@ channel by cooperative re-anchor, claims it and audits it.
 | `bflow-payer` | the payer: proposes, funds legs from the lab faucet or, on a real chain, from a BRC-100 wallet, meters, reconciles, commits, verifies settlements, refunds, closes; with `-reanchor` it settles by cooperative re-anchor, with no new coin per settlement |
 | `bflow-agent` | the verify-only edge agent: follows the tee with public keys only and serves its own feed; its header source is the lab chain's or a real chain's |
 | `bflow-claim` | claims a channel for the payee: completes and broadcasts the best commitment held on the open leg, from the payee's state file, and verifies it by SPV |
+| `bflow-sweep` | collects the settlement commitment tokens paid to a station (payee settlements, net payments) into its wallet, lab chain |
 | `bflow-audit` | holds no key: checks a channel's settlements against the chain and the summaries both parties signed, and verifies single-leaf proofs against a mined usage root |
 | `bflow-lab` | not built: a placeholder that prints what replaces it and exits 2 (`bflow-sim`) |
 
