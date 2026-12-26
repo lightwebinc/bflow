@@ -16,22 +16,50 @@ import (
 	"github.com/lightwebinc/bflow/rxmeter"
 )
 
-func freePort(t *testing.T, network string) string {
+// bind binds the relay's input (network) and tee on loopback port 0 and
+// hands the open sockets to serve, so no other test can take a port
+// between choosing and binding it.
+func bind(t *testing.T, r *relay, network string) {
 	t.Helper()
 	if network == "tcp" {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = l.Close() }()
-		return l.Addr().String()
+		r.inLn, r.listen = l, l.Addr().String()
+	} else {
+		c, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.inPC, r.listen = c, c.LocalAddr().String()
 	}
-	c, err := net.ListenPacket("udp", "127.0.0.1:0")
+	tl, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = c.Close() }()
-	return c.LocalAddr().String()
+	r.teeLn, r.tee = tl, tl.Addr().String()
+	t.Cleanup(func() {
+		_ = tl.Close()
+		if r.inLn != nil {
+			_ = r.inLn.Close()
+		}
+		if r.inPC != nil {
+			_ = r.inPC.Close()
+		}
+	})
+}
+
+// deadAddr is a loopback TCP address nothing listens on (bound, then
+// closed): a receiver that is down.
+func deadAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	return l.Addr().String()
 }
 
 type harness struct {
@@ -52,8 +80,9 @@ func startRelay(t *testing.T, from []string, grace time.Duration) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &relay{ctr: ctr, listen: freePort(t, "udp"), forward: recv.LocalAddr().String(), tee: freePort(t, "tcp"),
+	r := &relay{ctr: ctr, forward: recv.LocalAddr().String(),
 		interval: time.Second, grace: grace, ready: make(chan struct{})}
+	bind(t, r, "udp")
 	for _, f := range from {
 		if err := r.from.Set(f); err != nil {
 			t.Fatal(err)
@@ -235,8 +264,9 @@ func tcpRelay(t *testing.T, from []string, forward string, opts ...func(*relay))
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &relay{ctr: ctr, proto: "tcp", listen: freePort(t, "tcp"), forward: forward, tee: freePort(t, "tcp"),
+	r := &relay{ctr: ctr, proto: "tcp", forward: forward,
 		interval: time.Second, grace: 100 * time.Millisecond, maxConns: 64, ready: make(chan struct{})}
+	bind(t, r, "tcp")
 	for _, f := range from {
 		if err := r.from.Set(f); err != nil {
 			t.Fatal(err)
@@ -370,7 +400,7 @@ func TestRelayTCPFrom(t *testing.T) {
 // TestRelayTCPNoReceiver: with the receiver down the edge's connection is
 // closed unread and nothing is counted.
 func TestRelayTCPNoReceiver(t *testing.T) {
-	r, _, cancel, _ := tcpRelay(t, nil, freePort(t, "tcp")) // nothing listens there
+	r, _, cancel, _ := tcpRelay(t, nil, deadAddr(t)) // nothing listens there
 	defer cancel()
 	c, err := net.Dial("tcp", r.listen)
 	if err != nil {

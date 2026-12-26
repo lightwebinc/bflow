@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/lane"
@@ -510,5 +511,61 @@ func TestPeerSummaryHugeSeq(t *testing.T) {
 	}
 	if pi, qi := p.Info(), q.Info(); pi.Reconciled != 4 || qi.Reconciled != 4 {
 		t.Fatalf("reconciled payer %d payee %d", pi.Reconciled, qi.Reconciled)
+	}
+}
+
+// TestAgentBoundedCatchUp: the verify-only agent closes a backlog at most
+// CatchUpPeriods (or StepInterval's periods plus one) a Follow, never the
+// whole backlog under its lock, and still reaches the end.
+func TestAgentBoundedCatchUp(t *testing.T) {
+	t.Parallel()
+	iv := func(r *rig) time.Duration { return time.Duration(r.c.Settlement.IntervalSec) * time.Second }
+	for _, tc := range []struct {
+		name  string
+		limit int
+		steps int // StepInterval in periods (0: unset)
+		want  int // periods closed per Follow at most
+	}{
+		{"bound", 3, 0, 3},
+		{"step wider", 2, 5, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.start()
+			r.period(1, 2_000_000, 10_000)
+			q := r.payee()
+			ex := summary.ExampleSchedule()
+			ref, _ := ex.Ref()
+			ag, err := NewAgent(AgentConfig{Payee: keys.LabKey("payee").PubKey(), Channel: q.Channel(), Schedules: map[string]*summary.Schedule{ref: ex},
+				Tee: &fakeTee{recs: q.Tee(0, 0).Records}, Now: r.clock.Now,
+				CatchUpPeriods: tc.limit, StepInterval: time.Duration(tc.steps) * iv(r)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed := func() uint64 {
+				ag.mu.Lock()
+				defer ag.mu.Unlock()
+				return ag.m.Closed()
+			}
+			if err := ag.Follow(r.ctx); err != nil {
+				t.Fatal(err)
+			}
+			const due = 40
+			r.at(due)
+			prev := closed()
+			for i := 0; prev < due; i++ {
+				if i > due {
+					t.Fatalf("closed %d of %d after %d calls", prev, due, i)
+				}
+				if err := ag.Follow(r.ctx); err != nil {
+					t.Fatal(err)
+				}
+				n := closed()
+				if n == prev || n-prev > uint64(tc.want) {
+					t.Fatalf("call %d closed %d -> %d, want 1..%d", i, prev, n, tc.want)
+				}
+				prev = n
+			}
+		})
 	}
 }
