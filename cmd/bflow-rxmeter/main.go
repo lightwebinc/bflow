@@ -6,12 +6,12 @@
 // bflow-payer (-meter usage-tee:http://<tee>/v1/usage/tee:<edge>).
 //
 // -proto udp (default) relays datagrams: a packet is a datagram. -proto tcp
-// accepts connections and relays each one to its own connection to -forward,
-// as a byte stream in both directions. Only bytes from the edge toward the
-// receiver are counted; a packet is one read from the edge's connection (a
-// TCP segment train as the kernel hands it over, not an edge object), so a
-// contract for a TCP relay should price bytes only. -from applies to the
-// connecting peer.
+// accepts connections (at most -max-conns at once) and relays each one to its
+// own connection to -forward, as a byte stream in both directions, honouring a
+// half-close either way. Only bytes from the edge toward the receiver are
+// counted, and only bytes: a byte stream has no packets the contract would
+// mean, so the tee declares "counts": ["bytes"] and bflow-payer refuses a
+// contract that prices packets. -from applies to the connecting peer.
 //
 // It counts bytes and packets only. A contract that prices transactions or
 // classes needs the counting done in the receiver's own software with the
@@ -33,6 +33,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -92,11 +93,17 @@ type relay struct {
 	ctr                  *rxmeter.Counter
 	listen, forward, tee string
 	proto                string   // udp | tcp
+	maxConns             int      // tcp: live edge connections at most
 	from                 prefixes // empty: every source (loopback -listen only)
 	interval, grace      time.Duration
 	forwarded, dropped   atomic.Uint64
 	forwardErrs          atomic.Uint64
 	conns                atomic.Uint64 // tcp: connections relayed
+	refused              atomic.Uint64 // tcp: connections refused at -max-conns
+	mu                   sync.Mutex
+	live                 map[net.Conn]struct{} // tcp: open connections, both sides
+	pipes                sync.WaitGroup
+	edges                int           // tcp: live edge connections (under mu)
 	ready                chan struct{} // closed once the tee serves (tests)
 }
 
@@ -115,6 +122,7 @@ func parse(args []string) (*relay, error) {
 	fs := flag.NewFlagSet("bflow-rxmeter", flag.ContinueOnError)
 	r := &relay{}
 	fs.StringVar(&r.proto, "proto", "udp", "udp (datagram relay) or tcp (accept-and-forward byte relay)")
+	fs.IntVar(&r.maxConns, "max-conns", 64, "tcp: live connections at most; more are closed unread (bflow_rxmeter_refused_total)")
 	fs.StringVar(&r.listen, "listen", "", "address the edge delivers to (host:port)")
 	fs.StringVar(&r.forward, "forward", "", "address of the real receiver (host:port)")
 	fs.StringVar(&r.tee, "tee", "127.0.0.1:9710", "HTTP address of the usage tee and /metrics (loopback)")
@@ -134,6 +142,9 @@ func parse(args []string) (*relay, error) {
 	if r.proto != "udp" && r.proto != "tcp" {
 		return nil, fmt.Errorf("-proto %q: udp or tcp", r.proto)
 	}
+	if r.proto == "tcp" && r.maxConns < 1 {
+		return nil, errors.New("-max-conns must be positive")
+	}
 	if *scaleBP == 0 {
 		return nil, errors.New("-scale-bp must be positive")
 	}
@@ -141,8 +152,12 @@ func parse(args []string) (*relay, error) {
 		r.grace = 2 * r.interval
 	}
 	var err error
+	counts := []string{rxmeter.CountBytes, rxmeter.CountPackets} // a datagram is a packet
+	if r.proto == "tcp" {
+		counts = []string{rxmeter.CountBytes} // a byte stream has no packets to count
+	}
 	r.ctr, err = rxmeter.New(rxmeter.Config{ConsumerID: *consumer, EdgeID: *edge, ChannelID: *channel,
-		Interval: r.interval, ScaleBP: *scaleBP, Counts: []string{rxmeter.CountBytes, rxmeter.CountPackets}})
+		Interval: r.interval, ScaleBP: *scaleBP, Counts: counts})
 	if err != nil {
 		return nil, err
 	}
@@ -239,6 +254,10 @@ func (r *relay) serve(ctx context.Context) error {
 		log.Printf("bflow-rxmeter: listen: %v", err)
 	}
 	_ = in.Close()
+	// tcp: close every live connection and wait for its pipe, so nothing is
+	// counted after the flush.
+	r.closeLive()
+	r.pipes.Wait()
 	r.ctr.Flush()
 	log.Printf("bflow-rxmeter: flushed; the tee serves %s more (dropped %d from unlisted sources)", r.grace, r.dropped.Load())
 	time.Sleep(r.grace)
@@ -270,7 +289,8 @@ func (r *relay) datagramLoop(in net.PacketConn, out *net.UDPConn, done chan<- er
 }
 
 // acceptLoop accepts the edge's connections until the listener closes. A
-// peer outside -from is closed at once, nothing read, and counted dropped.
+// peer outside -from is closed at once, nothing read, and counted dropped; a
+// connection past -max-conns is closed unread and counted refused.
 func (r *relay) acceptLoop(ln net.Listener, done chan<- error) {
 	for {
 		c, err := ln.Accept()
@@ -283,35 +303,100 @@ func (r *relay) acceptLoop(ln net.Listener, done chan<- error) {
 			_ = c.Close()
 			continue
 		}
+		if !r.track(c) {
+			r.refused.Add(1)
+			_ = c.Close()
+			continue
+		}
+		r.pipes.Add(1)
 		go r.pipe(c)
 	}
 }
 
+// track registers an accepted edge connection; false at -max-conns.
+func (r *relay) track(c net.Conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.live == nil {
+		r.live = map[net.Conn]struct{}{}
+	}
+	if r.edges >= r.maxConns {
+		return false
+	}
+	r.edges++
+	r.live[c] = struct{}{}
+	return true
+}
+
+// untrack forgets a connection; edge marks an accepted edge connection.
+func (r *relay) untrack(c net.Conn, edge bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.live[c]; !ok {
+		return
+	}
+	delete(r.live, c)
+	if edge {
+		r.edges--
+	}
+}
+
+// closeLive closes every live connection, both sides (shutdown).
+func (r *relay) closeLive() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for c := range r.live {
+		_ = c.Close()
+	}
+}
+
 // pipe relays one accepted connection to its own connection to -forward.
-// Bytes from the edge are counted as they are read, before the forward, as a
-// datagram is; the reverse direction is relayed and never counted. When the
-// receiver cannot be reached the edge's connection is closed unread, so
-// nothing is counted that was not received for forwarding.
+// When the receiver cannot be reached the edge's connection is closed
+// unread, so nothing is counted that was not received for forwarding. A
+// half-close is honoured both ways: the edge's EOF becomes a CloseWrite
+// toward the receiver, the receiver's EOF a CloseWrite toward the edge, and
+// the pipe ends only when both directions are done.
 func (r *relay) pipe(c net.Conn) {
-	defer func() { _ = c.Close() }()
+	defer r.pipes.Done()
+	defer func() {
+		_ = c.Close()
+		r.untrack(c, true)
+	}()
 	out, err := net.DialTimeout("tcp", r.forward, 5*time.Second)
 	if err != nil {
 		r.forwardErrs.Add(1)
 		return
 	}
-	defer func() { _ = out.Close() }()
+	r.mu.Lock()
+	r.live[out] = struct{}{}
+	r.mu.Unlock()
+	defer func() {
+		_ = out.Close()
+		r.untrack(out, false)
+	}()
 	r.conns.Add(1)
+	back := make(chan struct{})
 	go func() {
+		defer close(back)
 		_, _ = io.Copy(c, out) // the receiver's replies, uncounted
-		_ = c.Close()
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
 	}()
 	buf := make([]byte, 64<<10)
 	for {
 		n, err := c.Read(buf)
 		if n > 0 {
-			r.ctr.AddBytes(n, 1)
+			// Counted on receipt, before the forward, as a datagram is: these
+			// bytes reached the consumer's host. A forward that then fails is
+			// counted in forward errors and ends the pipe, so at most one read
+			// is counted that the receiver did not take.
+			r.ctr.AddBytes(n, 0)
 			if _, werr := out.Write(buf[:n]); werr != nil {
 				r.forwardErrs.Add(1)
+				_ = c.Close()
+				_ = out.Close()
+				<-back
 				return
 			}
 			r.forwarded.Add(1)
@@ -320,6 +405,7 @@ func (r *relay) pipe(c net.Conn) {
 			if tc, ok := out.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
+			<-back // the receiver finishes its side
 			return
 		}
 	}
@@ -363,6 +449,7 @@ func (r *relay) metrics(w http.ResponseWriter, _ *http.Request) {
 		{"bflow_rxmeter_dropped_total", "Datagrams (udp) or connections (tcp) from sources outside -from, dropped and not counted.", r.dropped.Load()},
 		{"bflow_rxmeter_forward_errors_total", "Forwards that failed (udp: datagrams counted; tcp: dials or writes).", r.forwardErrs.Load()},
 		{"bflow_rxmeter_connections_total", "Connections relayed (tcp).", r.conns.Load()},
+		{"bflow_rxmeter_refused_total", "Connections closed unread at -max-conns (tcp).", r.refused.Load()},
 	} {
 		_, _ = fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", m.name, m.help, m.name, m.name, m.v)
 	}

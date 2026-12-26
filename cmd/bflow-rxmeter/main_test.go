@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -234,7 +235,7 @@ func tcpRelay(t *testing.T, from []string, forward string) (*relay, *tcpSink, co
 		t.Fatal(err)
 	}
 	r := &relay{ctr: ctr, proto: "tcp", listen: freePort(t, "tcp"), forward: forward, tee: freePort(t, "tcp"),
-		interval: time.Second, grace: 100 * time.Millisecond, ready: make(chan struct{})}
+		interval: time.Second, grace: 100 * time.Millisecond, maxConns: 64, ready: make(chan struct{})}
 	for _, f := range from {
 		if err := r.from.Set(f); err != nil {
 			t.Fatal(err)
@@ -327,7 +328,7 @@ func TestRelayTCP(t *testing.T) {
 		t.Fatal("no records")
 	}
 	last := recs[len(recs)-1]
-	if last.BytesTotal != uint64(len(payload)) || last.PacketsTotal == 0 || last.TxsTotal != 0 {
+	if last.BytesTotal != uint64(len(payload)) || last.PacketsTotal != 0 || last.TxsTotal != 0 {
 		t.Errorf("counted %+v, want %d bytes from the edge only", last, len(payload))
 	}
 	if r.conns.Load() != 1 {
@@ -421,4 +422,134 @@ func TestRelayTCPFromListed(t *testing.T) {
 		t.Fatal("a listed peer was not relayed")
 	}
 	_ = c.Close()
+}
+
+// TestRelayTCPCountsBytesOnly: a TCP relay declares and counts bytes only.
+func TestRelayTCPCountsBytesOnly(t *testing.T) {
+	base := []string{"-proto", "tcp", "-listen", "127.0.0.1:1", "-forward", "127.0.0.1:2", "-consumer", "c", "-edge", "e", "-interval", "5s"}
+	r, err := parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.ctr.Counts(); strings.Join(got, ",") != "bytes" {
+		t.Errorf("tcp relay counts %v, want [bytes]", got)
+	}
+	if r.maxConns != 64 {
+		t.Errorf("default -max-conns %d", r.maxConns)
+	}
+	if _, err := parse(append(base, "-max-conns", "0")); err == nil {
+		t.Error("accepted -max-conns 0")
+	}
+}
+
+// TestRelayTCPHalfClose: the edge half-closes; the receiver answers after
+// the EOF, and the answer still reaches the edge before the pipe ends.
+func TestRelayTCPHalfClose(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		n, _ := io.Copy(io.Discard, c) // until the edge's EOF
+		time.Sleep(100 * time.Millisecond)
+		_, _ = fmt.Fprintf(c, "done %d", n)
+	}()
+	r, _, cancel, _ := tcpRelay(t, nil, l.Addr().String())
+	defer cancel()
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	_, _ = c.Write(make([]byte, 1234))
+	_ = c.(*net.TCPConn).CloseWrite()
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	got, _ := io.ReadAll(c)
+	if string(got) != "done 1234" {
+		t.Fatalf("after the half-close the edge read %q", got)
+	}
+}
+
+// TestRelayTCPMaxConns: past -max-conns a connection is closed unread and
+// counted refused; a slot frees when a pipe ends.
+func TestRelayTCPMaxConns(t *testing.T) {
+	r, _, cancel, _ := tcpRelay(t, nil, "")
+	defer cancel()
+	r.mu.Lock()
+	r.maxConns = 1
+	r.mu.Unlock()
+	a, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return r.conns.Load() == 1 })
+	b, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = b.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := b.Read(make([]byte, 1)); err == nil {
+		t.Error("a connection past -max-conns stayed open")
+	}
+	waitFor(t, func() bool { return r.refused.Load() == 1 })
+	_ = a.Close()
+	waitFor(t, func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.edges == 0 })
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	waitFor(t, func() bool { return r.conns.Load() == 2 })
+}
+
+// TestRelayTCPShutdownClosesLive: shutdown closes a live connection, the
+// serve returns, and nothing stays tracked.
+func TestRelayTCPShutdownClosesLive(t *testing.T) {
+	r, _, cancel, errc := tcpRelay(t, nil, "")
+	c, err := net.Dial("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	waitFor(t, func() bool { return r.conns.Load() == 1 })
+	cancel()
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		if _, err := c.Read(make([]byte, 64)); err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				t.Fatal("the live connection was not closed at shutdown")
+			}
+			break
+		}
+	}
+	select {
+	case err := <-errc:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.live) != 0 || r.edges != 0 {
+		t.Errorf("still tracked: %d conns, %d edges", len(r.live), r.edges)
+	}
+}
+
+func waitFor(t *testing.T, ok func() bool) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		if ok() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("condition not met")
 }
