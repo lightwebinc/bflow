@@ -41,11 +41,28 @@ var ErrNothing = errors.New("sweep: nothing to sweep")
 
 // Params is one sweep.
 type Params struct {
-	Deriver  keys.Deriver // the payee: the tokens' holder
-	Tokens   []station.TokenRef
-	To       *script.Script // the output's lock, the payee's wallet
-	FeePerKB uint64         // sat per 1000 bytes of the signed transaction
-	DryRun   bool           // build and sign, do not submit
+	Deriver keys.Deriver // the payee: the tokens' holder
+	Tokens  []station.TokenRef
+	// To is the output's lock, the payee's wallet. Nil pays the deriver's
+	// own key under DefaultKeyID of the first token spent, counterparty
+	// anyone: deterministic, so the key is found again from the sweep.
+	To       *script.Script
+	FeePerKB uint64 // sat per 1000 bytes of the signed transaction, at least MinFeePerKB
+	MinConf  uint32 // confirmations a token needs (0 is taken as 1)
+	DryRun   bool   // build and sign, do not submit
+	// Log, when set, records the sweep before it is submitted; an error
+	// stops the sweep unsent. bflow-sweep appends it to its sweep log and
+	// syncs the file.
+	Log func(Result) error
+}
+
+// MinFeePerKB is the least fee rate a sweep takes.
+const MinFeePerKB = 1
+
+// DefaultKeyID is the key id of a sweep's own output when no destination
+// is given: "bflow sweep <txid>:<vout>" of its first input.
+func DefaultKeyID(firstTxid string, vout uint32) string {
+	return fmt.Sprintf("bflow sweep %s:%d", firstTxid, vout)
 }
 
 // Skip is a token left out, and why.
@@ -58,6 +75,7 @@ type Skip struct {
 // Result is what a sweep did.
 type Result struct {
 	Txid   string   `json:"txid,omitempty"`
+	KeyID  string   `json:"key_id,omitempty"` // the output's key id, when the default`
 	Raw    []byte   `json:"-"`
 	Inputs int      `json:"inputs"`
 	InSat  uint64   `json:"in_sat"`
@@ -73,13 +91,18 @@ type Result struct {
 // locked to the deriver's key under its key id (anything else is skipped
 // with its reason, never spent), and every one that passes is spent, at
 // most settle.MaxWalletInputs, to one output of the total less the fee.
-// The same token named twice is spent once. Running it again is safe: a
+// The same token named twice is spent once; a token named under several
+// key ids is spent under the one its lock matches. Running it again is safe: a
 // token already spent, by an earlier sweep or anyone, is skipped.
 func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	var res Result
-	if p.Deriver == nil || ch == nil || p.To == nil || len(*p.To) == 0 {
-		return res, errors.New("sweep: deriver, chain and destination are required")
+	if p.Deriver == nil || ch == nil {
+		return res, errors.New("sweep: deriver and chain are required")
 	}
+	if p.FeePerKB < MinFeePerKB {
+		return res, fmt.Errorf("sweep: fee rate %d sat/kB, at least %d", p.FeePerKB, MinFeePerKB)
+	}
+	minConf := max(p.MinConf, 1)
 	tx := transaction.NewTransaction()
 	var ins []settle.WalletInput
 	idx := []int{}
@@ -89,9 +112,8 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	}
 	for _, t := range p.Tokens {
 		if seen[t.Txid] {
-			continue
+			continue // spent already in this sweep (another key id may name it: recovery)
 		}
-		seen[t.Txid] = true
 		if len(ins) == settle.MaxWalletInputs {
 			skip(t, "batch full: run again")
 			continue
@@ -106,8 +128,8 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 			skip(t, "bad payer key")
 			continue
 		}
-		if st, err := ch.TxStatus(ctx, *id); err != nil || !st.Known || st.Confirmations == 0 {
-			skip(t, "not mined")
+		if st, err := ch.TxStatus(ctx, *id); err != nil || !st.Known || st.Confirmations < minConf {
+			skip(t, fmt.Sprintf("fewer than %d confirmations", minConf))
 			continue
 		}
 		beef, err := ch.AtomicBEEF(ctx, *id)
@@ -139,6 +161,7 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 			return Result{}, errors.New("sweep: inputs above the money supply")
 		}
 		res.InSat += sat
+		seen[t.Txid] = true
 		ins, idx = append(ins, in), append(idx, i)
 		res.Swept = append(res.Swept, t.Txid+":0")
 	}
@@ -146,7 +169,18 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	if len(ins) == 0 {
 		return res, ErrNothing
 	}
-	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 0, LockingScript: p.To})
+	to := p.To
+	if to == nil || len(*to) == 0 {
+		res.KeyID = DefaultKeyID(ins[0].Tx.TxID().String(), ins[0].Vout)
+		pub, err := p.Deriver.DerivePublicKey(res.KeyID, keys.Anyone(), true)
+		if err != nil {
+			return Result{}, err
+		}
+		if to, err = settle.P2PKH(pub); err != nil {
+			return Result{}, err
+		}
+	}
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 0, LockingScript: to})
 	// The fee is on the signed size; a signature is at most 73 bytes with
 	// its sighash byte, so sign once for the size, then again at the fee.
 	for range 2 {
@@ -168,6 +202,11 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	res.Raw, res.Txid = tx.Bytes(), tx.TxID().String()
 	if p.DryRun {
 		return res, nil
+	}
+	if p.Log != nil {
+		if err := p.Log(res); err != nil {
+			return res, fmt.Errorf("sweep: log: %w", err)
+		}
 	}
 	got, err := ch.Submit(ctx, res.Raw)
 	if err != nil {

@@ -398,8 +398,9 @@ Known limits:
   `settle.AddTokenInput` and `settle.SignTokenInput` (`internal/sweep`).
   That spend retires the token. Not built: the sweep on a real chain
   (broadcaster and SPV, as `bflow-claim` takes them), handing the output to
-  a BRC-100 wallet (internalizeAction) rather than a derived key, and a
-  record of swept tokens on file (the chain's spent check stands in).
+  a BRC-100 wallet (internalizeAction) rather than a derived key, and
+  pruning a payer half's kept tokens once swept (the station cannot see
+  the spend; the sweeper skips spent ones, and the list is capped at 4096).
 
 ### The lab chain
 

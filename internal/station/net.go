@@ -210,6 +210,25 @@ type netEnd struct {
 	Seen   uint64 `json:"seen,omitempty"`
 }
 
+// maxNetTokens bounds the peer-paid periods kept past NetDone for the
+// sweeper. Beyond it the oldest is dropped; bflow-sweep -periods recovers
+// it from its transaction id.
+const maxNetTokens = 4096
+
+// netToken is a period the peer paid this station, its commitment token
+// at output 0 of Txid.
+type netToken struct {
+	Period uint64 `json:"period"`
+	Txid   string `json:"txid"`
+	Sat    uint64 `json:"sat"`
+}
+
+// tokenToSelf reports whether r is a final period the peer paid this
+// station, with a token on chain.
+func (r *netRec) tokenToSelf() bool {
+	return r != nil && !r.Self && r.Payer != "none" && r.State == netSettled && r.Txid != "" && r.Sat > 0
+}
+
 // maxNetDone bounds the final periods kept for reports and acknowledgments.
 const maxNetDone = 64
 
@@ -774,7 +793,16 @@ func (s *Station) netPutLocked(rec *netRec) {
 		r.Vers, r.Coin = nil, nil // nothing more is done with them
 		s.snap.NetDone = append(s.snap.NetDone, r)
 		if len(s.snap.NetDone) > maxNetDone {
-			s.snap.NetDone = s.snap.NetDone[len(s.snap.NetDone)-maxNetDone:]
+			cut := len(s.snap.NetDone) - maxNetDone
+			for _, d := range s.snap.NetDone[:cut] {
+				if d.tokenToSelf() {
+					s.snap.NetTokens = append(s.snap.NetTokens, netToken{Period: d.Period, Txid: d.Txid, Sat: d.Sat})
+				}
+			}
+			if n := len(s.snap.NetTokens); n > maxNetTokens {
+				s.snap.NetTokens = s.snap.NetTokens[n-maxNetTokens:]
+			}
+			s.snap.NetDone = s.snap.NetDone[cut:]
 		}
 	}
 }

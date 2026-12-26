@@ -6,11 +6,19 @@
 //
 //	bflow-sweep -lab-key payee -chain 127.0.0.1:18332 \
 //	    -state /var/lib/bflow/payee/<channel_id>.json [-state ...] \
-//	    [-to <33-byte hex key>] [-fee-per-kb 100] [-dry-run] [-every 10m]
+//	    [-to <33-byte hex key>] [-fee-per-kb 100] [-min-conf 1] [-dry-run] [-every 10m]
 //
 // The output goes to -to's key, or by default to the station's own key
-// derived under key id "bflow sweep <UTC time>", counterparty anyone, a new
-// key each sweep (the key id is printed, so the wallet can take it). State files are read, never
+// derived under key id "bflow sweep <txid>:<vout>" of the sweep's first
+// input, counterparty anyone: deterministic, so the key is found again from
+// the sweep transaction. Before a sweep is submitted it is appended to the
+// sweep log (-log, mode 0600, one JSON line: key id, txid, amounts, tokens)
+// and the file is synced.
+//
+// Recovery: -periods a-b with one -state (a net-settle payer half) and
+// -txid (repeatable) sweeps net tokens the state file no longer lists, the
+// key id of each period in a-b tried against output 0 of each txid. Without
+// -txid it prints each period's token key, to find the transactions by. State files are read, never
 // written, so a running daemon may own them. Running it again is safe: a
 // token already spent is skipped. With -every it runs until stopped,
 // sweeping each interval (a net-settle payer half keeps only its recent
@@ -29,6 +37,9 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -55,19 +66,47 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 	keyFile := fs.String("key-file", "", "the station's identity private key, 32 bytes as hex")
 	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
 	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API (loopback)")
-	var states station.Strings
+	var states, txids station.Strings
 	fs.Var(&states, "state", "a state file of the station's (repeatable): a payee's channel or a net-settle payer half")
-	to := fs.String("to", "", "the output's key, 33-byte hex (default: the station's key under a new \"bflow sweep <UTC time>\" key id, printed)")
-	feePerKB := fs.Uint64("fee-per-kb", 100, "fee, sat per 1000 bytes")
+	fs.Var(&txids, "txid", "with -periods: a transaction whose output 0 may be a net token of those periods (repeatable)")
+	periods := fs.String("periods", "", "recovery: a-b, net periods of the one -state payer half no longer listed in it")
+	to := fs.String("to", "", "the output's key, 33-byte hex (default: the station's key under \"bflow sweep <first input>\")")
+	feePerKB := fs.Uint64("fee-per-kb", 100, "fee, sat per 1000 bytes (at least 1)")
+	minConf := fs.Uint("min-conf", 1, "confirmations a token needs (at least 1)")
+	logPath := fs.String("log", "", "the sweep log, appended and synced before each submit (default: bflow-sweep.log beside the first -state)")
 	dry := fs.Bool("dry-run", false, "build and sign, print, do not submit")
 	every := fs.Duration("every", 0, "sweep again at this interval until stopped (0: once)")
 	mine := fs.Bool("lab-mine", false, "LAB ONLY: mine a block after the sweep (synthetic lab chain only)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if len(states) == 0 {
+	switch {
+	case len(states) == 0:
 		say("-state is required")
 		return 2
+	case *feePerKB < sweep.MinFeePerKB:
+		say("-fee-per-kb is at least %d", sweep.MinFeePerKB)
+		return 2
+	case *minConf < 1 || *minConf > 1<<20:
+		say("-min-conf is at least 1")
+		return 2
+	case *periods != "" && len(states) != 1:
+		say("-periods takes one -state")
+		return 2
+	case *periods == "" && len(txids) > 0:
+		say("-txid needs -periods")
+		return 2
+	}
+	var pa, pb uint64
+	if *periods != "" {
+		a, b, ok := strings.Cut(*periods, "-")
+		var e1, e2 error
+		pa, e1 = strconv.ParseUint(a, 10, 64)
+		pb, e2 = strconv.ParseUint(b, 10, 64)
+		if !ok || e1 != nil || e2 != nil || pa == 0 || pb < pa || pb-pa >= 4096 {
+			say("-periods a-b: 1 <= a <= b, at most 4096 periods")
+			return 2
+		}
 	}
 	d, err := station.LoadDeriver(*keyFile, *labKey)
 	if err != nil {
@@ -86,45 +125,62 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 			return 2
 		}
 	}
+	if *logPath == "" {
+		*logPath = filepath.Join(filepath.Dir(states[0]), "bflow-sweep.log")
+	}
 	client, err := labchain.NewClient(*chainAddr)
 	if err != nil {
 		say("%v", err)
 		return 2
 	}
 	sigbackend.InstallBest()
-	once := func() int {
-		var refs []station.TokenRef
-		for _, p := range states {
-			r, err := station.Tokens(p)
+	if *periods != "" && len(txids) == 0 {
+		for n := pa; n <= pb; n++ {
+			keyID, payer, err := station.NetTokenKey(states[0], n)
 			if err != nil {
-				say("%s: %v", p, err)
+				say("%v", err)
 				return 1
 			}
-			refs = append(refs, r...)
+			pk, _ := keys.ParsePubKeyHex(payer)
+			pub, err := d.DerivePublicKey(keyID, keys.Other(pk), true)
+			if err != nil {
+				say("%v", err)
+				return 1
+			}
+			_, _ = fmt.Fprintf(out, "%d %s %s\n", n, keyID, keys.PubKeyHex(pub))
+		}
+		return 0
+	}
+	once := func() int {
+		var refs []station.TokenRef
+		if *periods != "" {
+			for n := pa; n <= pb; n++ {
+				keyID, payer, err := station.NetTokenKey(states[0], n)
+				if err != nil {
+					say("%v", err)
+					return 1
+				}
+				for _, id := range txids {
+					refs = append(refs, station.TokenRef{Txid: id, KeyID: keyID, Payer: payer, Kind: "net", Period: n})
+				}
+			}
+		} else {
+			for _, p := range states {
+				r, err := station.Tokens(p)
+				if err != nil {
+					say("%s: %v", p, err)
+					return 1
+				}
+				refs = append(refs, r...)
+			}
 		}
 		if len(refs) == 0 {
 			say("no token on file")
 			return 0
 		}
-		lock, keyID := toLock, ""
-		if lock == nil {
-			keyID = "bflow sweep " + time.Now().UTC().Format(time.RFC3339Nano)
-			pub, err := d.DerivePublicKey(keyID, keys.Anyone(), true)
-			if err != nil {
-				say("%v", err)
-				return 1
-			}
-			if lock, err = settle.P2PKH(pub); err != nil {
-				say("%v", err)
-				return 1
-			}
-		}
-		res, err := sweep.Run(ctx, client, sweep.Params{Deriver: d, Tokens: refs, To: lock, FeePerKB: *feePerKB, DryRun: *dry})
-		report := struct {
-			sweep.Result
-			KeyID string `json:"key_id,omitempty"`
-		}{res, keyID}
-		b, _ := json.Marshal(report)
+		res, err := sweep.Run(ctx, client, sweep.Params{Deriver: d, Tokens: refs, To: toLock, FeePerKB: *feePerKB,
+			MinConf: uint32(*minConf), DryRun: *dry, Log: func(r sweep.Result) error { return appendLog(*logPath, r) }})
+		b, _ := json.Marshal(res)
 		_, _ = fmt.Fprintf(out, "%s\n", b)
 		switch {
 		case errors.Is(err, sweep.ErrNothing):
@@ -155,4 +211,40 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 		case <-t.C:
 		}
 	}
+}
+
+// logLine is one sweep log entry.
+type logLine struct {
+	At     string   `json:"at"`
+	Txid   string   `json:"txid"`
+	KeyID  string   `json:"key_id,omitempty"`
+	InSat  uint64   `json:"in_sat"`
+	FeeSat uint64   `json:"fee_sat"`
+	OutSat uint64   `json:"out_sat"`
+	Raw    string   `json:"raw"`
+	Swept  []string `json:"swept"`
+}
+
+// appendLog appends r to the sweep log (made 0600; append only) and syncs
+// it, so the output's key id is on disk before the sweep is submitted.
+func appendLog(path string, r sweep.Result) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	fi, err := f.Stat()
+	if err == nil && fi.Mode().Perm()&0o077 != 0 {
+		err = fmt.Errorf("%s: mode %v, want 0600 or tighter", path, fi.Mode().Perm())
+	}
+	if err == nil {
+		b, _ := json.Marshal(logLine{At: time.Now().UTC().Format(time.RFC3339), Txid: r.Txid, KeyID: r.KeyID, InSat: r.InSat,
+			FeeSat: r.FeeSat, OutSat: r.OutSat, Raw: fmt.Sprintf("%x", r.Raw), Swept: r.Swept})
+		if _, err = f.Write(append(b, '\n')); err == nil {
+			err = f.Sync()
+		}
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }

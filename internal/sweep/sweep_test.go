@@ -133,3 +133,65 @@ func TestSweepDust(t *testing.T) {
 		t.Fatalf("dust: %v", err)
 	}
 }
+
+// TestSweepFloorConfLog: a fee rate below the floor is refused; a token
+// with fewer confirmations than MinConf waits; with no destination the
+// output pays the payee's key under DefaultKeyID of the first input; the
+// log runs before the submit, and a log that fails leaves the sweep unsent
+// (the chain does not hold it).
+func TestSweepFloorConfLog(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	a := r.net(1, 5_000, true)
+	if _, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{a}, FeePerKB: 0}); err == nil || errors.Is(err, ErrNothing) {
+		t.Fatalf("fee 0: %v", err)
+	}
+	if _, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{a}, FeePerKB: 1, MinConf: 2}); !errors.Is(err, ErrNothing) {
+		t.Fatalf("one confirmation, two wanted: %v", err)
+	}
+	if _, err := r.client.Mine(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	var logged *Result
+	failing := func(res Result) error { logged = &res; return errors.New("disk full") }
+	res, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{a}, FeePerKB: 1, MinConf: 2, Log: failing})
+	if err == nil || res.Sent || logged == nil || logged.Txid != res.Txid {
+		t.Fatalf("failed log: %+v %v", res, err)
+	}
+	id, _ := chainhash.NewHashFromHex(res.Txid)
+	if st, _ := r.client.TxStatus(ctx, *id); st.Known {
+		t.Fatal("submitted after the log failed")
+	}
+	logged = nil
+	res, err = Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{a}, FeePerKB: 1, MinConf: 2,
+		Log: func(res Result) error { logged = &res; return nil }})
+	if err != nil || !res.Sent || logged == nil || logged.Txid != res.Txid {
+		t.Fatalf("sweep: %+v %v", res, err)
+	}
+	if res.KeyID != DefaultKeyID(a.Txid, 0) {
+		t.Fatalf("key id %q", res.KeyID)
+	}
+	pub, _ := r.payee.DerivePublicKey(res.KeyID, keys.Anyone(), true)
+	want, _ := settle.P2PKH(pub)
+	tx, _ := transaction.NewTransactionFromBytes(res.Raw)
+	if !bytes.Equal(*tx.Outputs[0].LockingScript, *want) {
+		t.Fatal("the output is not at the default key")
+	}
+}
+
+// TestSweepRecovery: a token named under several candidate key ids (the
+// -periods recovery) is spent once, under the one its lock matches.
+func TestSweepRecovery(t *testing.T) {
+	r := newRig(t)
+	a := r.net(7, 4_000, true)
+	var refs []station.TokenRef
+	for p := uint64(5); p <= 9; p++ {
+		x := a
+		x.KeyID = keys.NetKeyID(r.ch, p)
+		refs = append(refs, x)
+	}
+	res, err := Run(context.Background(), r.client, Params{Deriver: r.payee, Tokens: refs, FeePerKB: 1})
+	if err != nil || res.Inputs != 1 || res.InSat != 4_000 || !res.Sent {
+		t.Fatalf("recovery: %+v %v", res, err)
+	}
+}

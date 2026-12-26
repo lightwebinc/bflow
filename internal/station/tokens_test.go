@@ -1,6 +1,7 @@
 package station
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -62,4 +63,57 @@ func TestTokensNetAndPrepay(t *testing.T) {
 	}
 	cust := filepath.Join(s.x.cfg.StateDir, s.cust.Channel().String()+".json")
 	t.Logf("customer tokens: %d", check(cust, "settlement"))
+}
+
+// TestNetTokensKept: periods the peer paid that leave the done list stay
+// on file (net_tokens) for the sweeper, bounded by maxNetTokens, oldest
+// dropped; periods this station paid or with no payment are not kept, and
+// Tokens lists every kept one under its period's key id.
+func TestNetTokensKept(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	s := l.stA.Pays
+	chID := s.Channel().String()
+	s.mu.Lock()
+	total := uint64(maxNetTokens + 3*maxNetDone)
+	for p := uint64(1); p <= total; p++ {
+		r := &netRec{Period: p, State: netSettled, Payer: "b", Sat: 10, Txid: fmt.Sprintf("%064x", p)}
+		switch p % 3 {
+		case 1:
+			r.Self = true
+		case 2:
+			r.Payer, r.Sat, r.Txid, r.State = "none", 0, "", netNone
+		}
+		s.netPutLocked(r)
+	}
+	kept := s.snap.NetTokens
+	s.snap.NetPaid = chID // any paired id: the key ids follow it
+	s.mu.Unlock()
+	// Of the periods past the done list, one in three is the peer's.
+	want := min(int(total-maxNetDone)/3, maxNetTokens)
+	if len(kept) != want || kept[len(kept)-1].Period != total-maxNetDone-((total-maxNetDone)%3) {
+		t.Fatalf("kept %d (want %d), last %+v", len(kept), want, kept[len(kept)-1])
+	}
+	for _, k := range kept {
+		if k.Period%3 != 0 {
+			t.Fatalf("kept period %d", k.Period)
+		}
+	}
+	s.mu.Lock()
+	err := s.saveLocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs, err := Tokens(s.cfg.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != want+maxNetDone/3 {
+		t.Fatalf("%d tokens listed", len(refs))
+	}
+	id, _ := keys.ParseChannelID(chID)
+	if r := refs[0]; r.KeyID != keys.NetKeyID(id, r.Period) || r.Period != kept[0].Period {
+		t.Fatalf("first: %+v", r)
+	}
 }

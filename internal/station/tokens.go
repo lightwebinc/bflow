@@ -19,14 +19,38 @@ type TokenRef struct {
 	Payer   string // the counterparty's identity key, hex
 	Sat     uint64 // the value on file (the chain's output is what is spent)
 	Kind    string // "settlement", "close" or "net"
+	Period  uint64 // a net token's period
+}
+
+// NetTokenKey is the token key id of a net-settle payer half's period
+// paid by the peer, and the peer's identity key: what bflow-sweep -periods
+// tries against a transaction named by id when the state file no longer
+// lists the period.
+func NetTokenKey(path string, period uint64) (keyID, payer string, err error) {
+	sf, err := readState(path)
+	if err != nil {
+		return "", "", err
+	}
+	c, err := contract.Decode(sf.Contract)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %v", ErrState, err)
+	}
+	if contract.Role(sf.Role) != contract.RolePayer || sf.Snap.NetPaid == "" {
+		return "", "", fmt.Errorf("%w: %s is not a paired net-settle payer half", ErrState, path)
+	}
+	paid, err := keys.ParseChannelID(sf.Snap.NetPaid)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: net_paid: %v", ErrState, err)
+	}
+	return keys.NetKeyID(paid, period), c.Parties.Payee.IdentityKey, nil
 }
 
 // Tokens lists the commitment tokens a station's state file records as paid
 // to it, without restoring the file: a payee's settlements (each commitment,
 // re-anchor and the close), and a net-settle payer half's final periods the
 // peer paid (net payments to this station, under the paired paid half's
-// channel id). A net period leaves the file once more than maxNetDone later
-// periods are final, so a sweeper reads a payer half at least that often.
+// channel id), including those kept past the recent final periods
+// (net_tokens, up to maxNetTokens).
 func Tokens(path string) ([]TokenRef, error) {
 	sf, err := readState(path)
 	if err != nil {
@@ -62,12 +86,17 @@ func Tokens(path string) ([]TokenRef, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: net_paid: %v", ErrState, err)
 		}
+		add := func(period uint64, txid string, sat uint64) {
+			out = append(out, TokenRef{Channel: ch.String(), Txid: txid, Payer: c.Parties.Payee.IdentityKey, Sat: sat, Kind: "net",
+				KeyID: keys.NetKeyID(paid, period), Period: period})
+		}
+		for _, t := range sf.Snap.NetTokens {
+			add(t.Period, t.Txid, t.Sat)
+		}
 		for _, r := range sf.Snap.NetDone {
-			if r == nil || r.Self || r.Payer == "none" || r.State != netSettled || r.Txid == "" || r.Sat == 0 {
-				continue
+			if r.tokenToSelf() {
+				add(r.Period, r.Txid, r.Sat)
 			}
-			out = append(out, TokenRef{Channel: ch.String(), Txid: r.Txid, Payer: c.Parties.Payee.IdentityKey, Sat: r.Sat, Kind: "net",
-				KeyID: keys.NetKeyID(paid, r.Period)})
 		}
 	}
 	return out, nil
