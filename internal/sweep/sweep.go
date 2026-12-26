@@ -38,6 +38,13 @@ type Chain interface {
 // are left for a later sweep.
 const Dust = 20
 
+// InputBytes is the most a token input adds to a signed sweep (measured:
+// 112 to 114 bytes, the PushDrop unlock with one signature), rounded up.
+const InputBytes = 115
+
+// inputFee is the fee one token input adds at perKB, rounded up.
+func inputFee(perKB uint64) uint64 { return (InputBytes*perKB + 999) / 1000 }
+
 // ErrNothing: no token named can be swept now.
 var ErrNothing = errors.New("sweep: nothing to sweep")
 
@@ -100,6 +107,22 @@ type Result struct {
 	Sent   bool     `json:"sent"`
 	Skips  []Skip   `json:"skips,omitempty"`
 	Swept  []string `json:"swept,omitempty"` // "<txid>:0" of each token spent
+	// MaxFeePerKB, when the inputs do not cover the fee and dust, is the
+	// highest rate at which they would sweep alone (0: none).
+	MaxFeePerKB uint64 `json:"max_fee_per_kb,omitempty"`
+}
+
+// maxRate is the highest perKB at which size bytes spending in sat leave
+// at least Dust (0 when none).
+func maxRate(in, size uint64) uint64 {
+	if in < Dust || size == 0 {
+		return 0
+	}
+	r := (in - Dust) * 1000 / size // fee (size*r+999)/1000 <= in-Dust
+	if r > MaxFeePerKB {
+		r = MaxFeePerKB
+	}
+	return r
 }
 
 // Run sweeps p.Tokens: each is fetched (mined, at least one
@@ -176,6 +199,14 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 		if res.InSat+sat > contract.MaxMoneySat {
 			return Result{}, errors.New("sweep: inputs above the money supply")
 		}
+		if sat <= inputFee(p.FeePerKB) {
+			// Spending it would lower the output: keep it, unspent and the
+			// payee's, for a sweep at a lower rate (R289). A zero-owed close
+			// token (21 sat) is held only from 174 sat/kB.
+			tx.Inputs = tx.Inputs[:len(tx.Inputs)-1]
+			skip(t, fmt.Sprintf("held: %d sat is not above its input fee at %d sat/kB; sweep at a lower rate", sat, p.FeePerKB))
+			continue
+		}
 		res.InSat += sat
 		seen[t.Txid] = true
 		ins, idx = append(ins, in), append(idx, i)
@@ -211,7 +242,8 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 		res.FeeSat = fee
 		if res.FeeSat > math.MaxUint64-Dust || res.InSat < res.FeeSat+Dust {
 			res.Swept = nil
-			return res, fmt.Errorf("%w: %d sat in, fee %d, dust %d", ErrNothing, res.InSat, res.FeeSat, Dust)
+			res.MaxFeePerKB = maxRate(res.InSat, size)
+			return res, fmt.Errorf("%w: %d sat in, fee %d, dust %d; these sweep at up to %d sat/kB, or with later tokens", ErrNothing, res.InSat, res.FeeSat, Dust, res.MaxFeePerKB)
 		}
 		res.OutSat = res.InSat - res.FeeSat
 		tx.Outputs[0].Satoshis = res.OutSat

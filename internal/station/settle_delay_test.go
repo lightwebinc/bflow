@@ -103,6 +103,32 @@ func TestSettleDelayWaitsForTheRecord(t *testing.T) {
 		}
 	})
 
+	// R290: the payee's record for period n+1 lands before its record for
+	// n. The n+1 reading reports past n's end, but it is not n's record, so
+	// it must not end the settle wait for n.
+	t.Run("next period does not end the wait", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t, nil)
+		r.qcfg.Policy.SettleDelay = 30 * time.Second
+		r.start()
+		r.latePeriod(1, 2_000_000, lag)
+		_, pe, _ := summary.PeriodBounds(r.payer.Contract(), 2)
+		r.ingestSide("payer", 2, 2_000_000)
+		r.clock.Set(pe.Add(3 * time.Second))
+		r.ingestSide("payee", 3, 1_000_000)
+		r.step()
+		if got := r.payee().Info().Reconciled; got != 1 {
+			t.Fatalf("a period 3 reading ended the wait for period 2 (reconciled %d)", got)
+		}
+		r.clock.Set(pe.Add(lag))
+		r.ingestSide("payee", 2, 2_000_000)
+		r.clock.Set(pe.Add(lag + time.Second))
+		r.step()
+		if qi := r.payee().Info(); qi.Reconciled != 2 {
+			t.Fatalf("period 2 with its record in: %+v", qi)
+		}
+	})
+
 	t.Run("missing past the delay", func(t *testing.T) {
 		t.Parallel()
 		r := newRig(t, nil)

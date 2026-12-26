@@ -163,7 +163,12 @@ type Meter struct {
 	// (accepted or stale), never past now plus one period: how far the
 	// source has reported.
 	latestEnd time.Time
-	now       func() time.Time
+	// reached holds each open period n (above closed) for which an
+	// in-channel reading of that period ends at the period's own end: the
+	// source has reported through it. A reading of a later period does not
+	// mark an earlier one (R290). Pruned on Close; bounded by maxAhead.
+	reached map[uint64]struct{}
+	now     func() time.Time
 }
 
 // New returns a Meter for c.
@@ -218,6 +223,15 @@ func (m *Meter) Stats() Stats { return m.stats }
 // move it, so it cannot pin it and silence the settle delay.
 func (m *Meter) LatestEnd() time.Time { return m.latestEnd }
 
+// Reached reports whether the source has reported through period n: an
+// in-channel reading assigned to n itself ends at n's end. Unlike
+// LatestEnd, a reading for period n+1 does not reach n, so it cannot end
+// the settle wait for n early (R290).
+func (m *Meter) Reached(n uint64) bool {
+	_, ok := m.reached[n]
+	return ok
+}
+
 // Closed is the last closed period (0 before the first).
 func (m *Meter) Closed() uint64 { return m.closed }
 
@@ -249,6 +263,7 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 		return false, nil
 	}
 	n, inChannel := summary.PeriodOf(m.c, r.PeriodEnd)
+	raw := n
 	if inChannel && n <= m.closed {
 		// Late: its volume lands in the open period (cumulatives carry it).
 		n = m.closed + 1
@@ -265,6 +280,14 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 		}
 		if end.After(m.latestEnd) {
 			m.latestEnd = end
+		}
+		if raw > m.closed {
+			if _, pe, err := summary.PeriodBounds(m.c, raw); err == nil && !end.Before(pe) {
+				if m.reached == nil {
+					m.reached = make(map[uint64]struct{})
+				}
+				m.reached[raw] = struct{}{}
+			}
 		}
 	}
 	used := false
@@ -463,6 +486,11 @@ func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
 		}
 		copy(st.emitted, st.local)
 		out = append(out, l)
+	}
+	for q := range m.reached {
+		if q <= n {
+			delete(m.reached, q)
+		}
 	}
 	m.closed = n
 	return out, nil

@@ -312,7 +312,7 @@ the neighbor paid after they leave its recent final periods
 | `-chain` | `127.0.0.1:18332` | the lab chain |
 | `-state` | none | a state file; repeatable |
 | `-to` | the default key | the output's key, 33-byte hex. Default: the station's own key under key id `"bflow sweep <txid>:<vout>"` of the sweep's first input, counterparty anyone: found again from the sweep transaction |
-| `-fee-per-kb` | `100` | fee in sat per 1000 bytes of the signed transaction; 1 to 100000 (a fee that would overflow is refused) |
+| `-fee-per-kb` | `100` | fee in sat per 1000 bytes of the signed transaction; 1 to 100000 (a fee that would overflow is refused); a token not above its own input fee (about 115 bytes) is held, and a sweep short of fee plus dust reports `max_fee_per_kb` |
 | `-min-conf` | `1` | confirmations a token needs; at least 1 |
 | `-log` | `bflow-sweep.log` beside the first `-state` | the sweep log: mode 0600 (looser is refused), one JSON line per sweep (`txid`, `key_id`, amounts, `raw`, `swept`), appended and synced before the sweep is submitted |
 | `-periods a-b` | none | recovery, with one payer-half `-state`: net periods its file no longer lists. With `-txid` (repeatable) each period's key id is tried on output 0 of each transaction; without, each period's token key is printed (`<period> <key id> <key>`) to find the transactions by |

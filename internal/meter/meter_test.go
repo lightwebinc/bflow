@@ -415,3 +415,33 @@ func TestLatestEndInChannelClamped(t *testing.T) {
 		t.Fatalf("LatestEnd %s after a far reading, want clamped to %s", got, lim)
 	}
 }
+
+// TestReachedOnlyByOwnPeriod (R290): a reading of period n+1 does not reach
+// period n; a reading of n ending at n's end does; Close prunes it.
+func TestReachedOnlyByOwnPeriod(t *testing.T) {
+	c := usageContract()
+	m, err := New(Config{Contract: c, Now: func() time.Time { return c.Start().Add(time.Hour) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, e1, _ := summary.PeriodBounds(c, 1)
+	_, e2, _ := summary.PeriodBounds(c, 2)
+	if _, err := m.Ingest(Reading{RecordID: "r2", PeriodStart: e1, PeriodEnd: e2}); err != nil {
+		t.Fatal(err)
+	}
+	if m.Reached(1) || !m.Reached(2) {
+		t.Fatalf("after a period 2 reading: reached(1)=%v reached(2)=%v", m.Reached(1), m.Reached(2))
+	}
+	if _, err := m.Ingest(Reading{RecordID: "r1", PeriodStart: e1.Add(-time.Second), PeriodEnd: e1}); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Reached(1) {
+		t.Fatal("period 1 reading did not reach period 1")
+	}
+	if _, err := m.Close(1); err != nil {
+		t.Fatal(err)
+	}
+	if m.Reached(1) || !m.Reached(2) {
+		t.Fatal("close did not prune period 1 only")
+	}
+}
