@@ -131,8 +131,17 @@ type Policy struct {
 	SubjectAllowed func(c *contract.Contract, subject string) bool
 
 	// Both.
-	Grace           time.Duration // a period closes at its end plus Grace (default 2s)
-	MineOnBroadcast bool          // lab: mine confirmation_depth blocks after each broadcast (net: at least 6)
+	Grace time.Duration // a period closes at its end plus Grace (default 2s)
+	// CatchUpPeriods: at most this many periods are closed and signed in
+	// one step (default DefaultCatchUpPeriods), or StepInterval's periods
+	// plus one when that is more (so a backlog always shrinks), so a
+	// station started long after its window opened catches up over several
+	// steps and its handlers are not held off for the whole catch-up.
+	CatchUpPeriods int
+	// StepInterval: how often the station is stepped (its daemon's step),
+	// for the bound above; 0 when unknown.
+	StepInterval    time.Duration
+	MineOnBroadcast bool // lab: mine confirmation_depth blocks after each broadcast (net: at least 6)
 }
 
 // DefaultReanchorCapPct is Policy.ReanchorCapPct's default.
@@ -186,6 +195,9 @@ func (p *Policy) defaults(c *contract.Contract) {
 	}
 	if p.Grace <= 0 {
 		p.Grace = 2 * time.Second
+	}
+	if p.CatchUpPeriods <= 0 {
+		p.CatchUpPeriods = DefaultCatchUpPeriods
 	}
 	if c != nil {
 		if p.HeadroomPeriods == 0 {
@@ -329,6 +341,18 @@ type Station struct {
 	pendingSeen bool
 	// behindSteps counts consecutive steps taken while behind (payer).
 	behindSteps int
+	// peerHigh: the highest period of a METER_SUMMARY the peer sent (it
+	// has closed that far). sentThrough: this side's summaries are sent on
+	// this connection through it. A summary goes out only up to
+	// sendLimitLocked, inside what the peer keeps, the rest as the peer
+	// moves (flushOwnLocked). In memory: a restart or a new link starts
+	// from the last reconciled period.
+	peerHigh, sentThrough uint64
+	// resendAt, stalled: the reconciled period at the last step, and
+	// whether it did not move then (an unreconciled own summary is sent
+	// again at the second such step).
+	resendAt uint64
+	stalled  bool
 	// reSent: payer, when the re-anchor's message on file was last sent.
 	reSent time.Time
 	// watchSent: payee, when the re-anchor settlement being followed to
@@ -932,6 +956,7 @@ func (s *Station) attachLocked(c *lane.Conn) bool {
 	}
 	s.conn = c
 	s.behindSteps = 0 // a new link: the step hold starts again
+	s.sentThrough = 0 // nothing sent on it yet (flushOwnLocked)
 	return true
 }
 
@@ -1099,15 +1124,84 @@ func (s *Station) Ingest(r meter.Reading) (bool, error) {
 	return ok, nil
 }
 
+// DefaultCatchUpPeriods is how many periods one step closes at most when
+// steps come at least as often as periods end. Each closed period is
+// closed on the meter, signed and sent under the station's lock: one step
+// of 64 measured about 1 s per side under the race detector on the lab
+// build host (TestCatchUpStepTime), a fraction of that without it, against
+// a 1 s daemon step and minute-long periods. It does not limit
+// reconciliation: summaries are sent only as far ahead as the peer keeps
+// (maxPeerAhead), the rest as it moves.
+const DefaultCatchUpPeriods = 64
+
+// maxPeerAhead is how far past its last reconciled period a station keeps
+// the peer's METER_SUMMARY; one further ahead is dropped (said). A side
+// sends its own summaries only that far past what the peer has closed or
+// it has reconciled (sendLimitLocked), so none it sends is dropped.
+const maxPeerAhead = 64
+
+// closeBoundLocked is how many periods this step may close: the policy's
+// bound, or the periods ended in one step interval plus one when that is
+// more, so the backlog always shrinks.
+func (s *Station) closeBoundLocked() int {
+	limit := s.cfg.Policy.CatchUpPeriods
+	if limit <= 0 {
+		limit = DefaultCatchUpPeriods
+	}
+	iv := time.Duration(s.c.Settlement.IntervalSec) * time.Second
+	if st := s.cfg.Policy.StepInterval; st > 0 && iv > 0 {
+		if per := int(min((st+iv-1)/iv, 1<<20)) + 1; per > limit {
+			limit = per
+		}
+	}
+	return limit
+}
+
+// sendLimitLocked is the last period whose summary this side sends now.
+// The peer keeps one up to maxPeerAhead past its last reconciled period,
+// which is at least the lesser of what it has closed (at least peerHigh)
+// and what this side has sent it: so sending up to peerHigh (or this
+// side's own reconciled period) plus maxPeerAhead is always kept.
+func (s *Station) sendLimitLocked() uint64 {
+	return satAdd(max(s.peerHigh, s.rec.Last()), maxPeerAhead)
+}
+
+// flushOwnLocked sends this side's closed summaries not yet sent on this
+// connection, up to sendLimitLocked.
+func (s *Station) flushOwnLocked() {
+	if s.conn == nil {
+		return
+	}
+	from := max(s.sentThrough, s.rec.Last()) + 1
+	for n := from; n <= min(s.m.Closed(), s.sendLimitLocked()); n++ {
+		raw, ok := s.snap.Own[n]
+		if !ok {
+			continue
+		}
+		e, err := lane.Decode(raw, 0)
+		if err != nil || s.sendLocked(lane.TypeMeterSummary, e.Body) != nil {
+			return
+		}
+		s.sentThrough = n
+	}
+}
+
 // closePeriodsLocked closes every period whose end plus grace has passed,
-// sends this side's signed METER_SUMMARY for each, and reconciles what it
-// can.
+// at most closeBoundLocked of them in one step (the rest in later steps),
+// sends this side's signed METER_SUMMARY for each, reconciles what it can,
+// and sends again what the peer has not reconciled.
 func (s *Station) closePeriodsLocked(ctx context.Context) {
 	now := s.now()
-	for {
+	limit := s.closeBoundLocked()
+	defer s.resendAheadLocked()
+	for closed := 0; ; closed++ {
 		n := s.m.Closed() + 1
 		_, end, err := summary.PeriodBounds(s.c, n)
 		if err != nil || now.Before(end.Add(s.cfg.Policy.Grace)) || !end.Before(s.c.End().Add(time.Second)) {
+			return
+		}
+		if closed >= limit {
+			s.logOnceLocked("catch up", "catch_up", "periods due since period %d: closing at most %d a step", n, limit)
 			return
 		}
 		leaves, err := s.m.Close(n)
@@ -1155,8 +1249,12 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		if s.role == contract.RolePayee {
 			s.teeLocked(teeEnv, raw)
 		}
-		if s.conn != nil && s.conn.Send(env) == nil {
+		// Sent now unless it is further ahead than the peer keeps (then
+		// flushOwnLocked sends it as the peer moves; this side cannot
+		// reconcile it before, the peer's own for it not being here).
+		if s.conn != nil && n <= s.sendLimitLocked() && s.conn.Send(env) == nil {
 			s.sent++
+			s.sentThrough = max(s.sentThrough, n)
 		}
 		primary := uint64(0)
 		for _, d := range ms.Directions {
@@ -1165,6 +1263,28 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		s.logLocked("meter_summary", "period %d closed: %d leaves, %d primary units", n, len(leaves), primary)
 		s.reconcileLocked(ctx)
 	}
+}
+
+// resendAheadLocked sends what this side holds back (flushOwnLocked) and,
+// when reconciliation has not moved for two steps with own summaries
+// unreconciled, sends those again from the first (one may have been lost),
+// so none is waited for until a reconnect. The peer ignores one it holds
+// or has reconciled.
+func (s *Station) resendAheadLocked() {
+	last := s.rec.Last()
+	switch {
+	case s.m.Closed() <= last || s.conn == nil:
+		s.stalled = false
+	case s.resendAt != last:
+		s.stalled = false
+	case !s.stalled:
+		s.stalled = true
+	default:
+		s.stalled = false
+		s.sentThrough = last // send them all again
+	}
+	s.resendAt = last
+	s.flushOwnLocked()
 }
 
 // onPeerSummaryLocked stores the peer's signed METER_SUMMARY.
@@ -1178,8 +1298,14 @@ func (s *Station) onPeerSummaryLocked(ctx context.Context, e *lane.Envelope, raw
 	switch {
 	case ms.Seq <= last:
 		return // already reconciled (a resend)
-	case ms.Seq > last+uint64(meter.DefaultMaxAhead)+4:
-		s.logLocked("lane_refused", "meter summary for period %d, reconciled through %d", ms.Seq, last)
+	case !s.inWindowLocked(ms.Seq):
+		s.logOnceLocked("peer period out of window", "lane_refused", "meter summary for period %d, outside the contract's window", ms.Seq)
+		return
+	case ms.Seq > satAdd(last, maxPeerAhead):
+		// Too far ahead to keep: the peer sends it again once this side
+		// has caught up (resendAheadLocked).
+		s.logOnceLocked(fmt.Sprintf("peer ahead %d", last), "lane_refused",
+			"meter summary for period %d, reconciled through %d: kept up to %d ahead, sent again later", ms.Seq, last, maxPeerAhead)
 		return
 	}
 	if _, ok := s.snap.Peer[ms.Seq]; ok {
@@ -1189,7 +1315,22 @@ func (s *Station) onPeerSummaryLocked(ctx context.Context, e *lane.Envelope, raw
 	if s.role == contract.RolePayee {
 		s.teeLocked(teeEnv, raw)
 	}
+	if ms.Seq > s.peerHigh {
+		// Kept, so inside the window and at most maxPeerAhead past this
+		// side's reconciled period: the peer has closed this far.
+		s.peerHigh = ms.Seq
+		defer s.flushOwnLocked()
+	}
 	s.reconcileLocked(ctx)
+}
+
+// inWindowLocked reports whether period n is one of the contract's.
+func (s *Station) inWindowLocked(n uint64) bool {
+	if n == 0 {
+		return false
+	}
+	_, end, err := summary.PeriodBounds(s.c, n)
+	return err == nil && end.Before(s.c.End().Add(time.Second))
 }
 
 // reconcileSides runs the reconciler on two signed envelopes.

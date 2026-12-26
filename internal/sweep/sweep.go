@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -59,6 +61,20 @@ type Params struct {
 // MinFeePerKB is the least fee rate a sweep takes.
 const MinFeePerKB = 1
 
+// feeFor is the fee on size bytes at perKB sat per 1000 bytes, rounded up,
+// refused when it overflows.
+func feeFor(size, perKB uint64) (uint64, error) {
+	hi, lo := bits.Mul64(size, perKB)
+	if hi != 0 || lo > math.MaxUint64-999 {
+		return 0, fmt.Errorf("sweep: fee on %d bytes at %d sat/kB overflows", size, perKB)
+	}
+	return (lo + 999) / 1000, nil
+}
+
+// MaxFeePerKB is the most: a thousand times the default rate, far above
+// any rate a miner asks, so a mistyped rate cannot spend the tokens on fee.
+const MaxFeePerKB = 100_000
+
 // DefaultKeyID is the key id of a sweep's own output when no destination
 // is given: "bflow sweep <txid>:<vout>" of its first input.
 func DefaultKeyID(firstTxid string, vout uint32) string {
@@ -99,8 +115,8 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	if p.Deriver == nil || ch == nil {
 		return res, errors.New("sweep: deriver and chain are required")
 	}
-	if p.FeePerKB < MinFeePerKB {
-		return res, fmt.Errorf("sweep: fee rate %d sat/kB, at least %d", p.FeePerKB, MinFeePerKB)
+	if p.FeePerKB < MinFeePerKB || p.FeePerKB > MaxFeePerKB {
+		return res, fmt.Errorf("sweep: fee rate %d sat/kB, want %d to %d", p.FeePerKB, MinFeePerKB, MaxFeePerKB)
 	}
 	minConf := max(p.MinConf, 1)
 	tx := transaction.NewTransaction()
@@ -188,8 +204,12 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 			return Result{}, err
 		}
 		size := uint64(len(tx.Bytes())) + uint64(len(ins)) // a DER signature can grow by a byte
-		res.FeeSat = (size*p.FeePerKB + 999) / 1000
-		if res.InSat < res.FeeSat+Dust {
+		fee, err := feeFor(size, p.FeePerKB)
+		if err != nil {
+			return Result{}, err
+		}
+		res.FeeSat = fee
+		if res.FeeSat > math.MaxUint64-Dust || res.InSat < res.FeeSat+Dust {
 			res.Swept = nil
 			return res, fmt.Errorf("%w: %d sat in, fee %d, dust %d", ErrNothing, res.InSat, res.FeeSat, Dust)
 		}

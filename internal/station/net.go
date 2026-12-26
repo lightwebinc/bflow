@@ -800,6 +800,11 @@ func (s *Station) netPutLocked(rec *netRec) {
 				}
 			}
 			if n := len(s.snap.NetTokens); n > maxNetTokens {
+				// Each token dropped is said once, with what recovers it.
+				for _, d := range s.snap.NetTokens[:n-maxNetTokens] {
+					s.logLocked("net_token_dropped", "period %d: token %s:0 (%d sat) dropped from net_tokens (cap %d): bflow-sweep -periods recovers it",
+						d.Period, d.Txid, d.Sat, maxNetTokens)
+				}
 				s.snap.NetTokens = s.snap.NetTokens[n-maxNetTokens:]
 			}
 			s.snap.NetDone = s.snap.NetDone[cut:]

@@ -757,3 +757,36 @@ func TestStationCloseCommand(t *testing.T) {
 		t.Fatalf("loose token at start: exit %d %s", code, log.String())
 	}
 }
+
+// TestCloseTokenFile: the token is read from the file opened, never through
+// a symbolic link, and only from a regular file of this user's, 0600.
+func TestCloseTokenFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "host.json")
+	tok, err := closeToken(cfg, true)
+	if err != nil || len(tok) != 64 {
+		t.Fatalf("made: %q %v", tok, err)
+	}
+	if again, err := closeToken(cfg, true); err != nil || again != tok {
+		t.Fatalf("kept: %q %v", again, err)
+	}
+	// A link to a good token file is refused, made or read.
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(cfg+".token", link+".token"); err != nil {
+		t.Fatal(err)
+	}
+	for _, create := range []bool{false, true} {
+		if _, err := closeToken(link, create); err == nil {
+			t.Fatalf("create %v: a symbolic link was followed", create)
+		}
+	}
+	// A directory is not a token file.
+	dcfg := filepath.Join(dir, "d.json")
+	if err := os.Mkdir(dcfg+".token", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := closeToken(dcfg, false); err == nil || !strings.Contains(err.Error(), "regular") {
+		t.Fatalf("directory: %v", err)
+	}
+}

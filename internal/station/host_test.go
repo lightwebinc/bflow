@@ -1098,13 +1098,18 @@ func TestHostRunLoop(t *testing.T) {
 		done <- h.Run(ctx, time.Millisecond, func(err error) { t.Error(err) })
 	}()
 	// The loop has stepped once the unpaired link says why (no wall-clock
-	// bound: the run's own deadline is the limit).
+	// bound of its own: the run's deadline, less quiesceMargin, is the limit).
+	deadline, limited := t.Deadline()
+	deadline = deadline.Add(-quiesceMargin)
 	for {
 		if v := h.Neighbors(); len(v) == 1 && v[0].LastErr != "" {
 			if !strings.Contains(v[0].LastErr, "no payer half") {
 				t.Fatalf("an unpaired link: %+v", v)
 			}
 			break
+		}
+		if limited && time.Now().After(deadline) {
+			t.Fatalf("the loop did not step %s before the run's deadline: %+v", quiesceMargin, h.Neighbors())
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -1477,5 +1482,43 @@ func TestHostCloseNeighbor(t *testing.T) {
 	}
 	if s.custPaid().Info().Closed {
 		t.Fatal("the customer's channel closed with P1's link")
+	}
+}
+
+// TestHostCloseWaitHonorsContext: a close waiting for a step lock (the
+// host's, then the neighbor's) gives up when its context ends, holding
+// neither lock.
+func TestHostCloseWaitHonorsContext(t *testing.T) {
+	t.Parallel()
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	h, err := NewHost(context.Background(), HostConfig{
+		Payee:     Config{Deriver: keys.LabDeriver("wait self"), Schedules: map[string]*summary.Schedule{ref: ex}, Chain: &labchain.Client{}},
+		Neighbors: []Neighbor{{Name: "a", Key: keys.LabDeriver("wait a").IdentityKey(), Relation: RelationPeer}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	n := h.byName["a"]
+	for _, held := range []*sync.Mutex{&h.stepMu, &n.stepMu} {
+		held.Lock()
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		t0 := time.Now()
+		err := h.CloseNeighbor(ctx, "a", "")
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(t0) > 10*time.Second {
+			t.Fatalf("close waiting on a held lock: %v after %s", err, time.Since(t0))
+		}
+		held.Unlock()
+		if !h.stepMu.TryLock() || !n.stepMu.TryLock() {
+			t.Fatal("a lock was left held")
+		}
+		n.stepMu.Unlock()
+		h.stepMu.Unlock()
+	}
+	// Free, the close takes both locks and says the link is not paired.
+	if err := h.CloseNeighbor(context.Background(), "a", ""); !errors.Is(err, ErrNotYet) {
+		t.Fatalf("unpaired close: %v", err)
 	}
 }

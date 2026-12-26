@@ -146,6 +146,9 @@ func TestSweepFloorConfLog(t *testing.T) {
 	if _, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{a}, FeePerKB: 0}); err == nil || errors.Is(err, ErrNothing) {
 		t.Fatalf("fee 0: %v", err)
 	}
+	if _, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{a}, FeePerKB: MaxFeePerKB + 1}); err == nil || errors.Is(err, ErrNothing) {
+		t.Fatalf("fee above the bound: %v", err)
+	}
 	if _, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{a}, FeePerKB: 1, MinConf: 2}); !errors.Is(err, ErrNothing) {
 		t.Fatalf("one confirmation, two wanted: %v", err)
 	}
@@ -193,5 +196,20 @@ func TestSweepRecovery(t *testing.T) {
 	res, err := Run(context.Background(), r.client, Params{Deriver: r.payee, Tokens: refs, FeePerKB: 1})
 	if err != nil || res.Inputs != 1 || res.InSat != 4_000 || !res.Sent {
 		t.Fatalf("recovery: %+v %v", res, err)
+	}
+}
+
+// TestFeeForOverflow: the fee's multiply is checked.
+func TestFeeForOverflow(t *testing.T) {
+	if f, err := feeFor(250, 100); err != nil || f != 25 {
+		t.Fatalf("250 bytes at 100: %d %v", f, err)
+	}
+	if f, err := feeFor(1, 1); err != nil || f != 1 {
+		t.Fatalf("rounds up: %d %v", f, err)
+	}
+	for _, c := range [][2]uint64{{1 << 40, 1 << 30}, {^uint64(0), 1}, {^uint64(0) - 500, 1}} {
+		if _, err := feeFor(c[0], c[1]); err == nil {
+			t.Errorf("%d bytes at %d: no overflow error", c[0], c[1])
+		}
 	}
 }
