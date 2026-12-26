@@ -157,6 +157,9 @@ type Meter struct {
 	seenHead int
 	closed   uint64
 	stats    Stats
+	// latestEnd is the latest period_end of any reading taken (accepted,
+	// stale or before the channel): how far the source has reported.
+	latestEnd time.Time
 }
 
 // New returns a Meter for c.
@@ -200,6 +203,11 @@ func New(cfg Config) (*Meter, error) {
 // Stats returns the counters.
 func (m *Meter) Stats() Stats { return m.stats }
 
+// LatestEnd is the latest period_end of any reading the meter has taken
+// (zero before the first): the source has reported up to it, so a period
+// ending at or before it has its record here.
+func (m *Meter) LatestEnd() time.Time { return m.latestEnd }
+
 // Closed is the last closed period (0 before the first).
 func (m *Meter) Closed() uint64 { return m.closed }
 
@@ -240,6 +248,9 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 		return false, fmt.Errorf("%w: period %d is more than %d past the open period", ErrReading, n, m.maxAhead)
 	}
 	m.remember(r.RecordID)
+	if r.PeriodEnd.After(m.latestEnd) {
+		m.latestEnd = r.PeriodEnd
+	}
 	used := false
 	for _, s := range r.Leaves {
 		ok, err := m.sample(r, s, n, inChannel)
