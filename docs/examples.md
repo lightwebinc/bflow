@@ -35,7 +35,7 @@ if any fails (about 10 seconds):
 
 ```text
 main channel 8700d1d19a811722 (bound mode, usage-v1, prepay; payer 02540319a515c4f9, payee 0289957849c4fe6d)
-  paid 32780 sat in 5 on-chain settlements for a reconciled floor of 26498 sat; prepaid headroom left at close: 6282 sat ...
+  paid 26498 sat in 4 on-chain settlements for a reconciled floor of 26498 sat; prepaid headroom left at close: 0 sat ...
 
 main channel, per period (bytes are delivered egress; sat at the LABELED EXAMPLE rate of 1 sat per 1,000 egress bytes)
   n      payee      payer div bp flag    floor     best     owed gate@end   gate@after leg stl
@@ -49,7 +49,7 @@ invariants
   ok   contract propose/reject/accept     first proposal rejected with a counter pinning the payee's schedule; counter accepted
   ok   refund counter-signed first        the payee's refund signature verified before the funding transaction was broadcast
   ...
-  ok   close settlement                   seq 0xFFFFFFFF, output 0 2044 sat to the payee's derived close key, txid fb397a70864df7f4, SPV verified; 5 settlements, no output 0 key reused
+  ok   close settlement                   seq 0xFFFFFFFF, output 0 5827 sat to the payee's derived close key, txid b4ca80c1cdc71bbe, SPV verified; 4 settlements, no output 0 key reused
   ...
   ok   gate closed                        feed: closed/dropped; the verify-only agent verified the close commitment and reads closed/dropped
   ...
@@ -57,7 +57,7 @@ invariants
   ok   sovereign net transactions agreed  6 of 6 periods: 1 net transactions, the same txid and height on both stations, each settled to a fresh key; 5 periods paid nothing (netted to zero, or a change below the 546 sat minimum carried forward)
   ok   sovereign net payments sum         net payments through period 6 sum to -538 sat A to B, the reconciled difference is -538 sat
 
-RESULT: PASS (37 of 39 invariants held)
+RESULT: PASS (39 of 39 invariants held)
 ```
 
 From period 8 the simulation's payer withholds commitments. Once its
@@ -319,7 +319,7 @@ make docker-smoke     # runs bflow-sim in bflow:dev, the image just built
 invariants
   ok   contract propose/reject/accept     first proposal rejected with a counter pinning the payee's schedule; counter accepted
   ...
-RESULT: PASS (37 of 39 invariants held)
+RESULT: PASS (39 of 39 invariants held)
 docker-smoke: PASS (bflow:dev)
 ```
 

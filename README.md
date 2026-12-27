@@ -115,9 +115,9 @@ bflow-sim: pay-per-flow proof of concept, end to end over loopback on a syntheti
 
 main channel ebbec36e9812c7b2 (bound mode, usage-v1, prepay; payer 02540319a515c4f9, payee 0289957849c4fe6d)
   ...
-  paid 32780 sat in 5 on-chain settlements for a reconciled floor of 26498 sat; prepaid headroom left at close: 6282 sat ...
+  paid 26498 sat in 4 on-chain settlements for a reconciled floor of 26498 sat; prepaid headroom left at close: 0 sat ...
 ...
-RESULT: PASS (37 of 39 invariants held)
+RESULT: PASS (39 of 39 invariants held)
 ```
 
 [docs/examples.md](docs/examples.md) runs the payee, payer and agent as
@@ -136,12 +136,13 @@ channel by cooperative re-anchor, claims it and audits it.
 | `bflow-station` | a station with many channels: one payee lane for every neighbor, a payer half per net-settle neighbor, the net settlement step of every link each period; `-config` names a JSON host file (key, lab chain, lane, state directory, neighbors). Lab chain only; meters through the meter seam |
 | `bflow-payer` | the payer: proposes, funds legs from the lab faucet or, on a real chain, from a BRC-100 wallet, meters, reconciles, commits, verifies settlements, refunds, closes; with `-reanchor` it settles by cooperative re-anchor, with no new coin per settlement |
 | `bflow-agent` | the verify-only edge agent: follows the tee with public keys only and serves its own feed; its header source is the lab chain's or a real chain's |
-| `bflow-claim` | claims a channel for the payee: completes and broadcasts the best commitment held on the open leg, from the payee's state file, and verifies it by SPV |
+| `bflow-claim` | claims a channel for the payee: completes and broadcasts the smallest commitment held on the open leg that covers the settled floor, with a credit refund of what it pays above the floor, from the payee's state file, and verifies it by SPV |
 | `bflow-sweep` | collects the settlement commitment tokens paid to a station (payee settlements, net payments) into its wallet, lab chain |
+| `bflow-rxmeter` | a channel-mode consumer's own receive counter: a relay in front of the receiver that serves what it counted on the usage tee wire `bflow-payer -meter usage-tee:` reads ([rxmeter/README.md](rxmeter/README.md)) |
 | `bflow-audit` | holds no key: checks a channel's settlements against the chain and the summaries both parties signed, and verifies single-leaf proofs against a mined usage root |
 | `bflow-lab` | not built: a placeholder that prints what replaces it and exits 2 (`bflow-sim`) |
 
-Every flag is in [docs/configuration.md](docs/configuration.md).
+Every flag is in [docs/configuration.md](docs/configuration.md); those of `bflow-rxmeter` are in [rxmeter/README.md](rxmeter/README.md).
 
 ## Make targets
 
@@ -166,6 +167,7 @@ Modules come from the public Go module proxy. `make help` lists the targets.
 | [Examples](docs/examples.md) | runnable walkthroughs: the simulation, the daemons, the feed, a custom rate schedule, the bgateway seam test, the container, a channel on a real chain, re-anchor with claim and audit |
 | [Protocol](docs/protocol.md) | the pay-per-flow protocol as bflow builds it, and every place the proof of concept simplifies it |
 | [Seams](docs/seams.md) | the commercial seams (named, not built) and the integration seams (built) |
+| [rxmeter](rxmeter/README.md) | the consumer's receive counter: the relay, the library, its flags |
 | [Golden files](testdata/README.md) | the frozen fixtures |
 
 ## Dependencies

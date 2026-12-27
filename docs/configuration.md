@@ -78,6 +78,7 @@ feed and the tee. It holds the payee key (the claim and treasury stand-in).
 | `-state-dir` | none (memory only) | one state file per channel, `<channel id>.json`, resumed on restart. A channel whose file does not restore is logged, kept on disk and retried, never deleted |
 | `-escalations` | none | append escalation records (the durable-path seam) to this file, one canonical JSON line each |
 | `-throttle-bps` | `8333` | LABELED EXAMPLE: the feed's throttle, bytes per second (the packet rate is fixed at 10 per second) |
+| `-closed-grace` | `1h` | LABELED EXAMPLE: how long a closed channel stays listed in the feed before it is left out (`0`: the default). A consumer reads a channel the feed does not list as not funded |
 | `-lab-mine` | `true` | LAB ONLY: mine `confirmation_depth` blocks after each broadcast (coinbase: only on the synthetic lab chain, for development and tests). Off on a real chain, where setting it is refused |
 | `-settle-delay` | `30s` | how long after its end, plus `-meter-lag` periods, a period waits for the meter's record (an accepted reading covering the period's end: it starts before that end and ends at or after it; a reading wholly in the next period does not count) before it closes without it. With the record in, the period closes at its end plus the 2 s grace. Keep it above the meter path's delay (an aggregator tee scraped every 15 s): a period closed before its record is in moves that use into the next period and every period is flagged. Only the close and the summary wait; the feed is decided on the live meter. It must be at least 0 and under the contract's period (`settlement.interval_sec`): a negative value stops the command, and a channel whose period is not longer is refused. Only an in-channel reading, at most one period past now, counts as the record |
 | `-meter-lag` | `-1` (auto) | whole periods after its end the meter's source ships a period's record; a period waits this many periods plus `-settle-delay` for it. `-1`: `1` for `usage-tee`, else `0`. The 1BSV listener in channel mode (aligned and stamped) ships each period's record at the period's end plus its `-meter-grace` (10 s); listener releases before that ship it at the next period's end, and against those a lag of `0` lands every edge record after its period closed and books it into the next: each period is flagged at about 5,000 bp and every third raises a dispute. `1` is safe for both, since the wait ends as soon as the record is in. `0` suits the newer listener only while `-settle-delay` stays above its grace plus the tee path's delay. At most `3` |
@@ -162,6 +163,7 @@ The verify-only edge agent. It has no flag that loads a private key.
 | `-stale-after` | one contract period | tee silence before the gate holds; the hold lasts the contract's `stale_windows` credit windows (one for contract v3), then a funded payer is throttled, never dropped |
 | `-escalations` | none | as on the payee |
 | `-throttle-bps` | `8333` | LABELED EXAMPLE: as on the payee |
+| `-closed-grace` | `1h` | LABELED EXAMPLE: as on the payee |
 
 With `-header-source` (and `-regtest` for a private test chain) the agent
 reads the chain tip for the refund window from a real chain's header source
@@ -537,8 +539,8 @@ by label, the example schedule pinned, a fresh channel id, a 30-day term.
 
 ## Meter specs
 
-**Rollout for a usage tee (R312).** The edge runs the listener's first
-release after v0.50.0 (channel-local totals and `channel_series`) before
+**Rollout for a usage tee (R312).** The edge runs shard-listener-1bsv
+v0.51.0 or later (channel-local totals and `channel_series`) before
 any bflow reads its tee. Then upgrade payers before payees: a payee's
 `METER_SUMMARY` may carry `off_channel`, which an older payer refuses.
 
