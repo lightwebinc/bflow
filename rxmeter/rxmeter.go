@@ -9,7 +9,7 @@
 //
 // Records have the 1BSV listener's metering record shape: per-period deltas,
 // lifetime cumulatives, the meter epoch, a stable record id, the contract
-// channel stamp and the fresh mark. Periods are aligned to the Unix epoch
+// channel stamp with its channel-local cumulatives, and the fresh mark. Periods are aligned to the Unix epoch
 // (the listener's -meter-align); the first period after start or Reset is a
 // partial marked fresh, Flush emits the open period as a final partial, and
 // an idle period still emits a zero record so the payer's view is continuous.
@@ -78,9 +78,20 @@ type Record struct {
 	PeriodEnd    string                 `json:"period_end,omitempty"`
 	Classes      map[string]ClassVolume `json:"classes,omitempty"`
 	ChannelID    string                 `json:"channel_id,omitempty"`
-	Fresh        bool                   `json:"fresh,omitempty"`
-	IntervalSec  int64                  `json:"interval_sec"`
-	Seq          uint64                 `json:"seq"`
+	// ChannelBytesTotal, ChannelPacketsTotal and ChannelTxsTotal are on a
+	// stamped record only: the cumulatives over this epoch's records
+	// stamped with ChannelID (the listener's channel-local totals). The
+	// payer bills their difference; the lifetime totals above also run over
+	// unstamped records.
+	ChannelBytesTotal   *uint64 `json:"channel_bytes_total,omitempty"`
+	ChannelPacketsTotal *uint64 `json:"channel_packets_total,omitempty"`
+	ChannelTxsTotal     *uint64 `json:"channel_txs_total,omitempty"`
+	// ChannelSeries names the run of the channel-local cumulatives: a new
+	// value each time they restart at zero (a new epoch or a new channel).
+	ChannelSeries uint64 `json:"channel_series,omitempty"`
+	Fresh         bool   `json:"fresh,omitempty"`
+	IntervalSec   int64  `json:"interval_sec"`
+	Seq           uint64 `json:"seq"`
 }
 
 // Config sets up a Counter.
@@ -127,9 +138,14 @@ type Counter struct {
 	b, p, t uint64 // open period, unscaled bytes
 	tb      uint64 // cumulatives
 	tp, tt  uint64
-	recs    []Record
-	seq     uint64
-	gen     uint64
+	// chFor is the channel the channel-local cumulatives cb, cp, ct run
+	// for; they restart at zero with the epoch or a new channel.
+	chFor      string
+	cb, cp, ct uint64
+	series     uint64 // the run of cb, cp, ct: a Unix ns, rising
+	recs       []Record
+	seq        uint64
+	gen        uint64
 }
 
 // ErrConfig marks a Config the Counter refuses.
@@ -211,6 +227,7 @@ func (c *Counter) begin(now time.Time, prevEpoch int64) {
 	c.stopped = false
 	c.b, c.p, c.t, c.cls = 0, 0, 0, nil
 	c.tb, c.tp, c.tt = 0, 0, 0
+	c.chFor, c.cb, c.cp, c.ct = "", 0, 0, 0
 }
 
 // SetChannel sets the channel stamped on records closed from now on.
@@ -337,6 +354,18 @@ func (c *Counter) emit(end time.Time) {
 		RecordID:    fmt.Sprintf("rx/%s/%s/%d/%d", c.cfg.EdgeID, c.cfg.ConsumerID, c.epoch, end.UTC().UnixNano()),
 		PeriodStart: c.start.UTC().Format(time.RFC3339Nano), PeriodEnd: end.UTC().Format(time.RFC3339Nano),
 		Fresh: c.fresh, IntervalSec: int64(c.cfg.Interval / time.Second), Seq: c.seq,
+	}
+	if c.channel != "" {
+		if c.chFor != c.channel {
+			c.chFor, c.cb, c.cp, c.ct = c.channel, 0, 0, 0
+			c.series = max(uint64(max(c.cfg.Now().UnixNano(), 0)), c.series+1)
+		}
+		c.cb += b
+		c.cp += c.p
+		c.ct += c.t
+		cb, cp, ct := c.cb, c.cp, c.ct
+		r.ChannelBytesTotal, r.ChannelPacketsTotal, r.ChannelTxsTotal = &cb, &cp, &ct
+		r.ChannelSeries = c.series
 	}
 	if len(c.cls) > 0 {
 		r.Classes = make(map[string]ClassVolume, len(c.cls))

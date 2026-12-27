@@ -48,6 +48,25 @@ type UsageWire struct {
 	// ChannelID is the edge listener's stamp on a period it gated for a
 	// channel (64 hex); absent, the consumer was on the ordinary path.
 	ChannelID string `json:"channel_id,omitempty"`
+	// ChannelBytesTotal and the other Channel*Total fields are the edge
+	// listener's channel-local cumulatives, on a stamped record only: the
+	// consumer's cumulative over its records stamped with ChannelID in this
+	// Epoch. The lifetime *_total fields also run over periods off the
+	// channel; the usage tee bills from these instead and refuses a record
+	// of its channel without them (the listener's first release after
+	// v0.50.0, and rxmeter). Absent on an unstamped record.
+	ChannelBytesTotal          *uint64 `json:"channel_bytes_total,omitempty"`
+	ChannelPacketsTotal        *uint64 `json:"channel_packets_total,omitempty"`
+	ChannelTxsTotal            *uint64 `json:"channel_txs_total,omitempty"`
+	ChannelIngressBytesTotal   *uint64 `json:"channel_ingress_bytes_total,omitempty"`
+	ChannelIngressPacketsTotal *uint64 `json:"channel_ingress_packets_total,omitempty"`
+	ChannelIngressTxsTotal     *uint64 `json:"channel_ingress_txs_total,omitempty"`
+	// ChannelSeries names the run of the channel-local cumulatives: it
+	// changes whenever they restart at zero within an epoch (the listener
+	// evicted the channel's totals, or a restart kept the epoch). Map mixes
+	// it into the reading's epoch, so a new series is a new mark, never a
+	// difference from the old one. Required with the channel-local totals.
+	ChannelSeries uint64 `json:"channel_series,omitempty"`
 	// Fresh is the edge listener's mark on a consumer's first record after
 	// process start, a meter epoch change or a counter reset; absent, the
 	// record is not fresh.
@@ -292,9 +311,23 @@ func (cfg UsageRecordConfig) Map(w *UsageWire, generation uint64) (r Reading, ok
 		Subject: w.ConsumerID, Direction: leaf.DirEgress,
 		PeriodStart: start, PeriodEnd: end,
 		Units: w.Bytes, UnitsCum: w.BytesTotal,
-		Epoch: mixEpoch(uint64(w.Epoch), generation), RecordID: w.RecordID,
+		Epoch: mixSeries(mixEpoch(uint64(w.Epoch), generation), w.ChannelSeries), RecordID: w.RecordID,
 		Leaves: samples,
 	}, true, nil
+}
+
+// mixSeries folds a channel series into the meter epoch; series 0 (none)
+// leaves it as it is.
+func mixSeries(epoch, series uint64) uint64 {
+	if series == 0 {
+		return epoch
+	}
+	var b [17]byte
+	b[0] = 's'
+	binary.BigEndian.PutUint64(b[1:9], epoch)
+	binary.BigEndian.PutUint64(b[9:], series)
+	h := sha256.Sum256(b[:])
+	return binary.BigEndian.Uint64(h[:8])
 }
 
 // mixEpoch folds the aggregator generation into the meter epoch; generation

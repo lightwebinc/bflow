@@ -44,8 +44,13 @@ type TeeStats struct {
 	PeriodMismatch uint64
 	// Unstamped counts records with no channel_id (the consumer was on the
 	// ordinary path that period, billed on its statement); OtherChannel
-	// counts records stamped with another channel. Both are skipped.
+	// counts records stamped with another channel. Neither is billed: each
+	// is passed on as an Off reading, which marks the period off.
 	Unstamped, OtherChannel uint64
+	// NoChannelTotals counts records of this channel refused because they
+	// carry no channel-local cumulatives (a listener release before them); they
+	// are also counted in Refused.
+	NoChannelTotals uint64
 	// Split counts late records covering several whole periods, each
 	// split evenly across them.
 	Split uint64
@@ -294,11 +299,24 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 		}
 		switch w.ChannelID {
 		case channel:
+			cw, ok := t.channelLocal(w)
+			if !ok {
+				t.stats.Refused++
+				t.stats.NoChannelTotals++
+				continue
+			}
+			if r, _, err = t.cfg.Map(cw, pr.Generation); err != nil {
+				t.stats.Refused++
+				continue
+			}
+			w = cw
 		case "":
 			t.stats.Unstamped++
+			out = t.offReading(out, r, w.Fresh)
 			continue
 		default:
 			t.stats.OtherChannel++
+			out = t.offReading(out, r, w.Fresh)
 			continue
 		}
 		if why := misaligned(r.PeriodStart, r.PeriodEnd, want, w.Fresh); why != "" {
@@ -330,6 +348,49 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 		t.alarmed = "" // aligned again: a later misalignment alarms anew
 	}
 	return out, nil
+}
+
+// offReading appends the Off reading of r, a record of a period the
+// consumer spent off this channel, unless its period is misaligned (it then
+// marks nothing). The payee's meter marks the subject off for the period,
+// and its METER_SUMMARY says so to the payer (off_channel).
+func (t *UsageTee) offReading(out []Reading, r Reading, fresh bool) []Reading {
+	if misaligned(r.PeriodStart, r.PeriodEnd, t.cfg.Contract.Period(), fresh) != "" {
+		return out
+	}
+	return append(out, Reading{Subject: r.Subject, Direction: r.Direction, PeriodStart: r.PeriodStart, PeriodEnd: r.PeriodEnd,
+		Epoch: r.Epoch, RecordID: r.RecordID, Off: true})
+}
+
+// channelLocal returns w with its cumulatives replaced by the listener's
+// channel-local ones, so the meter's difference between two readings is
+// volume on this channel only: the lifetime totals also run over the
+// consumer's free and other-channel periods, which this channel must not
+// bill. ok is false when w lacks a channel-local cumulative of a metered
+// direction (ingress may be absent when the record has none this epoch).
+func (t *UsageTee) channelLocal(w *UsageWire) (*UsageWire, bool) {
+	cw := *w
+	for _, d := range t.cfg.Contract.Arrangement.MeteredDirections {
+		switch d {
+		case leaf.DirEgress:
+			if w.ChannelSeries == 0 || w.ChannelBytesTotal == nil || w.ChannelPacketsTotal == nil || w.ChannelTxsTotal == nil {
+				return nil, false
+			}
+			cw.BytesTotal, cw.PacketsTotal, cw.TxsTotal = *w.ChannelBytesTotal, *w.ChannelPacketsTotal, *w.ChannelTxsTotal
+		case leaf.DirIngress:
+			if w.IngressBytesTotal == 0 && w.IngressPacketsTotal == 0 && w.IngressTxsTotal == 0 {
+				// No ingress in this epoch at all (a counter that meters
+				// none, as rxmeter): the channel's share is zero too.
+				continue
+			}
+			if w.ChannelSeries == 0 || w.ChannelIngressBytesTotal == nil || w.ChannelIngressPacketsTotal == nil || w.ChannelIngressTxsTotal == nil {
+				return nil, false
+			}
+			cw.IngressBytesTotal, cw.IngressPacketsTotal, cw.IngressTxsTotal =
+				*w.ChannelIngressBytesTotal, *w.ChannelIngressPacketsTotal, *w.ChannelIngressTxsTotal
+		}
+	}
+	return &cw, true
 }
 
 // maxCounts bounds a tee's declared counts.

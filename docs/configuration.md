@@ -111,6 +111,8 @@ refunds, closes.
 | `-close-after` | `0` (never) | close the channel this long after start. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain. A 1BSV channel-mode consumer is opted out first: close only after the boundary the broker returns for the opt-out has passed. A channel closed while its consumer is still in channel mode is served as `dropped`/`closed` by the edge agent, so delivery to the consumer is refused until the opt-out takes effect (up to two periods) |
 | `-accept-counter-schedule` | none | take a counter-proposal that only switches to this rate-schedule ref; repeatable. Without it the payer refuses any counter that changes pricing, segments or enforcement, and never takes one that changes the channel, the parties or the arrangement |
 | `-lab-mine` | `true` | LAB ONLY: as on the payee |
+| `-payee-lag` | `-1` (auto) | whole periods after its end the payee's summary for a period is expected (its `-meter-lag`); until then an own summary waiting for it holds no commitment and is not sent again. `-1`: `1` with a `usage-tee` meter, else `0`. With a `usage-tee` meter it must be at least `1` (`0` stops the command), and the payer holds each period's close until the payee's summary for it is in or overdue (this lag, `-payee-settle-delay`, the grace and 5 s, on a link up 5 s), then caps its own volume of each subject the payee marks off the channel (`off_channel`) at the payee's (the rise of its signed cumulatives); a mark that comes later is taken back at the next close. Its own counter stamps every period: only the edge's records tell the periods off the channel ([architecture.md](architecture.md)) |
+| `-payee-settle-delay` | `30s` | the payee's `-settle-delay`: its summary of a period whose record is late comes that much later, so the payer waits that much longer for it before taking the summary as overdue. Under the contract's period |
 | `-settle`, `-chain-view`, `-wallet`, `-wallet-budget`, `-wallet-clear-hold` | none | with `-header-source`: see [A real chain](#a-real-chain) |
 
 Fixed in code (labeled examples, `station.Policy`): settle fee 300,
@@ -491,6 +493,11 @@ by label, the example schedule pinned, a fresh channel id, a 30-day term.
 
 ## Meter specs
 
+**Rollout for a usage tee (R312).** The edge runs the listener's first
+release after v0.50.0 (channel-local totals and `channel_series`) before
+any bflow reads its tee. Then upgrade payers before payees: a payee's
+`METER_SUMMARY` may carry `off_channel`, which an older payer refuses.
+
 `-meter` selects the adapter a daemon reads its own meter from. The adapter
 must match the contract's `leaf_schema`.
 
@@ -498,6 +505,7 @@ must match the contract's `leaf_schema`.
 | --- | --- | --- |
 | `none` | any | no meter (a payer that only pays) |
 | `usagerecord:<file>[:<edge_id>]` | `usage-v1` | recorded 1BSV listener records, one JSON object per line; `<edge_id>` stands in for records that carry none. Records whose `consumer_id` is not a contract subject are skipped |
+| `usage-tee:<url>[:<edge_id>]` | `usage-v1` | a 1BSV usage tee (the site aggregator's `GET /v1/usage/tee`, or a consumer's `bflow-rxmeter`): plain http on loopback or https. Only records stamped with the contract's `channel_id` are billed, from their channel-local cumulatives (`channel_*_total`, `channel_series`); a stamped record without them is refused, so the edge needs the listener's first release after v0.50.0. An unstamped or other-channel record marks its subject off the channel for the period |
 | `bgw-tap:<url>` | `gateway-v1` | the bgateway router's tap, for example `bgw-tap:http://127.0.0.1:18790`; any path in the URL is replaced by the tap's `/v1/bflow/usage` |
 | `flow5-tap:<url>` | `flow5-v1` | a bgateway site gateway's link meter, for example `flow5-tap:http://127.0.0.1:9751`; the same tap document as `bgw-tap`, one leaf per directed link, the record giving the period |
 | `flow5:<link>:<seed>[:<scale_bp>]` | `flow5-v1` | synthetic readings, one period per contract period: 8 flows, about 150,000 bytes per flow per period. Two meters with the same seed see the same true traffic; `<scale_bp>` reads it in basis points of the truth (`9990` reads 0.1% low; omitted or `0` reads exactly) |

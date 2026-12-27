@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lightwebinc/bflow/internal/summary"
 )
 
 // fakeTee serves the aggregator's tee contract: records past since, an
@@ -72,6 +74,7 @@ func (f *fakeTee) load(t *testing.T) {
 		if d.Decode(&m) == nil && !strings.Contains(sc.Text(), "1.5") {
 			m["seq"] = json.Number(strconv.Itoa(len(f.recs) + 1))
 			m["channel_id"] = ch
+			chanTotalsFromLifetime(m)
 			f.recs = append(f.recs, m)
 		}
 	}
@@ -112,6 +115,9 @@ func TestUsageTeeEqualsRecordFile(t *testing.T) {
 	fh, _ := os.Open("testdata/usage-records.jsonl")
 	defer func() { _ = fh.Close() }()
 	want, _ := NewUsageRecordLines(fh, UsageRecordConfig{Contract: c, EdgeID: "lab-edge-cfg"}).Poll(context.Background())
+	for i := range want {
+		want[i].Epoch = mixSeries(want[i].Epoch, 1) // the tee's records carry channel series 1
+	}
 	if len(got) == 0 || !reflect.DeepEqual(got, want) {
 		t.Fatalf("tee readings differ from the file's: %d vs %d", len(got), len(want))
 	}
@@ -260,8 +266,23 @@ func teeRec(n int, ch string, epoch, cum int, start, end string) map[string]any 
 		"record_id": fmt.Sprintf("lab-edge-1/cu_lab000000001/%d", n), "period_start": start, "period_end": end}
 	if ch != "" {
 		m["channel_id"] = ch
+		chanTotalsFromLifetime(m)
 	}
 	return m
+}
+
+// chanTotalsFromLifetime gives a stamped record channel-local totals equal
+// to its lifetime ones: the record's consumer has used no other channel and
+// no free period in this epoch.
+func chanTotalsFromLifetime(m map[string]any) {
+	for _, k := range []string{"bytes_total", "packets_total", "txs_total", "ingress_bytes_total", "ingress_packets_total", "ingress_txs_total"} {
+		v, ok := m[k]
+		if !ok {
+			v = 0
+		}
+		m["channel_"+k] = v
+	}
+	m["channel_series"] = 1
 }
 
 // fresh marks a tee record as the listener's first after a start, epoch
@@ -307,8 +328,14 @@ func TestUsageTeeChannelFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ids := recIDs(got); !reflect.DeepEqual(ids, []string{"lab-edge-1/cu_lab000000001/1", "lab-edge-1/cu_lab000000001/4"}) {
+	if ids := recIDs(got); !reflect.DeepEqual(ids, []string{"lab-edge-1/cu_lab000000001/1", "lab-edge-1/cu_lab000000001/2",
+		"lab-edge-1/cu_lab000000001/3", "lab-edge-1/cu_lab000000001/4"}) {
 		t.Fatalf("readings %v", ids)
+	}
+	for i, r := range got {
+		if off := i == 1 || i == 2; r.Off != off || (off && len(r.Leaves) != 0) {
+			t.Fatalf("reading %d: off %v, %d leaves", i, r.Off, len(r.Leaves))
+		}
 	}
 	if s := tee.Stats(); s.Unstamped != 1 || s.OtherChannel != 1 || s.Refused != 0 || s.Records != 4 {
 		t.Fatalf("stats %+v", s)
@@ -466,6 +493,7 @@ func TestUsageTeeLateTickSplit(t *testing.T) {
 	late["bytes"] = 100
 	late["packets"] = 3
 	late["packets_total"] = 4
+	late["channel_packets_total"] = 4
 	tee, _ := newTestTee(t,
 		teeRec(1, ch, 1, 10, "2026-09-28T00:00:00Z", "2026-09-28T00:01:00Z"),
 		late,
@@ -499,5 +527,221 @@ func TestUsageTeeLateTickSplit(t *testing.T) {
 	}
 	if got := m.Units()["egress.bytes"]; got != 120 {
 		t.Fatalf("metered %d, want 120", got)
+	}
+}
+
+// TestUsageTeeChannelLocal (R312): the listener's bytes_total runs over every
+// period of its epoch, on the channel or off it, so the tee bills from the
+// record's channel-local cumulative: only the channel's periods are billed,
+// whatever is lost, refused, reordered or trimmed around them.
+func TestUsageTeeChannelLocal(t *testing.T) {
+	ch := usageContract().ChannelID
+	other := strings.Repeat("ab", 32)
+	at := func(i int) string { return fmt.Sprintf("2026-09-28T00:%02d:00Z", i) }
+	// rec is record n for minute n-1..n: bytes delta, lifetime cum and, on a
+	// stamped record, the channel-local cum (chn < 0: absent).
+	rec := func(n int, c string, epoch, delta, cum, chn int) map[string]any {
+		m := teeRec(n, c, epoch, cum, at(n-1), at(n))
+		m["bytes"] = delta
+		for _, k := range []string{"bytes", "packets", "txs", "ingress_bytes", "ingress_packets", "ingress_txs"} {
+			delete(m, "channel_"+k+"_total")
+		}
+		if c != "" && chn >= 0 {
+			m["channel_bytes_total"], m["channel_packets_total"], m["channel_txs_total"] = chn, n, 0
+			m["channel_series"] = 1
+		}
+		return m
+	}
+	series := func(m map[string]any, n int) map[string]any { m["channel_series"] = n; return m }
+	misaligned := rec(3, ch, 1, 10, 1020, 20)
+	misaligned["period_start"] = "2026-09-28T00:02:30Z"
+	cases := []struct {
+		name  string
+		polls [][]map[string]any // each poll reads its journal from the start with a fresh tee
+		want  uint64
+		stats func(TeeStats) bool
+	}{
+		{"channel, free, free, channel", [][]map[string]any{{
+			rec(1, ch, 1, 10, 10, 10), rec(2, "", 1, 1000, 1010, -1), rec(3, "", 1, 1000, 2010, -1), rec(4, ch, 1, 10, 2020, 20),
+		}}, 20, func(s TeeStats) bool { return s.Unstamped == 2 }},
+		{"channel A, channel B, channel A", [][]map[string]any{{
+			rec(1, ch, 1, 10, 10, 10), rec(2, other, 1, 1000, 1010, 1000), rec(3, ch, 1, 10, 1020, 20),
+		}}, 20, func(s TeeStats) bool { return s.OtherChannel == 1 }},
+		{"refused re-entry", [][]map[string]any{{
+			rec(1, ch, 1, 10, 10, 10), rec(2, "", 1, 1000, 1010, -1), misaligned, rec(4, ch, 1, 10, 1030, 30),
+		}}, 30, func(s TeeStats) bool { return s.Unstamped == 1 && s.PeriodMismatch == 1 }},
+		{"lost free record", [][]map[string]any{{
+			rec(1, ch, 1, 10, 10, 10), rec(3, ch, 1, 10, 1020, 20),
+		}}, 20, func(s TeeStats) bool { return s.Unstamped == 0 }},
+		{"free record out of order", [][]map[string]any{{
+			rec(1, ch, 1, 10, 10, 10), rec(3, ch, 1, 10, 1020, 20), rec(2, "", 1, 1000, 1010, -1),
+		}}, 20, func(s TeeStats) bool { return s.Unstamped == 1 }},
+		{"lost channel record heals", [][]map[string]any{{
+			rec(1, ch, 1, 10, 10, 10), rec(3, ch, 1, 10, 30, 30),
+		}}, 30, func(s TeeStats) bool { return true }},
+		{"aggregator trim after a restart", [][]map[string]any{
+			{rec(1, ch, 1, 10, 10, 10)},
+			{rec(2, "", 1, 1000, 1010, -1), rec(3, ch, 1, 10, 1020, 20)},
+		}, 20, func(s TeeStats) bool { return s.Unstamped == 1 }},
+		{"replay after a restart", [][]map[string]any{
+			{rec(1, ch, 1, 10, 10, 10), rec(2, "", 1, 1000, 1010, -1)},
+			{rec(1, ch, 1, 10, 10, 10), rec(2, "", 1, 1000, 1010, -1), rec(3, ch, 1, 10, 1020, 20)},
+		}, 20, func(s TeeStats) bool { return s.Unstamped == 1 }},
+		{"restart: new epoch", [][]map[string]any{{
+			rec(1, ch, 1, 10, 10, 10), rec(2, "", 1, 1000, 1010, -1), rec(3, ch, 2, 10, 1020, 10), rec(4, ch, 2, 10, 1030, 20),
+		}}, 30, func(s TeeStats) bool { return s.Unstamped == 1 }},
+		{"channel series restarts: a new mark", [][]map[string]any{{
+			rec(1, ch, 1, 10, 10, 10), rec(2, ch, 1, 10, 20, 20), series(rec(3, ch, 1, 25, 45, 25), 2), series(rec(4, ch, 1, 10, 55, 35), 2),
+		}}, 55, func(s TeeStats) bool { return s.Refused == 0 }},
+		{"no channel totals: refused", [][]map[string]any{{
+			rec(1, ch, 1, 10, 10, 10), rec(2, ch, 1, 10, 20, -1), rec(3, ch, 1, 10, 30, 30),
+		}}, 30, func(s TeeStats) bool { return s.NoChannelTotals == 1 && s.Refused == 1 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := New(Config{Contract: usageContract(), MaxAhead: 16})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var s TeeStats
+			for _, recs := range tc.polls {
+				tee, _ := newTestTee(t, recs...)
+				rs, _ := tee.Poll(context.Background())
+				for _, r := range rs {
+					_, _ = m.Ingest(r)
+				}
+				s = tee.Stats()
+			}
+			if got := m.Units()["egress.bytes"]; got != tc.want {
+				t.Fatalf("metered %d, want %d (stats %+v)", got, tc.want, s)
+			}
+			if !tc.stats(s) {
+				t.Fatalf("stats %+v", s)
+			}
+		})
+	}
+}
+
+// TestUsageTeeChannelIngress: a record carrying ingress needs its
+// channel-local ingress cumulatives when the contract meters ingress.
+func TestUsageTeeChannelIngress(t *testing.T) {
+	ch := usageContract().ChannelID
+	r := teeRec(1, ch, 1, 10, "2026-09-28T00:00:00Z", "2026-09-28T00:01:00Z")
+	r["ingress_bytes"], r["ingress_bytes_total"] = 5, 505
+	delete(r, "channel_ingress_bytes_total")
+	tee, _ := newTestTee(t, r)
+	if rs, _ := tee.Poll(context.Background()); len(rs) != 0 || tee.Stats().NoChannelTotals != 1 {
+		t.Fatalf("%v %+v", recIDs(rs), tee.Stats())
+	}
+	r["channel_ingress_bytes_total"] = 5
+	tee, _ = newTestTee(t, r)
+	rs, _ := tee.Poll(context.Background())
+	if len(rs) != 1 {
+		t.Fatalf("%+v", tee.Stats())
+	}
+	for _, s := range rs[0].Leaves {
+		if u := s.Leaf.Units(); s.Leaf.Direction() == "ingress" && u[0].Cum != 5 {
+			t.Fatalf("ingress cum %d", u[0].Cum)
+		}
+	}
+}
+
+// TestMeterOffChannel: an Off reading marks its subject for the period
+// whose end it covers, never the period before it (R312 review finding 2),
+// a late one marks its own closed period, OffMarks repeats the window, and
+// Adjust takes volume back from the open period or, for a closed one, from
+// the channel-local cumulative at the next close, never more than the period
+// added.
+func TestMeterOffChannel(t *testing.T) {
+	ch := usageContract().ChannelID
+	at := func(i int) string { return fmt.Sprintf("2026-09-28T00:%02d:00Z", i) }
+	tee, _ := newTestTee(t,
+		teeRec(1, ch, 1, 10, at(0), at(1)),
+		teeRec(2, "", 1, 1010, at(1), at(2)),
+		teeRec(3, ch, 1, 20, at(2), at(3)),
+		teeRec(4, ch, 1, 30, at(3), at(4)),
+	)
+	rs, err := tee.Poll(context.Background())
+	if err != nil || len(rs) != 4 || !rs[1].Off {
+		t.Fatalf("%v %v", recIDs(rs), err)
+	}
+	m, _ := New(Config{Contract: usageContract(), MaxAhead: 16})
+	n1, _ := summary.PeriodOf(m.c, rs[0].PeriodEnd)
+	sub := "cu_lab000000001"
+	for _, r := range rs[:2] {
+		if _, err := m.Ingest(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The free record of period n1+1 marks n1+1 only, not n1 (its start is
+	// n1's end).
+	if got := m.OffMarks(n1 + 1); len(got) != 1 || got[0] != (summary.OffMark{Period: n1 + 1, Subject: sub}) || !m.Reached(n1+1) {
+		t.Fatalf("marks %v", got)
+	}
+	if got := m.OffMarks(n1); len(got) != 0 {
+		t.Fatalf("period %d marked: %v", n1, got)
+	}
+	for _, r := range rs[2:] {
+		if _, err := m.Ingest(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Close through n1+2; a late Off record for n1+2 still marks n1+2.
+	for q := uint64(1); q <= n1+2; q++ {
+		if _, err := m.Close(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	late := rs[1]
+	late.RecordID, late.PeriodStart, late.PeriodEnd = "late", rs[2].PeriodStart, rs[2].PeriodEnd
+	if _, err := m.Ingest(late); err != nil {
+		t.Fatal(err)
+	}
+	want := []summary.OffMark{{Period: n1 + 1, Subject: sub}, {Period: n1 + 2, Subject: sub}}
+	if got := m.OffMarks(n1 + 3); !reflect.DeepEqual(got, want) {
+		t.Fatalf("marks %v, want %v", got, want)
+	}
+	if got := m.OffMarks(n1 + 1 + summary.OffWindow); !reflect.DeepEqual(got, want[1:]) {
+		t.Fatalf("window: %v", got)
+	}
+	keys := m.SubjectKeys(sub)
+	var all string
+	for _, k := range keys {
+		if strings.Contains(k, `"all"`) && strings.Contains(k, "egress") {
+			all = k
+		}
+	}
+	if all == "" {
+		t.Fatalf("keys %q", keys)
+	}
+	// n1+2 added 10 bytes; taking back more is refused, 10 is not.
+	added := m.PeriodAdds(n1+2, all)
+	if added == nil || added[0] != 10 {
+		t.Fatalf("n1+2 added %v", added)
+	}
+	over := append([]uint64(nil), added...)
+	over[0]++
+	if err := m.Adjust(n1+2, all, over); err == nil {
+		t.Fatal("adjust above what the period added")
+	}
+	if err := m.Adjust(n1+2, all, added); err != nil {
+		t.Fatal(err)
+	}
+	// The open period n1+3 holds 10 bytes: take back 4 of them.
+	open := m.PeriodAdds(n1+3, all)
+	take := make([]uint64, len(open))
+	take[0] = 4
+	if err := m.Adjust(n1+3, all, take); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Close(n1 + 3); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.ClosedUnits()["egress.bytes"]; got != 10+0+0+6 {
+		t.Fatalf("after adjust %d", got)
+	}
+	m.MarkApplied(n1+2, sub)
+	if !m.Applied(n1+2, sub) || m.Applied(n1+1, sub) {
+		t.Fatal("applied marks")
 	}
 }

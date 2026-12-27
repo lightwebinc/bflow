@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -161,6 +163,21 @@ type Policy struct {
 	// not held for it and it is not sent again (resendAheadLocked). At most
 	// MaxMeterLagPeriods. 0: the peer's is expected at once.
 	PeerLagPeriods uint64
+	// PeerSettleDelay is the peer's SettleDelay: a period whose record is
+	// late waits that long past its lag before the peer closes it, so its
+	// summary is due that much later too (peerDueLocked).
+	PeerSettleDelay time.Duration
+	// AwaitPayeeOff (payer only) applies the payee's off marks (its
+	// summaries' off_channel, R312): this side's own counter cannot tell a
+	// period the edge served off the channel. Each period's close waits for
+	// the payee's summary of it until that is overdue (payeeOverdueLocked),
+	// and first takes back, per key, what this side counted for a marked
+	// subject in a marked period above the payee's leaf for it: from the
+	// open period, or, for a mark that came after its period closed, from
+	// the channel-local cumulative (once per period and subject). Needs
+	// PeerLagPeriods of at least 1. bflow-payer sets it with a usage-tee
+	// meter.
+	AwaitPayeeOff bool
 	// CatchUpPeriods: at most this many periods are closed and signed in
 	// one step (default DefaultCatchUpPeriods), or StepInterval's periods
 	// plus one when that is more (so a backlog always shrinks), so a
@@ -315,7 +332,18 @@ type Station struct {
 	ops  []op
 	snap snapshot
 
-	conn     *lane.Conn // where this station sends
+	conn *lane.Conn // where this station sends
+	// attachedAt is when conn was attached (payeeOverdueLocked).
+	attachedAt time.Time
+	// peerDeltas holds the payee's volume by key of the last
+	// summary.OffWindow reconciled periods (payer, AwaitPayeeOff), derived
+	// from its signed cumulatives (payeeVolumes): what an off mark arriving
+	// after its period was reconciled is applied against.
+	peerDeltas map[uint64]map[string][]uint64
+	// peerCum is the payee's cumulatives by key as of the last reconciled
+	// period (payer, AwaitPayeeOff): the base its next volumes are derived
+	// from. At most reconcile.MaxStateKeys keys.
+	peerCum  map[string][]uint64
 	inConn   *lane.Conn // the connection of the message being handled
 	replay   *lane.Replay
 	verifier lane.Verifier
@@ -507,6 +535,14 @@ func (s *Station) setContract(c *contract.Contract) error {
 	if l := s.cfg.Policy.PeerLagPeriods; l > MaxMeterLagPeriods {
 		return fmt.Errorf("%w: peer lag of %d periods, at most %d", ErrConfig, l, MaxMeterLagPeriods)
 	}
+	if s.cfg.Policy.AwaitPayeeOff && s.cfg.Policy.PeerLagPeriods == 0 {
+		// The payee's summary of a period comes at least a grace after its
+		// end; with no lag the payer would close every period without it.
+		return fmt.Errorf("%w: awaiting the payee's off marks needs a peer lag of at least 1 period", ErrConfig)
+	}
+	if d := s.cfg.Policy.PeerSettleDelay; d < 0 || d >= c.Period() {
+		return fmt.Errorf("%w: peer settle delay %s must be at least 0 and under the contract's period %s", ErrConfig, d, c.Period())
+	}
 	cb, err := c.Encode()
 	if err != nil {
 		return err
@@ -542,7 +578,11 @@ func (s *Station) setContract(c *contract.Contract) error {
 		}
 		sched[r] = sc
 	}
-	m, err := meter.New(meter.Config{Contract: c, Now: s.cfg.Now})
+	mc := meter.Config{Contract: c, Now: s.cfg.Now}
+	if s.role == contract.RolePayer && s.cfg.Policy.AwaitPayeeOff {
+		mc.MaxAhead = payerMaxAhead
+	}
+	m, err := meter.New(mc)
 	if err != nil {
 		return err
 	}
@@ -551,6 +591,7 @@ func (s *Station) setContract(c *contract.Contract) error {
 		return err
 	}
 	s.c, s.cb, s.hash, s.ch, s.sched, s.m, s.rec = c, cb, hash, ch, sched, m, rec
+	s.peerDeltas, s.peerCum = nil, nil
 	if s.role == contract.RolePayer {
 		s.self, s.peer = payerKey, payeeKey
 		if s.payer, err = channel.NewPayer(c, s.cfg.Deriver); err != nil {
@@ -601,6 +642,9 @@ func newGateFor(c *contract.Contract, esc enforce.Escalator, now func() time.Tim
 func (s *Station) now() time.Time {
 	if s.replaying && !s.replayAt.IsZero() {
 		return s.replayAt
+	}
+	if s.cfg.Now == nil {
+		return time.Now().UTC()
 	}
 	return s.cfg.Now().UTC()
 }
@@ -841,6 +885,9 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		_, err = s.m.Ingest(r)
 		return err
 	case opMeterClose:
+		if err := s.applyAdjustLocked(o.Adj, o.Marks); err != nil {
+			return err
+		}
 		_, err := s.m.Close(o.N)
 		return err
 	case opReconcile:
@@ -999,6 +1046,7 @@ func (s *Station) attachLocked(c *lane.Conn) bool {
 		return false
 	}
 	s.conn = c
+	s.attachedAt = s.now()
 	s.behindSteps = 0 // a new link: the step hold starts again
 	s.sentThrough = 0 // nothing sent on it yet (flushOwnLocked)
 	s.echoedThrough = 0
@@ -1267,12 +1315,31 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 			s.logOnceLocked("catch up", "catch_up", "periods due since period %d: closing at most %d a step", n, limit)
 			return
 		}
+		var adj []adjRec
+		var marks []markRec
+		if s.role == contract.RolePayer && s.cfg.Policy.AwaitPayeeOff {
+			var wait bool
+			if adj, marks, wait = s.payeeAdjustLocked(n); wait {
+				return
+			}
+			if err := s.applyAdjustLocked(adj, marks); err != nil {
+				s.logLocked("error", "period %d: payee off marks: %v", n, err)
+				return
+			}
+			if len(adj) > 0 {
+				s.logLocked("off_channel", "period %d: %d off marks of the payee applied, %d keys taken back", n, len(marks), len(adj))
+			}
+		}
+		var off []summary.OffMark
+		if s.role == contract.RolePayee {
+			off = s.m.OffMarks(n)
+		}
 		leaves, err := s.m.Close(n)
 		if err != nil {
 			s.logLocked("error", "close period %d: %v", n, err)
 			return
 		}
-		s.journal(op{K: opMeterClose, N: n})
+		s.journal(op{K: opMeterClose, N: n, Adj: adj, Marks: marks})
 		if s.role == contract.RolePayee {
 			// expected_period_spend: owed at each period's end, from this
 			// side's own meter (design 3.14).
@@ -1284,6 +1351,9 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 			}
 		}
 		ms, err := summary.BuildMeterSummary(s.c, n, leaves)
+		if err == nil {
+			ms.OffChannel = off
+		}
 		if err != nil {
 			// The period is closed on the meter and has no summary: it is
 			// never reconciled (a net-settle link lapses on it at its
@@ -1292,7 +1362,11 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 				"period %d: this side's METER_SUMMARY cannot be built (%v): the period is never reconciled", n, err)
 			return
 		}
-		body, err := ms.Encode()
+		body, dropped, err := encodeFitting(ms)
+		if dropped > 0 {
+			s.logOnceLocked("off marks trimmed", "off_channel",
+				"period %d: %d oldest off marks left out to fit the summary in %d bytes (later summaries repeat the rest)", n, dropped, summary.MaxMeterBytes)
+		}
 		if err == nil && len(body) > summary.MaxMeterBytes {
 			err = fmt.Errorf("body of %d bytes, at most %d", len(body), summary.MaxMeterBytes)
 		}
@@ -1326,6 +1400,236 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		s.logLocked("meter_summary", "period %d closed: %d leaves, %d primary units", n, len(leaves), primary)
 		s.reconcileLocked(ctx)
 	}
+}
+
+// encodeFitting encodes ms, leaving out its oldest off marks while the
+// body is over summary.MaxMeterBytes (each mark repeats in every summary
+// for summary.OffWindow periods, so the oldest have been sent the most
+// times), and reports how many
+// it left out. The leaves are never trimmed: a body over the limit
+// without marks is returned as it is.
+func encodeFitting(ms *summary.MeterSummary) ([]byte, int, error) {
+	all := ms.OffChannel
+	dropped := 0
+	for {
+		body, err := ms.Encode()
+		if err != nil || len(body) <= summary.MaxMeterBytes || len(ms.OffChannel) == 0 {
+			return body, dropped, err
+		}
+		// Leave out at least the excess, counted at each mark's encoded
+		// size ({"period":N,"subject":"S"} and a comma), then re-encode.
+		excess, i := len(body)-summary.MaxMeterBytes, 0
+		for excess > 0 && i < len(ms.OffChannel) {
+			excess -= len(ms.OffChannel[i].Subject) + 32
+			i++
+		}
+		dropped += i
+		ms.OffChannel = all[dropped:]
+		if len(ms.OffChannel) == 0 {
+			ms.OffChannel = nil
+		}
+	}
+}
+
+// payerMaxAhead is how many periods past its open one a payer awaiting
+// the payee's off marks takes readings: it may hold a close while the
+// payee is away (payeeOverdueLocked), as long as summary.OffWindow.
+const payerMaxAhead = summary.OffWindow
+
+// payeeOverdueLocked reports whether a payer awaiting the payee's off marks
+// closes period n without the payee's summary for it: once that summary is
+// due (peerDueLocked, the payee's lag and settle delay included) on a link
+// up for at least peerLagSlack (a payee resends its summaries on a new
+// link), or when holding longer would refuse readings (payerMaxAhead).
+func (s *Station) payeeOverdueLocked(n uint64) bool {
+	if cur, ok := summary.PeriodOf(s.c, s.now()); ok && cur+1 >= n+payerMaxAhead {
+		return true
+	}
+	return s.connectedLocked() && !s.now().Before(s.attachedAt.Add(peerLagSlack)) && s.peerDueLocked(n)
+}
+
+// payeeAdjustLocked is, for a payer awaiting the payee's off marks, what
+// closing period n applies first: every off mark of the payee's held
+// summaries for periods n-summary.OffWindow+1 through n not applied yet
+// whose period's payee leaves are known (its summary held, or stashed at
+// its reconcile), with the volume to take back per key: what this side
+// counted for the subject in that period above the payee's own leaf. wait
+// is true while the payee's summary for n is neither in nor overdue.
+func (s *Station) payeeAdjustLocked(n uint64) (adj []adjRec, marks []markRec, wait bool) {
+	if _, ok := s.snap.Peer[n]; !ok && !s.payeeOverdueLocked(n) {
+		return nil, nil, true
+	}
+	peers := map[uint64]*summary.MeterSummary{}
+	for q, raw := range s.snap.Peer {
+		if e, err := lane.Decode(raw, 0); err == nil {
+			if ms, err := summary.DecodeMeterSummary(e.Body); err == nil {
+				peers[q] = ms
+			}
+		}
+	}
+	seen := map[summary.OffMark]bool{}
+	var todo []summary.OffMark
+	for _, ms := range peers {
+		for _, o := range ms.OffChannel {
+			if o.Period > n || o.Period+summary.OffWindow <= n || seen[o] ||
+				!slices.Contains(s.c.Arrangement.Subjects, o.Subject) || s.m.Applied(o.Period, o.Subject) {
+				continue
+			}
+			seen[o] = true
+			todo = append(todo, o)
+		}
+	}
+	sort.Slice(todo, func(i, j int) bool {
+		if todo[i].Period != todo[j].Period {
+			return todo[i].Period < todo[j].Period
+		}
+		return todo[i].Subject < todo[j].Subject
+	})
+	for _, o := range todo {
+		theirs, ok := s.payeeDeltasLocked(o.Period, peers)
+		if !ok {
+			continue // its leaves are not known yet: a later close applies it
+		}
+		for _, k := range s.m.SubjectKeys(o.Subject) {
+			own := s.m.PeriodAdds(o.Period, k)
+			if own == nil {
+				continue
+			}
+			sub := make([]uint64, len(own))
+			over := false
+			for i := range own {
+				var t uint64
+				if d := theirs[k]; i < len(d) {
+					t = d[i]
+				}
+				if own[i] > t {
+					sub[i], over = own[i]-t, true
+				}
+			}
+			if over {
+				adj = append(adj, adjRec{Q: o.Period, Key: k, Sub: sub})
+			}
+		}
+		marks = append(marks, markRec{Q: o.Period, S: o.Subject})
+	}
+	return adj, marks, false
+}
+
+// payeeDeltasLocked is the payee's volume of period q by key: the stash
+// its reconcile left, else derived from its held summary for q against
+// its cumulatives before q (the last reconciled ones, moved on by its held
+// summaries of the periods between; unknown while one of those is not
+// held). Volumes come from the signed cumulatives, never the leaves'
+// deltas: reconcile settles on cumulatives only, so a delta below its
+// cumulative's rise would otherwise take back volume the payee is paid.
+func (s *Station) payeeDeltasLocked(q uint64, peers map[uint64]*summary.MeterSummary) (map[string][]uint64, bool) {
+	if d, ok := s.peerDeltas[q]; ok {
+		return d, true
+	}
+	ms, ok := peers[q]
+	if !ok || q <= s.rec.Last() {
+		return nil, false
+	}
+	between := map[string][]uint64{}
+	for p := s.rec.Last() + 1; p < q; p++ {
+		pm, ok := peers[p]
+		if !ok {
+			return nil, false
+		}
+		maps.Copy(between, leafCums(s.c, pm))
+	}
+	return payeeVolumes(leafCums(s.c, ms), func(k string) []uint64 {
+		if c, ok := between[k]; ok {
+			return c
+		}
+		return s.peerCum[k]
+	}), true
+}
+
+// leafCums is a summary's leaf cumulatives by key (leaves that do not
+// decode are left out).
+func leafCums(c *contract.Contract, ms *summary.MeterSummary) map[string][]uint64 {
+	out := map[string][]uint64{}
+	for _, raw := range ms.Leaves {
+		l, err := leaf.Decode(raw, c.Arrangement.LeafSchema)
+		if err != nil {
+			continue
+		}
+		us := l.Units()
+		d := make([]uint64, len(us))
+		for i, u := range us {
+			d[i] = u.Cum
+		}
+		out[string(l.Key())] = d
+	}
+	return out
+}
+
+// payeeVolumes is, per key, the rise of cums over prev(key) (a unit that
+// did not rise counts zero; a key never seen rises from zero).
+func payeeVolumes(cums map[string][]uint64, prev func(string) []uint64) map[string][]uint64 {
+	out := make(map[string][]uint64, len(cums))
+	for k, c := range cums {
+		p := prev(k)
+		d := make([]uint64, len(c))
+		for i := range c {
+			var b uint64
+			if i < len(p) {
+				b = p[i]
+			}
+			if c[i] > b {
+				d[i] = c[i] - b
+			}
+		}
+		out[k] = d
+	}
+	return out
+}
+
+// notePeerCumsLocked records the payee's summary for period n, just
+// reconciled: its volumes for late off marks and its cumulatives as the
+// next base (a cumulative never moves back here).
+func (s *Station) notePeerCumsLocked(n uint64, ms *summary.MeterSummary) {
+	if s.peerDeltas == nil {
+		s.peerDeltas = map[uint64]map[string][]uint64{}
+	}
+	if s.peerCum == nil {
+		s.peerCum = map[string][]uint64{}
+	}
+	cums := leafCums(s.c, ms)
+	s.peerDeltas[n] = payeeVolumes(cums, func(k string) []uint64 { return s.peerCum[k] })
+	for q := range s.peerDeltas {
+		if q+summary.OffWindow <= n {
+			delete(s.peerDeltas, q)
+		}
+	}
+	for k, c := range cums {
+		p, known := s.peerCum[k]
+		if !known && len(s.peerCum) >= reconcile.MaxStateKeys {
+			continue
+		}
+		next := slices.Clone(c)
+		for i := range next {
+			if i < len(p) {
+				next[i] = max(next[i], p[i])
+			}
+		}
+		s.peerCum[k] = next
+	}
+}
+
+// applyAdjustLocked applies what payeeAdjustLocked found (live or from
+// the journal).
+func (s *Station) applyAdjustLocked(adj []adjRec, marks []markRec) error {
+	for _, a := range adj {
+		if err := s.m.Adjust(a.Q, a.Key, a.Sub); err != nil {
+			return err
+		}
+	}
+	for _, mk := range marks {
+		s.m.MarkApplied(mk.Q, mk.S)
+	}
+	return nil
 }
 
 // resendAheadLocked sends what this side holds back (flushOwnLocked) and,
@@ -1464,7 +1768,11 @@ func (s *Station) reconcileSides(n uint64, seq uint32, payerEnv, payeeEnv json.R
 	if err != nil {
 		return nil, err
 	}
-	return s.rec.Reconcile(n, seq, ps, qs)
+	res, err := s.rec.Reconcile(n, seq, ps, qs)
+	if err == nil && s.role == contract.RolePayer && s.cfg.Policy.AwaitPayeeOff {
+		s.notePeerCumsLocked(n, qs.Summary)
+	}
+	return res, err
 }
 
 // reconcileLocked reconciles every period for which both summaries are
@@ -1509,7 +1817,7 @@ func (s *Station) peerDueLocked(n uint64) bool {
 	if err != nil {
 		return true
 	}
-	return !s.now().Before(end.Add(time.Duration(lag)*s.c.Period() + s.cfg.Policy.Grace + peerLagSlack))
+	return !s.now().Before(end.Add(time.Duration(lag)*s.c.Period() + s.cfg.Policy.PeerSettleDelay + s.cfg.Policy.Grace + peerLagSlack))
 }
 
 // reconcileNextLocked reconciles the next period if both summaries are held.

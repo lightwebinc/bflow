@@ -287,3 +287,36 @@ func TestScheduleAgainstContract(t *testing.T) {
 		t.Fatal("a schedule pricing an unmetered direction accepted")
 	}
 }
+
+// TestMeterSummaryOffChannel: off_channel is absent when empty (a summary
+// without it encodes as before), round-trips when set, and must be sorted,
+// unique and inside the window of OffWindow periods up to the summary's.
+func TestMeterSummaryOffChannel(t *testing.T) {
+	c := usageContract()
+	m, err := BuildMeterSummary(c, 70, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := m.Encode()
+	if bytes.Contains(b, []byte("off_channel")) {
+		t.Fatalf("empty off_channel encoded: %s", b)
+	}
+	a, z := "cu_lab000000001", "cu_lab000000002"
+	m.OffChannel = []OffMark{{7, a}, {69, a}, {69, z}, {70, a}}
+	if b, err = m.Encode(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeMeterSummary(b)
+	if err != nil || len(got.OffChannel) != 4 || got.OffChannel[1] != (OffMark{69, a}) {
+		t.Fatalf("%v %+v", err, got)
+	}
+	for _, bad := range [][]OffMark{
+		{{69, z}, {69, a}}, {{69, a}, {69, a}}, {{70, a}, {69, a}}, {{69, ""}},
+		{{0, a}}, {{71, a}}, {{6, a}},
+	} {
+		m.OffChannel = bad
+		if _, err := m.Encode(); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("off_channel %v: %v", bad, err)
+		}
+	}
+}

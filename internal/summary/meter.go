@@ -26,20 +26,49 @@ const MaxMeterLeaves = 1024
 // for the envelope.
 const MaxMeterBytes = 1<<20 - 16<<10
 
+// maxOffSubject bounds one off_channel subject.
+const maxOffSubject = 256
+
+// OffWindow is how many periods, this one included, a payee's summary
+// repeats its off marks for: as far as a station keeps its own summaries
+// past the reconciled period (ownKeep) and the peer's ahead of it.
+const OffWindow = 64
+
+// MaxOffMarks bounds a summary's off_channel.
+const MaxOffMarks = MaxMeterLeaves
+
+// OffMark is one off_channel entry: subject was off the channel for (part
+// of) period Period.
+type OffMark struct {
+	Period  uint64 `json:"period"`
+	Subject string `json:"subject"`
+}
+
 // MeterLimits bounds a METER_SUMMARY body before and while it is parsed.
-var MeterLimits = canon.Limits{MaxBytes: MaxMeterBytes, MaxDepth: 4, MaxMembers: MaxMeterLeaves*20 + 256}
+var MeterLimits = canon.Limits{MaxBytes: MaxMeterBytes, MaxDepth: 4, MaxMembers: MaxMeterLeaves*20 + MaxOffMarks*3 + 256}
 
 // MeterSummary is the body of a METER_SUMMARY (design 3.7): one party's own
 // view of period seq, from its own meter. Leaves are carried as raw
 // canonical documents so one leaf the receiver cannot parse is a peer fault
 // on that leaf, never on the whole summary (design 3.1).
 type MeterSummary struct {
-	ChannelID   string                    `json:"channel_id"`
-	Directions  map[string]MeterDirection `json:"directions"`
-	LeafSchema  string                    `json:"leaf_schema"`
-	Leaves      []json.RawMessage         `json:"leaves"`
-	PeriodEnd   string                    `json:"period_end"`
-	PeriodStart string                    `json:"period_start"`
+	ChannelID  string                    `json:"channel_id"`
+	Directions map[string]MeterDirection `json:"directions"`
+	LeafSchema string                    `json:"leaf_schema"`
+	Leaves     []json.RawMessage         `json:"leaves"`
+	// OffChannel, in a payee's summary only, lists the off marks of this
+	// period and the OffWindow-1 before it (sorted by period then subject,
+	// unique, at most MaxOffMarks): a contract subject its source reported
+	// off this channel for (part of) that period, the 1BSV edge's record
+	// for it carrying no stamp or another channel's. Every summary repeats
+	// the window, so a mark that missed the payer's close of its period
+	// still reaches it. The payer caps its own volume of the subject for
+	// that period at the payee's leaves for it (none: nothing). It can only
+	// lower what the payee is paid. Absent when empty, so a summary without
+	// it is unchanged.
+	OffChannel  []OffMark `json:"off_channel,omitempty"`
+	PeriodEnd   string    `json:"period_end"`
+	PeriodStart string    `json:"period_start"`
 	// Seq is the period number n >= 1 (PeriodBounds).
 	Seq uint64 `json:"seq"`
 }
@@ -199,6 +228,23 @@ func (m *MeterSummary) Validate() error {
 	}
 	if len(m.Leaves) > MaxMeterLeaves {
 		return invalid("%d leaves", len(m.Leaves))
+	}
+	if len(m.OffChannel) > MaxOffMarks {
+		return invalid("%d off_channel marks", len(m.OffChannel))
+	}
+	for i, o := range m.OffChannel {
+		if o.Subject == "" || len(o.Subject) > maxOffSubject {
+			return invalid("off_channel subject of %d bytes", len(o.Subject))
+		}
+		if o.Period == 0 || o.Period > m.Seq || o.Period+OffWindow <= m.Seq {
+			return invalid("off_channel period %d outside %d periods up to %d", o.Period, OffWindow, m.Seq)
+		}
+		if i > 0 {
+			p := m.OffChannel[i-1]
+			if p.Period > o.Period || (p.Period == o.Period && p.Subject >= o.Subject) {
+				return invalid("off_channel is not sorted and unique")
+			}
+		}
 	}
 	if len(m.Directions) == 0 || len(m.Directions) > 2 {
 		return invalid("%d directions", len(m.Directions))

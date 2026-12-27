@@ -228,6 +228,68 @@ Stations never meter; they ingest `meter.Reading` values from a
 | `meter.BgwTap` | `gateway-v1` | the bgateway router's usage tap over loopback |
 | `meter.Flow5Synth` | `flow5-v1` | synthetic link flows |
 
+On the 1BSV edge's usage tee (`meter.UsageTee`) only records stamped with
+the channel's `channel_id` are billed, and they are billed from the
+record's channel-local cumulatives (`channel_bytes_total`,
+`channel_packets_total`, `channel_txs_total`, and the `channel_ingress_*`
+ones when ingress is metered): the consumer's cumulative over its records
+stamped with that channel in the listener's epoch. The lifetime
+`bytes_total` also runs over the consumer's free and other-channel periods,
+so billing its difference would bill them to the channel. `channel_series`
+names the run of those cumulatives and changes whenever they restart at
+zero inside an epoch; it is mixed into the reading's epoch, so a new run is
+a new mark, never a difference from the old one. A lost channel record
+still heals through the channel-local cumulative, and a restart replays the
+journalled readings unchanged. A record of the channel without these fields
+is refused (`TeeStats.NoChannelTotals`): the edge needs the listener's
+first release after v0.50.0 (shard-listener-1bsv). `rxmeter` writes the
+same fields.
+
+An unstamped or other-channel record is not billed; it becomes an off
+reading (`Reading.Off`) that marks its subject off the channel for the
+period whose end it covers (never the period before it), a period the
+payee already closed included. Every payee `METER_SUMMARY` lists the marks
+of its period and the 63 before it in `off_channel`, as (period, subject)
+pairs, so a mark that missed the payer's close still reaches it. A
+summary that marks and leaves would put over the body bound
+(`MaxMeterBytes`) leaves out its oldest marks until it fits (each was sent
+in the summaries before). The
+payer's own counter (`rxmeter`) cannot tell an off period from a channel
+one, so a payer on a usage tee (`Policy.AwaitPayeeOff`, set by `bflow-payer`
+for `-meter usage-tee:`) applies each mark once: it caps what it counted
+for the subject in that period at the payee's volume for it (no leaves: it
+takes the whole period back). The payee's volume is the rise of its signed
+cumulatives over its previous ones (the last reconciled, moved on by its
+summaries in between), never its leaves' deltas: reconcile settles on
+cumulatives only, so a delta below its cumulative's rise would otherwise
+take back volume the payee is still paid. For the open period it takes the volume out before
+closing; for a closed one it lowers the channel-local cumulative at its
+next close, from the volume it journalled per period. Every adjustment is
+journalled with the close and replays exactly. `off_channel` can only lower
+what the payee is paid, so the payer takes it unchecked; a mark with leaves
+for the subject is a period partly off the channel (a listener restart
+inside it), not a contradiction.
+
+So that the common path needs no correction, the payer holds each period's
+close until the payee's summary for it is in, or until it is overdue: the
+payee's lag (`-payee-lag`, at least 1 with a usage tee) and settle delay
+(`-payee-settle-delay`) past the period's end, plus the grace and 5 s, on a
+link up for at least 5 s (a payee resends its summaries on a new link). It
+holds at most 64 periods, the readings it takes ahead of its open period.
+A mark that still arrives after its period closed flags the periods the
+payer closed before it came (one, with the waits above) and is then taken
+back; three such periods in a row would raise a dispute.
+
+Known residuals: a payee away for more than 64 periods, or a mark more than
+63 periods late, is not applied; a period partly off the channel whose
+payee leaves also carry a late channel record of an earlier period is
+capped at those leaves.
+
+**Rollout.** The `off_channel` field is new in a signed message: a receiver
+that predates it refuses a summary carrying it. Upgrade payers first, then
+payees; the edge needs the listener's first release after v0.50.0 (channel
+totals and `channel_series`) before either reads a usage tee.
+
 A period closes at its end plus a grace (default 2 s), once the meter holds
 an accepted reading covering the period's end (starting before it and
 ending at or after it, aligned or not; a reading wholly in a later period
