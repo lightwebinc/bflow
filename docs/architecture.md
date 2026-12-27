@@ -278,9 +278,10 @@ zero inside an epoch; it is mixed into the reading's epoch, so a new run is
 a new mark, never a difference from the old one. A lost channel record
 still heals through the channel-local cumulative, and a restart replays the
 journalled readings unchanged. A record of the channel without these fields
-is refused (`TeeStats.NoChannelTotals`): the edge needs
-shard-listener-1bsv v0.51.0 or later. `rxmeter` writes the
-same fields.
+is refused (`TeeStats.NoChannelTotals`): the edge needs a
+shard-listener-1bsv whose shipper sends them (after v0.51.0, which
+computed them and left them off its wire). `rxmeter` writes the
+same fields. The payee and the agent log it when it begins (`meter: usage tee: a record of this channel carries no channel-local totals`): nothing is metered from such records, so their periods reconcile against zero and are flagged. Every hop from the listener to the tee must carry the members.
 
 An unstamped or other-channel record is not billed; it becomes an off
 reading (`Reading.Off`) that marks its subject off the channel for the

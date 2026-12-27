@@ -61,6 +61,13 @@ type TeeStats struct {
 // The payee reconciles per contract period, so every such period would
 // dispute. The listener's -meter-period must equal the contract's
 // interval_sec.
+// ErrTeeChannelTotals marks records stamped with this channel that carry no
+// channel-local cumulatives (channel_series and the channel_*_total of a
+// metered direction). The payee cannot read them, so it meters nothing and
+// every such period reconciles against zero. The listener, or a hop between
+// it and the tee, is older than those members or drops them.
+var ErrTeeChannelTotals = fmt.Errorf("%w: a record of this channel carries no channel-local totals", ErrTee)
+
 var ErrTeePeriod = fmt.Errorf("%w: record period is not aligned to the contract interval_sec", ErrTee)
 
 // UsageTee is an Adapter over the aggregator's usage tee. It holds its
@@ -84,6 +91,10 @@ type UsageTee struct {
 	// alarmed is the misalignment last reported ("": none), so a poll
 	// returns ErrTeePeriod once per change, not once per record.
 	alarmed string
+	// noTotals is whether the last records of this channel lacked their
+	// channel-local totals, so a poll returns ErrTeeChannelTotals when
+	// that begins, not once per record.
+	noTotals bool
 }
 
 // checkTeeURL allows plain http on loopback or https anywhere.
@@ -286,6 +297,7 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 	channel := t.cfg.Contract.ChannelID
 	var out []Reading
 	var bad string
+	var lacking, read int
 	for i := range pr.Usage {
 		t.stats.Records++
 		w := &pr.Usage[i]
@@ -303,8 +315,10 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 			if !ok {
 				t.stats.Refused++
 				t.stats.NoChannelTotals++
+				lacking++
 				continue
 			}
+			read++
 			if r, _, err = t.cfg.Map(cw, pr.Generation); err != nil {
 				t.stats.Refused++
 				continue
@@ -339,15 +353,24 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 		}
 		out = append(out, r)
 	}
+	var errs []error
+	switch {
+	case lacking > 0 && !t.noTotals:
+		t.noTotals = true
+		errs = append(errs, fmt.Errorf("%w: %d refused (no channel_series or channel_*_total on a record stamped %s); nothing is metered from them, so their periods reconcile against zero (the listener and every hop to the tee must carry these members)",
+			ErrTeeChannelTotals, lacking, channel))
+	case lacking == 0 && read > 0:
+		t.noTotals = false // readable again: a later lack alarms anew
+	}
 	switch {
 	case bad != "" && bad != t.alarmed:
 		t.alarmed = bad
-		return out, fmt.Errorf("%w: %s, contract interval_sec %d (%s); records refused (set the listener -meter-period to the contract interval)",
-			ErrTeePeriod, bad, uint64(want/time.Second), want)
+		errs = append(errs, fmt.Errorf("%w: %s, contract interval_sec %d (%s); records refused (set the listener -meter-period to the contract interval)",
+			ErrTeePeriod, bad, uint64(want/time.Second), want))
 	case bad == "" && len(out) > 0:
 		t.alarmed = "" // aligned again: a later misalignment alarms anew
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // offReading appends the Off reading of r, a record of a period the

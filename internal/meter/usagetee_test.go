@@ -745,3 +745,49 @@ func TestMeterOffChannel(t *testing.T) {
 		t.Fatal("applied marks")
 	}
 }
+
+// TestUsageTeeNoChannelTotalsAlarms: records stamped with this channel but
+// without channel-local totals (the members shard-listener-1bsv 0.51.0
+// computed and its shipper left off the wire; this is that wire's member
+// set) are refused, and the poll says so once when it begins and again
+// after readable records came between, not once per record.
+func TestUsageTeeNoChannelTotalsAlarms(t *testing.T) {
+	ch := usageContract().ChannelID
+	at := func(n int) string { return time.Date(2026, 9, 28, 0, n, 0, 0, time.UTC).Format(time.RFC3339) }
+	old := func(n int) map[string]any {
+		return map[string]any{"consumer_id": "cu_lab000000001", "edge_id": "lab-edge-1", "customer_id": "cu",
+			"bytes": 10, "packets": 1, "txs": 1, "bytes_total": 10 * n, "packets_total": n, "txs_total": n,
+			"classes": map[string]any{"beef": map[string]any{"bytes": 10, "packets": 1, "txs": 1}}, "epoch": 1,
+			"record_id": fmt.Sprintf("lab-edge-1/cu_lab000000001/%d", n), "period_start": at(n - 1), "period_end": at(n),
+			"channel_id": ch}
+	}
+	tee, ft := newTestTee(t, old(1))
+	add := func(r map[string]any) {
+		ft.mu.Lock()
+		ft.recs = append(ft.recs, r)
+		ft.mu.Unlock()
+	}
+	got, err := tee.Poll(context.Background())
+	if !errors.Is(err, ErrTeeChannelTotals) || !errors.Is(err, ErrTee) || len(got) != 0 || !strings.Contains(err.Error(), "channel_series") {
+		t.Fatalf("first: %d %v", len(got), err)
+	}
+	add(old(2))
+	if got, err = tee.Poll(context.Background()); err != nil || len(got) != 0 || tee.Stats().NoChannelTotals != 2 {
+		t.Fatalf("repeat: %d %v %+v", len(got), err, tee.Stats())
+	}
+	add(teeRec(3, ch, 1, 30, at(2), at(3)))
+	if got, err = tee.Poll(context.Background()); err != nil || len(got) != 1 {
+		t.Fatalf("readable: %d %v", len(got), err)
+	}
+	add(old(4))
+	if got, err = tee.Poll(context.Background()); !errors.Is(err, ErrTeeChannelTotals) || len(got) != 0 {
+		t.Fatalf("again: %d %v", len(got), err)
+	}
+	// With a period alarm in the same poll, both are reported.
+	add(old(5))
+	add(teeRec(6, ch, 1, 60, "2026-09-28T00:05:10Z", "2026-09-28T00:05:40Z"))
+	tee2, _ := newTestTee(t, old(5), teeRec(6, ch, 1, 60, "2026-09-28T00:05:10Z", "2026-09-28T00:05:40Z"))
+	if _, err = tee2.Poll(context.Background()); !errors.Is(err, ErrTeeChannelTotals) || !errors.Is(err, ErrTeePeriod) {
+		t.Fatalf("both: %v", err)
+	}
+}
