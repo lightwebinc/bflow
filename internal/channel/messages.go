@@ -109,14 +109,16 @@ type LegSettled struct {
 	RefundSat  uint64
 }
 
-// CreditReturned is CREDIT_RETURNED {leg, refund_txid, refund_sat}: the
+// CreditReturned is CREDIT_RETURNED {leg, n, refund_txid, refund_sat}: the
 // payee returned refund_sat of prepaid credit it still owed on leg (credit
 // it could not return when it settled the leg, CreditRec.OwedSat) in the
-// transaction refund_txid, which pays the payer's "<channel_id> credit-owed
-// <leg>" key. The transaction on chain is what counts; the message is sent
-// again on every new connection until the channel's state is dropped.
+// transaction refund_txid, its n-th such return on the leg, which pays the
+// payer's "<channel_id> credit-owed <leg> <n>" key. The payee sends it only
+// once that transaction is mined to the contract's confirmation depth, and
+// again on every new connection; the transaction on chain is what counts.
 type CreditReturned struct {
 	Leg        uint32
+	N          uint32
 	RefundTxid chainhash.Hash
 	RefundSat  uint64
 }

@@ -278,11 +278,12 @@ own chain source and SPV-verifies it (PoC choice: the body format is the
 channel package's and carries no BEEF). When the payee returned unused
 prepaid credit with the settlement, `LEG_SETTLED` also names the credit
 refund (`refund_txid`, `refund_sat`, see
-[Prepaid credit](#prepaid-credit)). `CREDIT_RETURNED` (`leg`,
-`refund_txid`, `refund_sat`) names a later return of credit recorded as
-owed on a settled leg (under [Prepaid credit](#prepaid-credit)); like
-`LEG_SETTLED` it carries no BEEF and is sent again when the payer
-reconnects.
+[Prepaid credit](#prepaid-credit)). `CREDIT_RETURNED` (`leg`, `n`,
+`refund_txid`, `refund_sat`) names the n-th later return of credit recorded
+as owed on a settled leg (under [Prepaid credit](#prepaid-credit)); the
+payee sends it only once that return is mined to `confirmation_depth`, and
+again whenever the payer reconnects; like `LEG_SETTLED` it carries no
+BEEF.
 
 ## Contract
 
@@ -629,8 +630,8 @@ settlements that carried credit) and pays output 0 to the payer's
 output 1, the payee's change, to its `"<channel_id> credit <leg>"` key. The
 payee pays its fee from its own share (`CreditFeePerKB`, 100 sat/kB by
 default, at most 1000). A credit that would leave less than 20 sat after the
-fee is not sent: it is recorded in the state file and logged as
-`credit_unsent`.
+fee is not sent with the settlement: it is recorded as owed (below) and
+logged as `credit_unsent`.
 
 The payee builds the refund before it settles the leg, so the net it keeps
 (the settlement less the refund, the next leg's base) is fixed with the
@@ -650,31 +651,45 @@ recorded as owed, and either way the payee moves the leg's net to match
 and `LEG_SETTLED` with it, until every token can be read, for at most 60
 steps; then the payee settles and records the rest as owed.
 
-**Owed credit is returned later.** No credit is kept for good. On every
-step, a closed channel included, the payee looks at each leg with credit
-owed and no later leg that will carry it, finds settlement tokens it has
-not used yet, and builds an owed return: only settlement and close output 0
-tokens as inputs, output 0 to the payer's `"<channel_id> credit-owed <leg>"`
-key (one per leg, never paid by anything else), output 1 the payee's change
-to `"<channel_id> credit-owed-change <leg>"`, the same fee cap and dust rule
-(a return under dust stays recorded). It journals the return, holds its
-tokens from the sweep until the return is on chain, broadcasts it, lowers
-the owed amount by what it returned, and sends `CREDIT_RETURNED`. A return
-the chain refuses is dropped and built again without its inputs, at most 4
-times; credit that no token can return is recorded as not returned
-(`unreturned_sat`), an audit finding. Once a later settlement or the close
-returns a leg's credit in full, the earlier owed record is cleared, and the
-sweep releases tokens once nothing is owed.
+**Owed credit is returned later.** No credit is kept for good. Every
+credit a settlement does not return (no token left, a token unreadable at
+the last block, a refund refused past its rebuilds, a close that waited 60
+steps, a refund below dust after its fee) is recorded as owed (`owed_sat`).
+When a later leg carries the leg's net as its base, that leg's own
+settlement or the close reckons it: returned in full, used up (nothing above
+the floor left to return), or, for a re-anchor, carried in its output 1 to
+the payer's next 2-of-2; the earlier owed record is then cleared. A roll
+carries it on.
 
-The payer verifies a `CREDIT_RETURNED` as it does a credit refund (SPV to
-depth, every input output 0 of a settlement it verified, exactly
-`refund_sat` to that leg's credit-owed key) and also that `refund_sat` is at
-most the shortfall it recorded for the leg (what the payee kept above its
-floor). It journals the return, lowers the leg's net, the next leg's base
-and its `credit_short` by it, and holds new commitments while a return
-waits for depth. A `CREDIT_RETURNED` for a leg it has not seen settled is
-kept only while that leg's `LEG_SETTLED` is pending; otherwise it is
-dropped. The on-chain return is what counts; the message only names it.
+Otherwise, on every step, a closed channel included, the payee returns it
+in owed returns, as many as it takes:
+
+| Step | Rule |
+| --- | --- |
+| Number and key | the n-th return of a leg (n from 1) pays output 0 to the payer's `"<channel_id> credit-owed <leg> <n>"` key; only an owed return ever pays it, so the payer takes any coin that pays it exactly as its own |
+| Inputs | any coin of the payee's: settlement and close output 0 tokens first, then its own credit change, then a coin from its wallet (`bflow-payee -wallet`, the lab faucet on the lab chain) for what they do not cover; the payee pays the fee, change to `"<channel_id> credit-owed-change <leg> <n>"` |
+| Part returns | with too little to return it all, a part now (never leaving less than 20 sat owed); the next return, its own n, sends the rest |
+| Sent | on file first; broadcast every step until the chain has it to `confirmation_depth` (an evicted return goes back in) |
+| Announced | only then does the payee move the leg's net down by it (journaled), lower the owed amount and send `CREDIT_RETURNED`, again on every connection |
+| Next leg | while a return of a leg is built and not announced, the payee counter-signs no `CHANNEL_OPEN` of the next leg (its base would move); the payer sends it again |
+| Refused | a return the chain refuses is dropped (no net moved) and built again, its own n, without the inputs the chain shows spent elsewhere (all of them, with no view of spends); a wallet coin among them is given up |
+| Bounds | at most one build per step; the wallet is asked for at most 4 coins per credit; with no input left and no wallet the credit stays owed, logged, an audit finding, its tokens and the payee's credit change held from the sweep |
+| Dust | owed below 20 sat is recorded (`dust_sat`), not returned |
+| Write-off | only the operator writes owed credit off (`bflow-claim -write-off-owed <leg> -why ...`): recorded as not returned (`unreturned_sat`), still an audit finding; refused while a return of the leg is on its way |
+
+The payer verifies a `CREDIT_RETURNED` on its own chain: SPV to depth, the
+leg settled, `refund_sat` at most what the leg ends at, and exactly
+`refund_sat` paid to that leg's credit-owed key of that n (any inputs). It
+takes each txid once, journals the return, lowers the leg's net, the next
+leg's base and its `credit_short` by it. A return above the shortfall it
+recorded is taken and logged (`credit_return_above_short`, evidence only).
+While a return waits for its chain, the payer signs no commitment on a next
+leg that holds none yet; it drops a return its chain has not proven in 144
+blocks (the payee names it again on the next connection). A
+`CREDIT_RETURNED` for a leg it has not seen settled is kept only while that
+leg's `LEG_SETTLED` is pending; otherwise it is dropped. The on-chain return
+is what counts; the message only names it. A verify-only agent mirrors the
+payee's move once per return.
 
 The payer verifies the refund by SPV to `confirmation_depth`, checks that
 each input is output 0 of a settlement of this channel it has verified,
@@ -710,10 +725,11 @@ a leg still holds its whole deposit in its 2-of-2: the payer takes it back
 with the leg's refund once that matures, and the leg stays settled. A
 token is held from the sweep only until a credit is reckoned on a later leg
 (returned in full, or recorded as not sendable); a credit recorded as still
-owed reckons nothing until an owed return pays it. `bflow-sweep` holds such a token while credit is owed, and every
-token of the channel while a credit refund or owed return is not yet on
-chain, and sweeps the payee's credit change (output 1 of either) with the
-tokens.
+owed reckons nothing until an owed return pays it. `bflow-sweep` holds such
+a token, and the payee's credit change, while credit is owed; every token
+of the channel while a credit refund or owed return is not yet on chain;
+and sweeps the payee's credit change (output 1 of either) with the tokens
+otherwise.
 
 **Ban budget.** A refusal counts against the channel only when the envelope
 verifies under the payer's identity; otherwise it is charged to the
@@ -1224,9 +1240,10 @@ settlements match what was metered:
 7. A credit refund on file must be proven to depth, spend the settlement's
    output 0, and pay its `refund_sat` in output 0. The report's paid amount
    is net of the credit returned (`returned_sat`), owed returns included
-   (each proven the same way). A credit recorded as still owed back
-   (`owed_sat`), an owed return not yet on chain, or credit recorded as not
-   returned (`unreturned_sat`) is a finding.
+   (each proven to depth and paying its `refund_sat` in output 0, from any
+   inputs). A credit recorded as still owed back (`owed_sat`), an owed
+   return not yet announced, or credit an operator wrote off
+   (`unreturned_sat`) is a finding.
 
 Anything that does not check is a finding; the command exits 1 with
 findings. A state file with no settlement gives the audit nothing to prove

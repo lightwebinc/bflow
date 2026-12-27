@@ -763,6 +763,13 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 		}
 		return
 	}
+	if o.Leg > 1 && s.owedInFlightLocked(o.Leg-1) {
+		// A return of credit owed on the leg before is built and not yet
+		// announced: once mined it moves that leg's net, this leg's base
+		// (R308). The payer resends CHANNEL_OPEN.
+		s.logOnceLocked(fmt.Sprintf("open owed %d", o.Leg), "open_deferred", "leg %d: an owed credit return of leg %d is not announced yet; the refund is counter-signed once it is", o.Leg, o.Leg-1)
+		return
+	}
 	h, ok := s.heightOKLocked(ctx)
 	if !ok {
 		// Never counter-sign a refund against an unknown tip: its lock time
@@ -1396,6 +1403,7 @@ func (s *Station) settledNothingLocked(p pendingTx) {
 	if li != nil {
 		li.State, li.BaseAfter = "settled", net
 	}
+	s.reckonOwedLocked(p.Leg)
 	if b, err := m.Encode(); err == nil {
 		s.snap.LastSettled = b
 		_ = s.sendLocked(channel.TypeLegSettled, b)
@@ -1426,6 +1434,11 @@ func (s *Station) settledLocked(p pendingTx, id chainhash.Hash) {
 	}
 	if li := s.snap.Legs[p.Leg]; li != nil {
 		li.State, li.SettledSeq, li.SettleTxid, li.BaseAfter = "settled", p.Seq, txid.String(), net
+	}
+	if p.Reason != "leg_roll" {
+		// A roll carries the credit on as the next leg's base; anything
+		// else settles it here.
+		s.reckonOwedLocked(p.Leg)
 	}
 	if p.Close {
 		s.logLocked("close", "channel closed: seq 0xFFFFFFFF paid %d sat to the close key, txid %s", p.Out0, txid)
@@ -1473,8 +1486,8 @@ func (s *Station) resendLocked() {
 			_ = s.sendLocked(channel.TypeLegSettled, s.snap.LastSettled)
 		}
 		for _, o := range s.snap.Owed {
-			if o.Sent {
-				s.announceOwedLocked(o)
+			if o.Announced {
+				s.sendReturnedLocked(o)
 			}
 		}
 		for _, b := range s.snap.Acks {

@@ -56,13 +56,11 @@ type credit struct {
 	short bool
 }
 
-// owed is the credit c leaves owed back for want of a token it could read:
-// all it does not return (the fee of a short refund included: the payer
-// does not bear it for the payee's missing token).
+// owed is the credit c leaves owed back: all it does not return, for want
+// of a token (spent elsewhere, unreadable, past the input limit) or of
+// value above the fee (the fee of a short refund included: the payer does
+// not bear it). No credit is kept for good: the owed return pays it later.
 func (c credit) owed() uint64 {
-	if !c.short {
-		return 0
-	}
 	back := uint64(0)
 	if c.ok {
 		back = c.refund
@@ -321,18 +319,18 @@ func (s *Station) creditRecLocked(leg, seq uint32, c credit, tokens []settle.Wal
 	r := &CreditRec{Leg: leg, Seq: seq, DueSat: c.due, OwedSat: c.owed(), At: fmtTime(s.now())}
 	if len(tokens) == 0 {
 		// The tokens that held it were spent elsewhere (or none is on
-		// file): it cannot be returned from them.
+		// file): it is owed, for the owed return.
 		r.Why = "no settlement token on file holds it"
-		r.UnreturnedSat = c.due - min(c.due, r.OwedSat)
 		return r
 	}
 	if !c.ok {
 		r.Why = fmt.Sprintf("below %d sat after the fee at %d sat/kB", channel.DustSat, s.cfg.Policy.CreditFeePerKB)
 		return r
 	}
-	tx, err := s.buildReturnLocked(leg, false, c, tokens)
+	tx, err := s.buildRefundLocked(leg, c, tokens)
 	if err != nil {
 		r.Why = err.Error()
+		r.OwedSat = c.due
 		return r
 	}
 	r.RefundSat, r.ChangeSat, r.Txid, r.Raw = c.refund, c.change, tx.TxID().String(), hex.EncodeToString(tx.Bytes())
@@ -342,20 +340,15 @@ func (s *Station) creditRecLocked(leg, seq uint32, c credit, tokens []settle.Wal
 	return r
 }
 
-// buildReturnLocked builds and signs a transaction returning c's credit of
-// leg from tokens: to the payer's "credit-refund" key with the payee's change
-// at "credit" (a settlement's credit refund), or with owed to its
-// "credit-owed" key and change at "credit-owed-change" (the later return of
-// credit still owed). Each key pays one transaction only.
-func (s *Station) buildReturnLocked(leg uint32, owed bool, c credit, tokens []settle.WalletInput) (*transaction.Transaction, error) {
+// buildRefundLocked builds and signs the credit refund of a settlement of
+// leg from tokens: to the payer's "credit-refund" key with the payee's
+// change at "credit". The key pays this one transaction only.
+func (s *Station) buildRefundLocked(leg uint32, c credit, tokens []settle.WalletInput) (*transaction.Transaction, error) {
 	lk, err := keys.PayeeLegKeys(s.cfg.Deriver, s.peer, s.ch, leg)
 	if err != nil {
 		return nil, err
 	}
 	pay, change := lk.PayerCredit, keys.CreditKeyID(s.ch, leg)
-	if owed {
-		pay, change = lk.PayerOwed, keys.CreditOwedChangeKeyID(s.ch, leg)
-	}
 	cr := channel.CreditRefund{Tokens: tokens, PayerKey: pay, RefundSat: c.refund, ChangeSat: c.change}
 	if c.change > 0 {
 		if cr.ChangeKey, err = s.cfg.Deriver.DerivePublicKey(change, keys.Other(s.peer), true); err != nil {
@@ -375,21 +368,34 @@ func (s *Station) noteCreditLocked(r *CreditRec) {
 	s.logLocked("credit_unsent", "leg %d: %d sat of unused prepaid credit above the settled floor is not returned on chain (%s); it is recorded here", r.Leg, r.DueSat, r.Why)
 }
 
-// addCreditLocked records the payee's credit r. One that leaves nothing owed
-// on its leg settled, in full, what the channel paid above the floor (its
-// due counts every earlier leg's net, carried as a base): credit still owed
-// on an earlier leg is reckoned with it (R308).
+// addCreditLocked records the payee's credit r.
 func (s *Station) addCreditLocked(r CreditRec) {
-	if r.OwedSat == 0 {
-		for i := range s.snap.Credits {
-			if e := &s.snap.Credits[i]; e.Leg < r.Leg && e.OwedSat > 0 {
-				s.logLocked("credit", "leg %d: the %d sat of credit owed back is returned with leg %d's settlement", e.Leg, e.OwedSat, r.Leg)
-				e.Why = strings.TrimPrefix(e.Why+"; ", "; ") + fmt.Sprintf("returned with leg %d", r.Leg)
-				e.OwedSat = 0
-			}
+	s.snap.Credits = append(s.snap.Credits, r)
+}
+
+// reckonOwedLocked is called once leg is settled other than by a roll (its
+// own settlement, the close, a re-anchor, a leg ended with nothing on it).
+// When that leaves nothing owed on the leg it settled, in full, what the
+// channel paid above the floor (its credit counts every earlier leg's net,
+// carried as a base): returned in full, or used up (nothing above the
+// floor to return), or, for a re-anchor, carried in its output 1 to the
+// payer's next 2-of-2. Credit still owed on an earlier leg is reckoned
+// with it (R308), unless a return of it is on its way.
+func (s *Station) reckonOwedLocked(leg uint32) {
+	for _, r := range s.snap.Credits {
+		if r.Leg == leg && r.OwedSat > 0 {
+			return
 		}
 	}
-	s.snap.Credits = append(s.snap.Credits, r)
+	for i := range s.snap.Credits {
+		e := &s.snap.Credits[i]
+		if e.Leg >= leg || e.OwedSat == 0 || s.owedInFlightLocked(e.Leg) {
+			continue
+		}
+		s.logLocked("credit", "leg %d: the %d sat of credit owed back is reckoned with leg %d's settlement", e.Leg, e.OwedSat, leg)
+		e.Why = joinWhy(e.Why, fmt.Sprintf("reckoned with leg %d", leg))
+		e.OwedSat = 0
+	}
 }
 
 // sendCreditLocked broadcasts p's credit refund after its settlement and

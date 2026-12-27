@@ -321,7 +321,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 			r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, cr.OwedSat)
 		}
 		if cr.UnreturnedSat > 0 {
-			r.find("leg %d: %d sat of unused prepaid credit was not returned to the payer (%s)", cr.Leg, cr.UnreturnedSat, cr.Why)
+			r.find("leg %d: %d sat of unused prepaid credit was written off, not returned to the payer (%s)", cr.Leg, cr.UnreturnedSat, cr.Why)
 		}
 	}
 	for i, st := range a.sf.Snap.Settlements {
@@ -480,14 +480,15 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		prevLeg, prevSeq = st.Leg, st.Seq
 	}
 	nothing(math.MaxUint32)
-	// Credit owed back and returned later (CREDIT_RETURNED, R308), checked
-	// on chain like a credit refund.
+	// Credit owed back and returned later (CREDIT_RETURNED, R308): proven
+	// to depth and paying its refund in output 0. Its inputs may be any
+	// coin of the payee's (the payer's key it pays has no other payment).
 	for _, o := range a.sf.Snap.Owed {
-		if !o.Sent {
-			r.find("leg %d: the owed credit return %.12s is not on chain yet", o.Leg, o.Txid)
+		if !o.Announced {
+			r.find("leg %d: the owed credit return %d (%.12s) is not mined to depth and announced yet", o.Leg, o.N, o.Txid)
 			continue
 		}
-		back := a.creditOfNothing(r, CreditRec{Leg: o.Leg, Txid: o.Txid, RefundSat: o.RefundSat}, verified)
+		back := a.owedReturned(r, o, verified)
 		r.PaidSat -= min(back, r.PaidSat)
 		r.ReturnedSat += back
 	}
@@ -523,6 +524,28 @@ func (a *auditState) creditOfNothing(r *AuditReport, cr CreditRec, verified func
 		return 0
 	}
 	return cr.RefundSat
+}
+
+// owedReturned is the owed credit return o, checked on chain: proven to
+// depth, paying the refund recorded in its output 0. 0 when it does not
+// check (a finding).
+func (a *auditState) owedReturned(r *AuditReport, o OwedReturn, verified func(chainhash.Hash) (*settle.Proof, error)) uint64 {
+	name := fmt.Sprintf("leg %d's owed credit return %d (%.12s)", o.Leg, o.N, o.Txid)
+	id, err := chainhash.NewHashFromHex(o.Txid)
+	if err != nil {
+		r.find("%s: bad txid", name)
+		return 0
+	}
+	proof, err := verified(*id)
+	if err != nil {
+		r.find("%s: not proven on chain to depth %d: %v", name, r.Depth, err)
+		return 0
+	}
+	if len(proof.Tx.Outputs) < 1 || proof.Tx.Outputs[0].Satoshis != o.RefundSat {
+		r.find("%s: does not return %d sat in its output 0", name, o.RefundSat)
+		return 0
+	}
+	return o.RefundSat
 }
 
 // creditReturned is the credit refund the state file records with st

@@ -39,10 +39,16 @@
       "pub": "0331f58c3268bd10e8c56992594918b070002931550ecd56ba0deae88492e93ccb"
     },
     {
-      "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 credit-owed 1",
+      "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 credit-owed 1 1",
       "owner": "payer",
       "purpose": "owed credit return output",
-      "pub": "03419d39f6dd8b48cb7b048e4dc06e6ab1b0745926cac0ee39bdac661ce7e42500"
+      "pub": "038d754495f6e115f7df077eba6235f4001a1d5234a92ac02c3bf29bcd3ec0b7ff"
+    },
+    {
+      "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 credit-owed 1 2",
+      "owner": "payer",
+      "purpose": "owed credit return output",
+      "pub": "03ed3320b16564f843de907b8ca76daeecc84de7e5b4b48a032d68f1ddaec4a070"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 fund 2",
@@ -75,10 +81,16 @@
       "pub": "02d5d1583e7dcf1d93777ffe8e9003a29ec5cb86eca53929016d9c4c8fef9c32b2"
     },
     {
-      "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 credit-owed 2",
+      "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 credit-owed 2 1",
       "owner": "payer",
       "purpose": "owed credit return output",
-      "pub": "02ce102b058d8cfa94fc279c79db687511943dbfdeb841736c0fca916a027e2926"
+      "pub": "039c028336a080aa8ade4676b4718d212dfea55d64957514f134377e5aa2907e08"
+    },
+    {
+      "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 credit-owed 2 2",
+      "owner": "payer",
+      "purpose": "owed credit return output",
+      "pub": "02f7bfb45edc21e98bbff44c47397ead9b618876c673096ee161c66bf13f40218b"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 1",

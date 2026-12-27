@@ -328,43 +328,81 @@ func TestReanchorSettlementIsAToken(t *testing.T) {
 	}
 }
 
-// CREDIT_RETURNED is taken only for a settled leg, proven on chain, from
-// settlement tokens of the channel only, paying exactly what it names to
-// the leg's credit-owed key, and no more than the payer recorded as owed;
-// the leg then ends that much lower.
-func TestCreditReturnedChecks(t *testing.T) {
-	owed := func(c *creditLab, key *ec.PublicKey) *transaction.Transaction {
-		return c.build(CreditRefund{Tokens: []settle.WalletInput{c.token}, PayerKey: key, RefundSat: 4_000})
+// owedKey is the payer's key for the n-th owed return of leg 1, as the
+// payee derives it.
+func (c *creditLab) owedKey(n uint32) *ec.PublicKey {
+	c.lab.t.Helper()
+	k, err := keys.PayerOwedKeyByPayee(c.payeeD, c.t.Payer, c.t.Channel, 1, n)
+	if err != nil {
+		c.lab.t.Fatal(err)
 	}
-	ret := func(c *creditLab, tx *transaction.Transaction, sat, bound uint64, beef []byte) error {
-		return c.payer.CreditReturned(c.ctx, &CreditReturned{Leg: 1, RefundTxid: *tx.TxID(), RefundSat: sat}, beef, c.chain.Tracker(), bound)
+	return k
+}
+
+// CREDIT_RETURNED is taken only for a settled leg, proven on chain, paying
+// exactly what it names to the key of its leg and return number, and no
+// more than the leg ends at; its inputs may be any coin (a payee coin
+// funds a shortfall). The leg then ends that much lower, and a second
+// return on the same leg (its own key) lowers it again. An amount above
+// what the payer recorded as short is not refused: the station keeps that
+// as evidence.
+func TestCreditReturnedChecks(t *testing.T) {
+	owed := func(c *creditLab, key *ec.PublicKey, sat uint64, coin bool) *transaction.Transaction {
+		r := CreditRefund{Tokens: []settle.WalletInput{c.token}, PayerKey: key, RefundSat: sat}
+		if coin {
+			r = CreditRefund{Coins: []settle.WalletInput{c.payeeCoin(t, sat+500)}, PayerKey: key, RefundSat: sat}
+		}
+		return c.build(r)
+	}
+	ret := func(c *creditLab, tx *transaction.Transaction, n uint32, sat uint64, beef []byte) error {
+		return c.payer.CreditReturned(c.ctx, &CreditReturned{Leg: 1, N: n, RefundTxid: *tx.TxID(), RefundSat: sat}, beef, c.chain.Tracker())
 	}
 	c := newCreditLab(t)
-	good := owed(c, c.keys.PayerOwed)
-	if err := ret(c, good, 4_000, 6_000, nil); !errors.Is(err, ErrState) {
+	good := owed(c, c.owedKey(1), 4_000, false)
+	if err := ret(c, good, 1, 4_000, nil); !errors.Is(err, ErrState) {
 		t.Fatalf("leg not settled: %v", err)
 	}
 	if err := c.settled(nil, 0, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := ret(c, good, 4_000, 6_000, nil); !errors.Is(err, ErrSettlement) {
+	if err := ret(c, good, 1, 4_000, nil); !errors.Is(err, ErrSettlement) {
 		t.Fatalf("unproven: %v", err)
 	}
 	beef := c.mined(good)
-	for name, e := range map[string]struct{ sat, bound uint64 }{
-		"above what is owed": {4_000, 3_999},
-		"amount named short": {3_999, 6_000},
-		"amount named long":  {4_001, 6_000},
+	for name, e := range map[string]struct {
+		n   uint32
+		sat uint64
+	}{
+		"amount named short":   {1, 3_999},
+		"amount named long":    {1, 4_001},
+		"another return's key": {2, 4_000},
+		"no return number":     {0, 4_000},
 	} {
-		if err := ret(c, good, e.sat, e.bound, beef); !errors.Is(err, ErrSettlement) {
-			t.Errorf("%s: %v", name, err)
+		if err := ret(c, good, e.n, e.sat, beef); err == nil {
+			t.Errorf("%s: taken", name)
 		}
 	}
-	if err := ret(c, good, 4_000, 6_000, beef); err != nil {
+	if c.payerL.baseAfter != 10_000 {
+		t.Fatal("a refused return moved the leg")
+	}
+	if err := ret(c, good, 1, 4_000, beef); err != nil {
 		t.Fatalf("good: %v", err)
 	}
 	if got := c.payerL.baseAfter; got != 10_000-4_000 {
 		t.Fatalf("leg 1 ends at %d, want 6000", got)
+	}
+	// A second return, from a payee coin only (no token), to key 2.
+	second := owed(c, c.owedKey(2), 1_500, true)
+	if err := ret(c, second, 2, 1_500, c.mined(second)); err != nil {
+		t.Fatalf("second return from a coin: %v", err)
+	}
+	if got := c.payerL.baseAfter; got != 6_000-1_500 {
+		t.Fatalf("leg 1 ends at %d, want 4500", got)
+	}
+	// More than the leg ends at.
+	big := owed(c, c.owedKey(3), 4_501, true)
+	if err := ret(c, big, 3, 4_501, c.mined(big)); !errors.Is(err, ErrSettlement) {
+		t.Fatalf("above the leg's end: %v", err)
 	}
 
 	// The credit refund key, not the credit-owed key.
@@ -372,44 +410,17 @@ func TestCreditReturnedChecks(t *testing.T) {
 	if err := c2.settled(nil, 0, nil); err != nil {
 		t.Fatal(err)
 	}
-	wrong := owed(c2, c2.keys.PayerCredit)
-	if err := ret(c2, wrong, 4_000, 6_000, c2.mined(wrong)); !errors.Is(err, ErrSettlement) {
+	wrong := owed(c2, c2.keys.PayerCredit, 4_000, false)
+	if err := ret(c2, wrong, 1, 4_000, c2.mined(wrong)); !errors.Is(err, ErrSettlement) {
 		t.Fatalf("wrong key: %v", err)
 	}
-
-	// A foreign input besides the token.
-	c3 := newCreditLab(t)
-	if err := c3.settled(nil, 0, nil); err != nil {
-		t.Fatal(err)
-	}
-	coin := c3.payeeCoin(t, 5_000)
-	foreign := transaction.NewTransaction()
-	_, pubs, err := settle.AddWalletInputs(foreign, c3.payeeD, []settle.WalletInput{coin})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, idx, err := settle.AddTokenInput(foreign, c3.payeeD, c3.token)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lock, _ := settle.P2PKH(c3.keys.PayerOwed)
-	foreign.AddOutput(&transaction.TransactionOutput{Satoshis: 4_000, LockingScript: lock})
-	if err := settle.SignWalletInputs(foreign, c3.payeeD, []settle.WalletInput{coin}, pubs); err != nil {
-		t.Fatal(err)
-	}
-	if err := settle.SignTokenInput(foreign, c3.payeeD, idx, c3.token); err != nil {
-		t.Fatal(err)
-	}
-	if err := ret(c3, foreign, 4_000, 6_000, c3.mined(foreign)); !errors.Is(err, ErrSettlement) {
-		t.Fatalf("foreign input: %v", err)
-	}
-	if c3.payerL.baseAfter != 10_000 {
+	if c2.payerL.baseAfter != 10_000 {
 		t.Fatal("a refused return moved the leg")
 	}
 }
 
 func TestCreditReturnedWire(t *testing.T) {
-	m := &CreditReturned{Leg: 2, RefundTxid: chainhash.Hash{3}, RefundSat: 700}
+	m := &CreditReturned{Leg: 2, N: 1, RefundTxid: chainhash.Hash{3}, RefundSat: 700}
 	b, err := m.Encode()
 	if err != nil {
 		t.Fatal(err)
@@ -419,11 +430,12 @@ func TestCreditReturnedWire(t *testing.T) {
 		t.Fatalf("round trip: %+v %v", got, err)
 	}
 	for name, w := range map[string]creditReturnedWire{
-		"leg 0":      {Leg: 0, RefundTxid: chainhash.Hash{3}.String(), RefundSat: 700},
-		"zero txid":  {Leg: 2, RefundTxid: chainhash.Hash{}.String(), RefundSat: 700},
-		"no amount":  {Leg: 2, RefundTxid: chainhash.Hash{3}.String()},
-		"bad txid":   {Leg: 2, RefundTxid: "zz", RefundSat: 700},
-		"over money": {Leg: 2, RefundTxid: chainhash.Hash{3}.String(), RefundSat: 21_000_000*100_000_000 + 1},
+		"leg 0":      {Leg: 0, N: 1, RefundTxid: chainhash.Hash{3}.String(), RefundSat: 700},
+		"n 0":        {Leg: 2, RefundTxid: chainhash.Hash{3}.String(), RefundSat: 700},
+		"zero txid":  {Leg: 2, N: 1, RefundTxid: chainhash.Hash{}.String(), RefundSat: 700},
+		"no amount":  {Leg: 2, N: 1, RefundTxid: chainhash.Hash{3}.String()},
+		"bad txid":   {Leg: 2, N: 1, RefundTxid: "zz", RefundSat: 700},
+		"over money": {Leg: 2, N: 1, RefundTxid: chainhash.Hash{3}.String(), RefundSat: 21_000_000*100_000_000 + 1},
 	} {
 		b, _ := canon.Marshal(w)
 		if _, err := DecodeCreditReturned(b); !errors.Is(err, ErrWire) {

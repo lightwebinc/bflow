@@ -74,13 +74,14 @@ func Tokens(path string) ([]TokenRef, error) {
 	var out []TokenRef
 	switch contract.Role(sf.Role) {
 	case contract.RolePayee:
-		refunded := map[string]bool{} // settlements whose token a credit refund spent
+		refunded := map[string]bool{}  // settlements whose token a credit refund or owed return spent
+		spentCoin := map[string]bool{} // credit change ("txid:vout") an owed return spent
 		// The latest leg a credit was reckoned on (returned in full, or
 		// recorded as not sendable): it settled what the channel paid above
 		// the floor in all, so no earlier token holds credit still owed
-		// back. A credit returned short for want of a token that could not
-		// be read (OwedSat) reckons nothing: every token above the floor is
-		// held while any is owed.
+		// back. Credit still owed (OwedSat) reckons nothing: every token
+		// above the floor, and the payee's credit change, is held while any
+		// is owed (an owed return may spend them).
 		var reckoned uint32
 		owed := false
 		for _, cr := range sf.Snap.Credits {
@@ -98,15 +99,8 @@ func Tokens(path string) ([]TokenRef, error) {
 		if owed {
 			reckoned = 0
 		}
-		for _, o := range sf.Snap.Owed {
-			if o.Sent {
-				for _, in := range o.Inputs {
-					refunded[in] = true
-				}
-			}
-		}
-		// A credit refund not yet on chain (or not yet built) spends
-		// tokens: hold them all until it is.
+		// A credit refund or owed return not yet on chain (or not yet
+		// built) spends tokens: hold them all until it is.
 		refunding := false
 		for _, p := range sf.Snap.Unbroadcast {
 			if (p.Refund != nil && !p.Refund.Sent) || p.CreditWait {
@@ -114,7 +108,16 @@ func Tokens(path string) ([]TokenRef, error) {
 			}
 		}
 		for _, o := range sf.Snap.Owed {
-			refunding = refunding || !o.Sent
+			if !o.Announced {
+				refunding = true
+				continue
+			}
+			for _, in := range o.Inputs {
+				refunded[in] = true
+			}
+			for _, c := range o.Coins {
+				spentCoin[c] = true
+			}
 		}
 		for _, st := range sf.Snap.Settlements {
 			if st.Txid == "" || st.Out0Sat == 0 {
@@ -127,8 +130,8 @@ func Tokens(path string) ([]TokenRef, error) {
 			}
 			switch {
 			case refunding:
-				r.Held = "a credit refund that may spend it is not on chain yet"
-			case owed && st.Cumulative > sf.Snap.FloorSat && !refunded[st.Txid]:
+				r.Held = "a credit refund or owed credit return that may spend it is not on chain yet"
+			case owed && (st.Cumulative > sf.Snap.FloorSat || st.Seq == settle.SeqClose) && !refunded[st.Txid]:
 				r.Held = "prepaid credit is still owed back to the payer and this token may hold it"
 			case !sf.Snap.Closed && st.Seq != settle.SeqClose && st.Cumulative > sf.Snap.FloorSat && !refunded[st.Txid] && st.Leg > reckoned:
 				// A roll settled above the settled floor: the credit it
@@ -137,16 +140,27 @@ func Tokens(path string) ([]TokenRef, error) {
 			}
 			out = append(out, r)
 		}
+		change := func(txid, keyID string, sat uint64) {
+			if spentCoin[txid+":1"] {
+				return
+			}
+			r := TokenRef{Channel: ch.String(), Txid: txid, Vout: 1, Payer: c.Parties.Payer.IdentityKey, Sat: sat, Kind: "credit", KeyID: keyID}
+			switch {
+			case refunding:
+				r.Held = "an owed credit return that may spend it is not on chain yet"
+			case owed:
+				r.Held = "prepaid credit is still owed back to the payer and an owed return may spend it"
+			}
+			out = append(out, r)
+		}
 		for _, cr := range sf.Snap.Credits {
 			if cr.Sent && cr.Txid != "" && cr.ChangeSat > 0 {
-				out = append(out, TokenRef{Channel: ch.String(), Txid: cr.Txid, Vout: 1, Payer: c.Parties.Payer.IdentityKey, Sat: cr.ChangeSat, Kind: "credit",
-					KeyID: keys.CreditKeyID(ch, cr.Leg)})
+				change(cr.Txid, keys.CreditKeyID(ch, cr.Leg), cr.ChangeSat)
 			}
 		}
 		for _, o := range sf.Snap.Owed {
-			if o.Sent && o.ChangeSat > 0 {
-				out = append(out, TokenRef{Channel: ch.String(), Txid: o.Txid, Vout: 1, Payer: c.Parties.Payer.IdentityKey, Sat: o.ChangeSat, Kind: "credit",
-					KeyID: keys.CreditOwedChangeKeyID(ch, o.Leg)})
+			if o.Announced && o.ChangeSat > 0 {
+				change(o.Txid, keys.CreditOwedChangeKeyID(ch, o.Leg, o.N), o.ChangeSat)
 			}
 		}
 	case contract.RolePayer:

@@ -21,6 +21,13 @@
 //	bflow-payee -key-file payee.key -state-dir /var/lib/bflow/payee \
 //	    -header-source http://127.0.0.1:8090 -settle arcade:http://192.0.2.10:8080 \
 //	    -chain-view asset:http://192.0.2.11:8090
+//
+// Prepaid credit the payee could not return when it settled is owed back
+// and returned later (R308), from the channel's tokens and the payee's
+// credit change, and from a wallet for what they do not cover: on the lab
+// chain the lab faucet, on a real chain the BRC-100 wallet named by -wallet
+// (optional; without it such a return waits, logged, and the audit reports
+// the credit still owed).
 package main
 
 import (
@@ -69,6 +76,8 @@ func run(args []string) int {
 	closedGrace := fs.Duration("closed-grace", enforce.DefaultClosedGrace, "LABELED EXAMPLE: how long a closed channel stays listed in the feed (0: the default)")
 	var real realchain.Flags
 	real.Register(fs, true, false)
+	fs.StringVar(&real.WalletURL, "wallet", "", "with -header-source, optional: the BRC-100 wallet that funds an owed credit return the channel's tokens do not cover, json+http://127.0.0.1:3321 or http://127.0.0.1:PORT (this host only)")
+	fs.Uint64Var(&real.WalletBudget, "wallet-budget", 0, "with -wallet: the most satoshis each channel may take from the wallet for owed credit returns, counted in its state file across restarts (required with -wallet)")
 	_ = fs.Parse(args)
 
 	if *settleDelay < 0 {
@@ -108,6 +117,8 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	var chain station.Chain
+	var labWallet station.Wallet
+	var newWallet func() station.Wallet
 	if real.Real() {
 		real.Note = func(format string, a ...any) { fmt.Fprintf(os.Stderr, "bflow-payee: "+format+"\n", a...) }
 		rc, err := realchain.Open(ctx, real.Config)
@@ -116,6 +127,16 @@ func run(args []string) int {
 			return 2
 		}
 		chain, *mine = rc, false
+		if real.WalletURL != "" {
+			if _, err := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, real.Note); err != nil {
+				fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+				return 2
+			}
+			newWallet = func() station.Wallet {
+				w, _ := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, real.Note) // checked above
+				return w
+			}
+		}
 	} else {
 		client, err := labchain.NewClient(*chainAddr)
 		if err != nil {
@@ -123,6 +144,12 @@ func run(args []string) int {
 			return 2
 		}
 		chain = client
+		faucet, err := station.NewFaucetClient(*chainAddr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+			return 2
+		}
+		labWallet = &station.LabWallet{D: d, F: faucet}
 	}
 	board := enforce.NewBoard(enforce.Throttle{BytesPerSecond: *throttleBps, PacketsPerSecond: 10}, nil)
 	board.SetClosedGrace(*closedGrace)
@@ -131,7 +158,7 @@ func run(args []string) int {
 	// unfunded.
 	board.Hold()
 	cfg := station.Config{
-		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board, Session: *session,
+		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board, Session: *session, Wallet: labWallet, NewWallet: newWallet,
 		Escalator: &enforce.RecordEscalator{Path: *escalations},
 		Policy:    station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, MeterLagPeriods: lag},
 		Log: func(role contract.Role, ch string, e station.Event) {

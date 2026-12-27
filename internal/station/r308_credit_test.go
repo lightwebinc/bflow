@@ -10,10 +10,8 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
-	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
-	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/settle"
 )
@@ -218,7 +216,9 @@ func TestCreditRefusedRebuiltNetsAgree(t *testing.T) {
 // The same with nothing on leg 2: the seq-0 credit refund from the swept
 // roll token is refused, no token is left to return the credit from, and
 // the leg ends at its whole base (Rebase to the gross, journaled); the
-// payer, told of no refund, agrees, and flags the credit not returned.
+// payer, told of no refund, agrees, and flags the credit not returned. The
+// credit is owed, not lost (the next leg carries it, or a wallet funds its
+// return: TestOwedReturnFundedByWalletInParts).
 func TestCreditRefusedThenUnsentNothingLeg(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
@@ -230,17 +230,20 @@ func TestCreditRefusedThenUnsentNothingLeg(t *testing.T) {
 	r.sweepRoll()
 	r.mineUntil(2)
 	r.step()
+	r.step()
 	q := r.payee()
 	qi := q.Info()
-	// Built again without the swept token, no token is left: the credit
-	// cannot be returned, and that is on the record (and the audit).
 	if cr := qi.Credits; len(cr) != 1 || cr[0].Sent || cr[0].RefundSat != 0 || cr[0].Rebuilds != 1 || len(cr[0].Tried) != 1 ||
-		cr[0].Why != "no settlement token on file holds it" || cr[0].UnreturnedSat != base-qi.Floor || !hasEvent(q.Events(), "credit", "was refused") {
-		t.Fatalf("credits %+v, events %v", qi.Credits, q.Events())
+		cr[0].Why != "no settlement token on file holds it" || cr[0].OwedSat != base-qi.Floor || cr[0].UnreturnedSat != 0 ||
+		!hasEvent(q.Events(), "credit", "was refused") || len(qi.OwedReturns) != 0 {
+		t.Fatalf("credits %+v, owed %+v, events %v", qi.Credits, qi.OwedReturns, q.Events())
 	}
 	pi := r.payer.Info()
 	if pi.Results["credit_short"] != 1 || len(pi.Credits) != 1 || pi.Credits[0].OwedSat == 0 {
 		t.Fatalf("payer did not flag the credit not returned: results %v, credits %+v", pi.Results, pi.Credits)
+	}
+	if rep := r.audit(r.payeeState()); rep.OK() {
+		t.Fatalf("the audit does not report the credit owed: %+v", rep)
 	}
 	r.netsAgree(base)
 	r.replayAgree()
@@ -599,29 +602,22 @@ func (c *refuseReturns) SpentBy(ctx context.Context, op transaction.Outpoint) (*
 
 // A chain that refuses every credit return for good: the refund is built
 // again at most once per step and a bounded number of times, never in a
-// loop; the credit is then owed, the owed return is refused too, and the
-// credit ends recorded as not returned (an audit finding), nothing held
-// for ever and the nets in agreement.
+// loop; the credit is then owed, every owed return is refused too, and the
+// wallet is asked for at most maxCreditRebuilds coins. The credit stays
+// owed (an audit finding, its tokens held), never written off on its own;
+// the nets agree. The operator then writes it off: recorded as not
+// returned, still a finding, the tokens released.
 func TestCreditRefusedForGoodIsBounded(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
 	r.pcfg.Policy.RefundBlocks = 12
 	rc := &refuseReturns{Chain: r.qcfg.Chain}
 	r.qcfg.Chain = rc
+	w := r.payeeWallet()
 	r.start()
 	r.rolled(false)
 	q := r.payee()
-	payer := keys.LabKey("payer").PubKey()
-	for _, leg := range []uint32{2} {
-		lk, err := keys.PayeeLegKeys(r.qcfg.Deriver, payer, q.ch, leg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, k := range []*ec.PublicKey{lk.PayerCredit, lk.PayerOwed} {
-			s, _ := settle.P2PKH(k)
-			rc.scripts = append(rc.scripts, *s)
-		}
-	}
+	rc.scripts = r.returnScripts(2, true)
 	r.link.Close() // the payer is gone: nothing carries the credit on
 	r.mineUntil(2)
 	for i := 0; i < 2*maxCreditRebuilds+4; i++ {
@@ -635,23 +631,53 @@ func TestCreditRefusedForGoodIsBounded(t *testing.T) {
 		t.Fatalf("settlements %+v, credits %+v, owed %+v, events %v", qi.Settlements, qi.Credits, qi.OwedReturns, q.Events())
 	}
 	st, cr := qi.Settlements[1], qi.Credits[0]
-	if cr.Sent || cr.OwedSat != 0 || cr.UnreturnedSat != cr.DueSat || cr.Rebuilds > maxCreditRebuilds || cr.OwedRebuilds < 1 {
-		t.Fatalf("credit %+v", cr)
+	if cr.Sent || cr.OwedSat != cr.DueSat || cr.UnreturnedSat != 0 || cr.Rebuilds > maxCreditRebuilds || cr.OwedRebuilds < 1 ||
+		w.n.Load() > maxCreditRebuilds || cr.OwedCoins > maxCreditRebuilds {
+		t.Fatalf("credit %+v, wallet asked %d times", cr, w.n.Load())
+	}
+	if !hasEvent(q.Events(), "credit", "not asked again") {
+		t.Fatalf("no word of the wallet cap: %v", q.Events())
 	}
 	if core, _ := q.payee.Net(2); core != st.Cumulative || qi.Legs[1].BaseAfter != st.Cumulative {
 		t.Fatalf("net %d (state %d), want the gross %d", core, qi.Legs[1].BaseAfter, st.Cumulative)
 	}
-	refs, err := Tokens(r.payeeState())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, ref := range refs {
-		if strings.Contains(ref.Held, "owed") || strings.Contains(ref.Held, "not on chain") {
-			t.Fatalf("held for ever: %+v", ref)
+	held := func() bool {
+		refs, err := Tokens(r.payeeState())
+		if err != nil {
+			t.Fatal(err)
 		}
+		for _, ref := range refs {
+			if strings.Contains(ref.Held, "owed") {
+				return true
+			}
+		}
+		return false
+	}
+	if !held() {
+		t.Fatal("tokens released with credit still owed")
 	}
 	if rep := r.audit(r.payeeState()); rep.OK() {
-		t.Fatalf("the audit does not report the credit not returned: %+v", rep)
+		t.Fatalf("the audit does not report the credit owed: %+v", rep)
+	}
+	// Only the operator writes it off.
+	if _, err := q.WriteOffOwed(2, ""); !errors.Is(err, ErrPolicy) {
+		t.Fatalf("write-off without a reason: %v", err)
+	}
+	if _, err := q.WriteOffOwed(1, "test"); !errors.Is(err, ErrPolicy) {
+		t.Fatalf("write-off of a leg owing nothing: %v", err)
+	}
+	sat, err := q.WriteOffOwed(2, "test")
+	if err != nil || sat != cr.DueSat {
+		t.Fatalf("write-off: %d %v", sat, err)
+	}
+	if cr = q.Info().Credits[0]; cr.OwedSat != 0 || cr.UnreturnedSat != cr.DueSat || !strings.Contains(cr.Why, "written off by the operator: test") {
+		t.Fatalf("after the write-off: %+v", cr)
+	}
+	if held() {
+		t.Fatal("tokens still held after the write-off")
+	}
+	if rep := r.audit(r.payeeState()); rep.OK() {
+		t.Fatalf("the audit does not report the credit written off: %+v", rep)
 	}
 }
 

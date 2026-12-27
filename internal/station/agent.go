@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 
@@ -172,6 +173,8 @@ type Agent struct {
 	// bound it from the pinned header, with no commitment history.
 	coldWrap bool
 	hold     string // the caller's hold reason (SetHold)
+	// returned: the owed credit returns (CREDIT_RETURNED txids) mirrored.
+	returned map[chainhash.Hash]bool
 	held     string // the hold last applied to the gate
 }
 
@@ -235,7 +238,7 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	}
 	return &Agent{cfg: cfg, desc: dv, keys: map[uint32]*ec.PublicKey{}, lastSeq: map[string]uint64{},
 		own: map[uint64]json.RawMessage{}, peer: map[uint64]json.RawMessage{}, results: map[uint64]*reconcile.Result{},
-		refused: map[string]uint64{}, spend: enforce.NewSpend(enforce.DefaultSpendPeriods)}, nil
+		refused: map[string]uint64{}, returned: map[chainhash.Hash]bool{}, spend: enforce.NewSpend(enforce.DefaultSpendPeriods)}, nil
 }
 
 func (a *Agent) logLocked(kind, format string, args ...any) {
@@ -457,12 +460,24 @@ func (a *Agent) onEnvLocked(ctx context.Context, data []byte) {
 		if err != nil {
 			return
 		}
-		// Owed credit returned later (R308): the leg ends that much lower,
-		// as on the payee.
+		// Owed credit returned later (R308): the payee sends it only once
+		// the return is mined to depth, when it moves its own net, and
+		// never while a next leg is open; the agent mirrors that move once
+		// per return (it is sent again on every connection).
+		if a.returned[m.RefundTxid] {
+			return
+		}
+		if _, ok := a.payee.FundingTxid(m.Leg + 1); ok {
+			a.refused["credit_returned"]++
+			a.logLocked("refused", "leg %d: CREDIT_RETURNED %s with leg %d open", m.Leg, m.RefundTxid, m.Leg+1)
+			return
+		}
 		if net, ok := a.payee.Net(m.Leg); ok {
 			if err := a.payee.Rebase(m.Leg, net-min(m.RefundSat, net)); err != nil {
 				a.logLocked("error", "leg %d credit returned: %v", m.Leg, err)
+				return
 			}
+			a.returned[m.RefundTxid] = true
 		}
 	}
 }

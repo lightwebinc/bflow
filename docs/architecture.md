@@ -224,9 +224,12 @@ inter-domain peers is a seam.
    `"<channel_id> credit-refund <leg>"` key (never the deposit refund key)
    in a credit refund that spends their tokens. Credit a settlement could
    not return (a token unreadable at the window, a refund refused) is
-   recorded as owed and returned later to `"<channel_id> credit-owed <leg>"`
-   in an owed return, named by `CREDIT_RETURNED`; no credit is kept for
-   good.
+   recorded as owed and returned later, in as many owed returns as it
+   takes, each to its own `"<channel_id> credit-owed <leg> <n>"` key, from
+   any coin of the payee's (its wallet funds what the tokens do not); each
+   is announced by `CREDIT_RETURNED`, and the leg's net moved, only once
+   mined to depth. No credit is kept for good: only an operator writes it
+   off.
    A payee that settles on its own (refund safety, `bflow-claim`) takes the
    smallest commitment it holds that covers the settled floor and returns
    all the channel paid above the floor (a roll's carried credit included)

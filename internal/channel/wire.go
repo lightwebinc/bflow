@@ -340,13 +340,14 @@ func DecodeLegSettled(b []byte) (*LegSettled, error) {
 
 type creditReturnedWire struct {
 	Leg        uint32 `json:"leg"`
+	N          uint32 `json:"n"`
 	RefundTxid string `json:"refund_txid"`
 	RefundSat  uint64 `json:"refund_sat"`
 }
 
 // Encode writes CREDIT_RETURNED's canonical body.
 func (c *CreditReturned) Encode() ([]byte, error) {
-	return canon.Marshal(creditReturnedWire{Leg: c.Leg, RefundTxid: c.RefundTxid.String(), RefundSat: c.RefundSat})
+	return canon.Marshal(creditReturnedWire{Leg: c.Leg, N: c.N, RefundTxid: c.RefundTxid.String(), RefundSat: c.RefundSat})
 }
 
 // DecodeCreditReturned reads a canonical CREDIT_RETURNED body.
@@ -359,10 +360,10 @@ func DecodeCreditReturned(b []byte) (*CreditReturned, error) {
 	if err != nil {
 		return nil, err
 	}
-	if w.Leg == 0 || txid == (chainhash.Hash{}) || w.RefundSat == 0 || w.RefundSat > contract.MaxMoneySat {
-		return nil, wireErr("credit returned names a leg, a transaction and an amount")
+	if w.Leg == 0 || w.N == 0 || txid == (chainhash.Hash{}) || w.RefundSat == 0 || w.RefundSat > contract.MaxMoneySat {
+		return nil, wireErr("credit returned names a leg, a return number, a transaction and an amount")
 	}
-	return &CreditReturned{Leg: w.Leg, RefundTxid: txid, RefundSat: w.RefundSat}, nil
+	return &CreditReturned{Leg: w.Leg, N: w.N, RefundTxid: txid, RefundSat: w.RefundSat}, nil
 }
 
 type closeWire struct {

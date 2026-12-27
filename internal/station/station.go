@@ -287,7 +287,14 @@ type Config struct {
 	Contract  *contract.Contract
 	Schedules map[string]*summary.Schedule
 	Chain     Chain
-	Wallet    Wallet // payer
+	// Wallet: a payer's leg funding; a payee's coin for an owed credit
+	// return the channel's own tokens and credit change do not cover
+	// (R308). Optional for a payee: without one such a return waits.
+	Wallet Wallet
+	// NewWallet, when set and Wallet is not, gives each station of a
+	// server its own wallet (a RecordedWallet keeps its record in that
+	// channel's state file).
+	NewWallet func() Wallet
 	// WalletBudgetSat, when not 0, is the most the payer's wallet will be
 	// asked for in this run (a real wallet's budget). A budget below one
 	// leg's need (Policy.LegNeedSat) could never fund a leg: the station is
@@ -524,6 +531,12 @@ func newStation(cfg Config, c *contract.Contract) (*Station, error) {
 	}
 	s := &Station{cfg: cfg, role: role, trig: map[uint32]*settle.Trigger{}, results: map[uint64]*reconcile.Result{},
 		changed: make(chan struct{}), snap: newSnapshot(), openSeen: map[uint32]bool{}}
+	if s.cfg.Wallet == nil && s.cfg.NewWallet != nil {
+		s.cfg.Wallet = s.cfg.NewWallet()
+	}
+	if role == contract.RolePayee {
+		s.recordWalletLocked()
+	}
 	s.cfg.Policy.defaults(c)
 	if b, need := cfg.WalletBudgetSat, s.cfg.Policy.LegNeedSat(); cfg.Role == contract.RolePayer && b != 0 && b < need {
 		return nil, fmt.Errorf("%w: wallet budget %d sat is below one leg's need of %d sat (deposit %d, funding fee %d, change floor %d)",
@@ -821,6 +834,9 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 	for _, r := range s.snap.Net {
 		s.rememberLocked(r.Coin)
 	}
+	if s.role == contract.RolePayee {
+		s.recordWalletLocked() // the record on file
+	}
 	if s.role == contract.RolePayer {
 		if s.snap.AcceptedAt == "" && s.snap.Status == StatusAccepted {
 			s.snap.AcceptedAt = fmtTime(s.now())
@@ -1070,7 +1086,7 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		if err != nil {
 			return err
 		}
-		return s.payer.CreditReturned(ctx, m, beef, tr, o.N)
+		return s.payer.CreditReturned(ctx, m, beef, tr)
 	case opPReAbandon:
 		_, err := s.payee.AbandonReanchor(o.Leg, o.N == 1, o.Cum)
 		return err
