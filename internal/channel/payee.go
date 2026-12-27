@@ -461,15 +461,20 @@ func (l *payeeLeg) heldLocked(seq uint32) *Accepted {
 // Enforceable is what the payee can take on chain without the payer: the
 // active leg's best commitment, or, with none on it, the settled base it
 // starts from (what the settlements before it paid, net of credit
-// returned). While a re-anchor of the active leg is signed it is the
-// re-anchor's cumulative: the payer may complete that settlement in place
-// of the best. The gate's funded predicate reads it (BestSat): credit a
-// settlement returned, or did not take, no longer funds service.
+// returned). While a re-anchor of the active leg is signed the best still
+// counts, prepaid credit included (R308): until the re-anchor is mined the
+// payee can settle the leg with the best, and if the payer completes the
+// re-anchor instead, which pays the settled floor, the credit above it
+// stays the payer's in the leg it makes. The gate's funded predicate reads
+// it (BestSat): credit a settlement returned, or did not take, no longer
+// funds service.
 func (p *Payee) Enforceable() uint64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if l := p.legs[p.active]; l != nil {
 		switch {
+		case l.re != nil && l.best != nil:
+			return max(l.baseAfter, l.best.Commitment.CumulativeSat)
 		case l.re != nil:
 			return l.baseAfter
 		case l.best != nil:
@@ -818,6 +823,18 @@ func (p *Payee) settleLocked(l *payeeLeg) {
 	p.leaveFrozenLocked(l)
 }
 
+// Net is what the payee keeps of the frozen leg, the base the leg after it
+// starts from: its settlement's cumulative less the credit returned (R308).
+// ok is false for a leg not frozen.
+func (p *Payee) Net(leg uint32) (uint64, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if l := p.legs[leg]; l != nil && l.frozen {
+		return l.baseAfter, true
+	}
+	return 0, false
+}
+
 // FundingTxid is the txid of leg's funding outpoint, when the leg is known:
 // for a leg a re-anchor made, the re-anchor settlement of the leg before.
 func (p *Payee) FundingTxid(leg uint32) (chainhash.Hash, bool) {
@@ -829,18 +846,29 @@ func (p *Payee) FundingTxid(leg uint32) (chainhash.Hash, bool) {
 	return chainhash.Hash{}, false
 }
 
-// Rebase records that the frozen leg was settled on chain by another
-// spend than the one the payee chose, paying it cumulativeSat in all: the
-// re-anchor it had signed, which pays the settled floor (R308), mined in
-// place of the commitment it settled the leg with after giving the
-// re-anchor up. The leg after it starts from there; it is refused once that
-// leg holds a commitment, which was signed on the old base.
+// Rebase records that the frozen leg's net, what the payee keeps of it and
+// the leg after it starts from, is cumulativeSat: settled on chain by
+// another spend than the one the payee chose (the re-anchor it had signed,
+// which pays the settled floor, mined in place of the commitment it settled
+// the leg with after giving the re-anchor up), or settled with a credit
+// refund that changed before LEG_SETTLED named it (R308: the chain refused
+// it and it was built again, or nothing was sent). The net may be below
+// the leg's base (credit an earlier roll carried, returned) and is at most
+// what the leg holds in all. It is refused once the leg after it holds a
+// commitment, which was signed on the old base.
 func (p *Payee) Rebase(leg uint32, cumulativeSat uint64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	l := p.legs[leg]
-	if l == nil || !l.frozen || cumulativeSat < l.SettledBase {
+	if l == nil || !l.frozen {
 		return fmt.Errorf("%w: leg %d is not settled", ErrState, leg)
+	}
+	top := l.SettledBase
+	if l.best != nil {
+		top = max(top, l.best.Commitment.CumulativeSat)
+	}
+	if cumulativeSat > top {
+		return fmt.Errorf("%w: leg %d net %d above the %d it holds", ErrState, leg, cumulativeSat, top)
 	}
 	if next := p.legs[leg+1]; next != nil && p.active == leg+1 {
 		if next.best != nil {

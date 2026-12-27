@@ -608,6 +608,16 @@ func (s *Station) stepPayeeReanchorLocked(ctx context.Context, h uint32) {
 	if s.reanchorFromChainLocked(ctx, re.Leg) {
 		return
 	}
+	// What the settlement returns above the settled floor (R308) is
+	// decided first: while a token holding the credit cannot be read the
+	// give-up waits, the commitment not yet offered to the chain.
+	a := s.payee.BestOnLeg(re.Leg)
+	c := s.creditForLocked(ctx, a, nil)
+	if c.wait && !s.creditUrgentLocked(re.Leg, h) {
+		s.logOnceLocked(fmt.Sprintf("settle wait %d", re.Leg), "settlement", "leg %d: giving the re-anchor up waits for a token holding prepaid credit to be read", re.Leg)
+		return
+	}
+	s.forgetLocked(fmt.Sprintf("settle wait %d", re.Leg))
 	if held := s.payee.Best(); held != nil && held.Commitment.Leg == re.Leg {
 		tx, err := channel.Complete(held, s.cfg.Deriver)
 		if err != nil {
@@ -621,18 +631,22 @@ func (s *Station) stepPayeeReanchorLocked(ctx context.Context, h uint32) {
 		s.forgetLocked("reanchor fallback")
 	}
 	// The leg is settled with the commitment held, the payee's own move:
-	// what it pays above the settled floor goes back (R308).
-	c := s.creditForLocked(ctx, s.payee.BestOnLeg(re.Leg))
-	best, err := s.payee.AbandonReanchor(re.Leg, false, c.refund)
+	// what it pays above the settled floor goes back (R308), the refund
+	// decided before the core gives the re-anchor up.
+	o, err := s.planOwnLocked(re.Leg, a, c, "reanchor_abandoned")
 	if err != nil {
+		s.logLocked("error", "complete leg %d: %v", re.Leg, err)
+		return
+	}
+	if _, err := s.payee.AbandonReanchor(re.Leg, false, o.refund()); err != nil {
 		s.logLocked("error", "give up re-anchor of leg %d: %v", re.Leg, err)
 		return
 	}
-	s.journal(op{K: opPReAbandon, Leg: re.Leg, Cum: c.refund})
+	s.journal(op{K: opPReAbandon, Leg: re.Leg, Cum: o.refund()})
 	s.forgetReanchorLegLocked(re.Leg)
 	s.snap.Reanchor = nil
 	s.logLocked("reanchor_abandoned", "leg %d: re-anchor given up (%s); the leg is settled with the commitment held", re.Leg, why)
-	s.settleBestLocked(ctx, re.Leg, best, "reanchor_abandoned", &c)
+	s.finishOwnLocked(ctx, re.Leg, o, "reanchor_abandoned")
 }
 
 // forgetReanchorLegLocked drops the station's record of the leg a re-anchor

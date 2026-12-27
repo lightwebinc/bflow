@@ -167,7 +167,7 @@ Claims a channel for the payee: completes the smallest commitment the payee
 holds on the open leg that covers the settled floor (the latest reconciled
 period, rated), writes it to the state file, broadcasts it with a credit
 refund that returns what it pays above the floor to the payer's
-`"<channel_id> refund <leg>"` key, and waits until the chain proves it to
+`"<channel_id> credit-refund <leg>"` key, and waits until the chain proves it to
 the contract's `confirmation_depth`. Commitments are the settled floor plus
 prepaid credit: settlement pays the floor, unused credit returns to the
 payer ([protocol.md](protocol.md#close)). Use it when
@@ -329,7 +329,8 @@ written, so the daemons may keep running. While a channel is open, a
 settlement token above the settled floor (a roll settles at the best, and
 the close returns that credit from the token) is held and reported as a
 skip, as are all of a channel's tokens while a credit refund is not yet on
-chain. A payer half keeps the periods
+chain (or not yet built) and while any credit is recorded as still owed
+back. A payer half keeps the periods
 the neighbor paid after they leave its recent final periods
 (`net_tokens`, the latest 4096), so a sweep missed for a while loses none.
 
@@ -457,8 +458,8 @@ What differs from the lab chain while running:
 - Coin the channel leaves over is not returned to the wallet. It stays at
   keys derived from the payer's identity key: funding change at key id
   `bflow wallet <random> change`, settlement change at
-  `<channel_id> change <leg>`, a refund at `<channel_id> refund <leg>` (also
-  where the payee returns unused prepaid credit). The
+  `<channel_id> change <leg>`, a deposit refund at `<channel_id> refund <leg>`,
+  unused prepaid credit the payee returns at `<channel_id> credit-refund <leg>`. The
   payer logs each wallet payment with its key id. The payee's income is at
   its settlement and close keys. Keep the key files: they are the only way
   to that coin.

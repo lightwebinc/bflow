@@ -75,23 +75,34 @@ func Tokens(path string) ([]TokenRef, error) {
 	switch contract.Role(sf.Role) {
 	case contract.RolePayee:
 		refunded := map[string]bool{} // settlements whose token a credit refund spent
-		// The latest leg a credit was reckoned on (returned, or recorded as
-		// not sent): it settled what the channel paid above the floor in
-		// all, so no earlier token holds credit still owed back.
+		// The latest leg a credit was reckoned on (returned in full, or
+		// recorded as not sendable): it settled what the channel paid above
+		// the floor in all, so no earlier token holds credit still owed
+		// back. A credit returned short for want of a token that could not
+		// be read (OwedSat) reckons nothing: every token above the floor is
+		// held while any is owed.
 		var reckoned uint32
+		owed := false
 		for _, cr := range sf.Snap.Credits {
-			reckoned = max(reckoned, cr.Leg)
+			if cr.OwedSat > 0 {
+				owed = true
+			} else {
+				reckoned = max(reckoned, cr.Leg)
+			}
 			if cr.Txid != "" {
 				for _, in := range cr.Inputs {
 					refunded[in] = true
 				}
 			}
 		}
-		// A credit refund not yet on chain spends tokens: hold them all
-		// until it is.
+		if owed {
+			reckoned = 0
+		}
+		// A credit refund not yet on chain (or not yet built) spends
+		// tokens: hold them all until it is.
 		refunding := false
 		for _, p := range sf.Snap.Unbroadcast {
-			if p.Refund != nil && !p.Refund.Sent {
+			if (p.Refund != nil && !p.Refund.Sent) || p.CreditWait {
 				refunding = true
 			}
 		}
@@ -107,6 +118,8 @@ func Tokens(path string) ([]TokenRef, error) {
 			switch {
 			case refunding:
 				r.Held = "a credit refund that may spend it is not on chain yet"
+			case owed && st.Cumulative > sf.Snap.FloorSat && !refunded[st.Txid]:
+				r.Held = "prepaid credit is still owed back to the payer and this token may hold it"
 			case !sf.Snap.Closed && st.Seq != settle.SeqClose && st.Cumulative > sf.Snap.FloorSat && !refunded[st.Txid] && st.Leg > reckoned:
 				// A roll settled above the settled floor: the credit it
 				// carries is returned from this token at the close.

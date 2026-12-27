@@ -117,8 +117,8 @@ type Policy struct {
 	// CreditFeePerKB: the fee rate of a credit refund, the unused prepaid
 	// credit a payee returns to the payer when it settles a leg itself or
 	// the channel closes (R308), in sat per 1000 bytes (default
-	// DefaultCreditFeePerKB). The payee pays it from its own share where
-	// that covers it.
+	// DefaultCreditFeePerKB, at most channel.MaxCreditFeePerKB). The payee
+	// pays it from its own share where that covers it.
 	CreditFeePerKB  uint64
 	SafetyBlocks    uint32 // refund-safety margin, trigger and Accept alike (default 1)
 	MinRefundBlocks uint32 // channel.PayeePolicy.MinRefundBlocks (default there)
@@ -259,6 +259,7 @@ func (p *Policy) defaults(c *contract.Contract) {
 	if p.CatchUpPeriods <= 0 {
 		p.CatchUpPeriods = DefaultCatchUpPeriods
 	}
+	p.CreditFeePerKB = min(p.CreditFeePerKB, channel.MaxCreditFeePerKB)
 	if p.CreditFeePerKB == 0 {
 		p.CreditFeePerKB = DefaultCreditFeePerKB
 	}

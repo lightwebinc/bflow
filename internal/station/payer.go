@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
@@ -719,10 +720,15 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		s.snap.Credits = append(s.snap.Credits, CreditRec{
 			Leg: m.Leg, Seq: m.Seq, RefundSat: m.RefundSat, Txid: m.RefundTxid.String(), Sent: true, At: fmtTime(s.now()),
 		})
-		s.logLocked("credit_returned", "leg %d: the payee returned %d sat of unused prepaid credit with seq %d, txid %s, to the payer's %q key: SPV verified to depth %d", m.Leg, m.RefundSat, m.Seq, m.RefundTxid, keys.RefundKeyID(s.ch, m.Leg), s.c.Settlement.ConfirmationDepth)
+		s.logLocked("credit_returned", "leg %d: the payee returned %d sat of unused prepaid credit with seq %d, txid %s, to the payer's %q key: SPV verified to depth %d", m.Leg, m.RefundSat, m.Seq, m.RefundTxid, keys.CreditRefundKeyID(s.ch, m.Leg), s.c.Settlement.ConfirmationDepth)
 		if m.Seq != settle.SeqClose {
 			cum -= min(m.RefundSat, cum)
 		}
+	}
+	if m.Seq == settle.SeqClose || m.Seq == 0 || (next == nil && reason != "reanchor") {
+		// Not carried to a next leg: what the payee kept above the floor
+		// is credit it did not return.
+		s.creditCheckLocked(m, gross, li.Base, refundBEEF)
 	}
 	li.BaseAfter = cum
 	if m.Seq == settle.SeqClose {
@@ -758,6 +764,46 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		return
 	}
 	s.commitLocked(ctx, "new leg")
+}
+
+// creditCheckLocked compares what the payee kept of the leg m settles
+// (gross, what the leg paid in all over base, less the refund m names) with
+// what the payer expects it to keep: its own settled floor, the close token
+// with it at a zero-owed close (R308). A payee that kept more, beyond dust
+// and the refund's fee at the highest rate, returned less credit than it
+// owed: the shortfall is logged (credit_short), counted in results and
+// recorded in credits with OwedSat, the payer's evidence for a dispute.
+func (s *Station) creditCheckLocked(m *channel.LegSettled, gross, base uint64, refundBEEF []byte) {
+	lat, _ := s.latestLocked()
+	floor, err := s.rateLocked(lat)
+	if err != nil {
+		return
+	}
+	expect := floor
+	if m.Seq == settle.SeqClose && channel.ZeroOwedClose(settle.SeqClose, gross, base, floor) {
+		expect = min(gross, floor+channel.CloseTokenSat)
+	}
+	inputs := 1
+	if len(refundBEEF) > 0 {
+		if _, tx, _, err := transaction.ParseBeef(refundBEEF); err == nil && tx != nil {
+			inputs = max(1, len(tx.Inputs))
+		}
+	}
+	kept := gross - min(m.RefundSat, gross)
+	if kept <= expect+channel.DustSat+channel.CreditFee(inputs, 2, channel.MaxCreditFeePerKB) {
+		return
+	}
+	short := kept - expect
+	s.snap.Results["credit_short"]++
+	rec := CreditRec{
+		Leg: m.Leg, Seq: m.Seq, DueSat: gross - min(expect, gross), RefundSat: m.RefundSat, OwedSat: short, At: fmtTime(s.now()),
+		Why: fmt.Sprintf("the payee kept %d sat of %d paid in all; the settled floor is %d", kept, gross, expect),
+	}
+	if m.RefundSat != 0 {
+		rec.Txid = m.RefundTxid.String()
+	}
+	s.snap.Credits = append(s.snap.Credits, rec)
+	s.logLocked("credit_short", "leg %d seq %d: the payee kept %d sat, %d sat above the settled floor %d, and returned %d sat: %d sat of unused prepaid credit was not returned", m.Leg, m.Seq, kept, short, expect, m.RefundSat, short)
 }
 
 // leaveLegLocked moves commitments to the next leg on the payee's
@@ -1037,6 +1083,11 @@ func (s *Station) closeAgainLocked(ctx context.Context) {
 	if s.snap.Closing == "" || s.snap.Closed || len(s.snap.Pending) > 0 || s.rec.Last() <= s.snap.ClosePeriod {
 		return
 	}
+	if s.snap.CloseAgain >= maxCloseAgain {
+		s.logOnceLocked("close again", "close_refused", "the payee refused the close %d times as not final; no more closes are signed, the deposit comes back by the refund at its lock time", s.snap.CloseAgain)
+		return
+	}
+	s.snap.CloseAgain++
 	if err := s.closeLocked(ctx, s.snap.Closing); err != nil {
 		s.logOnceLocked("close again", "error", "close again over period %d: %v", s.rec.Last(), err)
 	}
@@ -1047,13 +1098,26 @@ func (s *Station) closeAgainLocked(ctx context.Context) {
 // vanished. A leg whose funding was attempted counts, sent for sure or
 // not: its deposit may be in the 2-of-2. A refund the chain does not take
 // (the funding never got there, say) is tried again at each step.
+//
+// A leg the payee settled with nothing on it (LEG_SETTLED seq 0, R308: it
+// held no commitment, and any credit an earlier roll carried came back in a
+// credit refund) still holds its whole deposit in the 2-of-2: it is taken
+// back too, the leg staying "settled" with the refund's txid.
 func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {
 	for _, l := range s.sortedLegs() {
 		// A re-anchored leg counts too: until its settlement is seen on
 		// chain the deposit may still be in it (the refund is refused as a
 		// double spend once the re-anchor is mined).
 		out := l.State == "funded" || l.State == "broadcast" || l.State == "reanchored" || (l.State == "acked" && l.FundingTried && l.ReanchorOf == 0)
-		if !out || h < l.RefundLockTime {
+		nothing := l.State == "settled" && l.SettledSeq == 0 && l.SettleTxid == "" && l.RefundTxid == ""
+		if (!out && !nothing) || h < l.RefundLockTime {
+			continue
+		}
+		if nothing {
+			if _, err := s.refundLocked(ctx, l.Index); err != nil {
+				s.logOnceLocked(fmt.Sprintf("refund %d", l.Index), "refund_refused", "leg %d (settled with nothing on it): %v", l.Index, err)
+			}
+			l.State = "settled"
 			continue
 		}
 		was := l.State

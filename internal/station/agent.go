@@ -702,17 +702,22 @@ func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope) {
 	}
 	var sum channel.Summary
 	last := a.rec.Last()
-	cands := []*summary.Summary{}
+	type cand struct {
+		sm     *summary.Summary
+		period uint64
+	}
+	cands := []cand{}
 	for n := last; n > 0 && n+3 > last; n-- {
 		if r := a.results[n]; r != nil {
-			cands = append(cands, r.Summary)
+			cands = append(cands, cand{r.Summary, n})
 		}
 	}
 	if last == 0 {
-		cands = append(cands, summary.Empty(a.c, 1))
+		cands = append(cands, cand{summary.Empty(a.c, 1), 0})
 	}
-	for _, sm := range cands {
-		w := sm.WithSeq(cm.Seq)
+	period := last
+	for _, c := range cands {
+		w := c.sm.WithSeq(cm.Seq)
 		h, err := w.Hash()
 		if err != nil || h != cm.SummaryHash {
 			continue
@@ -722,8 +727,15 @@ func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope) {
 		if err != nil {
 			continue
 		}
-		sum = channel.Summary{Hash: h, UsageRoot: root, FloorSat: floor}
+		sum, period = channel.Summary{Hash: h, UsageRoot: root, FloorSat: floor}, c.period
 		break
+	}
+	if cm.Seq == settle.SeqClose && sum.Hash == cm.SummaryHash && period < last {
+		// R308, as the station: the close pays the final settled floor, so
+		// its summary must be the latest reconciled period.
+		a.refused[channel.Reason(channel.ErrCloseNotFinal)]++
+		a.logLocked("refused", "close over period %d: period %d is reconciled, the close must cover it", period, last)
+		return
 	}
 	if _, err := a.payee.Accept(cm, sum, nil); err != nil {
 		a.refused[channel.Reason(err)]++

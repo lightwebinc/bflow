@@ -21,7 +21,7 @@ import (
 // the smallest commitment at or above its settled floor and returns the
 // excess in a credit refund: one transaction spending the settlement's
 // commitment token (and, at the close, earlier tokens of the channel) to
-// the payer's "<channel_id> refund <leg>" key, with the payee's change to
+// the payer's "<channel_id> credit-refund <leg>" key, with the payee's change to
 // its own "<channel_id> credit <leg>" key. LEG_SETTLED names it, and the
 // payer verifies it on chain before it counts the leg as settled: the leg
 // after it starts from what the payee kept.
@@ -34,6 +34,12 @@ const (
 	creditOutputBytes = 34
 	creditBaseBytes   = 11
 )
+
+// MaxCreditFeePerKB bounds a credit refund's fee rate: the fee comes out of
+// the payer's refund when the payee's own share does not cover it, so a
+// payee's rate above it is not honored (stations clamp to it) and a payer
+// counts the fee at most at it when it checks what came back.
+const MaxCreditFeePerKB = 1000
 
 // CreditFee is the fee of a credit refund spending inputs tokens to outputs
 // P2PKH outputs at perKB sat per 1000 bytes, rounded up.
@@ -73,7 +79,7 @@ func CreditSplit(inSat, dueSat uint64, inputs int, perKB uint64) (refundSat, cha
 // id and the payer as counterparty) and its two outputs.
 type CreditRefund struct {
 	Tokens    []settle.WalletInput
-	PayerKey  *ec.PublicKey // the payer's "<channel_id> refund <leg>" key
+	PayerKey  *ec.PublicKey // the payer's "<channel_id> credit-refund <leg>" key
 	RefundSat uint64
 	ChangeKey *ec.PublicKey // the payee's "<channel_id> credit <leg>" key; nil with no change
 	ChangeSat uint64
@@ -127,9 +133,11 @@ func BuildCreditRefund(d keys.Deriver, r CreditRefund) (*transaction.Transaction
 }
 
 // checkCreditRefund verifies the credit refund m names for leg l, whose
-// settlement paid out0: the refund transaction, SPV-verified to depth, pays
-// exactly m.RefundSat to the payer's refund key of the leg. It returns what
-// the payer got back (0 when m names none).
+// settlement paid out0: the refund transaction, SPV-verified to depth,
+// spends only output 0 of settlements of this channel the payer verified
+// (the one m names included), and pays exactly m.RefundSat to the payer's
+// credit refund key of the leg, a key no other transaction pays. It returns
+// what the payer got back (0 when m names none).
 func (p *Payer) checkCreditRefund(ctx context.Context, l *payerLeg, m *LegSettled, out0 uint64, beef []byte, tracker chaintracker.ChainTracker) (uint64, error) {
 	if m.RefundSat == 0 {
 		return 0, nil
@@ -141,7 +149,18 @@ func (p *Payer) checkCreditRefund(ctx context.Context, l *payerLeg, m *LegSettle
 	if err != nil {
 		return 0, fmt.Errorf("%w: credit refund: %w", ErrSettlement, err)
 	}
-	lock, err := settle.P2PKH(l.Keys.PayerRefund)
+	if len(proof.Tx.Inputs) == 0 {
+		return 0, fmt.Errorf("%w: the credit refund %s spends nothing", ErrSettlement, m.RefundTxid)
+	}
+	for i, in := range proof.Tx.Inputs {
+		if in.SourceTXID == nil || in.SourceTxOutIndex != 0 || !p.tokens[*in.SourceTXID] {
+			return 0, fmt.Errorf("%w: the credit refund %s input %d is not a settlement token of this channel", ErrSettlement, m.RefundTxid, i)
+		}
+	}
+	if l.Keys.PayerCredit == nil {
+		return 0, fmt.Errorf("%w: leg %d has no credit refund key", ErrState, l.Index)
+	}
+	lock, err := settle.P2PKH(l.Keys.PayerCredit)
 	if err != nil {
 		return 0, err
 	}
@@ -152,7 +171,7 @@ func (p *Payer) checkCreditRefund(ctx context.Context, l *payerLeg, m *LegSettle
 		}
 	}
 	if got != m.RefundSat {
-		return 0, fmt.Errorf("%w: the credit refund %s pays %d to leg %d's refund key, LEG_SETTLED says %d", ErrSettlement, m.RefundTxid, got, l.Index, m.RefundSat)
+		return 0, fmt.Errorf("%w: the credit refund %s pays %d to leg %d's credit refund key, LEG_SETTLED says %d", ErrSettlement, m.RefundTxid, got, l.Index, m.RefundSat)
 	}
 	return got, nil
 }

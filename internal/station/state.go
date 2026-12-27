@@ -36,6 +36,11 @@ const (
 	MaxStateBytes = 256 << 20
 	maxEvents     = 512
 	maxResults    = 32
+	// maxCloseAgain bounds how often a payer signs its close again over a
+	// later period after close_not_final (R308): a payee that keeps
+	// refusing gets no more closes, and the deposit comes back by the
+	// refund.
+	maxCloseAgain = 16
 	maxSigned     = 256
 )
 
@@ -491,7 +496,11 @@ type CreditRec struct {
 	Raw    string   `json:"raw,omitempty"` // payee: the signed refund, until the chain has it
 	Sent   bool     `json:"sent,omitempty"`
 	Why    string   `json:"why,omitempty"` // why it was not sent
-	At     string   `json:"at"`
+	// OwedSat: credit still owed back that the refund does not carry (a
+	// token holding it could not be read when the settlement could wait no
+	// longer); the tokens above the floor are held while any is owed.
+	OwedSat uint64 `json:"owed_sat,omitempty"`
+	At      string `json:"at"`
 }
 
 // same reports whether q and p are one entry: the same settlement, or the
@@ -518,6 +527,12 @@ type pendingTx struct {
 	// Refund: the credit refund that goes with the settlement (R308),
 	// broadcast after it; LEG_SETTLED names it.
 	Refund *CreditRec `json:"refund,omitempty"`
+	// CreditWait: the close's credit refund is not built yet (a token it
+	// may spend could not be read); it is built when it can be, and
+	// LEG_SETTLED waits for it.
+	CreditWait bool `json:"credit_wait,omitempty"`
+	// Floor: the close's final settled floor, which its credit counts from.
+	Floor uint64 `json:"floor,omitempty"`
 }
 
 // Event is one line of a station's report log.
@@ -597,9 +612,11 @@ type snapshot struct {
 	// Closing: payer, the reason of the close signed and not yet settled,
 	// and ClosePeriod the reconciled period it was signed over. A payee
 	// that reconciled a later period refuses it (close_not_final), and the
-	// payer closes again over that one.
+	// payer closes again over that one, at most maxCloseAgain times
+	// (CloseAgain counts them).
 	Closing     string `json:"closing,omitempty"`
 	ClosePeriod uint64 `json:"close_period,omitempty"`
+	CloseAgain  int    `json:"close_again,omitempty"`
 	// FloorSat: payee, the settled floor, the rated latest reconciled
 	// summary (the lower count). Credit is what settlements paid above it;
 	// the tokens that hold it are kept from the sweeper (Tokens) until the

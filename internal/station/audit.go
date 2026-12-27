@@ -314,6 +314,13 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 			r.ReturnedSat += back
 		}
 	}
+	for _, cr := range a.sf.Snap.Credits {
+		if cr.OwedSat > 0 {
+			// Prepaid credit the payee could not return when it settled
+			// (R308): the channel paid that much above the settled floor.
+			r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, cr.OwedSat)
+		}
+	}
 	for i, st := range a.sf.Snap.Settlements {
 		nothing(st.Leg)
 		name := fmt.Sprintf("settlement %d (leg %d seq %d, %.12s)", i+1, st.Leg, st.Seq, st.Txid)

@@ -33,6 +33,12 @@
       "pub": "0304713d8748c098f87383ee25a9e9b961912a3c5881df5bb084cbff7dee9331b7"
     },
     {
+      "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 credit-refund 1",
+      "owner": "payer",
+      "purpose": "credit refund output",
+      "pub": "0331f58c3268bd10e8c56992594918b070002931550ecd56ba0deae88492e93ccb"
+    },
+    {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 fund 2",
       "owner": "payer",
       "purpose": "2-of-2 first key",
@@ -55,6 +61,12 @@
       "owner": "payer",
       "purpose": "refund output",
       "pub": "031bf36c3080e60c359f020c2d15440462ca22d6df6d1df31471d80fa224457eb9"
+    },
+    {
+      "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 credit-refund 2",
+      "owner": "payer",
+      "purpose": "credit refund output",
+      "pub": "02d5d1583e7dcf1d93777ffe8e9003a29ec5cb86eca53929016d9c4c8fef9c32b2"
     },
     {
       "key_id": "01b07055ecfc4c54193e04b34469893d67831aaa76b9762aaac7c9e0800c9a88 1",

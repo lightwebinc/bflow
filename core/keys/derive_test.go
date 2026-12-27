@@ -71,6 +71,7 @@ func buildVectors(t *testing.T) derivationFile {
 		add(FundKeyID(c, leg), "payee", "2-of-2 second key", pk.PayeeFund, ek.PayeeFund)
 		add(ChangeKeyID(c, leg), "payer", "commitment output 1", pk.PayerChange, ek.PayerChange)
 		add(RefundKeyID(c, leg), "payer", "refund output", pk.PayerRefund, ek.PayerRefund)
+		add(CreditRefundKeyID(c, leg), "payer", "credit refund output", pk.PayerCredit, ek.PayerCredit)
 	}
 	for _, seq := range []uint32{1, 2, 4294967294} {
 		a, err := PayeeSettlementKeyByPayer(payer, payeeID, c, seq)
@@ -234,7 +235,7 @@ func TestLegKeysDistinct(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen := map[string]bool{}
-	for _, p := range []*ec.PublicKey{k.PayerFund, k.PayeeFund, k.PayerChange, k.PayerRefund} {
+	for _, p := range []*ec.PublicKey{k.PayerFund, k.PayeeFund, k.PayerChange, k.PayerRefund, k.PayerCredit} {
 		s := PubKeyHex(p)
 		if seen[s] {
 			t.Fatal("two leg keys coincide")

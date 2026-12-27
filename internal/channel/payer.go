@@ -85,6 +85,10 @@ type Payer struct {
 	bestSeq uint32
 	bestCum uint64
 	closed  bool
+	// tokens are the settlements of this channel the payer has verified
+	// (each output 0 a commitment token of the payee's): the only outputs
+	// a credit refund may spend (R308).
+	tokens map[chainhash.Hash]bool
 }
 
 // NewPayer starts the payer's side of c with the payer's deriver.
@@ -96,7 +100,7 @@ func NewPayer(c *contract.Contract, d keys.Deriver) (*Payer, error) {
 	if d == nil || !d.IdentityKey().IsEqual(t.Payer) {
 		return nil, fmt.Errorf("%w: deriver is not the contract's payer", ErrState)
 	}
-	return &Payer{t: t, d: d, legs: map[uint32]*payerLeg{}, next: 1}, nil
+	return &Payer{t: t, d: d, legs: map[uint32]*payerLeg{}, next: 1, tokens: map[chainhash.Hash]bool{}}, nil
 }
 
 // Terms returns the channel's terms.
@@ -715,5 +719,6 @@ func (p *Payer) checkSettlement(ctx context.Context, l *payerLeg, m *LegSettled,
 	if out0 < 1 || out0 > l.maxOut0() {
 		return 0, nil, fmt.Errorf("%w: output 0 %d outside the leg", ErrSettlement, out0)
 	}
+	p.tokens[m.Txid] = true
 	return out0, tx, nil
 }

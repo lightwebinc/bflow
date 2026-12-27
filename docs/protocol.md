@@ -617,26 +617,52 @@ never payment.
 | Cooperative re-anchor | the settled floor of its commitment's summary | stays in output 1, leg k+1's 2-of-2 |
 | Roll (`SETTLE_INTENT`, leg k+1 funded) | the best commitment | carries on as leg k+1's base; the close returns it |
 
-A **credit refund** is a transaction of the payee's that spends the
-settlement token (and, at the close, earlier ones) and pays output 0 to the
-payer's `"<channel_id> refund <leg>"` key (the leg's deposit refund key; the
-two never both reach the chain) and output 1, the payee's change, to its
-`"<channel_id> credit <leg>"` key. The payee pays its fee from its own share
-(`CreditFeePerKB`, 100 sat/kB by default). A credit that would leave less
-than 20 sat after the fee is not sent: it is recorded in the state file and
-logged as `credit_unsent`. The payee broadcasts the credit refund right
-after the settlement and sends `LEG_SETTLED` only once the chain has both;
-a refund the chain refuses for good (an input spent elsewhere) is built
-again from the settlement's own token, or else recorded as not returned.
-The payer verifies the refund by SPV to `confirmation_depth` and checks that
-it pays exactly `refund_sat` to its refund key before it takes
-`LEG_SETTLED`; its next leg's base is the settlement's cumulative less the
-refund, as the payee's is. The early move on `LEG_SETTLED` is refused when
-it names a refund: the payer then waits for the settlement on chain.
+A **credit refund** is a transaction of the payee's that spends only
+settlement tokens of the channel (output 0 of the settlement, and of earlier
+settlements that carried credit) and pays output 0 to the payer's
+`"<channel_id> credit-refund <leg>"` key, a key no other transaction pays
+(not the leg's deposit refund key, `"<channel_id> refund <leg>"`), and
+output 1, the payee's change, to its `"<channel_id> credit <leg>"` key. The
+payee pays its fee from its own share (`CreditFeePerKB`, 100 sat/kB by
+default, at most 1000). A credit that would leave less than 20 sat after the
+fee is not sent: it is recorded in the state file and logged as
+`credit_unsent`.
+
+The payee builds the refund before it settles the leg, so the net it keeps
+(the settlement less the refund, the next leg's base) is fixed with the
+amount `LEG_SETTLED` will name. It looks for the tokens on chain: one spent
+elsewhere holds nothing to return and is passed over; one that cannot be
+read (the chain view failed) makes the settlement wait, while the leg's
+refund window leaves a block to spare. At the last block it settles with
+what the tokens it read return and records the rest as owed (`owed_sat`):
+every token above the floor is then held from the sweep, and the audit
+reports it. The payee broadcasts the credit refund right after the
+settlement and sends `LEG_SETTLED` only once the chain has both; a refund
+the chain refuses for good (an input spent elsewhere) is built again
+without the tokens the chain shows spent, or else recorded as not returned,
+and either way the payee moves the leg's net to match (journaled) before
+`LEG_SETTLED` names it. At the close the refund waits, and `LEG_SETTLED`
+with it, until every token can be read.
+
+The payer verifies the refund by SPV to `confirmation_depth`, checks that
+each input is output 0 of a settlement of this channel it has verified,
+and that it pays exactly `refund_sat` to its credit refund key before it
+takes `LEG_SETTLED`; its next leg's base is the settlement's cumulative less
+the refund, as the payee's is. The early move on `LEG_SETTLED` is refused
+when it names a refund: the payer then waits for the settlement on chain.
+When the credit is not carried to a next leg (the close, seq 0, a leg
+settled with no successor) the payer compares what the payee kept with its
+own settled floor (the close token added at a zero-owed close); more than
+dust and the refund's fee at 1000 sat/kB above it is logged as
+`credit_short`, counted in its results and recorded with `owed_sat`, the
+payer's evidence for a dispute.
 
 The payee refuses a close whose summary is not its latest reconciled one
 (`close_not_final`, not counted against the channel); the payer signs the
-close again over that period once it has reconciled it too. A close below
+close again over that period once it has reconciled it too, at most 16
+times (a payee that keeps refusing gets no more closes; the deposit comes
+back by the refund at its lock time). An observing agent applies the same
+check. A close below
 the floor of its summary is refused like any commitment. The close is
 exempt from "at least the best" only.
 
@@ -647,9 +673,12 @@ nothing owed, so no trigger fires on it; the payee still freezes it at the
 refund-safety height when its base is above the settled floor, with nothing
 settled on it, and returns the base above the floor from the roll's token:
 `LEG_SETTLED` seq 0 (zero txid) then names the credit refund, the payer
-verifies it as any other, and the leg ends at its base less the refund. A
+verifies it as any other, and the leg ends at its base less the refund. Such
+a leg still holds its whole deposit in its 2-of-2: the payer takes it back
+with the leg's refund once that matures, and the leg stays settled. A
 token is held from the sweep only until a credit is reckoned on a later leg
-(returned, or recorded as not sent). `bflow-sweep` holds such a token while the channel is open, and every
+(returned in full, or recorded as not sendable); a credit recorded as still
+owed reckons nothing. `bflow-sweep` holds such a token while the channel is open, and every
 token of the channel while a credit refund is not yet on chain, and sweeps
 the payee's credit change (output 1) with the tokens.
 
@@ -1161,7 +1190,8 @@ settlements match what was metered:
    rating and the rating plus `prepay_cap_sat`.
 7. A credit refund on file must be proven to depth, spend the settlement's
    output 0, and pay its `refund_sat` in output 0. The report's paid amount
-   is net of the credit returned (`returned_sat`).
+   is net of the credit returned (`returned_sat`). A credit recorded as
+   still owed back (`owed_sat`) is a finding.
 
 Anything that does not check is a finding; the command exits 1 with
 findings. A state file with no settlement gives the audit nothing to prove

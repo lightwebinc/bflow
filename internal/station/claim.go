@@ -7,7 +7,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 
 	"github.com/lightwebinc/bflow/core/contract"
-	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
@@ -55,50 +54,47 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 		s.reanchorFromChainLocked(ctx, re.Leg)
 	}
 	leg := s.payee.ActiveLeg()
-	var best *channel.Accepted
-	var c credit
+	h, _ := s.cfg.Chain.CurrentHeight(ctx)
 	switch re := s.snap.Reanchor; {
 	case re != nil:
-		c = s.creditForLocked(ctx, s.payee.BestOnLeg(re.Leg))
-		b, err := s.payee.AbandonReanchor(re.Leg, false, c.refund)
+		// The commitment held, what it pays above the settled floor
+		// returned (R308), decided before the core gives the re-anchor up.
+		a := s.payee.BestOnLeg(re.Leg)
+		c := s.creditForLocked(ctx, a, nil)
+		if c.wait && !s.creditUrgentLocked(re.Leg, h) {
+			return nil, fmt.Errorf("%w: a token holding prepaid credit could not be read; claim again", ErrRetry)
+		}
+		o, err := s.planOwnLocked(re.Leg, a, c, "claim")
 		if err != nil {
 			return nil, err
 		}
-		s.journal(op{K: opPReAbandon, Leg: re.Leg, Cum: c.refund})
+		if _, err := s.payee.AbandonReanchor(re.Leg, false, o.refund()); err != nil {
+			return nil, err
+		}
+		s.journal(op{K: opPReAbandon, Leg: re.Leg, Cum: o.refund()})
 		s.forgetReanchorLegLocked(re.Leg)
 		s.snap.Reanchor = nil
-		leg, best = re.Leg, b
+		out.Leg, out.Open = re.Leg, true
+		s.claimLocked(ctx, re.Leg, o)
 	case leg != 0 && !s.snap.Closed:
 		// The smallest commitment at or above the settled floor, the
 		// credit above it returned (R308).
-		var a *channel.Accepted
-		a, c = s.creditChoiceLocked(ctx, leg)
-		b, err := s.payee.SettleLeg(leg, seqOf(a), c.refund)
+		a, c := s.creditChoiceLocked(ctx, leg)
+		if c.wait && !s.creditUrgentLocked(leg, h) {
+			return nil, fmt.Errorf("%w: a token holding prepaid credit could not be read; claim again", ErrRetry)
+		}
+		o, err := s.planOwnLocked(leg, a, c, "claim")
 		if err != nil {
 			return nil, err
 		}
-		s.journal(op{K: opSettleLeg, Leg: leg, N: uint64(seqOf(a)), Cum: c.refund})
-		best = b
-	default:
-		leg = 0
-	}
-	if leg != 0 {
+		if _, err := s.payee.SettleLeg(leg, seqOf(a), o.refund()); err != nil {
+			return nil, err
+		}
+		s.journal(op{K: opSettleLeg, Leg: leg, N: uint64(seqOf(a)), Cum: o.refund()})
 		out.Leg, out.Open = leg, true
-		s.snap.IntentLeg = 0
-		if li := s.snap.Legs[leg]; li != nil {
-			li.State = "settled"
-		}
-		if best == nil {
-			s.logLocked("claim", "leg %d: no commitment held, nothing to claim", leg)
-			s.settleBestLocked(ctx, leg, nil, "claim", &c)
-			return out, s.durableLocked()
-		}
-		p, err := s.pendingForLocked(leg, best, "claim", &c)
-		if err != nil {
-			return nil, err
-		}
-		s.snap.Unbroadcast = append(s.snap.Unbroadcast, p)
-		s.logLocked("claim", "leg %d: claiming seq %d, %d sat to the payee key", leg, best.Commitment.Seq, best.Out0Sat())
+		s.claimLocked(ctx, leg, o)
+	}
+	if out.Open {
 		if err := s.durableLocked(); err != nil {
 			return nil, err // not on file: not broadcast
 		}
@@ -119,6 +115,27 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 		}
 	}
 	return out, nil
+}
+
+// claimLocked records the claim of leg, settled by the core as o planned:
+// the settlement (and its credit refund) put on file to publish.
+func (s *Station) claimLocked(ctx context.Context, leg uint32, o *ownSettle) {
+	s.snap.IntentLeg = 0
+	if li := s.snap.Legs[leg]; li != nil {
+		li.State = "settled"
+	}
+	s.noteCreditLocked(o.unsent)
+	switch {
+	case o.a == nil && o.p == nil:
+		s.logLocked("claim", "leg %d: no commitment held, nothing to claim", leg)
+		s.settledNothingLocked(pendingTx{Leg: leg, Reason: "claim"})
+	case o.a == nil:
+		s.logLocked("claim", "leg %d: no commitment held; the credit an earlier roll carried is returned", leg)
+		s.snap.Unbroadcast = append(s.snap.Unbroadcast, *o.p)
+	default:
+		s.snap.Unbroadcast = append(s.snap.Unbroadcast, *o.p)
+		s.logLocked("claim", "leg %d: claiming seq %d, %d sat to the payee key", leg, o.a.Commitment.Seq, o.a.Out0Sat())
+	}
 }
 
 // VerifySettlement reads a settlement from the chain and SPV-verifies it to

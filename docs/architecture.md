@@ -221,8 +221,8 @@ inter-domain peers is a seam.
    floor, and the payee refuses a close over any summary but its latest
    reconciled one (`close_not_final`); the payer closes again over that
    period. Credit earlier rolls carried is returned to the payer's
-   `"<channel_id> refund <leg>"` key in a credit refund that spends their
-   tokens.
+   `"<channel_id> credit-refund <leg>"` key (never the deposit refund key)
+   in a credit refund that spends their tokens.
    A payee that settles on its own (refund safety, `bflow-claim`) takes the
    smallest commitment it holds that covers the settled floor and returns
    all the channel paid above the floor (a roll's carried credit included)
@@ -626,7 +626,7 @@ comments.
 | F4 | rolling funding legs are a lab-only reading | built, and the default; the cooperative re-anchor used outside the lab is built behind the payer's `-reanchor`, with the rolling leg as its fallback |
 | F7 | a stale funded-state feed holds `stale_windows` credit windows (one for contract v3), then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; the feed's `channels` entry carries the contract's `stale_windows` for a router to apply (bgateway reads one window today) |
 | F8 | an exhausted payee key window throttles after the stale hold (`stale_windows` credit windows) | the agent reads it as a stale control input and evaluates nothing meanwhile |
-| F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; the headroom is prepaid credit, never payment (R308): the opening commitment carries the whole cap, settlement pays the settled floor (the close its final floor, a payee's own settlement the smallest commitment covering it, a re-anchor its commitment's floor), and unused credit returns to the payer in a credit refund to `"<channel_id> refund <leg>"` or stays in its 2-of-2; close pays `"<channel_id> close"`, carried in every key window; contract v3 has no `operator_output` |
+| F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; the headroom is prepaid credit, never payment (R308): the opening commitment carries the whole cap, settlement pays the settled floor (the close its final floor, a payee's own settlement the smallest commitment covering it, a re-anchor its commitment's floor), and unused credit returns to the payer in a credit refund to `"<channel_id> credit-refund <leg>"` (spending only settlement tokens of the channel) or stays in its 2-of-2; close pays `"<channel_id> close"`, carried in every key window; contract v3 has no `operator_output` |
 | | shared routines come from bcommon rather than being duplicated | `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `headers`, `publish`, `nodeapi`, `producer`, `walletfund`, `jsonwallet` and `guard` (a real chain); not `verify`, the carrier SPV with no finality rule: funding and settlement are payments and go through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)) |
 
 Contract v3 has no `operator_output`: a contract carrying it on either party

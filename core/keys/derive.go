@@ -87,12 +87,20 @@ func RefundKeyID(c ChannelID, leg uint32) string {
 
 // CreditKeyID is "<channel_id> credit <leg>": the payee's own key for the
 // change of a credit refund it makes when it settles leg (the payer's
-// unused prepaid credit goes back to the payer's "<channel_id> refund <leg>"
-// key, RefundKeyID: that leg's deposit refund and its settlement never both
-// reach the chain, so the key is used once). Its own word "credit" keeps it
-// apart from every other key id.
+// unused prepaid credit goes back to the payer's own "<channel_id>
+// credit-refund <leg>" key, CreditRefundKeyID). Its own word "credit" keeps
+// it apart from every other key id.
 func CreditKeyID(c ChannelID, leg uint32) string {
 	return c.String() + " credit " + strconv.FormatUint(uint64(leg), 10)
+}
+
+// CreditRefundKeyID is "<channel_id> credit-refund <leg>": the payer's key
+// for the unused prepaid credit a payee returns when it settles leg (R308).
+// It is not the leg's deposit refund key (RefundKeyID): a leg ended with
+// nothing settled on it has both its deposit refund and a credit refund on
+// chain, and no transaction but a credit refund ever pays this key.
+func CreditRefundKeyID(c ChannelID, leg uint32) string {
+	return c.String() + " credit-refund " + strconv.FormatUint(uint64(leg), 10)
 }
 
 // NetKeyID is "<channel_id> net <period>": the net payee's key for a net
@@ -208,6 +216,8 @@ type LegKeys struct {
 	PayeeFund   *ec.PublicKey // second key of the 2-of-2
 	PayerChange *ec.PublicKey // commitment output 1
 	PayerRefund *ec.PublicKey // refund output
+	// PayerCredit is the payer's credit refund key (CreditRefundKeyID).
+	PayerCredit *ec.PublicKey
 }
 
 // PayerLegKeys derives a leg's keys on the payer's side.
@@ -241,6 +251,9 @@ func legKeys(self Deriver, other *ec.PublicKey, c ChannelID, leg uint32, selfIsP
 		return LegKeys{}, err
 	}
 	if k.PayerRefund, err = payerOwned(RefundKeyID(c, leg)); err != nil {
+		return LegKeys{}, err
+	}
+	if k.PayerCredit, err = payerOwned(CreditRefundKeyID(c, leg)); err != nil {
 		return LegKeys{}, err
 	}
 	return k, nil
