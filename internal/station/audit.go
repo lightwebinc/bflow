@@ -320,6 +320,9 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 			// (R308): the channel paid that much above the settled floor.
 			r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, cr.OwedSat)
 		}
+		if cr.UnreturnedSat > 0 {
+			r.find("leg %d: %d sat of unused prepaid credit was not returned to the payer (%s)", cr.Leg, cr.UnreturnedSat, cr.Why)
+		}
 	}
 	for i, st := range a.sf.Snap.Settlements {
 		nothing(st.Leg)
@@ -477,6 +480,17 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		prevLeg, prevSeq = st.Leg, st.Seq
 	}
 	nothing(math.MaxUint32)
+	// Credit owed back and returned later (CREDIT_RETURNED, R308), checked
+	// on chain like a credit refund.
+	for _, o := range a.sf.Snap.Owed {
+		if !o.Sent {
+			r.find("leg %d: the owed credit return %.12s is not on chain yet", o.Leg, o.Txid)
+			continue
+		}
+		back := a.creditOfNothing(r, CreditRec{Leg: o.Leg, Txid: o.Txid, RefundSat: o.RefundSat}, verified)
+		r.PaidSat -= min(back, r.PaidSat)
+		r.ReturnedSat += back
+	}
 	return r, nil
 }
 

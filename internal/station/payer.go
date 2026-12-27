@@ -339,6 +339,8 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		}
 	case channel.TypeReanchorSigned:
 		s.onReanchorSignedLocked(ctx, e.Body, raw)
+	case channel.TypeCreditReturned:
+		s.onCreditReturnedLocked(ctx, e.Body)
 	case channel.TypeLegSettled:
 		s.onLegSettledLocked(ctx, e.Body)
 	case lane.TypeMeterSummary:
@@ -790,6 +792,9 @@ func (s *Station) creditCheckLocked(m *channel.LegSettled, gross, base uint64, r
 		}
 	}
 	kept := gross - min(m.RefundSat, gross)
+	if li := s.snap.Legs[m.Leg]; li != nil && kept > expect {
+		li.ShortSat = kept - expect // the most a later CREDIT_RETURNED may give back
+	}
 	if kept <= expect+channel.DustSat+channel.CreditFee(inputs, 2, channel.MaxCreditFeePerKB) {
 		return
 	}
@@ -936,6 +941,9 @@ func (s *Station) commitLocked(ctx context.Context, why string) {
 	}
 	if s.snap.ReanchorRefused != 0 {
 		return // the active leg rests on a settlement this side refused: nothing more is signed
+	}
+	if len(s.snap.PendingReturned) > 0 {
+		return // a CREDIT_RETURNED waits for the chain: the next leg's base may move
 	}
 	leg := s.payer.ActiveLeg()
 	li := s.snap.Legs[leg]
@@ -1176,6 +1184,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 		return
 	}
 	h := s.heightLocked(ctx)
+	s.stepReturnedLocked(ctx)
 	if !s.snap.Closed {
 		s.closePeriodsLocked(ctx)
 	}

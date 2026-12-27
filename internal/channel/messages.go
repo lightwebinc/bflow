@@ -18,6 +18,9 @@ const (
 	TypeSettleIntent     = "SETTLE_INTENT"
 	TypeLegSettled       = "LEG_SETTLED"
 	TypeClose            = "CLOSE"
+	// TypeCreditReturned names a later return of prepaid credit the payee
+	// could not return when it settled a leg (R308, CREDIT_RETURNED).
+	TypeCreditReturned = "CREDIT_RETURNED"
 	// TypeNetSettlement and TypeNetAck carry a sovereign net settlement
 	// (contract v4 discipline net-settle): the net payer sends its mined
 	// net transaction with its Merkle proof on its own half-channel's lane,
@@ -102,6 +105,18 @@ type LegSettled struct {
 	Leg        uint32
 	Seq        uint32
 	Txid       chainhash.Hash
+	RefundTxid chainhash.Hash
+	RefundSat  uint64
+}
+
+// CreditReturned is CREDIT_RETURNED {leg, refund_txid, refund_sat}: the
+// payee returned refund_sat of prepaid credit it still owed on leg (credit
+// it could not return when it settled the leg, CreditRec.OwedSat) in the
+// transaction refund_txid, which pays the payer's "<channel_id> credit-owed
+// <leg>" key. The transaction on chain is what counts; the message is sent
+// again on every new connection until the channel's state is dropped.
+type CreditReturned struct {
+	Leg        uint32
 	RefundTxid chainhash.Hash
 	RefundSat  uint64
 }

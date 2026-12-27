@@ -326,6 +326,9 @@ func (p *Payer) reanchorSettledLocked(ctx context.Context, l *payerLeg, m *LegSe
 		if _, err := settle.VerifyAtomicBEEF(ctx, beef, &m.Txid, tracker, p.t.Depth); err != nil {
 			return fmt.Errorf("%w: %w", ErrSettlement, err)
 		}
+		// Its output 0 is the payee's commitment token: credit a roll
+		// carried may come back from it (R308).
+		p.tokens[m.Txid] = true
 		l.settled, l.baseAfter = true, l.re.cum
 		return nil
 	}

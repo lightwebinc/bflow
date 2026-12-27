@@ -449,6 +449,21 @@ func (a *Agent) onEnvLocked(ctx context.Context, data []byte) {
 			return
 		}
 		a.onLegSettledLocked(m)
+	case channel.TypeCreditReturned:
+		if !fromPayee {
+			return
+		}
+		m, err := channel.DecodeCreditReturned(e.Body)
+		if err != nil {
+			return
+		}
+		// Owed credit returned later (R308): the leg ends that much lower,
+		// as on the payee.
+		if net, ok := a.payee.Net(m.Leg); ok {
+			if err := a.payee.Rebase(m.Leg, net-min(m.RefundSat, net)); err != nil {
+				a.logLocked("error", "leg %d credit returned: %v", m.Leg, err)
+			}
+		}
 	}
 }
 

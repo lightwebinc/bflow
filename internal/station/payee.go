@@ -1240,10 +1240,15 @@ func (s *Station) closeSettleLocked(ctx context.Context) {
 // closeRefundLocked builds the close p's credit refund (closeCreditLocked)
 // from its transaction tx, or marks it to wait (CreditWait) while a token
 // that may hold the credit cannot be read.
+//
+// It waits at most maxCreditWaitSteps steps: then the close goes ahead with
+// what the tokens it read return, the rest recorded as owed (CreditRec.
+// OwedSat), which the owed return sends once the token reads.
 func (s *Station) closeRefundLocked(ctx context.Context, p *pendingTx, tx *transaction.Transaction) {
-	r, wait := s.closeCreditLocked(ctx, p.Leg, p.Floor, p.Cum, p.Out0, tx)
+	r, wait := s.closeCreditLocked(ctx, p.Leg, p.Floor, p.Cum, p.Out0, tx, p.CreditWaits >= maxCreditWaitSteps)
 	p.CreditWait = wait
 	if wait {
+		p.CreditWaits++
 		s.logOnceLocked("close credit wait", "credit", "the close's credit refund waits for a token holding prepaid credit to be read; LEG_SETTLED waits with it")
 		return
 	}
@@ -1378,7 +1383,7 @@ func (s *Station) settledNothingLocked(p pendingTx) {
 	if r := p.Refund; r != nil && r.Sent {
 		rec := *r
 		rec.Raw = ""
-		s.snap.Credits = append(s.snap.Credits, rec)
+		s.addCreditLocked(rec)
 		if id, err := chainhash.NewHashFromHex(r.Txid); err == nil {
 			m.RefundTxid, m.RefundSat = *id, r.RefundSat
 		}
@@ -1410,7 +1415,7 @@ func (s *Station) settledLocked(p pendingTx, id chainhash.Hash) {
 	if r := p.Refund; r != nil && r.Sent {
 		rec := *r
 		rec.Raw = ""
-		s.snap.Credits = append(s.snap.Credits, rec)
+		s.addCreditLocked(rec)
 		if id, err := chainhash.NewHashFromHex(r.Txid); err == nil {
 			m.RefundTxid, m.RefundSat = *id, r.RefundSat
 		}
@@ -1467,6 +1472,11 @@ func (s *Station) resendLocked() {
 		if len(s.snap.LastSettled) > 0 {
 			_ = s.sendLocked(channel.TypeLegSettled, s.snap.LastSettled)
 		}
+		for _, o := range s.snap.Owed {
+			if o.Sent {
+				s.announceOwedLocked(o)
+			}
+		}
 		for _, b := range s.snap.Acks {
 			_ = s.sendLocked(channel.TypeOpenAck, b)
 		}
@@ -1476,6 +1486,7 @@ func (s *Station) resendLocked() {
 // stepPayeeLocked is the payee's periodic work.
 func (s *Station) stepPayeeLocked(ctx context.Context) {
 	s.republishLocked(ctx)
+	s.stepOwedLocked(ctx)
 	h := s.heightLocked(ctx)
 	s.stepReanchorWatchLocked(ctx, h)
 	if s.snap.Status != StatusAccepted {

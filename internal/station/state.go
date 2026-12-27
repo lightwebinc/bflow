@@ -41,7 +41,15 @@ const (
 	// refusing gets no more closes, and the deposit comes back by the
 	// refund.
 	maxCloseAgain = 16
-	maxSigned     = 256
+	// maxCreditRebuilds bounds how often a refused credit refund (or owed
+	// return) is built again; past it the credit is recorded as owed (or,
+	// for an owed return, as not returned).
+	maxCreditRebuilds = 4
+	// maxCreditWaitSteps bounds how many steps the close's credit refund
+	// waits for a token that cannot be read; past it the close is
+	// announced and that credit is recorded as owed, for the owed return.
+	maxCreditWaitSteps = 60
+	maxSigned          = 256
 )
 
 var stateLimits = canon.Limits{MaxBytes: MaxStateBytes, MaxDepth: 16, MaxMembers: 1 << 24}
@@ -84,7 +92,8 @@ type op struct {
 	A   json.RawMessage `json:"a,omitempty"`
 	B   json.RawMessage `json:"b,omitempty"`
 	X   string          `json:"x,omitempty"`
-	// Y: opLegSettled, the credit refund's Atomic BEEF (hex).
+	// Y: opLegSettled, the credit refund's Atomic BEEF (hex); opCreditReturned,
+	// the owed return's.
 	Y    string      `json:"y,omitempty"`
 	Open *openRec    `json:"open,omitempty"`
 	Read *readingRec `json:"read,omitempty"`
@@ -214,14 +223,15 @@ const (
 	opMeterClose  = "m_close"   // meter Close
 	opReconcile   = "reconcile" // reconciler Reconcile
 	// The re-anchor (DESIGN "Settlement and re-anchor").
-	opReProp      = "re_prop"       // payer ProposeReanchor
-	opReSigned    = "re_signed"     // payer HandleReanchorSigned
-	opReRelease   = "re_release"    // payer ReleaseReanchor
-	opReAbandon   = "re_abandon"    // payer AbandonReanchor
-	opPReSign     = "p_re_sign"     // payee SignReanchor
-	opPReComplete = "p_re_complete" // payee CompleteReanchor
-	opPReAbandon  = "p_re_abandon"  // payee AbandonReanchor
-	opRebase      = "rebase"        // payee Rebase: a leg settled on chain by its re-anchor
+	opReProp         = "re_prop"         // payer ProposeReanchor
+	opReSigned       = "re_signed"       // payer HandleReanchorSigned
+	opReRelease      = "re_release"      // payer ReleaseReanchor
+	opReAbandon      = "re_abandon"      // payer AbandonReanchor
+	opPReSign        = "p_re_sign"       // payee SignReanchor
+	opPReComplete    = "p_re_complete"   // payee CompleteReanchor
+	opPReAbandon     = "p_re_abandon"    // payee AbandonReanchor
+	opRebase         = "rebase"          // payee Rebase: a leg settled on chain by its re-anchor
+	opCreditReturned = "credit_returned" // payer CreditReturned: owed credit returned later (R308)
 )
 
 // Re-anchor states of a station's record (reanchorRec.State).
@@ -460,6 +470,11 @@ type legInfo struct {
 	// funding may be on chain: such a leg is never treated as unsent.
 	FundingTried bool   `json:"funding_tried,omitempty"`
 	RefundTxid   string `json:"refund_txid,omitempty"`
+	// ShortSat: payer, what the payee kept of the settled leg above the
+	// payer's own settled floor where the credit is not carried to a next
+	// leg (R308), less what later CREDIT_RETURNED gave back: the most a
+	// CREDIT_RETURNED of the leg may name.
+	ShortSat uint64 `json:"short_sat,omitempty"`
 	// OpenBody and FundedBody are the payer's CHANNEL_OPEN and
 	// CHANNEL_FUNDED bodies, kept for resends.
 	OpenBody   json.RawMessage `json:"open_body,omitempty"`
@@ -480,8 +495,27 @@ type Settlement struct {
 	Verified    bool   `json:"verified"` // payer: SPV-verified to depth
 }
 
+// OwedReturn is a later return of credit owed back on Leg (R308): what a
+// settlement could not return (CreditRec.OwedSat), sent once the tokens
+// holding it can be read, when no later leg carries it.
+type OwedReturn struct {
+	Leg       uint32   `json:"leg"`
+	RefundSat uint64   `json:"refund_sat"`
+	ChangeSat uint64   `json:"change_sat,omitempty"`
+	Txid      string   `json:"txid"`
+	Inputs    []string `json:"inputs"`
+	Raw       string   `json:"raw,omitempty"` // until the chain has it
+	Sent      bool     `json:"sent,omitempty"`
+	At        string   `json:"at"`
+	// Rec is the index of the credit record (Credits) it returns, and
+	// Short what the tokens found held less than it owed (recorded as not
+	// returned).
+	Rec   int    `json:"rec"`
+	Short uint64 `json:"short,omitempty"`
+}
+
 // CreditRec is a credit refund (R308): unused prepaid credit a settlement
-// returned to the payer, to the payer's "<channel_id> refund <leg>" key,
+// returned to the payer, to the payer's "<channel_id> credit-refund <leg>" key,
 // with the payee's change to its "<channel_id> credit <leg>" key.
 type CreditRec struct {
 	Leg       uint32 `json:"leg"`
@@ -500,7 +534,20 @@ type CreditRec struct {
 	// token holding it could not be read when the settlement could wait no
 	// longer); the tokens above the floor are held while any is owed.
 	OwedSat uint64 `json:"owed_sat,omitempty"`
-	At      string `json:"at"`
+	// UnreturnedSat: payee, credit it cannot return at all (the tokens that
+	// held it were spent elsewhere, or every return was refused); the audit
+	// reports it.
+	UnreturnedSat uint64 `json:"unreturned_sat,omitempty"`
+	// Tried and Rebuilds: payee, the settlements whose tokens refused
+	// refunds spent, left out of the next build, and how many times the
+	// refund was built again (at most maxCreditRebuilds).
+	Tried    []string `json:"tried,omitempty"`
+	Rebuilds int      `json:"rebuilds,omitempty"`
+	// OwedTried and OwedRebuilds: payee, the same for the owed return of
+	// this credit.
+	OwedTried    []string `json:"owed_tried,omitempty"`
+	OwedRebuilds int      `json:"owed_rebuilds,omitempty"`
+	At           string   `json:"at"`
 }
 
 // same reports whether q and p are one entry: the same settlement, or the
@@ -531,6 +578,8 @@ type pendingTx struct {
 	// may spend could not be read); it is built when it can be, and
 	// LEG_SETTLED waits for it.
 	CreditWait bool `json:"credit_wait,omitempty"`
+	// CreditWaits counts the steps the close's credit refund has waited.
+	CreditWaits int `json:"credit_waits,omitempty"`
 	// Floor: the close's final settled floor, which its credit counts from.
 	Floor uint64 `json:"floor,omitempty"`
 }
@@ -624,12 +673,19 @@ type snapshot struct {
 	FloorSat uint64 `json:"floor_sat,omitempty"`
 	// Credits: the credit refunds of the channel: payee, those it built and
 	// sent or left unsent (below dust); payer, those it verified on chain.
-	Credits     []CreditRec `json:"credits,omitempty"`
-	DescCounter uint64      `json:"desc_counter"`
-	KeysThrough uint32      `json:"keys_through"`
-	Tee         []TeeRecord `json:"tee,omitempty"`
-	TeeNext     uint64      `json:"tee_next"`
-	Events      []Event     `json:"events"`
+	Credits []CreditRec `json:"credits,omitempty"`
+	// Owed: payee, the later returns of credit still owed back
+	// (CREDIT_RETURNED, R308), one per leg, to the payer's "<channel_id>
+	// credit-owed <leg>" key.
+	Owed []OwedReturn `json:"owed,omitempty"`
+	// PendingReturned: payer, CREDIT_RETURNED bodies whose transaction is
+	// not yet on chain to depth; no commitment is signed while one waits.
+	PendingReturned []json.RawMessage `json:"pending_returned,omitempty"`
+	DescCounter     uint64            `json:"desc_counter"`
+	KeysThrough     uint32            `json:"keys_through"`
+	Tee             []TeeRecord       `json:"tee,omitempty"`
+	TeeNext         uint64            `json:"tee_next"`
+	Events          []Event           `json:"events"`
 	// Net: a net-settle payer half, the sovereign station's net ledger
 	// (periods not yet final) and its base (net.go). NetTips: each ended
 	// period's deadline base h_p, this station's header tip at the first

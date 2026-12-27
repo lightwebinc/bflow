@@ -3,13 +3,17 @@ package station
 import (
 	"bytes"
 	"context"
+	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
+	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/settle"
 )
@@ -228,7 +232,10 @@ func TestCreditRefusedThenUnsentNothingLeg(t *testing.T) {
 	r.step()
 	q := r.payee()
 	qi := q.Info()
-	if len(qi.Credits) != 1 || qi.Credits[0].Sent || qi.Credits[0].RefundSat != 0 || !strings.Contains(qi.Credits[0].Why, "refused by the chain") {
+	// Built again without the swept token, no token is left: the credit
+	// cannot be returned, and that is on the record (and the audit).
+	if cr := qi.Credits; len(cr) != 1 || cr[0].Sent || cr[0].RefundSat != 0 || cr[0].Rebuilds != 1 || len(cr[0].Tried) != 1 ||
+		cr[0].Why != "no settlement token on file holds it" || cr[0].UnreturnedSat != base-qi.Floor || !hasEvent(q.Events(), "credit", "was refused") {
 		t.Fatalf("credits %+v, events %v", qi.Credits, q.Events())
 	}
 	pi := r.payer.Info()
@@ -390,8 +397,8 @@ func TestCreditOwedWhenTokenUnreadableAtWindow(t *testing.T) {
 	if !cr.Sent || cr.OwedSat == 0 || len(cr.Inputs) != 1 || cr.Inputs[0] != st.Txid {
 		t.Fatalf("credit %+v", cr)
 	}
-	if cr.OwedSat+st.Out0Sat != cr.DueSat {
-		t.Fatalf("owed %d + own token %d != due %d", cr.OwedSat, st.Out0Sat, cr.DueSat)
+	if cr.OwedSat+cr.RefundSat != cr.DueSat {
+		t.Fatalf("owed %d + refund %d != due %d", cr.OwedSat, cr.RefundSat, cr.DueSat)
 	}
 	refs, err := Tokens(r.payeeState())
 	if err != nil {
@@ -406,5 +413,303 @@ func TestCreditOwedWhenTokenUnreadableAtWindow(t *testing.T) {
 		t.Fatalf("the audit does not report the credit owed: %+v", rep)
 	}
 	r.netsAgree(st.Cumulative - cr.RefundSat)
+	r.replayAgree()
+}
+
+// A roll carries credit, then the next leg is re-anchored with little used
+// (the re-anchor pays its base plus the close token), then the channel
+// closes: the close's credit refund spends the re-anchor's token, which the
+// payer knows as a settlement token of the channel, so it takes the close.
+func TestRollReanchorCloseReturnsCredit(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.start()
+	n := r.rolled(false)
+	r.payer.mu.Lock()
+	r.payer.cfg.Policy.Reanchor, r.payer.cfg.Policy.ReanchorCapPct = true, 100
+	r.payer.mu.Unlock()
+	reanchored := func() bool {
+		for _, st := range r.payee().Info().Settlements {
+			if st.Reason == "reanchor" {
+				return len(r.payer.Info().Settlements) >= 2
+			}
+		}
+		return false
+	}
+	for i := 0; !reanchored(); i++ {
+		if i > 16 {
+			t.Fatalf("no re-anchor: payee %+v", r.payee().Info().Settlements)
+		}
+		n++
+		r.period(n, 0, 0) // nothing used: the floor stays below the carried base
+	}
+	qi := r.payee().Info()
+	re := qi.Settlements[len(qi.Settlements)-1]
+	if re.Reason != "reanchor" || re.Cumulative <= qi.Floor {
+		t.Fatalf("re-anchor %+v at floor %d: carries no credit", re, qi.Floor)
+	}
+	if err := r.payer.Close(r.ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6 && !r.payer.Info().Closed; i++ {
+		r.step()
+		if _, err := r.client.Mine(r.ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pi := r.payer.Info()
+	qi = r.payee().Info()
+	if !pi.Closed || len(qi.Credits) == 0 {
+		t.Fatalf("payer closed %v, payee credits %+v, payer events %v", pi.Closed, qi.Credits, r.payer.Events())
+	}
+	cr := qi.Credits[len(qi.Credits)-1]
+	if cr.Seq != settle.SeqClose || !cr.Sent || !slices.Contains(cr.Inputs, re.Txid) {
+		t.Fatalf("close credit %+v does not spend the re-anchor %s", cr, re.Txid)
+	}
+	if len(pi.Credits) == 0 || pi.Credits[len(pi.Credits)-1].Txid != cr.Txid || pi.Results["credit_short"] != 0 {
+		t.Fatalf("payer credits %+v, results %v", pi.Credits, pi.Results)
+	}
+	// Nothing owed above the last leg's base: the close pays the floor and
+	// the close token (R277), the rest comes back.
+	if rep := r.audit(r.payeeState()); !rep.OK() || rep.PaidSat != qi.Floor+channel.CloseTokenSat {
+		t.Fatalf("audit %+v, floor %d", rep, qi.Floor)
+	}
+	r.replayAgree()
+}
+
+// A payer gone after a roll, the roll's token unreadable at the last block:
+// the refund-safety settlement returns what its own token holds and records
+// the rest as owed. Once the token reads, the payee returns the owed credit
+// on its own, to the payer's credit-owed key, and moves the leg's net down;
+// the payer, back from a restart, verifies it on chain (CREDIT_RETURNED,
+// sent again on the new connection) and agrees. Nothing is owed after, the
+// tokens are released to the sweep, the audit is clean, and the channel
+// goes on from the lower base.
+func TestOwedCreditReturnedLater(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	fl := &flakyBEEF{Chain: r.qcfg.Chain}
+	r.qcfg.Chain = fl
+	r.start()
+	n := r.rolled(false)
+	roll := r.payee().Info().Settlements[0]
+	fl.txid.Store(roll.Txid)
+	fl.on.Store(true)
+	r.link.Close() // the payer is gone
+	r.mineUntil(2)
+	q := r.payee()
+	q.Step(r.ctx)
+	qi := q.Info()
+	if len(qi.Settlements) != 2 || len(qi.Credits) != 1 || qi.Credits[0].OwedSat == 0 || len(qi.OwedReturns) != 0 {
+		t.Fatalf("settlements %+v, credits %+v, owed %+v, events %v", qi.Settlements, qi.Credits, qi.OwedReturns, q.Events())
+	}
+	st, cr := qi.Settlements[1], qi.Credits[0]
+	owed := cr.OwedSat
+	// Still unreadable: the owed return waits.
+	q.Step(r.ctx)
+	if qi = q.Info(); len(qi.OwedReturns) != 0 || qi.Credits[0].OwedSat != owed {
+		t.Fatalf("owed returned without the token: %+v %+v", qi.OwedReturns, qi.Credits)
+	}
+	fl.on.Store(false)
+	q.Step(r.ctx)
+	if _, err := r.client.Mine(r.ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	qi = q.Info()
+	if len(qi.OwedReturns) != 1 || !qi.OwedReturns[0].Sent || qi.OwedReturns[0].RefundSat != owed || qi.Credits[0].OwedSat != 0 || qi.Credits[0].UnreturnedSat != 0 ||
+		len(qi.OwedReturns[0].Inputs) != 1 || qi.OwedReturns[0].Inputs[0] != roll.Txid {
+		t.Fatalf("owed %+v, credits %+v, events %v", qi.OwedReturns, qi.Credits, q.Events())
+	}
+	net := st.Cumulative - cr.RefundSat - owed
+	if core, _ := q.payee.Net(2); core != net || qi.Legs[1].BaseAfter != net {
+		t.Fatalf("payee net %d (state %d), want %d", core, qi.Legs[1].BaseAfter, net)
+	}
+	refs, err := Tokens(r.payeeState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := false
+	for _, ref := range refs {
+		if ref.Held != "" {
+			t.Fatalf("a token is still held with nothing owed: %+v", ref)
+		}
+		change = change || (ref.Kind == "credit" && ref.Txid == qi.OwedReturns[0].Txid)
+	}
+	if !change {
+		t.Fatalf("the owed return's change is not listed for the sweep: %+v", refs)
+	}
+	if rep := r.audit(r.payeeState()); !rep.OK() || rep.ReturnedSat != cr.RefundSat+owed {
+		t.Fatalf("audit %+v", rep)
+	}
+
+	// The payer comes back: LEG_SETTLED and CREDIT_RETURNED are sent again.
+	r.restart()
+	for i := 0; i < 4; i++ {
+		r.step()
+		if _, err := r.client.Mine(r.ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pi := r.payer.Info()
+	got := false
+	for _, c := range pi.Credits {
+		got = got || (c.Txid == qi.OwedReturns[0].Txid && c.RefundSat == owed)
+	}
+	if !got || pi.Legs[1].BaseAfter != net || len(pi.Credits) < 2 {
+		t.Fatalf("payer credits %+v, leg 2 %+v, want net %d; events %v", pi.Credits, pi.Legs[1], net, r.payer.Events())
+	}
+	if pi.Results["credit_short"] != 0 || pi.Results["credit_return_refused"] != 0 {
+		t.Fatalf("payer results %v", pi.Results)
+	}
+	r.netsAgree(net)
+	for k := n + 1; k < n+5; k++ {
+		r.period(k, 2_000_000, 10_000)
+	}
+	bad := channel.Reason(channel.ErrSignature)
+	if r.payee().Info().Results[bad] != 0 || r.payer.Info().Results[bad] != 0 {
+		t.Fatalf("commitments refused after the owed return: payee %v, payer %v", r.payee().Info().Results, r.payer.Info().Results)
+	}
+	r.replayAgree()
+}
+
+// refuseReturns is a Chain that refuses for good (a policy refusal) every
+// transaction paying one of its scripts.
+type refuseReturns struct {
+	Chain
+	scripts [][]byte
+}
+
+func (c *refuseReturns) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error) {
+	if tx, err := transaction.NewTransactionFromBytes(raw); err == nil {
+		for _, o := range tx.Outputs {
+			for _, s := range c.scripts {
+				if o.LockingScript != nil && bytes.Equal(*o.LockingScript, s) {
+					return chainhash.Hash{}, errors.New("the network refused the transaction (test policy)")
+				}
+			}
+		}
+	}
+	return c.Chain.Submit(ctx, raw)
+}
+
+func (c *refuseReturns) SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error) {
+	return c.Chain.(SpendView).SpentBy(ctx, op)
+}
+
+// A chain that refuses every credit return for good: the refund is built
+// again at most once per step and a bounded number of times, never in a
+// loop; the credit is then owed, the owed return is refused too, and the
+// credit ends recorded as not returned (an audit finding), nothing held
+// for ever and the nets in agreement.
+func TestCreditRefusedForGoodIsBounded(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	rc := &refuseReturns{Chain: r.qcfg.Chain}
+	r.qcfg.Chain = rc
+	r.start()
+	r.rolled(false)
+	q := r.payee()
+	payer := keys.LabKey("payer").PubKey()
+	for _, leg := range []uint32{2} {
+		lk, err := keys.PayeeLegKeys(r.qcfg.Deriver, payer, q.ch, leg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range []*ec.PublicKey{lk.PayerCredit, lk.PayerOwed} {
+			s, _ := settle.P2PKH(k)
+			rc.scripts = append(rc.scripts, *s)
+		}
+	}
+	r.link.Close() // the payer is gone: nothing carries the credit on
+	r.mineUntil(2)
+	for i := 0; i < 2*maxCreditRebuilds+4; i++ {
+		q.Step(r.ctx)
+		if _, err := r.client.Mine(r.ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	qi := q.Info()
+	if len(qi.Settlements) != 2 || len(qi.Credits) != 1 || len(qi.OwedReturns) != 0 {
+		t.Fatalf("settlements %+v, credits %+v, owed %+v, events %v", qi.Settlements, qi.Credits, qi.OwedReturns, q.Events())
+	}
+	st, cr := qi.Settlements[1], qi.Credits[0]
+	if cr.Sent || cr.OwedSat != 0 || cr.UnreturnedSat != cr.DueSat || cr.Rebuilds > maxCreditRebuilds || cr.OwedRebuilds < 1 {
+		t.Fatalf("credit %+v", cr)
+	}
+	if core, _ := q.payee.Net(2); core != st.Cumulative || qi.Legs[1].BaseAfter != st.Cumulative {
+		t.Fatalf("net %d (state %d), want the gross %d", core, qi.Legs[1].BaseAfter, st.Cumulative)
+	}
+	refs, err := Tokens(r.payeeState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range refs {
+		if strings.Contains(ref.Held, "owed") || strings.Contains(ref.Held, "not on chain") {
+			t.Fatalf("held for ever: %+v", ref)
+		}
+	}
+	if rep := r.audit(r.payeeState()); rep.OK() {
+		t.Fatalf("the audit does not report the credit not returned: %+v", rep)
+	}
+}
+
+// The close's credit refund waits for a token it cannot read, but not for
+// ever: past maxCreditWaitSteps the close is announced with what the tokens
+// read return, the rest owed; once the token reads, the owed return sends
+// it and the payer, its channel closed, takes it.
+func TestCloseCreditWaitBoundedThenOwedReturned(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	fl := &flakyBEEF{Chain: r.qcfg.Chain}
+	r.qcfg.Chain = fl
+	r.start()
+	r.rolled(false)
+	roll := r.payee().Info().Settlements[0]
+	fl.txid.Store(roll.Txid)
+	fl.on.Store(true)
+	if err := r.payer.Close(r.ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	r.step()
+	if r.payer.Info().Closed {
+		t.Fatal("closed without waiting for the token")
+	}
+	for i := 0; i < maxCreditWaitSteps && !r.payer.Info().Closed; i++ {
+		r.step()
+		if _, err := r.client.Mine(r.ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q := r.payee()
+	qi, pi := q.Info(), r.payer.Info()
+	if !pi.Closed || len(qi.Credits) != 1 || qi.Credits[0].OwedSat == 0 || qi.Credits[0].Seq != settle.SeqClose {
+		t.Fatalf("payer closed %v, payee credits %+v, events %v", pi.Closed, qi.Credits, q.Events())
+	}
+	owed := qi.Credits[0].OwedSat
+	fl.on.Store(false)
+	for i := 0; i < 4; i++ {
+		r.step()
+		if _, err := r.client.Mine(r.ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	qi, pi = q.Info(), r.payer.Info()
+	if len(qi.OwedReturns) != 1 || !qi.OwedReturns[0].Sent || qi.OwedReturns[0].RefundSat != owed || qi.Credits[0].OwedSat != 0 {
+		t.Fatalf("owed %+v, credits %+v", qi.OwedReturns, qi.Credits)
+	}
+	got := false
+	for _, c := range pi.Credits {
+		got = got || c.Txid == qi.OwedReturns[0].Txid
+	}
+	if !got || pi.Results["credit_short"] != 0 || pi.Results["credit_return_refused"] != 0 {
+		t.Fatalf("payer credits %+v, results %v, events %v", pi.Credits, pi.Results, r.payer.Events())
+	}
+	// The close token's own 21 sat could not go back alone (dust); the rest
+	// above the floor and the token did.
+	if rep := r.audit(r.payeeState()); !rep.OK() || rep.PaidSat > qi.Floor+channel.CloseTokenSat+channel.DustSat {
+		t.Fatalf("audit %+v, floor %d", rep, qi.Floor)
+	}
 	r.replayAgree()
 }

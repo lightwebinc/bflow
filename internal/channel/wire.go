@@ -338,6 +338,33 @@ func DecodeLegSettled(b []byte) (*LegSettled, error) {
 	return m, nil
 }
 
+type creditReturnedWire struct {
+	Leg        uint32 `json:"leg"`
+	RefundTxid string `json:"refund_txid"`
+	RefundSat  uint64 `json:"refund_sat"`
+}
+
+// Encode writes CREDIT_RETURNED's canonical body.
+func (c *CreditReturned) Encode() ([]byte, error) {
+	return canon.Marshal(creditReturnedWire{Leg: c.Leg, RefundTxid: c.RefundTxid.String(), RefundSat: c.RefundSat})
+}
+
+// DecodeCreditReturned reads a canonical CREDIT_RETURNED body.
+func DecodeCreditReturned(b []byte) (*CreditReturned, error) {
+	var w creditReturnedWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("credit returned: %v", err)
+	}
+	txid, err := txidField("refund_txid", w.RefundTxid)
+	if err != nil {
+		return nil, err
+	}
+	if w.Leg == 0 || txid == (chainhash.Hash{}) || w.RefundSat == 0 || w.RefundSat > contract.MaxMoneySat {
+		return nil, wireErr("credit returned names a leg, a transaction and an amount")
+	}
+	return &CreditReturned{Leg: w.Leg, RefundTxid: txid, RefundSat: w.RefundSat}, nil
+}
+
 type closeWire struct {
 	FinalPeriod uint64 `json:"final_period,omitempty"`
 	Reason      string `json:"reason"`

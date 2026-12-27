@@ -56,12 +56,18 @@ type credit struct {
 	short bool
 }
 
-// owed is the credit c leaves owed back for want of a token it could read.
+// owed is the credit c leaves owed back for want of a token it could read:
+// all it does not return (the fee of a short refund included: the payer
+// does not bear it for the payee's missing token).
 func (c credit) owed() uint64 {
-	if !c.short || c.in >= c.due {
+	if !c.short {
 		return 0
 	}
-	return c.due - c.in
+	back := uint64(0)
+	if c.ok {
+		back = c.refund
+	}
+	return c.due - min(back, c.due)
 }
 
 // settledFloorLocked is the payee's settled floor: the latest reconciled
@@ -314,26 +320,17 @@ func (s *Station) tokenIn(tx *transaction.Transaction, seq uint32) settle.Wallet
 func (s *Station) creditRecLocked(leg, seq uint32, c credit, tokens []settle.WalletInput) *CreditRec {
 	r := &CreditRec{Leg: leg, Seq: seq, DueSat: c.due, OwedSat: c.owed(), At: fmtTime(s.now())}
 	if len(tokens) == 0 {
+		// The tokens that held it were spent elsewhere (or none is on
+		// file): it cannot be returned from them.
 		r.Why = "no settlement token on file holds it"
+		r.UnreturnedSat = c.due - min(c.due, r.OwedSat)
 		return r
 	}
 	if !c.ok {
 		r.Why = fmt.Sprintf("below %d sat after the fee at %d sat/kB", channel.DustSat, s.cfg.Policy.CreditFeePerKB)
 		return r
 	}
-	lk, err := keys.PayeeLegKeys(s.cfg.Deriver, s.peer, s.ch, leg)
-	if err != nil {
-		r.Why = err.Error()
-		return r
-	}
-	cr := channel.CreditRefund{Tokens: tokens, PayerKey: lk.PayerCredit, RefundSat: c.refund, ChangeSat: c.change}
-	if c.change > 0 {
-		if cr.ChangeKey, err = s.cfg.Deriver.DerivePublicKey(keys.CreditKeyID(s.ch, leg), keys.Other(s.peer), true); err != nil {
-			r.Why = err.Error()
-			return r
-		}
-	}
-	tx, err := channel.BuildCreditRefund(s.cfg.Deriver, cr)
+	tx, err := s.buildReturnLocked(leg, false, c, tokens)
 	if err != nil {
 		r.Why = err.Error()
 		return r
@@ -345,14 +342,54 @@ func (s *Station) creditRecLocked(leg, seq uint32, c credit, tokens []settle.Wal
 	return r
 }
 
+// buildReturnLocked builds and signs a transaction returning c's credit of
+// leg from tokens: to the payer's "credit-refund" key with the payee's change
+// at "credit" (a settlement's credit refund), or with owed to its
+// "credit-owed" key and change at "credit-owed-change" (the later return of
+// credit still owed). Each key pays one transaction only.
+func (s *Station) buildReturnLocked(leg uint32, owed bool, c credit, tokens []settle.WalletInput) (*transaction.Transaction, error) {
+	lk, err := keys.PayeeLegKeys(s.cfg.Deriver, s.peer, s.ch, leg)
+	if err != nil {
+		return nil, err
+	}
+	pay, change := lk.PayerCredit, keys.CreditKeyID(s.ch, leg)
+	if owed {
+		pay, change = lk.PayerOwed, keys.CreditOwedChangeKeyID(s.ch, leg)
+	}
+	cr := channel.CreditRefund{Tokens: tokens, PayerKey: pay, RefundSat: c.refund, ChangeSat: c.change}
+	if c.change > 0 {
+		if cr.ChangeKey, err = s.cfg.Deriver.DerivePublicKey(change, keys.Other(s.peer), true); err != nil {
+			return nil, err
+		}
+	}
+	return channel.BuildCreditRefund(s.cfg.Deriver, cr)
+}
+
 // noteCreditLocked records a credit that is not sent (below dust, or the
 // refund could not be built) and says so.
 func (s *Station) noteCreditLocked(r *CreditRec) {
 	if r == nil || r.DueSat == 0 || r.Raw != "" {
 		return
 	}
-	s.snap.Credits = append(s.snap.Credits, *r)
+	s.addCreditLocked(*r)
 	s.logLocked("credit_unsent", "leg %d: %d sat of unused prepaid credit above the settled floor is not returned on chain (%s); it is recorded here", r.Leg, r.DueSat, r.Why)
+}
+
+// addCreditLocked records the payee's credit r. One that leaves nothing owed
+// on its leg settled, in full, what the channel paid above the floor (its
+// due counts every earlier leg's net, carried as a base): credit still owed
+// on an earlier leg is reckoned with it (R308).
+func (s *Station) addCreditLocked(r CreditRec) {
+	if r.OwedSat == 0 {
+		for i := range s.snap.Credits {
+			if e := &s.snap.Credits[i]; e.Leg < r.Leg && e.OwedSat > 0 {
+				s.logLocked("credit", "leg %d: the %d sat of credit owed back is returned with leg %d's settlement", e.Leg, e.OwedSat, r.Leg)
+				e.Why = strings.TrimPrefix(e.Why+"; ", "; ") + fmt.Sprintf("returned with leg %d", r.Leg)
+				e.OwedSat = 0
+			}
+		}
+	}
+	s.snap.Credits = append(s.snap.Credits, r)
 }
 
 // sendCreditLocked broadcasts p's credit refund after its settlement and
@@ -387,12 +424,15 @@ func (s *Station) sendCreditLocked(ctx context.Context, p *pendingTx) bool {
 // refund tx (an input spent elsewhere: an earlier token swept by hand, say),
 // so a refund never holds a settlement back for good. The refund is built
 // again without the earlier tokens the chain shows spent (all the earlier
-// tokens it spent, with no view of spends), and the leg's net, what the
-// payee keeps, is moved to match (Rebase, journaled) before LEG_SETTLED
-// names the refund: the payee core, the state file and the payer agree on
-// it. With no refund left to send the credit is recorded as not returned
-// and the net is the settlement's whole cumulative (with nothing settled,
-// the leg's base).
+// tokens it spent, with no view of spends), every token left out so far
+// kept on the record (Tried) so no rebuild tries one again, at most
+// maxCreditRebuilds times and one per step (the next step sends it: no
+// recursion). The leg's net, what the payee keeps, is moved to match
+// (Rebase, journaled) before LEG_SETTLED names the refund: the payee core,
+// the state file and the payer agree on it. With no refund left to send the
+// credit is recorded as owed back (OwedSat: the owed return sends it later,
+// unless a later leg carries it) and the net is the settlement's whole
+// cumulative (with nothing settled, the leg's base).
 func (s *Station) creditRefusedLocked(ctx context.Context, p *pendingTx, refused *transaction.Transaction, why error) bool {
 	r := p.Refund
 	s.forgetLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq))
@@ -404,7 +444,19 @@ func (s *Station) creditRefusedLocked(ctx context.Context, p *pendingTx, refused
 			own = &in
 		}
 	}
-	if skip := s.refusedTokensLocked(ctx, refused, own); len(skip) > 0 {
+	skip := map[string]bool{}
+	for _, id := range r.Tried {
+		skip[id] = true
+	}
+	for id := range s.refusedTokensLocked(ctx, refused, own) {
+		skip[id] = true
+	}
+	tried := make([]string, 0, len(skip))
+	for id := range skip {
+		tried = append(tried, id)
+	}
+	sort.Strings(tried)
+	if r.Rebuilds < maxCreditRebuilds && len(tried) > len(r.Tried) {
 		var ownSat uint64
 		have := 0
 		if own != nil {
@@ -426,16 +478,24 @@ func (s *Station) creditRefusedLocked(ctx context.Context, p *pendingTx, refused
 		if own != nil {
 			tokens = append([]settle.WalletInput{*own}, c.extra...)
 		}
-		if again := s.creditRecLocked(r.Leg, r.Seq, c, tokens); again.Raw != "" {
-			s.logLocked("credit", "leg %d: the credit refund %s was refused (%v); built again without the tokens spent elsewhere: %d sat", p.Leg, r.Txid, why, again.RefundSat)
+		again := s.creditRecLocked(r.Leg, r.Seq, c, tokens)
+		again.Tried, again.Rebuilds = tried, r.Rebuilds+1
+		if again.Raw != "" {
+			s.logLocked("credit", "leg %d: the credit refund %s was refused (%v); built again without the tokens tried: %d sat", p.Leg, r.Txid, why, again.RefundSat)
 			s.rebaseCreditLocked(p, again.RefundSat)
 			s.setRefundLocked(p, again)
-			return s.sendCreditLocked(ctx, p)
+			return false // sent by the next step
 		}
+		s.logLocked("credit", "leg %d: the credit refund %s was refused (%v); no refund is left to build without the tokens tried", p.Leg, r.Txid, why)
+		s.rebaseCreditLocked(p, 0)
+		s.noteCreditLocked(again)
+		return true
 	}
 	rec := *r
 	rec.Raw, rec.Txid, rec.RefundSat, rec.ChangeSat, rec.Sent, rec.Inputs = "", "", 0, 0, false, nil
+	rec.Tried, rec.Rebuilds = tried, r.Rebuilds
 	rec.Why = "refused by the chain: " + why.Error()
+	rec.OwedSat = rec.DueSat
 	s.rebaseCreditLocked(p, 0)
 	s.noteCreditLocked(&rec)
 	return true
@@ -498,8 +558,9 @@ func (s *Station) refusedTokensLocked(ctx context.Context, refused *transaction.
 // the final settled floor, the close token excepted when the close is the
 // zero-owed one (R277). It spends the close token and, newest first, the
 // earlier settlement tokens that carried credit forward, as many as it
-// needs. wait: a token could not be read, and the refund is not built yet.
-func (s *Station) closeCreditLocked(ctx context.Context, leg uint32, floor, cum, out0 uint64, closeTx *transaction.Transaction) (r *CreditRec, wait bool) {
+// needs. wait: a token could not be read, and the refund is not built yet;
+// with force it is built all the same, what it cannot carry owed.
+func (s *Station) closeCreditLocked(ctx context.Context, leg uint32, floor, cum, out0 uint64, closeTx *transaction.Transaction, force bool) (r *CreditRec, wait bool) {
 	keep := floor
 	if channel.ZeroOwedClose(settle.SeqClose, cum, cum-out0, floor) {
 		keep = min(cum, floor+channel.CloseTokenSat)
@@ -508,7 +569,7 @@ func (s *Station) closeCreditLocked(ctx context.Context, leg uint32, floor, cum,
 		return nil, false
 	}
 	c := s.creditFromLocked(ctx, floor, cum-keep, out0, 1, nil)
-	if c.wait {
+	if c.wait && !force {
 		return nil, true
 	}
 	if c.ok && c.refund < c.due {
@@ -527,6 +588,11 @@ func (s *Station) creditSpentLocked(txid string) bool {
 	}
 	for _, p := range s.snap.Unbroadcast {
 		if p.Refund != nil && p.Refund.Txid != "" && slices.Contains(p.Refund.Inputs, txid) {
+			return true
+		}
+	}
+	for _, o := range s.snap.Owed {
+		if slices.Contains(o.Inputs, txid) {
 			return true
 		}
 	}

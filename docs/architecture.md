@@ -222,7 +222,11 @@ inter-domain peers is a seam.
    reconciled one (`close_not_final`); the payer closes again over that
    period. Credit earlier rolls carried is returned to the payer's
    `"<channel_id> credit-refund <leg>"` key (never the deposit refund key)
-   in a credit refund that spends their tokens.
+   in a credit refund that spends their tokens. Credit a settlement could
+   not return (a token unreadable at the window, a refund refused) is
+   recorded as owed and returned later to `"<channel_id> credit-owed <leg>"`
+   in an owed return, named by `CREDIT_RETURNED`; no credit is kept for
+   good.
    A payee that settles on its own (refund safety, `bflow-claim`) takes the
    smallest commitment it holds that covers the settled floor and returns
    all the channel paid above the floor (a roll's carried credit included)

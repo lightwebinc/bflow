@@ -322,15 +322,18 @@ every token still unspent to one P2PKH output, the total less the fee.
 Each `-state` is a payee's channel file (its commitments, re-anchors and
 close, each output 0 at `"<channel_id> <seq>"` or `"<channel_id> close"`,
 and the payee's change of each credit refund, output 1 at
-`"<channel_id> credit <leg>"`)
+`"<channel_id> credit <leg>"`, or of each owed return, output 1 at
+`"<channel_id> credit-owed-change <leg>"`)
 or a net-settle payer half (the periods the neighbor paid, output 0 at
 `"<paid half's channel_id> net <period>"`). State files are read, never
 written, so the daemons may keep running. While a channel is open, a
 settlement token above the settled floor (a roll settles at the best, and
 the close returns that credit from the token) is held and reported as a
-skip, as are all of a channel's tokens while a credit refund is not yet on
-chain (or not yet built) and while any credit is recorded as still owed
-back. A payer half keeps the periods
+skip, as are all of a channel's tokens while a credit refund or owed
+return is not yet on chain (or not yet built) and while any credit is
+recorded as still owed back; the payee returns owed credit on its own
+(`CREDIT_RETURNED`, [protocol.md](protocol.md#prepaid-credit)), and the
+tokens are released once nothing is owed. A payer half keeps the periods
 the neighbor paid after they leave its recent final periods
 (`net_tokens`, the latest 4096), so a sweep missed for a while loses none.
 
@@ -459,7 +462,8 @@ What differs from the lab chain while running:
   keys derived from the payer's identity key: funding change at key id
   `bflow wallet <random> change`, settlement change at
   `<channel_id> change <leg>`, a deposit refund at `<channel_id> refund <leg>`,
-  unused prepaid credit the payee returns at `<channel_id> credit-refund <leg>`. The
+  unused prepaid credit the payee returns at `<channel_id> credit-refund <leg>`,
+  and credit it returns later (owed) at `<channel_id> credit-owed <leg>`. The
   payer logs each wallet payment with its key id. The payee's income is at
   its settlement and close keys. Keep the key files: they are the only way
   to that coin.

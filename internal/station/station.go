@@ -1057,6 +1057,20 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		return nil
 	case opRebase:
 		return s.payee.Rebase(o.Leg, o.Cum)
+	case opCreditReturned:
+		m, err := channel.DecodeCreditReturned(o.A)
+		if err != nil {
+			return err
+		}
+		beef, err := hex.DecodeString(o.Y)
+		if err != nil {
+			return err
+		}
+		tr, err := s.trackerFor(o)
+		if err != nil {
+			return err
+		}
+		return s.payer.CreditReturned(ctx, m, beef, tr, o.N)
 	case opPReAbandon:
 		_, err := s.payee.AbandonReanchor(o.Leg, o.N == 1, o.Cum)
 		return err
@@ -1212,7 +1226,7 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 	// until the payee acknowledges it, close or no close.
 	// A CLOSE too: a close notice may arrive after the close itself.
 	netMsg := e.Type == channel.TypeNetSettlement || e.Type == channel.TypeNetAck || e.Type == channel.TypeNetRefused || e.Type == channel.TypeClose
-	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && !(netMsg && s.netSettleLocked())) {
+	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && e.Type != channel.TypeCreditReturned && !(netMsg && s.netSettleLocked())) {
 		return
 	}
 	if s.role == contract.RolePayer {
@@ -2231,8 +2245,10 @@ type Info struct {
 	Settlements []Settlement
 	// Credits are the credit refunds of the channel (R308): unused prepaid
 	// credit returned to the payer, or recorded as not sent.
-	Credits       []CreditRec `json:"credits,omitempty"`
-	Pending       bool        // a payer commitment awaits its result, a leg awaits funding, or a settlement awaits depth
+	Credits []CreditRec `json:"credits,omitempty"`
+	// OwedReturns: payee, later returns of credit still owed (R308).
+	OwedReturns   []OwedReturn `json:"owed_returns,omitempty"`
+	Pending       bool         // a payer commitment awaits its result, a leg awaits funding, or a settlement awaits depth
 	Closed        bool
 	Flagged       uint64
 	FlaggedN      []uint64
@@ -2277,7 +2293,7 @@ func (s *Station) Info() Info {
 func (s *Station) infoLocked() Info {
 	in := Info{
 		Role: s.role, Channel: s.ch.String(), Status: s.snap.Status, Reconciled: s.rec.Last(), MeterClosed: s.m.Closed(),
-		Settlements: append([]Settlement(nil), s.snap.Settlements...), Credits: append([]CreditRec(nil), s.snap.Credits...), Closed: s.snap.Closed,
+		Settlements: append([]Settlement(nil), s.snap.Settlements...), Credits: append([]CreditRec(nil), s.snap.Credits...), OwedReturns: append([]OwedReturn(nil), s.snap.Owed...), Closed: s.snap.Closed,
 		Flagged: s.snap.Flagged, FlaggedN: append([]uint64(nil), s.snap.FlaggedN...), Disputes: len(s.snap.Disputes), Results: map[string]uint64{}, Sent: s.sent, Handled: s.handled,
 		Withhold: s.snap.Withhold,
 	}

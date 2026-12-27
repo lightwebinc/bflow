@@ -98,6 +98,13 @@ func Tokens(path string) ([]TokenRef, error) {
 		if owed {
 			reckoned = 0
 		}
+		for _, o := range sf.Snap.Owed {
+			if o.Sent {
+				for _, in := range o.Inputs {
+					refunded[in] = true
+				}
+			}
+		}
 		// A credit refund not yet on chain (or not yet built) spends
 		// tokens: hold them all until it is.
 		refunding := false
@@ -105,6 +112,9 @@ func Tokens(path string) ([]TokenRef, error) {
 			if (p.Refund != nil && !p.Refund.Sent) || p.CreditWait {
 				refunding = true
 			}
+		}
+		for _, o := range sf.Snap.Owed {
+			refunding = refunding || !o.Sent
 		}
 		for _, st := range sf.Snap.Settlements {
 			if st.Txid == "" || st.Out0Sat == 0 {
@@ -131,6 +141,12 @@ func Tokens(path string) ([]TokenRef, error) {
 			if cr.Sent && cr.Txid != "" && cr.ChangeSat > 0 {
 				out = append(out, TokenRef{Channel: ch.String(), Txid: cr.Txid, Vout: 1, Payer: c.Parties.Payer.IdentityKey, Sat: cr.ChangeSat, Kind: "credit",
 					KeyID: keys.CreditKeyID(ch, cr.Leg)})
+			}
+		}
+		for _, o := range sf.Snap.Owed {
+			if o.Sent && o.ChangeSat > 0 {
+				out = append(out, TokenRef{Channel: ch.String(), Txid: o.Txid, Vout: 1, Payer: c.Parties.Payer.IdentityKey, Sat: o.ChangeSat, Kind: "credit",
+					KeyID: keys.CreditOwedChangeKeyID(ch, o.Leg)})
 			}
 		}
 	case contract.RolePayer:

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
@@ -145,24 +146,34 @@ func (p *Payer) checkCreditRefund(ctx context.Context, l *payerLeg, m *LegSettle
 	if m.RefundSat > l.SettledBase+out0 {
 		return 0, fmt.Errorf("%w: a credit refund of %d on leg %d, whose settlement paid %d", ErrSettlement, m.RefundSat, l.Index, out0)
 	}
-	proof, err := settle.VerifyAtomicBEEF(ctx, beef, &m.RefundTxid, tracker, p.t.Depth)
-	if err != nil {
-		return 0, fmt.Errorf("%w: credit refund: %w", ErrSettlement, err)
-	}
-	if len(proof.Tx.Inputs) == 0 {
-		return 0, fmt.Errorf("%w: the credit refund %s spends nothing", ErrSettlement, m.RefundTxid)
-	}
-	for i, in := range proof.Tx.Inputs {
-		if in.SourceTXID == nil || in.SourceTxOutIndex != 0 || !p.tokens[*in.SourceTXID] {
-			return 0, fmt.Errorf("%w: the credit refund %s input %d is not a settlement token of this channel", ErrSettlement, m.RefundTxid, i)
-		}
-	}
 	if l.Keys.PayerCredit == nil {
 		return 0, fmt.Errorf("%w: leg %d has no credit refund key", ErrState, l.Index)
 	}
-	lock, err := settle.P2PKH(l.Keys.PayerCredit)
+	if err := p.checkReturnTx(ctx, m.RefundTxid, beef, tracker, l.Keys.PayerCredit, m.RefundSat, "credit refund"); err != nil {
+		return 0, fmt.Errorf("%w (leg %d)", err, l.Index)
+	}
+	return m.RefundSat, nil
+}
+
+// checkReturnTx verifies a transaction that returns credit to the payer:
+// SPV-verified to depth, spending only output 0 of settlements of this
+// channel the payer verified, and paying exactly sat to key.
+func (p *Payer) checkReturnTx(ctx context.Context, txid chainhash.Hash, beef []byte, tracker chaintracker.ChainTracker, key *ec.PublicKey, sat uint64, what string) error {
+	proof, err := settle.VerifyAtomicBEEF(ctx, beef, &txid, tracker, p.t.Depth)
 	if err != nil {
-		return 0, err
+		return fmt.Errorf("%w: %s: %w", ErrSettlement, what, err)
+	}
+	if len(proof.Tx.Inputs) == 0 {
+		return fmt.Errorf("%w: the %s %s spends nothing", ErrSettlement, what, txid)
+	}
+	for i, in := range proof.Tx.Inputs {
+		if in.SourceTXID == nil || in.SourceTxOutIndex != 0 || !p.tokens[*in.SourceTXID] {
+			return fmt.Errorf("%w: the %s %s input %d is not a settlement token of this channel", ErrSettlement, what, txid, i)
+		}
+	}
+	lock, err := settle.P2PKH(key)
+	if err != nil {
+		return err
 	}
 	var got uint64
 	for _, o := range proof.Tx.Outputs {
@@ -170,8 +181,45 @@ func (p *Payer) checkCreditRefund(ctx context.Context, l *payerLeg, m *LegSettle
 			got += o.Satoshis
 		}
 	}
-	if got != m.RefundSat {
-		return 0, fmt.Errorf("%w: the credit refund %s pays %d to leg %d's credit refund key, LEG_SETTLED says %d", ErrSettlement, m.RefundTxid, got, l.Index, m.RefundSat)
+	if got != sat {
+		return fmt.Errorf("%w: the %s %s pays %d to its key, %d named", ErrSettlement, what, txid, got, sat)
 	}
-	return got, nil
+	return nil
+}
+
+// CreditReturned verifies a later return of owed credit (CREDIT_RETURNED,
+// R308) with its Atomic BEEF: the leg is settled, refund_sat is at most
+// boundSat (what the payer recorded as not returned on it, net of earlier
+// returns), and the transaction is a credit return of this channel
+// (checkReturnTx) paying refund_sat to the leg's "credit-owed" key. The leg
+// then ends refund_sat lower, and so does the base of the leg after it,
+// which must hold no commitment the payer signed (the payer signs none on
+// it while a CREDIT_RETURNED waits for the chain).
+func (p *Payer) CreditReturned(ctx context.Context, m *CreditReturned, beef []byte, tracker chaintracker.ChainTracker, boundSat uint64) error {
+	if m == nil {
+		return fmt.Errorf("%w: nil message", ErrSettlement)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.legs[m.Leg]
+	switch {
+	case l == nil || !l.settled:
+		return fmt.Errorf("%w: leg %d is not settled", ErrState, m.Leg)
+	case m.RefundSat > boundSat || m.RefundSat > l.baseAfter:
+		return fmt.Errorf("%w: %d sat returned on leg %d, %d recorded as owed", ErrSettlement, m.RefundSat, m.Leg, boundSat)
+	case l.Keys.PayerOwed == nil:
+		return fmt.Errorf("%w: leg %d has no owed credit key", ErrState, m.Leg)
+	}
+	next := p.legs[m.Leg+1]
+	if next != nil && next.signed {
+		return fmt.Errorf("%w: leg %d holds commitments signed on the old base", ErrState, m.Leg+1)
+	}
+	if err := p.checkReturnTx(ctx, m.RefundTxid, beef, tracker, l.Keys.PayerOwed, m.RefundSat, "owed credit return"); err != nil {
+		return err
+	}
+	l.baseAfter -= m.RefundSat
+	if next != nil && next.funded && p.active == m.Leg+1 {
+		next.SettledBase = l.baseAfter
+	}
+	return nil
 }

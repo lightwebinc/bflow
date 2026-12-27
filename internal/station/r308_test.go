@@ -38,7 +38,7 @@ func (r *rig) replayed() (payer, payee Info) {
 // settlements, credit refunds, best and floor.
 func sameMoney(t *testing.T, who string, before, after Info) {
 	t.Helper()
-	if !reflect.DeepEqual(before.Credits, after.Credits) || !slices.Equal(before.Settlements, after.Settlements) ||
+	if !reflect.DeepEqual(before.Credits, after.Credits) || !reflect.DeepEqual(before.OwedReturns, after.OwedReturns) || !slices.Equal(before.Settlements, after.Settlements) ||
 		len(before.Legs) != len(after.Legs) || before.BestCum != after.BestCum || before.Floor != after.Floor || before.Closed != after.Closed {
 		t.Fatalf("%s replayed:\n before %+v\n after  %+v", who, before, after)
 	}
