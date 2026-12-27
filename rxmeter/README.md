@@ -22,6 +22,24 @@ counter does not count (any ingress dimension included: a receive counter
 never counts ingress). The check stays on every later read: a counter that
 later declares less stalls the meter (its reads are refused).
 
+## Relay flags (`bflow-rxmeter`)
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `-listen` | none, **required** | address the edge delivers to (`host:port`) |
+| `-forward` | none, **required** | address of the real receiver (`host:port`) |
+| `-consumer` | none, **required** | consumer id (the contract subject) |
+| `-edge` | none, **required** | edge id |
+| `-channel` | none | the consumer's contract `channel_id` (64 hex) |
+| `-interval` | none, **required** | the contract's `interval_sec` as a duration (for example `5s`): whole seconds, at least one |
+| `-proto` | `udp` | `udp` (datagram relay) or `tcp` (accept-and-forward byte relay) |
+| `-tee` | `127.0.0.1:9710` | HTTP address of the usage tee and `/metrics` (loopback) |
+| `-from` | none | source address or prefix that is counted and forwarded; repeatable (see Relay sources) |
+| `-max-conns` | `64` | tcp: live connections at most; more are closed unread (`bflow_rxmeter_refused_total`) |
+| `-idle` | `0` (never) | tcp: close a connection with no bytes either way for this long |
+| `-grace` | twice `-interval` | how long the tee keeps serving after the shutdown flush |
+| `-scale-bp` | `10000` | LAB ONLY: scale counted bytes in basis points, to reproduce a meter disagreement |
+
 ## Shutdown and crashes
 
 `Flush` emits the open period as a final partial; the relay keeps the tee

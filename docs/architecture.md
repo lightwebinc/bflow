@@ -278,8 +278,8 @@ zero inside an epoch; it is mixed into the reading's epoch, so a new run is
 a new mark, never a difference from the old one. A lost channel record
 still heals through the channel-local cumulative, and a restart replays the
 journalled readings unchanged. A record of the channel without these fields
-is refused (`TeeStats.NoChannelTotals`): the edge needs the listener's
-first release after v0.50.0 (shard-listener-1bsv). `rxmeter` writes the
+is refused (`TeeStats.NoChannelTotals`): the edge needs
+shard-listener-1bsv v0.51.0 or later. `rxmeter` writes the
 same fields.
 
 An unstamped or other-channel record is not billed; it becomes an off
@@ -324,7 +324,7 @@ capped at those leaves.
 
 **Rollout.** The `off_channel` field is new in a signed message: a receiver
 that predates it refuses a summary carrying it. Upgrade payers first, then
-payees; the edge needs the listener's first release after v0.50.0 (channel
+payees; the edge needs shard-listener-1bsv v0.51.0 or later (channel
 totals and `channel_series`) before either reads a usage tee.
 
 A period closes at its end plus a grace (default 2 s), once the meter holds
