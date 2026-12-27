@@ -467,6 +467,10 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 	_ = s.sendLocked(channel.TypeOpen, b)
 }
 
+// reopenSlack is the blocks a replacement's refund lock time keeps above the
+// payee's bound for a payee whose tip is ahead of this side's.
+const reopenSlack = 3
+
 // reopenStaleLocked replaces the open leg whose CHANNEL_OPEN is still
 // unacknowledged once the payee would refuse it (R318): its refund lock
 // time is less than the payee's MinRefundBlocks above the tip (this
@@ -499,9 +503,10 @@ func (s *Station) reopenStaleLocked(ctx context.Context, h uint32) {
 	if li == nil || uint64(li.RefundLockTime) >= uint64(h)+uint64(minRefund) || h+p.RefundBlocks < h {
 		return
 	}
-	if uint64(p.RefundBlocks) < 2*uint64(minRefund) {
-		// The payee takes a replacement only with this much room (R318).
-		s.logOnceLocked("reopen", "error", "leg %d: the open is stale, and a replacement needs RefundBlocks of at least %d (twice the payee's minimum refund window); it is %d", li.Index, 2*uint64(minRefund), p.RefundBlocks)
+	if uint64(p.RefundBlocks) < 2*uint64(minRefund)+reopenSlack {
+		// The payee takes a replacement only with twice its minimum refund
+		// window of room, at its own tip, which may be ahead (R318).
+		s.logOnceLocked("reopen", "error", "leg %d: the open is stale, and a replacement needs RefundBlocks of at least %d (twice the payee's minimum refund window plus %d); it is %d", li.Index, 2*uint64(minRefund)+reopenSlack, reopenSlack, p.RefundBlocks)
 		return
 	}
 	if !s.connLiveLocked() {

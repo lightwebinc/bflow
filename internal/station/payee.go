@@ -806,7 +806,10 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 		s.logLocked("open_deferred", "leg %d: chain tip unknown, refund not counter-signed yet", o.Leg)
 		return
 	}
-	if o.Leg > 1 && s.owedInFlightLocked(o.Leg-1) {
+	// A replacement (R318) is not deferred for an owed return: the open it
+	// replaces was counter-signed already, on the old base.
+	_, replacing := s.snap.Acks[o.Leg]
+	if o.Leg > 1 && !replacing && s.owedInFlightLocked(o.Leg-1) {
 		// A return of credit owed on the leg before is built and not yet
 		// announced: once mined it moves that leg's net, this leg's base
 		// (R308). The payer resends CHANNEL_OPEN. Deferred at most until
@@ -821,7 +824,6 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 		}
 		s.logLocked("open_undeferred", "leg %d: an owed credit return of leg %d is not announced yet, and the open's refund lock time %d is near the tip %d: counter-signed now, on the old base", o.Leg, o.Leg-1, o.RefundLockTime, h)
 	}
-	_, replacing := s.snap.Acks[o.Leg]
 	ack, err := s.payee.AckOpen(o, h)
 	if err != nil {
 		s.logOnceLocked(fmt.Sprintf("open %d", o.Leg), "open_refused", "leg %d: %v", o.Leg, err)
