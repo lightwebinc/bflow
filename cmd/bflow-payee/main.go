@@ -65,7 +65,7 @@ func run(args []string) int {
 	noReanchor := fs.Bool("no-reanchor", false, "sign no cooperative re-anchor: every leg is settled once the payer funds the next one with new coin")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
 	settleDelay := fs.Duration("settle-delay", 30*time.Second, "how long after its end (plus -meter-lag periods) a period waits for the meter's record before it closes without it; above the meter path's delay (an aggregator tee scraped every 15 s). With the record in, the period closes 2 s after its end. The gate is not delayed. Must be under the contract's period (settlement.interval_sec); a channel whose period is not longer is refused")
-	meterLag := fs.Int("meter-lag", -1, "whole periods after its end the meter's source ships a period's record; a period waits this many periods plus -settle-delay for it. -1: 1 for usage-tee (the 1BSV listener in channel mode ships each period's record at the next period's end, until the listener ships at the boundary plus a short grace), else 0")
+	meterLag := fs.Int("meter-lag", -1, "whole periods after its end the meter's source ships a period's record; a period waits this many periods plus -settle-delay for it. -1: 1 for usage-tee, else 0. The 1BSV listener in channel mode ships each period's record at its end plus its -meter-grace (10 s); releases before that ship it at the next period's end. 1 is safe for both: the wait ends as soon as the record is in")
 	closedGrace := fs.Duration("closed-grace", enforce.DefaultClosedGrace, "LABELED EXAMPLE: how long a closed channel stays listed in the feed (0: the default)")
 	var real realchain.Flags
 	real.Register(fs, true, false)

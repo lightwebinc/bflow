@@ -144,8 +144,10 @@ type Policy struct {
 	SettleDelay time.Duration
 	// MeterLagPeriods is how many whole periods after its end the meter's
 	// source ships a period's record: the 1BSV listener in channel mode
-	// (aligned and stamped, "lagged") ships each period's record at the
-	// next period's end, so 1 (R307). A period waits this many periods plus
+	// (aligned and stamped, "lagged") shipped each period's record at the
+	// next period's end, so 1 (R307). Listeners with -meter-grace ship it
+	// at the period's end plus that grace; 1 stays safe, as the wait ends
+	// once the record is in (Reached). A period waits this many periods plus
 	// SettleDelay for its own record; with the record in, it closes at its
 	// end plus Grace. Without the lag a lagged record always lands after
 	// its period closed, is booked into the next, and every period then
