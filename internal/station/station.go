@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -334,14 +335,19 @@ type Station struct {
 	conn *lane.Conn // where this station sends
 	// attachedAt is when conn was attached (payeeOverdueLocked).
 	attachedAt time.Time
-	// peerDeltas holds the payee's leaf deltas by key of the last
-	// summary.OffWindow reconciled periods (payer, AwaitPayeeOff): what an
-	// off mark arriving after its period was reconciled is applied against.
+	// peerDeltas holds the payee's volume by key of the last
+	// summary.OffWindow reconciled periods (payer, AwaitPayeeOff), derived
+	// from its signed cumulatives (payeeVolumes): what an off mark arriving
+	// after its period was reconciled is applied against.
 	peerDeltas map[uint64]map[string][]uint64
-	inConn     *lane.Conn // the connection of the message being handled
-	replay     *lane.Replay
-	verifier   lane.Verifier
-	results    map[uint64]*reconcile.Result
+	// peerCum is the payee's cumulatives by key as of the last reconciled
+	// period (payer, AwaitPayeeOff): the base its next volumes are derived
+	// from. At most reconcile.MaxStateKeys keys.
+	peerCum  map[string][]uint64
+	inConn   *lane.Conn // the connection of the message being handled
+	replay   *lane.Replay
+	verifier lane.Verifier
+	results  map[uint64]*reconcile.Result
 
 	replaying bool
 	replayAt  time.Time
@@ -585,6 +591,7 @@ func (s *Station) setContract(c *contract.Contract) error {
 		return err
 	}
 	s.c, s.cb, s.hash, s.ch, s.sched, s.m, s.rec = c, cb, hash, ch, sched, m, rec
+	s.peerDeltas, s.peerCum = nil, nil
 	if s.role == contract.RolePayer {
 		s.self, s.peer = payerKey, payeeKey
 		if s.payer, err = channel.NewPayer(c, s.cfg.Deriver); err != nil {
@@ -1355,7 +1362,11 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 				"period %d: this side's METER_SUMMARY cannot be built (%v): the period is never reconciled", n, err)
 			return
 		}
-		body, err := ms.Encode()
+		body, dropped, err := encodeFitting(ms)
+		if dropped > 0 {
+			s.logOnceLocked("off marks trimmed", "off_channel",
+				"period %d: %d oldest off marks left out to fit the summary in %d bytes (later summaries repeat the rest)", n, dropped, summary.MaxMeterBytes)
+		}
 		if err == nil && len(body) > summary.MaxMeterBytes {
 			err = fmt.Errorf("body of %d bytes, at most %d", len(body), summary.MaxMeterBytes)
 		}
@@ -1388,6 +1399,35 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		}
 		s.logLocked("meter_summary", "period %d closed: %d leaves, %d primary units", n, len(leaves), primary)
 		s.reconcileLocked(ctx)
+	}
+}
+
+// encodeFitting encodes ms, leaving out its oldest off marks while the
+// body is over summary.MaxMeterBytes (each mark repeats in every summary
+// for summary.OffWindow periods, so the oldest have been sent the most
+// times), and reports how many
+// it left out. The leaves are never trimmed: a body over the limit
+// without marks is returned as it is.
+func encodeFitting(ms *summary.MeterSummary) ([]byte, int, error) {
+	all := ms.OffChannel
+	dropped := 0
+	for {
+		body, err := ms.Encode()
+		if err != nil || len(body) <= summary.MaxMeterBytes || len(ms.OffChannel) == 0 {
+			return body, dropped, err
+		}
+		// Leave out at least the excess, counted at each mark's encoded
+		// size ({"period":N,"subject":"S"} and a comma), then re-encode.
+		excess, i := len(body)-summary.MaxMeterBytes, 0
+		for excess > 0 && i < len(ms.OffChannel) {
+			excess -= len(ms.OffChannel[i].Subject) + 32
+			i++
+		}
+		dropped += i
+		ms.OffChannel = all[dropped:]
+		if len(ms.OffChannel) == 0 {
+			ms.OffChannel = nil
+		}
 	}
 }
 
@@ -1475,19 +1515,40 @@ func (s *Station) payeeAdjustLocked(n uint64) (adj []adjRec, marks []markRec, wa
 	return adj, marks, false
 }
 
-// payeeDeltasLocked is the payee's leaf deltas of period q by key, from
-// its summary for q if held, else from the stash its reconcile left.
+// payeeDeltasLocked is the payee's volume of period q by key: the stash
+// its reconcile left, else derived from its held summary for q against
+// its cumulatives before q (the last reconciled ones, moved on by its held
+// summaries of the periods between; unknown while one of those is not
+// held). Volumes come from the signed cumulatives, never the leaves'
+// deltas: reconcile settles on cumulatives only, so a delta below its
+// cumulative's rise would otherwise take back volume the payee is paid.
 func (s *Station) payeeDeltasLocked(q uint64, peers map[uint64]*summary.MeterSummary) (map[string][]uint64, bool) {
-	if ms, ok := peers[q]; ok {
-		return leafDeltas(s.c, ms), true
+	if d, ok := s.peerDeltas[q]; ok {
+		return d, true
 	}
-	d, ok := s.peerDeltas[q]
-	return d, ok
+	ms, ok := peers[q]
+	if !ok || q <= s.rec.Last() {
+		return nil, false
+	}
+	between := map[string][]uint64{}
+	for p := s.rec.Last() + 1; p < q; p++ {
+		pm, ok := peers[p]
+		if !ok {
+			return nil, false
+		}
+		maps.Copy(between, leafCums(s.c, pm))
+	}
+	return payeeVolumes(leafCums(s.c, ms), func(k string) []uint64 {
+		if c, ok := between[k]; ok {
+			return c
+		}
+		return s.peerCum[k]
+	}), true
 }
 
-// leafDeltas is a summary's leaf deltas by key (leaves that do not decode
-// are left out).
-func leafDeltas(c *contract.Contract, ms *summary.MeterSummary) map[string][]uint64 {
+// leafCums is a summary's leaf cumulatives by key (leaves that do not
+// decode are left out).
+func leafCums(c *contract.Contract, ms *summary.MeterSummary) map[string][]uint64 {
 	out := map[string][]uint64{}
 	for _, raw := range ms.Leaves {
 		l, err := leaf.Decode(raw, c.Arrangement.LeafSchema)
@@ -1497,11 +1558,64 @@ func leafDeltas(c *contract.Contract, ms *summary.MeterSummary) map[string][]uin
 		us := l.Units()
 		d := make([]uint64, len(us))
 		for i, u := range us {
-			d[i] = u.Delta
+			d[i] = u.Cum
 		}
 		out[string(l.Key())] = d
 	}
 	return out
+}
+
+// payeeVolumes is, per key, the rise of cums over prev(key) (a unit that
+// did not rise counts zero; a key never seen rises from zero).
+func payeeVolumes(cums map[string][]uint64, prev func(string) []uint64) map[string][]uint64 {
+	out := make(map[string][]uint64, len(cums))
+	for k, c := range cums {
+		p := prev(k)
+		d := make([]uint64, len(c))
+		for i := range c {
+			var b uint64
+			if i < len(p) {
+				b = p[i]
+			}
+			if c[i] > b {
+				d[i] = c[i] - b
+			}
+		}
+		out[k] = d
+	}
+	return out
+}
+
+// notePeerCumsLocked records the payee's summary for period n, just
+// reconciled: its volumes for late off marks and its cumulatives as the
+// next base (a cumulative never moves back here).
+func (s *Station) notePeerCumsLocked(n uint64, ms *summary.MeterSummary) {
+	if s.peerDeltas == nil {
+		s.peerDeltas = map[uint64]map[string][]uint64{}
+	}
+	if s.peerCum == nil {
+		s.peerCum = map[string][]uint64{}
+	}
+	cums := leafCums(s.c, ms)
+	s.peerDeltas[n] = payeeVolumes(cums, func(k string) []uint64 { return s.peerCum[k] })
+	for q := range s.peerDeltas {
+		if q+summary.OffWindow <= n {
+			delete(s.peerDeltas, q)
+		}
+	}
+	for k, c := range cums {
+		p, known := s.peerCum[k]
+		if !known && len(s.peerCum) >= reconcile.MaxStateKeys {
+			continue
+		}
+		next := slices.Clone(c)
+		for i := range next {
+			if i < len(p) {
+				next[i] = max(next[i], p[i])
+			}
+		}
+		s.peerCum[k] = next
+	}
 }
 
 // applyAdjustLocked applies what payeeAdjustLocked found (live or from
@@ -1654,18 +1768,11 @@ func (s *Station) reconcileSides(n uint64, seq uint32, payerEnv, payeeEnv json.R
 	if err != nil {
 		return nil, err
 	}
-	if s.role == contract.RolePayer && s.cfg.Policy.AwaitPayeeOff {
-		if s.peerDeltas == nil {
-			s.peerDeltas = map[uint64]map[string][]uint64{}
-		}
-		s.peerDeltas[n] = leafDeltas(s.c, qs.Summary)
-		for q := range s.peerDeltas {
-			if q+summary.OffWindow <= n {
-				delete(s.peerDeltas, q)
-			}
-		}
+	res, err := s.rec.Reconcile(n, seq, ps, qs)
+	if err == nil && s.role == contract.RolePayer && s.cfg.Policy.AwaitPayeeOff {
+		s.notePeerCumsLocked(n, qs.Summary)
 	}
-	return s.rec.Reconcile(n, seq, ps, qs)
+	return res, err
 }
 
 // reconcileLocked reconciles every period for which both summaries are

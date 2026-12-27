@@ -622,13 +622,15 @@ retiring idle keys are not built.
 
 A payee's `METER_SUMMARY` may carry `off_channel`: (period, subject) pairs,
 sorted by period then subject, unique, at most 1,024, for its own period and
-the 63 before it. Each says its source reported the contract subject off
+the 63 before it (fewer, the oldest left out, when the body would pass
+its byte bound). Each says its source reported the contract subject off
 this channel for (part of) that period, on the 1BSV edge an unstamped or
 other-channel record. Every summary repeats the window. It is absent when
 empty, so a summary without it is byte-identical to before; a receiver that
 predates it refuses a summary carrying it (canonical round trip), so payers
 upgrade first. A payer on a usage tee applies each pair once: it caps its
-own volume of the subject in that period at the payee's leaves for it,
+own volume of the subject in that period at the payee's volume for it (the
+rise of the payee's cumulatives, not its leaves' deltas),
 before closing the period or, for a mark that came later, at its next
 close. The mark can only lower what the payee is paid.
 

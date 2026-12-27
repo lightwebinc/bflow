@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/internal/lane"
+	"github.com/lightwebinc/bflow/internal/leaf"
 	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/summary"
 	"github.com/lightwebinc/bflow/rxmeter"
@@ -362,5 +365,160 @@ func TestOffChannelNeedsLag(t *testing.T) {
 	r.pcfg.Policy.PeerLagPeriods = 1
 	if _, err := NewPayer(r.pcfg); err != nil {
 		t.Fatalf("lag 1: %v", err)
+	}
+}
+
+// forgePayee is the payee's summary for period q as a payee could sign it:
+// its own leaves of period from with every cumulative risen by rise
+// (bytes; packets and txs by one when rise is not zero), each egress
+// leaf's delta set to delta, and the mark (q, subject).
+func (o *ocRig) forgePayee(from, q, rise, delta uint64) json.RawMessage {
+	o.t.Helper()
+	sv := o.payee()
+	sv.mu.Lock()
+	raw := sv.snap.Own[from]
+	sv.mu.Unlock()
+	env, err := lane.Decode(raw, 0)
+	if err != nil {
+		o.t.Fatal(err)
+	}
+	ms, err := summary.DecodeMeterSummary(env.Body)
+	if err != nil {
+		o.t.Fatal(err)
+	}
+	ps, pe, _ := summary.PeriodBounds(o.c, q)
+	var ls []leaf.Leaf
+	for _, b := range ms.Leaves {
+		l, err := leaf.Decode(b, o.c.Arrangement.LeafSchema)
+		if err != nil {
+			o.t.Fatal(err)
+		}
+		u := l.(leaf.UsageV1)
+		one := uint64(0)
+		if rise > 0 {
+			one = 1
+		}
+		u.BytesCumulative += rise
+		u.PacketsCumulative += one
+		u.TxsCumulative += one
+		d := delta
+		if u.Dir != leaf.DirEgress {
+			d = 0 // the ingress leaves stay flat
+		}
+		u.Bytes, u.Packets, u.Txs = d, min(d, 1), min(d, 1)
+		u.PeriodStart, u.PeriodEnd = canon.FormatTime(ps), canon.FormatTime(pe)
+		ls = append(ls, u)
+	}
+	fm, err := summary.BuildMeterSummary(o.c, q, ls)
+	if err != nil {
+		o.t.Fatal(err)
+	}
+	fm.OffChannel = []summary.OffMark{{Period: q, Subject: subject}}
+	if env.Body, err = fm.Encode(); err != nil {
+		o.t.Fatal(err)
+	}
+	out, err := env.Encode()
+	if err != nil {
+		o.t.Fatal(err)
+	}
+	return out
+}
+
+// TestOffChannelPayeeDelta (fourth review, A): a payee signing honest
+// cumulatives with zero deltas and a mark does not make the payer take its
+// volume back: the payee's volume comes from its cumulatives, which is what
+// reconcile settles on. A payee whose cumulatives did not rise (the period
+// really off) still takes all of it back.
+func TestOffChannelPayeeDelta(t *testing.T) {
+	t.Parallel()
+	o := newOCRig(t, 1, 10*time.Second)
+	o.period(1, 2*mb, true)
+	o.period(2, 2*mb, true)
+	o.traffic(3, 2*mb, true)
+	o.pull(o.rxURL, o.payer)
+	_, pe3, _ := summary.PeriodBounds(o.c, 3)
+	o.at(pe3.Add(15 * time.Second))
+	o.at(pe3.Add(16 * time.Second))
+	for _, c := range []struct {
+		name         string
+		rise, delta  uint64
+		wantTakeBack uint64
+	}{
+		{"cumulative rose, delta zero", 2 * mb, 0, 0},
+		{"cumulative rose, delta honest", 2 * mb, 2 * mb, 0},
+		{"cumulative flat, delta claims all", 0, 2 * mb, 2 * mb},
+		{"cumulative flat", 0, 0, 2 * mb},
+	} {
+		forged := o.forgePayee(2, 3, c.rise, c.delta)
+		p := o.payer
+		p.mu.Lock()
+		if p.rec.Last() != 2 || p.m.Closed() != 2 {
+			p.mu.Unlock()
+			t.Fatalf("payer reconciled %d closed %d, want 2 and 2", p.rec.Last(), p.m.Closed())
+		}
+		p.snap.Peer[3] = forged
+		adj, marks, wait := p.payeeAdjustLocked(3)
+		delete(p.snap.Peer, 3)
+		p.mu.Unlock()
+		var took uint64
+		for _, a := range adj {
+			// The payer's tx class has no payee leaf, so it goes in every
+			// case (never settled either); the egress total is what counts.
+			if strings.Contains(a.Key, `"class":"all"`) && strings.Contains(a.Key, `"direction":"egress"`) {
+				took += a.Sub[0]
+			}
+		}
+		t.Logf("%s: %d marks, took back %d bytes", c.name, len(marks), took)
+		if wait || len(marks) != 1 || took != c.wantTakeBack {
+			t.Fatalf("%s: wait %v marks %v took %d, want %d", c.name, wait, marks, took, c.wantTakeBack)
+		}
+	}
+}
+
+// TestEncodeFitting (fourth review, B): a summary whose off marks push it
+// over summary.MaxMeterBytes leaves out its oldest marks until it fits.
+func TestEncodeFitting(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	n := uint64(summary.OffWindow)
+	ms, err := summary.BuildMeterSummary(r.c, n, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Leaves near their bound take most of the body; the encoder does not
+	// look inside them.
+	pad := json.RawMessage(`{"pad":"` + strings.Repeat("x", 790) + `"}`)
+	for range summary.MaxMeterLeaves {
+		ms.Leaves = append(ms.Leaves, pad)
+	}
+	long := strings.Repeat("s", 250)
+	for q := uint64(1); q <= n; q++ {
+		for i := range 16 {
+			ms.OffChannel = append(ms.OffChannel, summary.OffMark{Period: q, Subject: fmt.Sprintf("%s%03d", long, i)})
+		}
+	}
+	all := len(ms.OffChannel)
+	body, dropped, err := encodeFitting(ms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d marks, %d left out, %d bytes", all, dropped, len(body))
+	if dropped == 0 || len(body) > summary.MaxMeterBytes || len(ms.OffChannel) != all-dropped {
+		t.Fatalf("left out %d, body %d bytes, %d marks kept", dropped, len(body), len(ms.OffChannel))
+	}
+	if got := ms.OffChannel[len(ms.OffChannel)-1]; got.Period != n {
+		t.Fatalf("newest mark lost: %+v", got)
+	}
+	dec, err := summary.DecodeMeterSummary(body)
+	if err != nil {
+		t.Fatalf("trimmed body: %v", err)
+	}
+	if len(dec.OffChannel) != all-dropped || dec.OffChannel[0].Period == 1 {
+		t.Fatalf("decoded %d marks from period %d", len(dec.OffChannel), dec.OffChannel[0].Period)
+	}
+	small, _ := summary.BuildMeterSummary(r.c, n, nil)
+	small.OffChannel = []summary.OffMark{{Period: n, Subject: subject}}
+	if _, dropped, err := encodeFitting(small); err != nil || dropped != 0 {
+		t.Fatalf("small summary: dropped %d, %v", dropped, err)
 	}
 }

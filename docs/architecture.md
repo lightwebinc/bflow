@@ -250,12 +250,19 @@ reading (`Reading.Off`) that marks its subject off the channel for the
 period whose end it covers (never the period before it), a period the
 payee already closed included. Every payee `METER_SUMMARY` lists the marks
 of its period and the 63 before it in `off_channel`, as (period, subject)
-pairs, so a mark that missed the payer's close still reaches it. The
+pairs, so a mark that missed the payer's close still reaches it. A
+summary that marks and leaves would put over the body bound
+(`MaxMeterBytes`) leaves out its oldest marks until it fits (each was sent
+in the summaries before). The
 payer's own counter (`rxmeter`) cannot tell an off period from a channel
 one, so a payer on a usage tee (`Policy.AwaitPayeeOff`, set by `bflow-payer`
 for `-meter usage-tee:`) applies each mark once: it caps what it counted
-for the subject in that period at the payee's leaves for it (none: it takes
-the whole period back). For the open period it takes the volume out before
+for the subject in that period at the payee's volume for it (no leaves: it
+takes the whole period back). The payee's volume is the rise of its signed
+cumulatives over its previous ones (the last reconciled, moved on by its
+summaries in between), never its leaves' deltas: reconcile settles on
+cumulatives only, so a delta below its cumulative's rise would otherwise
+take back volume the payee is still paid. For the open period it takes the volume out before
 closing; for a closed one it lowers the channel-local cumulative at its
 next close, from the volume it journalled per period. Every adjustment is
 journalled with the close and replays exactly. `off_channel` can only lower
