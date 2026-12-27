@@ -790,6 +790,18 @@ tolerance flags, dispute after 3 consecutive flagged periods, all in
 `internal/reconcile`). Both sides compute byte-identical reconciled
 summaries; the simulation compares the hashes every period.
 
+A peer's leaves are judged one by one; a bad leaf is set aside alone. When
+none was set aside, each direction's tree is built from its leaves and the
+peer's summary must say what they say: the root, the count, `units_delta`
+and `units_cumulative` (the sums of this period's leaves' primary delta and
+cumulative, never a running total; 0 and 0 with no leaves) and the leaves
+in tree order, direction after direction. A peer that differs is
+inconsistent: its leaves still reconcile (amounts come from leaves, never
+from declared totals), but no dispute proof is drawn from its tree. The
+rule is per period, so the first period, a restart, a re-anchor, a credit
+refund, net settlement and a capped meter need nothing special. The
+station logs each peer fault once while it repeats (event `peer_fault`).
+
 A meter tracks at most 1,024 leaf keys over a channel's life, the most one
 `METER_SUMMARY` carries: that many of the largest leaves of the three
 schemas fit the message's size bound. A summary that still cannot be built

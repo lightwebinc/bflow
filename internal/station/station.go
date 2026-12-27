@@ -1943,10 +1943,37 @@ func (s *Station) reconcileSides(n uint64, seq uint32, payerEnv, payeeEnv json.R
 		return nil, err
 	}
 	res, err := s.rec.Reconcile(n, seq, ps, qs)
+	if err == nil {
+		s.notePeerFaultsLocked(res)
+	}
 	if err == nil && s.role == contract.RolePayer && s.cfg.Policy.AwaitPayeeOff {
 		s.notePeerCumsLocked(n, qs.Summary)
 	}
 	return res, err
+}
+
+// notePeerFaultsLocked says what was wrong with the peer's summary: each
+// reason once while it repeats (a peer that miscounts every period is said
+// once, with the period it was first seen in).
+func (s *Station) notePeerFaultsLocked(res *reconcile.Result) {
+	peer := reconcile.Payee
+	if s.role == contract.RolePayee {
+		peer = reconcile.Payer
+	}
+	for _, f := range res.Faults {
+		if f.Party != peer {
+			continue
+		}
+		where := "summary"
+		if f.Index >= 0 {
+			where = "a leaf"
+		}
+		site := "peer fault " + where + " " + f.Reason
+		if _, said := s.said[site]; said {
+			continue
+		}
+		s.logOnceLocked(site, "peer_fault", "the peer's summary (first period %d): %s: %s", res.Period, where, f.Reason)
+	}
 }
 
 // reconcileLocked reconciles every period for which both summaries are
