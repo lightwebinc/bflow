@@ -281,7 +281,7 @@ journalled readings unchanged. A record of the channel without these fields
 is refused (`TeeStats.NoChannelTotals`): the edge needs a
 shard-listener-1bsv whose shipper sends them (after v0.51.0, which
 computed them and left them off its wire). `rxmeter` writes the
-same fields. The payee and the agent log it when it begins (`meter: usage tee: a record of this channel carries no channel-local totals`): nothing is metered from such records, so their periods reconcile against zero and are flagged. Every hop from the listener to the tee must carry the members.
+same fields. The payee and the agent log it when it begins (`meter: usage tee: a record of this channel carries no channel-local totals`): nothing is metered from such records, so their periods reconcile against zero and are flagged. Every hop from the listener to the tee must carry the members. The agent does not log `ok again` until a poll has read records of the channel and every one was readable.
 
 An unstamped or other-channel record is not billed; it becomes an off
 reading (`Reading.Off`) that marks its subject off the channel for the

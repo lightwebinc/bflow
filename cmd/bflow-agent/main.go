@@ -234,7 +234,15 @@ func (f *follower) step(ctx context.Context, timeout time.Duration, spec string)
 			f.ag.SetHold("")
 		}
 	}
-	if _, err := station.Feed(ctx, f.am, f.ag.Ingest); err != nil || f.meterErr != "" {
+	_, err = station.Feed(ctx, f.am, f.ag.Ingest)
+	if h, ok := f.am.(interface{ Held() error }); ok {
+		// An alarm the adapter reports once and still holds (records of
+		// this channel it cannot read): not "ok again" until it clears.
+		if held := h.Held(); held != nil {
+			err = held
+		}
+	}
+	if err != nil || f.meterErr != "" {
 		f.meterErr = logChange("meter", f.ch, f.meterErr, err)
 	}
 }

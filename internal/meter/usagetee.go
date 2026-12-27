@@ -61,14 +61,14 @@ type TeeStats struct {
 // The payee reconciles per contract period, so every such period would
 // dispute. The listener's -meter-period must equal the contract's
 // interval_sec.
+var ErrTeePeriod = fmt.Errorf("%w: record period is not aligned to the contract interval_sec", ErrTee)
+
 // ErrTeeChannelTotals marks records stamped with this channel that carry no
 // channel-local cumulatives (channel_series and the channel_*_total of a
 // metered direction). The payee cannot read them, so it meters nothing and
 // every such period reconciles against zero. The listener, or a hop between
 // it and the tee, is older than those members or drops them.
 var ErrTeeChannelTotals = fmt.Errorf("%w: a record of this channel carries no channel-local totals", ErrTee)
-
-var ErrTeePeriod = fmt.Errorf("%w: record period is not aligned to the contract interval_sec", ErrTee)
 
 // UsageTee is an Adapter over the aggregator's usage tee. It holds its
 // cursor and the journal's generation in memory: a new generation (an
@@ -371,6 +371,22 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 		t.alarmed = "" // aligned again: a later misalignment alarms anew
 	}
 	return out, errors.Join(errs...)
+}
+
+// Held is the alarm that still stands after the poll that reported it:
+// ErrTeeChannelTotals until a poll reads records of this channel and all
+// are readable, ErrTeePeriod until aligned records are read again. Poll
+// reports each once when it begins; a caller that logs changes of state
+// asks Held, so that a quiet poll is not taken for recovery.
+func (t *UsageTee) Held() error {
+	var errs []error
+	if t.noTotals {
+		errs = append(errs, ErrTeeChannelTotals)
+	}
+	if t.alarmed != "" {
+		errs = append(errs, fmt.Errorf("%w: %s", ErrTeePeriod, t.alarmed))
+	}
+	return errors.Join(errs...)
 }
 
 // offReading appends the Off reading of r, a record of a period the
