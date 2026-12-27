@@ -31,12 +31,14 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// ErrTeeWrapped: the payee's tee ring dropped records this agent never read
-// (it started, or restarted, after the ring wrapped, or fell behind it). The
-// agent holds its gate (stale, then throttled; never dropped) and needs a
-// resync from a checkpoint, which is the operations seam: its reconciliation
-// cannot restart mid-stream.
-var ErrTeeWrapped = errors.New("station: the tee ring wrapped past this agent; resync needed")
+// ErrTeeGap: the payee's tee lacks records this agent has not read, or no
+// longer holds records it has (its log was lost or replaced). The tee is
+// complete by design (R306), so this is a fault on the payee's host, not a
+// state of the channel: the agent verifies nothing further, binds nothing it
+// had not bound, and its gate, if it has one, holds (stale, then throttled;
+// never funded, never dropped) until the agent is restarted against a whole
+// tee.
+var ErrTeeGap = errors.New("station: the payee's tee is missing records")
 
 // ErrTeeUnknown: the payee's tee does not know the channel (404): no
 // proposal yet, expired unfunded, or a wrong id. The agent lists nothing for
@@ -166,13 +168,10 @@ type Agent struct {
 	refused   map[string]uint64
 	events    []Event
 	keyGap    bool
-	wrapped   bool
+	gap       bool // the tee is missing records (ErrTeeGap)
 	caughtUp  bool // a Follow has read the tee to its end
 	unknown   bool // the last Follow found the channel unknown to the tee
-	// coldWrap: the agent first met the channel after its ring wrapped and
-	// bound it from the pinned header, with no commitment history.
-	coldWrap bool
-	hold     string // the caller's hold reason (SetHold)
+	hold      string // the caller's hold reason (SetHold)
 	// returned: the owed credit returns (CREDIT_RETURNED txids) mirrored.
 	returned map[chainhash.Hash]bool
 	// late: the late owed returns the payee named (R308); its core admits
@@ -184,12 +183,12 @@ type Agent struct {
 
 // Settled reports whether the agent's channel no longer needs to hold its
 // process's feed: it has read the tee to its end, or the tee does not know
-// the channel (listed nowhere, so refused), or the ring wrapped past it (its
-// gate held throttled). Every case keeps following.
+// the channel (listed nowhere, so refused), or the tee is missing records
+// (its gate, if any, held). Every case keeps following.
 func (a *Agent) Settled() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.caughtUp || a.unknown || a.wrapped
+	return a.caughtUp || a.unknown || a.gap
 }
 
 // SetHold pins the channel's gate at no better than throttled with reason
@@ -198,13 +197,9 @@ func (a *Agent) SetHold(reason string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.hold = reason
-	want := reason
-	if a.coldWrap {
-		want = enforce.ReasonResync
-	}
-	if a.gate != nil && want != a.held {
-		a.gate.SetHold(a.cfg.Now(), want)
-		a.held = want
+	if a.gate != nil && reason != a.held {
+		a.gate.SetHold(a.cfg.Now(), reason)
+		a.held = reason
 	}
 }
 
@@ -322,20 +317,16 @@ func (a *Agent) Follow(ctx context.Context) error {
 	defer a.mu.Unlock()
 	now := a.cfg.Now()
 	if a.gate != nil {
-		want := a.hold
-		if a.coldWrap {
-			want = enforce.ReasonResync
-		}
-		if want != a.held {
-			a.gate.SetHold(now, want)
-			a.held = want
+		if a.hold != a.held {
+			a.gate.SetHold(now, a.hold)
+			a.held = a.hold
 		}
 		if err == nil && !a.keyGap {
 			a.gate.ControlSeen(now)
 		}
 		a.closePeriodsLocked()
-		if a.wrapped || a.keyGap {
-			// It cannot verify commitments (the ring passed it, or the
+		if a.gap || a.keyGap {
+			// It cannot verify commitments (the tee lacks records, or the
 			// payee's key window is exhausted: design 3.12 R11, design
 			// decision F8), so it evaluates nothing, not even its last
 			// verified best against its growing meter: the timers alone run
@@ -352,34 +343,25 @@ func (a *Agent) applyLocked(ctx context.Context, resp *TeeResponse) error {
 	if resp.Channel != a.cfg.Channel.String() {
 		return fmt.Errorf("%w: tee for channel %.16s", ErrState, resp.Channel)
 	}
-	if a.wrapped || resp.First > a.since+1 {
-		if !a.wrapped {
-			a.wrapped = true
-			if a.c == nil {
-				a.coldWrap = true
-				// Bind the contract (and install the funded legs) from the
-				// pinned header, so the subject stays on the board, held
-				// throttled (never funded: there is no verified history).
-				for _, r := range resp.Pinned {
-					switch r.Kind {
-					case teeEnv:
-						a.onEnvLocked(ctx, r.Data)
-					case teeDesc:
-						a.onDescLocked(r.Data)
-					}
-				}
-			}
-			a.logLocked("error", "tee ring starts at record %d, agent had read through %d: gate held, resync needed", resp.First, a.since)
-		}
-		return fmt.Errorf("%w: %w (records %d to %d are gone)", ErrState, ErrTeeWrapped, a.since+1, resp.First-1)
+	if !a.gap && (resp.First > a.since+1 || resp.Last < a.since) {
+		a.gap = true
+		a.logLocked("error", "the payee's tee holds records %d to %d, this agent has read through %d: it verifies nothing further until restarted against a whole tee", resp.First, resp.Last, a.since)
+	}
+	if a.gap {
+		return fmt.Errorf("%w: %w (tee %d to %d, read through %d)", ErrState, ErrTeeGap, resp.First, resp.Last, a.since)
 	}
 	for _, r := range resp.Records {
 		if r.I <= a.since {
 			continue
 		}
+		if r.I != a.since+1 {
+			a.gap = true
+			a.logLocked("error", "the payee's tee skipped from record %d to %d: it verifies nothing further until restarted against a whole tee", a.since, r.I)
+			return fmt.Errorf("%w: %w (record %d after %d)", ErrState, ErrTeeGap, r.I, a.since)
+		}
 		switch r.Kind {
 		case teeEnv:
-			a.onEnvLocked(ctx, r.Data)
+			a.onEnvLocked(ctx, r.Data, r.H)
 		case teeDesc:
 			a.onDescLocked(r.Data)
 		}
@@ -390,8 +372,9 @@ func (a *Agent) applyLocked(ctx context.Context, resp *TeeResponse) error {
 
 // onEnvLocked verifies one envelope from the tee: the sender is the payer
 // or the pinned payee, its signature verifies from the identity key alone,
-// and its lane_seq advances for that sender.
-func (a *Agent) onEnvLocked(ctx context.Context, data []byte) {
+// and its lane_seq advances for that sender. h is the payee's tip when it
+// appended the record (TeeRecord.H).
+func (a *Agent) onEnvLocked(ctx context.Context, data []byte, h uint32) {
 	e, err := lane.Decode(data, 0)
 	if err != nil || e.ChannelID != a.cfg.Channel.String() {
 		a.refused["envelope"]++
@@ -446,7 +429,7 @@ func (a *Agent) onEnvLocked(ctx context.Context, data []byte) {
 			a.refused["commitment_sender"]++
 			return
 		}
-		a.onCommitmentLocked(ctx, e)
+		a.onCommitmentLocked(ctx, e, h)
 	case channel.TypeLegSettled:
 		if !fromPayee {
 			return
@@ -589,12 +572,9 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 	})
 	a.gate.SetPrepayCap(c.Settlement.PrepayCapSat)
 	// A hold applies before the gate can reach the board (onDescLocked).
-	if want := a.hold; a.coldWrap || want != "" {
-		if a.coldWrap {
-			want = enforce.ReasonResync
-		}
-		a.gate.SetHold(a.cfg.Now(), want)
-		a.held = want
+	if a.hold != "" {
+		a.gate.SetHold(a.cfg.Now(), a.hold)
+		a.held = a.hold
 	}
 	// The gate goes on the board with the first funded leg (onDescLocked):
 	// an unfunded contract names no subject in the feed.
@@ -734,12 +714,19 @@ func (a *Agent) rateLocked(sm *summary.Summary) (uint64, error) {
 	return summary.Rate(sm, sc)
 }
 
-func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope) {
+func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope, h uint32) {
 	cm, err := channel.DecodeCommitment(e.Body)
 	if err != nil {
 		return
 	}
-	if a.cfg.Tracker != nil {
+	switch {
+	case !a.caughtUp && h > 0:
+		// Reading history (a start or restart reads the channel from its
+		// first record, R306): the refund window is judged at the tip the
+		// payee judged it at when it took the commitment, not at today's,
+		// past which every old leg's window has run out.
+		a.payee.SetHeight(h)
+	case a.cfg.Tracker != nil:
 		if h, err := a.cfg.Tracker.CurrentHeight(ctx); err == nil {
 			a.payee.SetHeight(h)
 		}

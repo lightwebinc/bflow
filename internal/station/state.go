@@ -668,14 +668,9 @@ type Event struct {
 
 // snapshot is the station's own state.
 type snapshot struct {
-	Status       string          `json:"status"` // proposed, accepted, rejected, closed
-	RejectReason string          `json:"reject_reason,omitempty"`
-	ProposeEnv   json.RawMessage `json:"propose_env,omitempty"`
-	AcceptEnv    json.RawMessage `json:"accept_env,omitempty"`
-	AcceptedAt   string          `json:"accepted_at,omitempty"` // when the contract was accepted (payee: unfunded expiry; payer: the first leg's window)
-	// LegDescs: payee, the latest signed LegDescriptor of each funded leg
-	// not yet settled, kept outside the tee ring for its pinned header.
-	LegDescs       map[uint32]json.RawMessage  `json:"leg_descs,omitempty"`
+	Status         string                      `json:"status"` // proposed, accepted, rejected, closed
+	RejectReason   string                      `json:"reject_reason,omitempty"`
+	AcceptedAt     string                      `json:"accepted_at,omitempty"` // when the contract was accepted (payee: unfunded expiry; payer: the first leg's window)
 	OutSeq         uint64                      `json:"out_seq"`
 	Replay         map[string]lane.ReplayState `json:"replay"`
 	Own            map[uint64]json.RawMessage  `json:"own"`  // own signed METER_SUMMARY envelopes by period
@@ -769,12 +764,10 @@ type snapshot struct {
 	// plus LateSat: the credit due back is that much less and the close
 	// pays that much more, so the payer pays the floor in all and nothing
 	// is returned twice. While it is not 0 the payee signs no re-anchor.
-	LateSat     uint64      `json:"late_sat,omitempty"`
-	DescCounter uint64      `json:"desc_counter"`
-	KeysThrough uint32      `json:"keys_through"`
-	Tee         []TeeRecord `json:"tee,omitempty"`
-	TeeNext     uint64      `json:"tee_next"`
-	Events      []Event     `json:"events"`
+	LateSat     uint64  `json:"late_sat,omitempty"`
+	DescCounter uint64  `json:"desc_counter"`
+	KeysThrough uint32  `json:"keys_through"`
+	Events      []Event `json:"events"`
 	// Net: a net-settle payer half, the sovereign station's net ledger
 	// (periods not yet final) and its base (net.go). NetTips: each ended
 	// period's deadline base h_p, this station's header tip at the first
@@ -840,7 +833,7 @@ func newSnapshot() snapshot {
 		Replay: map[string]lane.ReplayState{}, Own: map[uint64]json.RawMessage{}, Peer: map[uint64]json.RawMessage{},
 		Spend: *enforce.NewSpend(enforce.DefaultSpendPeriods), Legs: map[uint32]*legInfo{}, Signed: map[uint32]uint64{},
 		SeqPeriod: map[uint32]uint64{}, PendingFunded: map[uint32]json.RawMessage{}, Acks: map[uint32]json.RawMessage{},
-		Seeds: map[uint32]uint64{}, Results: map[string]uint64{}, LegDescs: map[uint32]json.RawMessage{},
+		Seeds: map[uint32]uint64{}, Results: map[string]uint64{},
 	}
 }
 
@@ -876,9 +869,6 @@ func (s *snapshot) fillMaps() {
 	}
 	if s.Results == nil {
 		s.Results = d.Results
-	}
-	if s.LegDescs == nil {
-		s.LegDescs = d.LegDescs
 	}
 	if s.Spend.Periods == 0 {
 		s.Spend.Periods = enforce.DefaultSpendPeriods

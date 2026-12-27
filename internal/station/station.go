@@ -383,6 +383,8 @@ type Station struct {
 
 	replaying bool
 	replayAt  time.Time
+	// tee: a payee's complete tee (R306), the verify-only agent's input.
+	tee *teeLog
 
 	sent, handled uint64
 	changed       chan struct{}
@@ -541,6 +543,11 @@ func newStation(cfg Config, c *contract.Contract) (*Station, error) {
 	}
 	if role == contract.RolePayee {
 		s.recordWalletLocked()
+		path := ""
+		if cfg.StatePath != "" {
+			path = teePath(cfg.StatePath)
+		}
+		s.tee = newTeeLog(path)
 	}
 	s.cfg.Policy.defaults(c)
 	if b, need := cfg.WalletBudgetSat, s.cfg.Policy.LegNeedSat(); cfg.Role == contract.RolePayer && b != 0 && b < need {
@@ -745,6 +752,12 @@ func (s *Station) saveLocked() error {
 	if s.saveFail != nil && s.saveFail() {
 		return fmt.Errorf("%w: save failed (injected)", ErrState)
 	}
+	if s.tee != nil {
+		// The tee first: the state never names an envelope it lacks.
+		if err := s.tee.flush(); err != nil {
+			return fmt.Errorf("%w: tee log: %v", ErrState, err)
+		}
+	}
 	s.snap.Replay = s.replay.State()
 	if s.gate != nil {
 		g := s.gate.Snapshot()
@@ -806,6 +819,13 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.tee != nil {
+		t, err := openTeeLog(teePath(cfg.StatePath))
+		if err != nil {
+			return nil, err
+		}
+		s.tee = t
+	}
 	// Late owed returns (R308) widen what a commitment may carry above the
 	// floor; the total only grows, so the last one admits every commitment
 	// the journal holds.

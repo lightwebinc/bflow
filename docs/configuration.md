@@ -169,12 +169,12 @@ in place of `-chain`. It takes no broadcaster, chain view or wallet: it
 sends nothing and holds no coin.
 
 The agent builds its meter once the tee has shown it the contract. It keeps
-no state file: it rebuilds from the tee, whose ring holds 4,096 records per
-channel. A channel it first meets after the ring wrapped is bound from the
-payee's pinned header and held throttled (`resync_needed`), never funded.
-The feed answers 503 until every channel has read the tee to its end, been
-found unknown to the tee (404: listed nowhere, asked again every tick), or
-been found past the ring.
+no state file: it rebuilds from the tee, which keeps every record of the
+channel (R306), so a restart reads each channel again from its first
+record. The feed answers 503 until every channel has read the tee to its
+end, been found unknown to the tee (404: listed nowhere, asked again every
+tick), or been found missing records (`ErrTeeGap`, a fault on the payee's
+host: the channel's gate holds).
 
 ## bflow-claim
 

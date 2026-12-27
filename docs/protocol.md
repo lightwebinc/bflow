@@ -1418,14 +1418,15 @@ snapshot, refused to new proposals and retried (`Server.Failed`,
 `Server.Sweep`). The journal grows with the channel (bound 256 MiB), and
 rewriting it whole per step costs O(n^2) writes over a channel's life;
 compaction, replication and HA are the operations seam. The verify-only
-agent keeps no state file: it rebuilds from the tee, a bounded ring of
-4,096 records per channel, which holds only while the ring has not passed
-it. An agent that starts or restarts after the ring dropped records it
-never read binds the contract from the tee's pinned header (contract
-exchange and funded legs' descriptors), holds its gate (stale, then
-throttled, never dropped) and reports `ErrTeeWrapped`: its reconciliation
-cannot restart mid-stream, and resyncing it from a checkpoint is the
-operations seam.
+agent keeps no state file: it rebuilds from the tee, which keeps every
+record of the channel (R306) in an append-only file beside the payee's
+state file (`<channel>.json.tee`, one record a line, synced before the
+state file is written, so the state never names an envelope the tee
+lacks). A payee state without its tee log is refused at restore. Each
+record carries the payee's chain tip when it was appended, so an agent
+reading history judges a commitment's refund window as the payee did. An
+agent that finds the tee missing records reports `ErrTeeGap` and holds its
+gate (stale, then throttled, never dropped).
 
 ## The simulation's invariants
 

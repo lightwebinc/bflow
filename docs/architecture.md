@@ -436,9 +436,15 @@ payee-signed leg descriptors and settlement key windows (domain
 the payee's close key, one per channel, so the agent verifies a close with
 public keys only. It checks every record from the payer's identity key (from
 the contract) and the pinned payee identity key, so the tee needs no trust.
-The ring holds 4,096 records per channel; an agent that falls behind it
-reports `ErrTeeWrapped` and holds its gate (resyncing it is an operations
-seam).
+The tee is complete (R306): it keeps every record of the channel from the
+first, in its own append-only file beside the payee's state file
+(`<channel>.json.tee`), so an agent that starts late, restarts or moves
+host reads the channel from record 1 and verifies all of it. Each record
+carries the payee's chain tip when it was appended; an agent reading
+history judges a commitment's refund window at that tip, as the payee did,
+and new ones at its own header source's tip. A tee missing records is a
+fault on the payee's host: the agent reports `ErrTeeGap` and holds its
+gate.
 
 **Reading.** The protocol puts the agent on the payment lane, signing the payee's
 messages through a claim sign API. claim is a later build step, so here the
