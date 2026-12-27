@@ -1001,6 +1001,13 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		}
 		_, err = s.payer.OpenLeg(p)
 		return err
+	case opReopen:
+		p, err := o.Open.params()
+		if err != nil {
+			return err
+		}
+		_, err = s.payer.ReopenLeg(p)
+		return err
 	case opOpenAck:
 		a, err := channel.DecodeOpenAck(o.A)
 		if err != nil {

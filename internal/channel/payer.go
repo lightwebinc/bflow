@@ -39,6 +39,11 @@ type OpenParams struct {
 	// ChangeLock receives the funding transaction's change; required when
 	// there is change.
 	ChangeLock *script.Script
+	// FundingLockTime is the funding transaction's nLockTime: 0 on a first
+	// open; a replacement (ReopenLeg) sets the tip it is built at, a height
+	// already reached, so the same inputs make a funding transaction of
+	// another txid that is valid at once (R318).
+	FundingLockTime uint32
 }
 
 type payerLeg struct {
@@ -160,7 +165,59 @@ func (p *Payer) OpenLeg(o OpenParams) (*Open, error) {
 	if err := o.Check(); err != nil {
 		return nil, err
 	}
-	idx := p.next
+	if o.FundingLockTime != 0 {
+		return nil, fmt.Errorf("%w: a first open has no funding lock time", ErrOpen)
+	}
+	return p.openLocked(p.next, o)
+}
+
+// ReopenLeg replaces the last leg while its open is unacknowledged (R318):
+// an open whose refund lock time came too near the tip before the payee
+// counter-signed it can never be funded. The leg was never released (its
+// funding transaction is held until the payee's refund signature verifies),
+// so nothing of it is on chain; the replacement keeps its index, spends the
+// same inputs (so at most one of the two fundings can ever be mined), sets
+// o.FundingLockTime to the tip so its funding outpoint differs (the payee
+// never counter-signs two refunds of one output), and carries a fresh
+// refund lock time.
+func (p *Payer) ReopenLeg(o OpenParams) (*Open, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, fmt.Errorf("%w: channel closed", ErrState)
+	}
+	idx := p.next - 1
+	l := p.legs[idx]
+	switch {
+	case l == nil || p.next == 1:
+		return nil, fmt.Errorf("%w: no leg to reopen", ErrState)
+	case l.acked || l.funded || l.reanchorOf != 0:
+		return nil, fmt.Errorf("%w: leg %d is acknowledged, funded or a re-anchor's", ErrState, idx)
+	case o.FundingLockTime == 0:
+		return nil, fmt.Errorf("%w: a reopen needs a funding lock time", ErrOpen)
+	case o.RefundLockTime <= l.RefundLockTime:
+		return nil, fmt.Errorf("%w: refund lock time %d is not past the open's %d", ErrOpen, o.RefundLockTime, l.RefundLockTime)
+	}
+	if err := o.Check(); err != nil {
+		return nil, err
+	}
+	old := l.Outpoint
+	open, err := p.openLocked(idx, o)
+	if err != nil {
+		p.legs[idx] = l
+		return nil, err
+	}
+	if open.FundingOutpoint == old {
+		p.legs[idx] = l
+		return nil, fmt.Errorf("%w: the replacement funds the same output", ErrOpen)
+	}
+	p.next = idx + 1
+	return open, nil
+}
+
+// openLocked builds leg idx from o and puts it on file at idx (p.next moves
+// past it).
+func (p *Payer) openLocked(idx uint32, o OpenParams) (*Open, error) {
 	lk, err := keys.PayerLegKeys(p.d, p.t.Payee, p.t.Channel, idx)
 	if err != nil {
 		return nil, err
@@ -170,6 +227,7 @@ func (p *Payer) OpenLeg(o OpenParams) (*Open, error) {
 		return nil, err
 	}
 	funding := transaction.NewTransaction()
+	funding.LockTime = o.FundingLockTime
 	total, pubs, err := settle.AddWalletInputs(funding, p.d, o.Inputs)
 	if err != nil {
 		return nil, err
@@ -200,7 +258,7 @@ func (p *Payer) OpenLeg(o OpenParams) (*Open, error) {
 		return nil, err
 	}
 	p.legs[idx] = leg
-	p.next++
+	p.next = idx + 1
 	return &Open{
 		ContractHash: p.t.ContractHash, Leg: idx, FundingOutpoint: leg.Outpoint,
 		DepositSat: o.DepositSat, RefundLockTime: o.RefundLockTime, RefundTx: refund.Bytes(),

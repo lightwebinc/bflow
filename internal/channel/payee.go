@@ -240,7 +240,7 @@ func NewPayee(c *contract.Contract, ks KeySource, signer keys.Deriver, pol Payee
 	}
 	switch {
 	case pol.MinRefundBlocks == 0:
-		pol.MinRefundBlocks = uint32(max(6, floor))
+		pol.MinRefundBlocks = DefaultMinRefundBlocks(t.Depth, pol.SafetyBlocks)
 	case uint64(pol.MinRefundBlocks) < floor:
 		return nil, fmt.Errorf("%w: min refund blocks %d below depth %d + safety %d + 2", ErrState, pol.MinRefundBlocks, t.Depth, pol.SafetyBlocks)
 	}
@@ -251,6 +251,13 @@ func NewPayee(c *contract.Contract, ks KeySource, signer keys.Deriver, pol Payee
 		pol.Now = time.Now
 	}
 	return &Payee{t: t, ks: ks, signer: signer, pol: pol, legs: map[uint32]*payeeLeg{}, next: 1}, nil
+}
+
+// DefaultMinRefundBlocks is a payee's MinRefundBlocks when none is
+// configured: an open whose refund lock time is less than this above the
+// tip is refused.
+func DefaultMinRefundBlocks(depth, safetyBlocks uint32) uint32 {
+	return uint32(max(6, uint64(depth)+uint64(safetyBlocks)+2))
 }
 
 // Terms returns the channel's terms.
@@ -274,6 +281,7 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	replace := p.replaceableLocked(o, height)
 	switch {
 	case p.signer == nil:
 		return nil, fmt.Errorf("%w: verify-only payee cannot counter-sign", ErrState)
@@ -281,9 +289,9 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 		return nil, fmt.Errorf("%w: channel closed", ErrState)
 	case o.ContractHash != p.t.ContractHash:
 		return nil, fmt.Errorf("%w: contract hash", ErrOpen)
-	case o.Leg != p.next:
+	case o.Leg != p.next && !replace:
 		return nil, fmt.Errorf("%w: leg %d, want %d", ErrOpen, o.Leg, p.next)
-	case p.pendingLocked():
+	case p.pendingLocked() && !replace:
 		// At most one acked, unfunded leg at a time: each open costs an
 		// ECDSA verify, a signature and state, and a funded leg k+2 beside
 		// an unfunded k+1 would wedge Freeze(k). A payer that never funds
@@ -352,9 +360,26 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 		p.acked = map[transaction.Outpoint]uint32{}
 	}
 	p.acked[o.FundingOutpoint] = o.Leg
-	p.next++
+	p.next = o.Leg + 1
 	p.observeLocked(height)
 	return &OpenAck{Leg: o.Leg, PayeeRefundSig: sig}, nil
+}
+
+// replaceableLocked reports whether o replaces the pending leg (R318): the
+// last leg is counter-signed and unfunded, its refund lock time is now too
+// near the tip for this side to counter-sign it (so it can never be
+// funded safely), and o is a plain open of the same index on another
+// funding output. The old output stays in acked: no second refund of it is
+// ever counter-signed. Whatever happens to the old leg is the payer's own:
+// this side counts only the output it holds, and the old refund returns
+// the old deposit, if it is ever funded, to the payer alone.
+func (p *Payee) replaceableLocked(o *Open, height uint32) bool {
+	if p.next < 2 || o.Leg != p.next-1 || o.ReanchorOf != 0 {
+		return false
+	}
+	l := p.legs[o.Leg]
+	return l != nil && !l.funded && l.reanchorOf == 0 && l.Outpoint != o.FundingOutpoint &&
+		uint64(l.RefundLockTime) < uint64(height)+uint64(p.pol.MinRefundBlocks)
 }
 
 // Funded checks CHANNEL_FUNDED (design 3.3 step 4): the funding transaction
