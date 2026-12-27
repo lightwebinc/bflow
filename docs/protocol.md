@@ -824,10 +824,25 @@ receive count in the same shape.
 measures each side's delta from the previous settled (lower) cumulative, so a
 payer meter that reads persistently low accumulates a gap that is flagged in
 every later period, and a dispute follows every three periods, until the
-cumulatives realign. Boundary skew that washes out in cumulative terms is
-never flagged. The simulation models the in-tolerance skew as boundary
-in-flight bytes (which wash out) and the out-of-tolerance skew as an
-application backlog that drains in period 7.
+cumulatives realign. That is meant: a payer counting just under the
+tolerance each period on a key is caught once its gap passes it. Boundary skew that
+washes out in cumulative terms is never flagged. The simulation models the
+in-tolerance skew as boundary in-flight bytes (which wash out) and the
+out-of-tolerance skew as an application backlog that drains in period 7.
+
+**A gap where the payer counted more.** The payer's delta on a key is
+measured from its own last report of that key, not the settled cumulative,
+where its report was the higher one and that brings its delta nearer the
+payee's. A one-time gap of that kind (a record the payee never received, an
+off mark that came too late to be applied, a payee meter that books its
+records a period late) is flagged in the period it opens and not after: the
+payee is paid its own count there, so neither side is short. Without the
+rule every later payer delta would carry the gap and raise a dispute every
+third period. The choice is made key by key, and a period is also flagged
+when what the payee counted above the payer, key by key and with no credit
+for an excess on another key, passes the tolerance of the payee's delta:
+padding one key cannot hide a shortfall on another. A payer whose excess
+grows beyond the tolerance each period is still flagged every period.
 
 ## Settlement engine
 

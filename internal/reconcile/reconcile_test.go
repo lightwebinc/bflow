@@ -191,6 +191,109 @@ func TestLostPayeeRecordHeals(t *testing.T) {
 	}
 }
 
+// TestOneTimeGapFlagsOnce: a payer that once counts more than the payee (a
+// record the payee dropped, an off mark taken back too late) leaves a
+// constant gap. That period is flagged and no later one: measured only from
+// the lower settled cumulative, every later payer delta carries the gap
+// and three periods raise a dispute. A payer that takes volume back is not
+// flagged for it, one that keeps reading high still is every period, and
+// so is one that once read low: the payee is short until the cumulatives
+// realign.
+func TestOneTimeGapFlagsOnce(t *testing.T) {
+	c := usageContract()
+	for _, tc := range []struct {
+		name         string
+		payer, payee []uint64
+		flagged      []bool
+	}{
+		{"payer once higher",
+			[]uint64{1000, 2500, 3500, 4500, 5500}, []uint64{1000, 2000, 3000, 4000, 5000},
+			[]bool{false, true, false, false, false}},
+		{"payer once low",
+			[]uint64{1000, 1500, 2500, 3500, 4500}, []uint64{1000, 2000, 3000, 4000, 5000},
+			[]bool{false, true, true, true, true}},
+		{"payer takes back",
+			[]uint64{1000, 2500, 3000, 4000, 5000}, []uint64{1000, 2000, 3000, 4000, 5000},
+			[]bool{false, true, false, false, false}},
+		{"payer keeps reading high",
+			[]uint64{1000, 2500, 4000, 5500, 7000}, []uint64{1000, 2000, 3000, 4000, 5000},
+			[]bool{false, true, true, true, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRec(t, c)
+			disputes := 0
+			for i := range tc.payer {
+				n := uint64(i + 1)
+				res, err := r.Reconcile(n, uint32(n+1),
+					side(t, c, n, Payer, u(c, n, cu1, leaf.ClassAll, leaf.DirEgress, tc.payer[i])),
+					side(t, c, n, Payee, u(c, n, cu1, leaf.ClassAll, leaf.DirEgress, tc.payee[i])))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (len(res.Flags) > 0) != tc.flagged[i] {
+					t.Fatalf("period %d flags %v", n, res.Flags)
+				}
+				if res.Dispute != nil {
+					disputes++
+				}
+				if want := min(tc.payer[i], tc.payee[i]); i > 0 && egressAll(res) < want && tc.payer[i] >= tc.payee[i] {
+					t.Fatalf("period %d settled %d below the payee's %d", n, egressAll(res), want)
+				}
+			}
+			if want := tc.name == "payer keeps reading high" || tc.name == "payer once low"; (disputes > 0) != want {
+				t.Fatalf("%d disputes", disputes)
+			}
+		})
+	}
+}
+
+// TestShaveBehindOneTimeExcess: a payer that once reports a huge
+// cumulative on another key (one the payee never reports, or a real one
+// that settles at the payee's count) and then shaves a real key by under
+// the tolerance each period is still flagged once the shaved gap passes
+// it, and disputes follow. Padding the other key by the growing gap every
+// period, to keep the totals level, is caught by the per-key shortfall.
+func TestShaveBehindOneTimeExcess(t *testing.T) {
+	c := usageContract()
+	for _, tc := range []struct{ payeeReportsDecoy, pace bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		payeeReportsDecoy := tc.payeeReportsDecoy
+		t.Run(fmt.Sprintf("decoy reported %v, padding keeps pace %v", tc.payeeReportsDecoy, tc.pace), func(t *testing.T) {
+			r := newRec(t, c)
+			flags, disputes := 0, 0
+			const periods = 30
+			for n := uint64(1); n <= periods; n++ {
+				truth := n * 100_000
+				shaved := truth - n*500 // 0.5 percent a period, under the 1 percent tolerance
+				decoyPayer, decoyPayee := n*1000, n*1000
+				switch {
+				case tc.pace:
+					decoyPayer += 250 * n * (n + 1) // grows each period by the gap, so the totals stay level
+				case n >= 2:
+					decoyPayer += 1_000_000_000
+				}
+				payer := []leaf.Leaf{u(c, n, cu1, leaf.ClassAll, leaf.DirEgress, shaved), u(c, n, cu2, leaf.ClassAll, leaf.DirEgress, decoyPayer)}
+				payee := []leaf.Leaf{u(c, n, cu1, leaf.ClassAll, leaf.DirEgress, truth)}
+				if payeeReportsDecoy {
+					payee = append(payee, u(c, n, cu2, leaf.ClassAll, leaf.DirEgress, decoyPayee))
+				}
+				res, err := r.Reconcile(n, uint32(n+1), side(t, c, n, Payer, payer...), side(t, c, n, Payee, payee...))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(res.Flags) > 0 {
+					flags++
+				}
+				if res.Dispute != nil {
+					disputes++
+				}
+			}
+			if flags < periods/2 || disputes == 0 {
+				t.Fatalf("shaving hidden: %d of %d periods flagged, %d disputes", flags, periods, disputes)
+			}
+		})
+	}
+}
+
 // TestOneSidedKeys: a key only one party reports settles nothing and does
 // not enter the tree; volume reaches settlement only through a key both
 // report.
