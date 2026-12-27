@@ -63,6 +63,11 @@ type Reading struct {
 	RecordID string
 	// Leaves are the schema-typed detail samples.
 	Leaves []Sample
+	// Off says the source's record for the period puts Subject off this
+	// channel (the 1BSV edge's record carries no stamp, or another
+	// channel's): it carries no leaves, marks the period's source as
+	// reported (Reached) and marks Subject off for it (OffChannel).
+	Off bool
 }
 
 // Adapter is a meter source. Poll returns the readings available now; it
@@ -102,6 +107,9 @@ type Config struct {
 // Stats count what Ingest did.
 type Stats struct {
 	Accepted, Replayed, Stale, PreStart, Refused, TooFar, SamplesRefused uint64
+	// OffMarked counts Off readings taken: periods a subject was off the
+	// channel by the source's record.
+	OffMarked uint64
 	// KeysRefused counts samples of a new key refused because the meter
 	// already tracks MaxKeys keys: their use is not metered here.
 	KeysRefused uint64
@@ -168,7 +176,10 @@ type Meter struct {
 	// reading wholly in a later period does not mark an earlier one (R290).
 	// Pruned on Close; bounded by maxAhead.
 	reached map[uint64]struct{}
-	now     func() time.Time
+	// off holds, per open period, the subjects an Off reading marked off
+	// this channel. Pruned on Close; bounded by maxAhead.
+	off map[uint64]map[string]bool
+	now func() time.Time
 }
 
 // New returns a Meter for c.
@@ -272,7 +283,21 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 		m.stats.TooFar++
 		return false, fmt.Errorf("%w: period %d is more than %d past the open period", ErrReading, n, m.maxAhead)
 	}
+	if r.Off && (len(r.Leaves) > 0 || !m.subjects[r.Subject]) {
+		m.stats.Refused++
+		return false, fmt.Errorf("%w: an off-channel reading carries leaves or another subject", ErrReading)
+	}
 	m.remember(r.RecordID)
+	if r.Off {
+		if !inChannel {
+			m.stats.PreStart++
+			return false, nil
+		}
+		m.markOff(r, raw)
+		m.markReached(r, raw)
+		m.stats.OffMarked++
+		return false, nil
+	}
 	if inChannel {
 		end := r.PeriodEnd
 		if lim := m.now().Add(m.c.Period()); end.After(lim) {
@@ -331,6 +356,70 @@ func (m *Meter) markReached(r Reading, raw uint64) {
 			m.reached = make(map[uint64]struct{})
 		}
 		m.reached[q] = struct{}{}
+	}
+}
+
+// markOff marks r.Subject off the channel in every open period r covers
+// (as markReached counts covering), raw being r's period.
+func (m *Meter) markOff(r Reading, raw uint64) {
+	lo := raw
+	if q, ok := summary.PeriodOf(m.c, r.PeriodStart); ok {
+		lo = q
+	}
+	for q := max(lo, m.closed+1); q <= raw; q++ {
+		if m.off == nil {
+			m.off = map[uint64]map[string]bool{}
+		}
+		if m.off[q] == nil {
+			m.off[q] = map[string]bool{}
+		}
+		m.off[q][r.Subject] = true
+	}
+}
+
+// OffChannel lists, sorted, the subjects an Off reading marked off the
+// channel in period n that no reading of the channel touched there: the
+// source says they were off it the whole period. Call it before Close(n).
+func (m *Meter) OffChannel(n uint64) []string {
+	var out []string
+	for subj := range m.off[n] {
+		if !m.touchedSubject(n, subj) {
+			out = append(out, subj)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (m *Meter) touchedSubject(n uint64, subj string) bool {
+	for _, st := range m.keys {
+		if st.tmpl == nil || st.tmpl.Subject() != subj {
+			continue
+		}
+		if st.touched[n] {
+			return true
+		}
+	}
+	return false
+}
+
+// Drop discards what period n holds for the keys of subjects, before
+// Close(n): the payee marked them off the channel for n, so this side's
+// volume for them there is not the channel's. The source cumulatives keep
+// their marks, so the next reading adds only its own period.
+func (m *Meter) Drop(n uint64, subjects []string) {
+	if len(subjects) == 0 || n != m.closed+1 {
+		return
+	}
+	drop := map[string]bool{}
+	for _, s := range subjects {
+		drop[s] = true
+	}
+	for _, st := range m.keys {
+		if st.tmpl != nil && drop[st.tmpl.Subject()] {
+			delete(st.pending, n)
+			delete(st.touched, n)
+		}
 	}
 }
 
@@ -510,6 +599,11 @@ func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
 	for q := range m.reached {
 		if q <= n {
 			delete(m.reached, q)
+		}
+	}
+	for q := range m.off {
+		if q <= n {
+			delete(m.off, q)
 		}
 	}
 	m.closed = n

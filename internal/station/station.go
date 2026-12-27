@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -161,6 +162,14 @@ type Policy struct {
 	// not held for it and it is not sent again (resendAheadLocked). At most
 	// MaxMeterLagPeriods. 0: the peer's is expected at once.
 	PeerLagPeriods uint64
+	// AwaitPayeeOff (payer only) holds each period's close until the
+	// payee's METER_SUMMARY for it is in, at most until it is due
+	// (PeerLagPeriods), and drops this side's volume of the subjects it
+	// marks off the channel (off_channel) before closing: the payer's own
+	// counter cannot tell a period the edge served off the channel (R312).
+	// Past the due time the period closes as on the channel. bflow-payer
+	// sets it with a usage-tee meter.
+	AwaitPayeeOff bool
 	// CatchUpPeriods: at most this many periods are closed and signed in
 	// one step (default DefaultCatchUpPeriods), or StepInterval's periods
 	// plus one when that is more (so a backlog always shrinks), so a
@@ -841,6 +850,7 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		_, err = s.m.Ingest(r)
 		return err
 	case opMeterClose:
+		s.m.Drop(o.N, o.Off)
 		_, err := s.m.Close(o.N)
 		return err
 	case opReconcile:
@@ -1267,12 +1277,23 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 			s.logOnceLocked("catch up", "catch_up", "periods due since period %d: closing at most %d a step", n, limit)
 			return
 		}
+		var drop, off []string
+		switch {
+		case s.role == contract.RolePayee:
+			off = s.m.OffChannel(n)
+		case s.cfg.Policy.AwaitPayeeOff:
+			var wait bool
+			if drop, wait = s.payeeOffLocked(n); wait {
+				return
+			}
+			s.m.Drop(n, drop)
+		}
 		leaves, err := s.m.Close(n)
 		if err != nil {
 			s.logLocked("error", "close period %d: %v", n, err)
 			return
 		}
-		s.journal(op{K: opMeterClose, N: n})
+		s.journal(op{K: opMeterClose, N: n, Off: drop})
 		if s.role == contract.RolePayee {
 			// expected_period_spend: owed at each period's end, from this
 			// side's own meter (design 3.14).
@@ -1284,6 +1305,9 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 			}
 		}
 		ms, err := summary.BuildMeterSummary(s.c, n, leaves)
+		if err == nil {
+			ms.OffChannel = off
+		}
 		if err != nil {
 			// The period is closed on the meter and has no summary: it is
 			// never reconciled (a net-settle link lapses on it at its
@@ -1326,6 +1350,31 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		s.logLocked("meter_summary", "period %d closed: %d leaves, %d primary units", n, len(leaves), primary)
 		s.reconcileLocked(ctx)
 	}
+}
+
+// payeeOffLocked is, for a payer awaiting the payee's off marks, the
+// contract subjects the payee's summary for period n marks off the channel,
+// or wait while that summary is not in and not yet due. Past due the period
+// closes as on the channel (nil).
+func (s *Station) payeeOffLocked(n uint64) (off []string, wait bool) {
+	raw, ok := s.snap.Peer[n]
+	if !ok {
+		return nil, !s.peerDueLocked(n)
+	}
+	e, err := lane.Decode(raw, 0)
+	if err != nil {
+		return nil, false
+	}
+	ms, err := summary.DecodeMeterSummary(e.Body)
+	if err != nil {
+		return nil, false
+	}
+	for _, sub := range ms.OffChannel {
+		if slices.Contains(s.c.Arrangement.Subjects, sub) {
+			off = append(off, sub)
+		}
+	}
+	return off, false
 }
 
 // resendAheadLocked sends what this side holds back (flushOwnLocked) and,

@@ -61,6 +61,12 @@ type UsageWire struct {
 	ChannelIngressBytesTotal   *uint64 `json:"channel_ingress_bytes_total,omitempty"`
 	ChannelIngressPacketsTotal *uint64 `json:"channel_ingress_packets_total,omitempty"`
 	ChannelIngressTxsTotal     *uint64 `json:"channel_ingress_txs_total,omitempty"`
+	// ChannelSeries names the run of the channel-local cumulatives: it
+	// changes whenever they restart at zero within an epoch (the listener
+	// evicted the channel's totals, or a restart kept the epoch). Map mixes
+	// it into the reading's epoch, so a new series is a new mark, never a
+	// difference from the old one. Required with the channel-local totals.
+	ChannelSeries uint64 `json:"channel_series,omitempty"`
 	// Fresh is the edge listener's mark on a consumer's first record after
 	// process start, a meter epoch change or a counter reset; absent, the
 	// record is not fresh.
@@ -305,9 +311,23 @@ func (cfg UsageRecordConfig) Map(w *UsageWire, generation uint64) (r Reading, ok
 		Subject: w.ConsumerID, Direction: leaf.DirEgress,
 		PeriodStart: start, PeriodEnd: end,
 		Units: w.Bytes, UnitsCum: w.BytesTotal,
-		Epoch: mixEpoch(uint64(w.Epoch), generation), RecordID: w.RecordID,
+		Epoch: mixSeries(mixEpoch(uint64(w.Epoch), generation), w.ChannelSeries), RecordID: w.RecordID,
 		Leaves: samples,
 	}, true, nil
+}
+
+// mixSeries folds a channel series into the meter epoch; series 0 (none)
+// leaves it as it is.
+func mixSeries(epoch, series uint64) uint64 {
+	if series == 0 {
+		return epoch
+	}
+	var b [17]byte
+	b[0] = 's'
+	binary.BigEndian.PutUint64(b[1:9], epoch)
+	binary.BigEndian.PutUint64(b[9:], series)
+	h := sha256.Sum256(b[:])
+	return binary.BigEndian.Uint64(h[:8])
 }
 
 // mixEpoch folds the aggregator generation into the meter epoch; generation

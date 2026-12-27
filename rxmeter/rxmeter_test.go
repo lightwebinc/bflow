@@ -329,20 +329,33 @@ func TestChannelTotals(t *testing.T) {
 		}
 		return int64(*r.ChannelBytesTotal)
 	}
+	var lastSeries uint64
 	for i, tc := range []struct {
 		ch           string
 		b            int
 		total, chTot int64
+		newRun       bool
 	}{
-		{"ch1", 100, 100, 100},
-		{"", 1000, 1100, -1},
-		{"ch1", 10, 1110, 110},
-		{"ch2", 7, 1117, 7},
-		{"ch1", 1, 1118, 1},
+		{"ch1", 100, 100, 100, true},
+		{"", 1000, 1100, -1, false},
+		{"ch1", 10, 1110, 110, false},
+		{"ch2", 7, 1117, 7, true},
+		{"ch1", 1, 1118, 1, true},
 	} {
 		r := step(tc.ch, tc.b)
 		if r.ChannelID != tc.ch || int64(r.BytesTotal) != tc.total || chTotal(r) != tc.chTot {
 			t.Fatalf("step %d: %+v (channel total %d)", i, r, chTotal(r))
+		}
+		// A new run of the channel totals (a new channel here) has a new
+		// series; the same run keeps it.
+		switch {
+		case tc.ch == "" && r.ChannelSeries != 0:
+			t.Fatalf("step %d: unstamped record with series %d", i, r.ChannelSeries)
+		case tc.ch != "" && (r.ChannelSeries == 0 || (i > 0 && tc.newRun == (r.ChannelSeries == lastSeries))):
+			t.Fatalf("step %d: series %d after %d", i, r.ChannelSeries, lastSeries)
+		}
+		if tc.ch != "" {
+			lastSeries = r.ChannelSeries
 		}
 	}
 }

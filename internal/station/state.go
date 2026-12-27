@@ -81,6 +81,9 @@ type op struct {
 	X    string          `json:"x,omitempty"`
 	Open *openRec        `json:"open,omitempty"`
 	Read *readingRec     `json:"read,omitempty"`
+	// Off is what an opMeterClose dropped first (meter Drop): the subjects
+	// the payee's summary marked off the channel for the period.
+	Off []string `json:"off,omitempty"`
 	// P is what the chain answered while a funding or settlement proof was
 	// SPV-verified live (opFunded, opMarkFunded, opLegSettled): restore
 	// replays the check against these answers, not the chain, so a station
@@ -354,12 +357,13 @@ type readingRec struct {
 	Epoch       uint64      `json:"epoch"`
 	RecordID    string      `json:"record_id"`
 	Leaves      []sampleRec `json:"leaves"`
+	Off         bool        `json:"off,omitempty"`
 }
 
 func readingRecOf(r meter.Reading) *readingRec {
 	rr := &readingRec{
 		Subject: r.Subject, Direction: r.Direction, PeriodStart: canon.FormatTime(r.PeriodStart), PeriodEnd: canon.FormatTime(r.PeriodEnd),
-		Units: r.Units, UnitsCum: r.UnitsCum, Epoch: r.Epoch, RecordID: r.RecordID,
+		Units: r.Units, UnitsCum: r.UnitsCum, Epoch: r.Epoch, RecordID: r.RecordID, Off: r.Off,
 	}
 	for _, s := range r.Leaves {
 		rr.Leaves = append(rr.Leaves, sampleRec{Leaf: s.Leaf.Encode(), Cumulative: s.Cumulative})
@@ -368,7 +372,7 @@ func readingRecOf(r meter.Reading) *readingRec {
 }
 
 func (rr *readingRec) reading() (meter.Reading, error) {
-	r := meter.Reading{Subject: rr.Subject, Direction: rr.Direction, Units: rr.Units, UnitsCum: rr.UnitsCum, Epoch: rr.Epoch, RecordID: rr.RecordID}
+	r := meter.Reading{Subject: rr.Subject, Direction: rr.Direction, Units: rr.Units, UnitsCum: rr.UnitsCum, Epoch: rr.Epoch, RecordID: rr.RecordID, Off: rr.Off}
 	var err error
 	if r.PeriodStart, err = canon.ParseTime(rr.PeriodStart); err != nil {
 		return r, fmt.Errorf("%w: %v", ErrState, err)

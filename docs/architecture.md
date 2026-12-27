@@ -235,13 +235,28 @@ record's channel-local cumulatives (`channel_bytes_total`,
 ones when ingress is metered): the consumer's cumulative over its records
 stamped with that channel in the listener's epoch. The lifetime
 `bytes_total` also runs over the consumer's free and other-channel periods,
-so billing its difference would bill them to the channel. A lost channel
-record still heals through the channel-local cumulative; a lost, late or
-trimmed free record changes nothing; a restart replays the journalled
-readings unchanged. A record of the channel without the channel-local
-cumulatives is refused (`TeeStats.NoChannelTotals`): the edge needs the
-listener's first release after v0.50.0 (shard-listener-1bsv). `rxmeter`
-writes the same fields.
+so billing its difference would bill them to the channel. `channel_series`
+names the run of those cumulatives and changes whenever they restart at
+zero inside an epoch; it is mixed into the reading's epoch, so a new run is
+a new mark, never a difference from the old one. A lost channel record
+still heals through the channel-local cumulative, and a restart replays the
+journalled readings unchanged. A record of the channel without these fields
+is refused (`TeeStats.NoChannelTotals`): the edge needs the listener's
+first release after v0.50.0 (shard-listener-1bsv). `rxmeter` writes the
+same fields.
+
+An unstamped or other-channel record is not billed; it becomes an off
+reading (`Reading.Off`) that marks its subject off the channel for the
+period. The payee's `METER_SUMMARY` lists those subjects in `off_channel`
+(a subject a channel reading touched in the period is never listed). The
+payer's own counter (`rxmeter`) cannot tell such a period from a channel
+one, so a payer on a usage tee (`Policy.AwaitPayeeOff`, set by `bflow-payer`
+for `-meter usage-tee:`) holds each period's close until the payee's summary
+for it is in, at most until it is due (`-payee-lag`), and drops its own
+volume of the listed subjects for that period first. The drop is
+journalled with the close and replays exactly. A period whose payee summary
+is overdue closes as on the channel. `off_channel` can only lower what the
+payee is paid, so the payer takes it unchecked.
 
 A period closes at its end plus a grace (default 2 s), once the meter holds
 an accepted reading covering the period's end (starting before it and

@@ -152,10 +152,13 @@ func run(args []string) int {
 	if *payeeLag < 0 && strings.HasPrefix(*meterSpec, "usage-tee:") {
 		peerLag = 1
 	}
+	// The payer's own receive counter stamps every period; only the payee's
+	// edge records say which periods were off the channel (R312).
+	awaitOff := strings.HasPrefix(*meterSpec, "usage-tee:")
 	cfg := station.Config{
 		Role: contract.RolePayer, Deriver: d, Schedules: sch, Chain: chain,
 		Wallet: wallet, StatePath: *statePath, Session: *session,
-		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine, Reanchor: *reanchor, ReanchorCapPct: *reanchorCap, PeerLagPeriods: peerLag},
+		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine, Reanchor: *reanchor, ReanchorCapPct: *reanchorCap, PeerLagPeriods: peerLag, AwaitPayeeOff: awaitOff},
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
 		},

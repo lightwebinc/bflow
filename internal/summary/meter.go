@@ -26,20 +26,30 @@ const MaxMeterLeaves = 1024
 // for the envelope.
 const MaxMeterBytes = 1<<20 - 16<<10
 
+// maxOffSubject bounds one off_channel subject.
+const maxOffSubject = 256
+
 // MeterLimits bounds a METER_SUMMARY body before and while it is parsed.
-var MeterLimits = canon.Limits{MaxBytes: MaxMeterBytes, MaxDepth: 4, MaxMembers: MaxMeterLeaves*20 + 256}
+var MeterLimits = canon.Limits{MaxBytes: MaxMeterBytes, MaxDepth: 4, MaxMembers: MaxMeterLeaves*21 + 256}
 
 // MeterSummary is the body of a METER_SUMMARY (design 3.7): one party's own
 // view of period seq, from its own meter. Leaves are carried as raw
 // canonical documents so one leaf the receiver cannot parse is a peer fault
 // on that leaf, never on the whole summary (design 3.1).
 type MeterSummary struct {
-	ChannelID   string                    `json:"channel_id"`
-	Directions  map[string]MeterDirection `json:"directions"`
-	LeafSchema  string                    `json:"leaf_schema"`
-	Leaves      []json.RawMessage         `json:"leaves"`
-	PeriodEnd   string                    `json:"period_end"`
-	PeriodStart string                    `json:"period_start"`
+	ChannelID  string                    `json:"channel_id"`
+	Directions map[string]MeterDirection `json:"directions"`
+	LeafSchema string                    `json:"leaf_schema"`
+	Leaves     []json.RawMessage         `json:"leaves"`
+	// OffChannel, in a payee's summary only, lists (sorted, unique) the
+	// contract subjects its source reported off this channel for the whole
+	// period: the 1BSV edge's record for it carried no stamp, or another
+	// channel's. The payer drops its own volume of them for the period
+	// before closing it. It can only lower what the payee is paid. Absent
+	// when empty, so a summary without it is unchanged.
+	OffChannel  []string `json:"off_channel,omitempty"`
+	PeriodEnd   string   `json:"period_end"`
+	PeriodStart string   `json:"period_start"`
 	// Seq is the period number n >= 1 (PeriodBounds).
 	Seq uint64 `json:"seq"`
 }
@@ -199,6 +209,17 @@ func (m *MeterSummary) Validate() error {
 	}
 	if len(m.Leaves) > MaxMeterLeaves {
 		return invalid("%d leaves", len(m.Leaves))
+	}
+	if len(m.OffChannel) > MaxMeterLeaves {
+		return invalid("%d off_channel subjects", len(m.OffChannel))
+	}
+	for i, sub := range m.OffChannel {
+		if sub == "" || len(sub) > maxOffSubject {
+			return invalid("off_channel subject of %d bytes", len(sub))
+		}
+		if i > 0 && m.OffChannel[i-1] >= sub {
+			return invalid("off_channel is not sorted and unique")
+		}
 	}
 	if len(m.Directions) == 0 || len(m.Directions) > 2 {
 		return invalid("%d directions", len(m.Directions))

@@ -86,9 +86,12 @@ type Record struct {
 	ChannelBytesTotal   *uint64 `json:"channel_bytes_total,omitempty"`
 	ChannelPacketsTotal *uint64 `json:"channel_packets_total,omitempty"`
 	ChannelTxsTotal     *uint64 `json:"channel_txs_total,omitempty"`
-	Fresh               bool    `json:"fresh,omitempty"`
-	IntervalSec         int64   `json:"interval_sec"`
-	Seq                 uint64  `json:"seq"`
+	// ChannelSeries names the run of the channel-local cumulatives: a new
+	// value each time they restart at zero (a new epoch or a new channel).
+	ChannelSeries uint64 `json:"channel_series,omitempty"`
+	Fresh         bool   `json:"fresh,omitempty"`
+	IntervalSec   int64  `json:"interval_sec"`
+	Seq           uint64 `json:"seq"`
 }
 
 // Config sets up a Counter.
@@ -139,6 +142,7 @@ type Counter struct {
 	// for; they restart at zero with the epoch or a new channel.
 	chFor      string
 	cb, cp, ct uint64
+	series     uint64 // the run of cb, cp, ct: a Unix ns, rising
 	recs       []Record
 	seq        uint64
 	gen        uint64
@@ -354,12 +358,14 @@ func (c *Counter) emit(end time.Time) {
 	if c.channel != "" {
 		if c.chFor != c.channel {
 			c.chFor, c.cb, c.cp, c.ct = c.channel, 0, 0, 0
+			c.series = max(uint64(max(c.cfg.Now().UnixNano(), 0)), c.series+1)
 		}
 		c.cb += b
 		c.cp += c.p
 		c.ct += c.t
 		cb, cp, ct := c.cb, c.cp, c.ct
 		r.ChannelBytesTotal, r.ChannelPacketsTotal, r.ChannelTxsTotal = &cb, &cp, &ct
+		r.ChannelSeries = c.series
 	}
 	if len(c.cls) > 0 {
 		r.Classes = make(map[string]ClassVolume, len(c.cls))

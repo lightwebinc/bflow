@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lightwebinc/bflow/internal/summary"
 )
 
 // fakeTee serves the aggregator's tee contract: records past since, an
@@ -113,6 +115,9 @@ func TestUsageTeeEqualsRecordFile(t *testing.T) {
 	fh, _ := os.Open("testdata/usage-records.jsonl")
 	defer func() { _ = fh.Close() }()
 	want, _ := NewUsageRecordLines(fh, UsageRecordConfig{Contract: c, EdgeID: "lab-edge-cfg"}).Poll(context.Background())
+	for i := range want {
+		want[i].Epoch = mixSeries(want[i].Epoch, 1) // the tee's records carry channel series 1
+	}
 	if len(got) == 0 || !reflect.DeepEqual(got, want) {
 		t.Fatalf("tee readings differ from the file's: %d vs %d", len(got), len(want))
 	}
@@ -277,6 +282,7 @@ func chanTotalsFromLifetime(m map[string]any) {
 		}
 		m["channel_"+k] = v
 	}
+	m["channel_series"] = 1
 }
 
 // fresh marks a tee record as the listener's first after a start, epoch
@@ -322,8 +328,14 @@ func TestUsageTeeChannelFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ids := recIDs(got); !reflect.DeepEqual(ids, []string{"lab-edge-1/cu_lab000000001/1", "lab-edge-1/cu_lab000000001/4"}) {
+	if ids := recIDs(got); !reflect.DeepEqual(ids, []string{"lab-edge-1/cu_lab000000001/1", "lab-edge-1/cu_lab000000001/2",
+		"lab-edge-1/cu_lab000000001/3", "lab-edge-1/cu_lab000000001/4"}) {
 		t.Fatalf("readings %v", ids)
+	}
+	for i, r := range got {
+		if off := i == 1 || i == 2; r.Off != off || (off && len(r.Leaves) != 0) {
+			t.Fatalf("reading %d: off %v, %d leaves", i, r.Off, len(r.Leaves))
+		}
 	}
 	if s := tee.Stats(); s.Unstamped != 1 || s.OtherChannel != 1 || s.Refused != 0 || s.Records != 4 {
 		t.Fatalf("stats %+v", s)
@@ -536,9 +548,11 @@ func TestUsageTeeChannelLocal(t *testing.T) {
 		}
 		if c != "" && chn >= 0 {
 			m["channel_bytes_total"], m["channel_packets_total"], m["channel_txs_total"] = chn, n, 0
+			m["channel_series"] = 1
 		}
 		return m
 	}
+	series := func(m map[string]any, n int) map[string]any { m["channel_series"] = n; return m }
 	misaligned := rec(3, ch, 1, 10, 1020, 20)
 	misaligned["period_start"] = "2026-09-28T00:02:30Z"
 	cases := []struct {
@@ -576,6 +590,9 @@ func TestUsageTeeChannelLocal(t *testing.T) {
 		{"restart: new epoch", [][]map[string]any{{
 			rec(1, ch, 1, 10, 10, 10), rec(2, "", 1, 1000, 1010, -1), rec(3, ch, 2, 10, 1020, 10), rec(4, ch, 2, 10, 1030, 20),
 		}}, 30, func(s TeeStats) bool { return s.Unstamped == 1 }},
+		{"channel series restarts: a new mark", [][]map[string]any{{
+			rec(1, ch, 1, 10, 10, 10), rec(2, ch, 1, 10, 20, 20), series(rec(3, ch, 1, 25, 45, 25), 2), series(rec(4, ch, 1, 10, 55, 35), 2),
+		}}, 55, func(s TeeStats) bool { return s.Refused == 0 }},
 		{"no channel totals: refused", [][]map[string]any{{
 			rec(1, ch, 1, 10, 10, 10), rec(2, ch, 1, 10, 20, -1), rec(3, ch, 1, 10, 30, 30),
 		}}, 30, func(s TeeStats) bool { return s.NoChannelTotals == 1 && s.Refused == 1 }},
@@ -626,5 +643,59 @@ func TestUsageTeeChannelIngress(t *testing.T) {
 		if u := s.Leaf.Units(); s.Leaf.Direction() == "ingress" && u[0].Cum != 5 {
 			t.Fatalf("ingress cum %d", u[0].Cum)
 		}
+	}
+}
+
+// TestMeterOffChannel: an Off reading marks its subject off for the period
+// unless a reading of the channel touched the subject there, and Drop
+// takes a period's volume of a subject out before it closes while the
+// source marks move on.
+func TestMeterOffChannel(t *testing.T) {
+	ch := usageContract().ChannelID
+	at := func(i int) string { return fmt.Sprintf("2026-09-28T00:%02d:00Z", i) }
+	tee, _ := newTestTee(t,
+		teeRec(1, ch, 1, 10, at(0), at(1)),
+		teeRec(2, "", 1, 1010, at(1), at(2)),
+		teeRec(3, ch, 1, 20, at(2), at(3)),
+	)
+	rs, err := tee.Poll(context.Background())
+	if err != nil || len(rs) != 3 || !rs[1].Off {
+		t.Fatalf("%v %v", recIDs(rs), err)
+	}
+	m, _ := New(Config{Contract: usageContract(), MaxAhead: 16})
+	for _, r := range rs {
+		if _, err := m.Ingest(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A stray Off reading for period 3, which the channel touched.
+	off3 := rs[1]
+	off3.RecordID, off3.PeriodStart, off3.PeriodEnd = "stray", rs[2].PeriodStart, rs[2].PeriodEnd
+	if _, err := m.Ingest(off3); err != nil {
+		t.Fatal(err)
+	}
+	n1, _ := summary.PeriodOf(m.c, rs[0].PeriodEnd)
+	if got := m.OffChannel(n1 + 1); len(got) != 1 || got[0] != "cu_lab000000001" || !m.Reached(n1+1) {
+		t.Fatalf("period 2 off %v", got)
+	}
+	if got := m.OffChannel(n1 + 2); len(got) != 0 {
+		t.Fatalf("period 3 off %v", got)
+	}
+	if m.Stats().OffMarked != 2 {
+		t.Fatalf("stats %+v", m.Stats())
+	}
+	// Drop period 3's volume of the subject: it closes with period 1's only,
+	// and a later reading adds just its own period.
+	for q := uint64(1); q <= n1+1; q++ {
+		if _, err := m.Close(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.Drop(n1+2, []string{"cu_lab000000001"})
+	if _, err := m.Close(n1 + 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.ClosedUnits()["egress.bytes"]; got != 10 {
+		t.Fatalf("after drop %d", got)
 	}
 }

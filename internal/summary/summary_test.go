@@ -287,3 +287,32 @@ func TestScheduleAgainstContract(t *testing.T) {
 		t.Fatal("a schedule pricing an unmetered direction accepted")
 	}
 }
+
+// TestMeterSummaryOffChannel: off_channel is absent when empty (a summary
+// without it encodes as before), round-trips when set, and must be sorted
+// and unique.
+func TestMeterSummaryOffChannel(t *testing.T) {
+	c := usageContract()
+	m, err := BuildMeterSummary(c, 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := m.Encode()
+	if bytes.Contains(b, []byte("off_channel")) {
+		t.Fatalf("empty off_channel encoded: %s", b)
+	}
+	m.OffChannel = []string{"cu_lab000000001", "cu_lab000000002"}
+	if b, err = m.Encode(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeMeterSummary(b)
+	if err != nil || len(got.OffChannel) != 2 {
+		t.Fatalf("%v %+v", err, got)
+	}
+	for _, bad := range [][]string{{"cu_lab000000002", "cu_lab000000001"}, {"cu_lab000000001", "cu_lab000000001"}, {""}} {
+		m.OffChannel = bad
+		if _, err := m.Encode(); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("off_channel %q: %v", bad, err)
+		}
+	}
+}

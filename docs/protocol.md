@@ -620,6 +620,15 @@ and settles nothing; the station says so once (event `meter_full`). For
 many short flows reaches the limit; folding the excess into one leaf and
 retiring idle keys are not built.
 
+A payee's `METER_SUMMARY` may carry `off_channel`: the contract subjects
+(sorted, unique, at most 1,024) its source reported off this channel for the
+whole period, on the 1BSV edge an unstamped or other-channel record. It is
+absent when empty, so a summary without it is byte-identical to before; a
+receiver that predates it refuses a summary carrying it (canonical round
+trip). A payer on a usage tee drops its own volume of those subjects for
+the period before it closes it, so both sides bill the channel's periods
+only. The mark can only lower what the payee is paid.
+
 **PoC simplification S7.** No live aggregator tee: its read moves the
 journal's served mark (design 5.2, a network question). The simulation feeds
 synthetic listener-shaped records to both sides; the payer's is its own
