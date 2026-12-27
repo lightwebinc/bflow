@@ -46,6 +46,10 @@ type TeeStats struct {
 	// ordinary path that period, billed on its statement); OtherChannel
 	// counts records stamped with another channel. Both are skipped.
 	Unstamped, OtherChannel uint64
+	// NoChannelTotals counts records of this channel refused because they
+	// carry no channel-local cumulatives (a listener release before them); they
+	// are also counted in Refused.
+	NoChannelTotals uint64
 	// Split counts late records covering several whole periods, each
 	// split evenly across them.
 	Split uint64
@@ -294,6 +298,17 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 		}
 		switch w.ChannelID {
 		case channel:
+			cw, ok := t.channelLocal(w)
+			if !ok {
+				t.stats.Refused++
+				t.stats.NoChannelTotals++
+				continue
+			}
+			if r, _, err = t.cfg.Map(cw, pr.Generation); err != nil {
+				t.stats.Refused++
+				continue
+			}
+			w = cw
 		case "":
 			t.stats.Unstamped++
 			continue
@@ -330,6 +345,37 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 		t.alarmed = "" // aligned again: a later misalignment alarms anew
 	}
 	return out, nil
+}
+
+// channelLocal returns w with its cumulatives replaced by the listener's
+// channel-local ones, so the meter's difference between two readings is
+// volume on this channel only: the lifetime totals also run over the
+// consumer's free and other-channel periods, which this channel must not
+// bill. ok is false when w lacks a channel-local cumulative of a metered
+// direction (ingress may be absent when the record has none this epoch).
+func (t *UsageTee) channelLocal(w *UsageWire) (*UsageWire, bool) {
+	cw := *w
+	for _, d := range t.cfg.Contract.Arrangement.MeteredDirections {
+		switch d {
+		case leaf.DirEgress:
+			if w.ChannelBytesTotal == nil || w.ChannelPacketsTotal == nil || w.ChannelTxsTotal == nil {
+				return nil, false
+			}
+			cw.BytesTotal, cw.PacketsTotal, cw.TxsTotal = *w.ChannelBytesTotal, *w.ChannelPacketsTotal, *w.ChannelTxsTotal
+		case leaf.DirIngress:
+			if w.IngressBytesTotal == 0 && w.IngressPacketsTotal == 0 && w.IngressTxsTotal == 0 {
+				// No ingress in this epoch at all (a counter that meters
+				// none, as rxmeter): the channel's share is zero too.
+				continue
+			}
+			if w.ChannelIngressBytesTotal == nil || w.ChannelIngressPacketsTotal == nil || w.ChannelIngressTxsTotal == nil {
+				return nil, false
+			}
+			cw.IngressBytesTotal, cw.IngressPacketsTotal, cw.IngressTxsTotal =
+				*w.ChannelIngressBytesTotal, *w.ChannelIngressPacketsTotal, *w.ChannelIngressTxsTotal
+		}
+	}
+	return &cw, true
 }
 
 // maxCounts bounds a tee's declared counts.

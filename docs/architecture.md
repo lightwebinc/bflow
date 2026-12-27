@@ -228,6 +228,21 @@ Stations never meter; they ingest `meter.Reading` values from a
 | `meter.BgwTap` | `gateway-v1` | the bgateway router's usage tap over loopback |
 | `meter.Flow5Synth` | `flow5-v1` | synthetic link flows |
 
+On the 1BSV edge's usage tee (`meter.UsageTee`) only records stamped with
+the channel's `channel_id` are billed, and they are billed from the
+record's channel-local cumulatives (`channel_bytes_total`,
+`channel_packets_total`, `channel_txs_total`, and the `channel_ingress_*`
+ones when ingress is metered): the consumer's cumulative over its records
+stamped with that channel in the listener's epoch. The lifetime
+`bytes_total` also runs over the consumer's free and other-channel periods,
+so billing its difference would bill them to the channel. A lost channel
+record still heals through the channel-local cumulative; a lost, late or
+trimmed free record changes nothing; a restart replays the journalled
+readings unchanged. A record of the channel without the channel-local
+cumulatives is refused (`TeeStats.NoChannelTotals`): the edge needs the
+listener's first release after v0.50.0 (shard-listener-1bsv). `rxmeter`
+writes the same fields.
+
 A period closes at its end plus a grace (default 2 s), once the meter holds
 an accepted reading covering the period's end (starting before it and
 ending at or after it, aligned or not; a reading wholly in a later period

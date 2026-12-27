@@ -48,6 +48,19 @@ type UsageWire struct {
 	// ChannelID is the edge listener's stamp on a period it gated for a
 	// channel (64 hex); absent, the consumer was on the ordinary path.
 	ChannelID string `json:"channel_id,omitempty"`
+	// ChannelBytesTotal and the other Channel*Total fields are the edge
+	// listener's channel-local cumulatives, on a stamped record only: the
+	// consumer's cumulative over its records stamped with ChannelID in this
+	// Epoch. The lifetime *_total fields also run over periods off the
+	// channel; the usage tee bills from these instead and refuses a record
+	// of its channel without them (the listener's first release after
+	// v0.50.0, and rxmeter). Absent on an unstamped record.
+	ChannelBytesTotal          *uint64 `json:"channel_bytes_total,omitempty"`
+	ChannelPacketsTotal        *uint64 `json:"channel_packets_total,omitempty"`
+	ChannelTxsTotal            *uint64 `json:"channel_txs_total,omitempty"`
+	ChannelIngressBytesTotal   *uint64 `json:"channel_ingress_bytes_total,omitempty"`
+	ChannelIngressPacketsTotal *uint64 `json:"channel_ingress_packets_total,omitempty"`
+	ChannelIngressTxsTotal     *uint64 `json:"channel_ingress_txs_total,omitempty"`
 	// Fresh is the edge listener's mark on a consumer's first record after
 	// process start, a meter epoch change or a counter reset; absent, the
 	// record is not fresh.

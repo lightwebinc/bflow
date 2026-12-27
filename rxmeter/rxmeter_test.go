@@ -306,3 +306,43 @@ func TestCounts(t *testing.T) {
 		}
 	}
 }
+
+// TestChannelTotals (R312): a stamped record carries the cumulatives over
+// this epoch's records stamped with its channel; unstamped periods are in
+// the lifetime totals only, and a new channel starts its own from zero.
+func TestChannelTotals(t *testing.T) {
+	c, clk := newTest(t, Config{ChannelID: "ch1"})
+	step := func(ch string, b int) Record {
+		c.SetChannel(ch)
+		c.Add(b, 1, 1)
+		clk.now = clk.now.Add(iv)
+		c.Tick()
+		r := all(c)
+		return r[len(r)-1]
+	}
+	chTotal := func(r Record) int64 {
+		if r.ChannelBytesTotal == nil {
+			return -1
+		}
+		if r.ChannelPacketsTotal == nil || r.ChannelTxsTotal == nil {
+			t.Fatalf("channel totals partly set %+v", r)
+		}
+		return int64(*r.ChannelBytesTotal)
+	}
+	for i, tc := range []struct {
+		ch           string
+		b            int
+		total, chTot int64
+	}{
+		{"ch1", 100, 100, 100},
+		{"", 1000, 1100, -1},
+		{"ch1", 10, 1110, 110},
+		{"ch2", 7, 1117, 7},
+		{"ch1", 1, 1118, 1},
+	} {
+		r := step(tc.ch, tc.b)
+		if r.ChannelID != tc.ch || int64(r.BytesTotal) != tc.total || chTotal(r) != tc.chTot {
+			t.Fatalf("step %d: %+v (channel total %d)", i, r, chTotal(r))
+		}
+	}
+}
