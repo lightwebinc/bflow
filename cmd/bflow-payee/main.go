@@ -78,6 +78,7 @@ func run(args []string) int {
 	real.Register(fs, true, false)
 	fs.StringVar(&real.WalletURL, "wallet", "", "with -header-source, optional: the BRC-100 wallet that funds an owed credit return the channel's tokens do not cover, json+http://127.0.0.1:3321 or http://127.0.0.1:PORT (this host only)")
 	fs.Uint64Var(&real.WalletBudget, "wallet-budget", 0, "with -wallet: the most satoshis each channel may take from the wallet for owed credit returns, counted in its state file across restarts (required with -wallet)")
+	fs.StringVar(&real.WalletClearHold, "wallet-clear-hold", "", "with -wallet and -state-dir: the key id of a wallet hold to drop, as the wallet_held log line names it; cleared in the one channel whose state file holds it. The hold was left by a payment the wallet may have made and this payee does not hold; look into that payment first. Refused when no channel's state file holds it. What was asked so far stays counted against the budget")
 	_ = fs.Parse(args)
 
 	if *settleDelay < 0 {
@@ -157,10 +158,15 @@ func run(args []string) int {
 	// snapshot): a feed served before would read restored channels as
 	// unfunded.
 	board.Hold()
+	if real.WalletClearHold != "" && (real.WalletURL == "" || *stateDir == "") {
+		fmt.Fprintln(os.Stderr, "bflow-payee: -wallet-clear-hold names a hold in a channel's state file: it needs -wallet and -state-dir")
+		return 2
+	}
 	cfg := station.Config{
 		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board, Session: *session, Wallet: labWallet, NewWallet: newWallet,
-		Escalator: &enforce.RecordEscalator{Path: *escalations},
-		Policy:    station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, MeterLagPeriods: lag},
+		ClearWalletHold: real.WalletClearHold,
+		Escalator:       &enforce.RecordEscalator{Path: *escalations},
+		Policy:          station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, MeterLagPeriods: lag},
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
 		},

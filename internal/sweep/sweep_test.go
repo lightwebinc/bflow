@@ -294,3 +294,58 @@ func TestSweepCreditChange(t *testing.T) {
 		t.Fatalf("sweep %+v", res)
 	}
 }
+
+// TestSweepBumpedChange: the payee's change of an owed credit return that a
+// child bumped (R308) is output 0 of that child, a P2PKH to its
+// "<channel_id> credit-owed-bump <leg> <n>" key: it sweeps as a credit
+// change, not as a token, though it is output 0.
+func TestSweepBumpedChange(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	tok := r.net(1, 5_000, true)
+	id, _ := chainhash.NewHashFromHex(tok.Txid)
+	src, err := r.chain.Transaction(*id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := keys.Other(r.payer.IdentityKey())
+	keyID := keys.CreditOwedChangeKeyID(r.ch, 1, 1)
+	changeKey, _ := r.payee.DerivePublicKey(keyID, other, true)
+	ret, err := channel.BuildCreditRefund(r.payee, channel.CreditRefund{
+		Tokens:   []settle.WalletInput{{Tx: src, Vout: 0, KeyID: tok.KeyID, Counterparty: other}},
+		PayerKey: r.payer.IdentityKey(), RefundSat: 1_000, ChangeKey: changeKey, ChangeSat: 3_900,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := []settle.WalletInput{{Tx: ret, Vout: 1, KeyID: keyID, Counterparty: other}}
+	bump := transaction.NewTransaction()
+	_, pubs, err := settle.AddWalletInputs(bump, r.payee, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bumpID := keys.CreditOwedBumpKeyID(r.ch, 1, 1)
+	bumpKey, _ := r.payee.DerivePublicKey(bumpID, other, true)
+	lock, _ := settle.P2PKH(bumpKey)
+	bump.AddOutput(&transaction.TransactionOutput{Satoshis: 3_600, LockingScript: lock})
+	if err := settle.SignWalletInputs(bump, r.payee, in, pubs); err != nil {
+		t.Fatal(err)
+	}
+	for _, tx := range []*transaction.Transaction{ret, bump} {
+		if _, err := r.client.Submit(ctx, tx.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.client.Mine(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	change := station.TokenRef{Txid: bump.TxID().String(), Vout: 0, KeyID: bumpID, Payer: tok.Payer, Sat: 3_600, Kind: "credit"}
+	to, _ := settle.P2PKH(r.payee.IdentityKey())
+	res, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{change}, To: to, FeePerKB: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Sent || res.Inputs != 1 || res.InSat != 3_600 || res.Swept[0] != change.Txid+":0" {
+		t.Fatalf("sweep %+v", res)
+	}
+}

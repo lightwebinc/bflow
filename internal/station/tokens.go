@@ -2,6 +2,7 @@ package station
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
@@ -13,7 +14,10 @@ import (
 // under KeyID with Payer (the paying party's identity key) as counterparty.
 // It names the token only; the sweeper checks the lock before it spends. A
 // "credit" ref is the payee's change of a credit refund (R308), output 1, a
-// plain P2PKH to its "<channel_id> credit <leg>" key.
+// plain P2PKH to its "<channel_id> credit <leg>" key, or of an owed return,
+// to its "<channel_id> credit-owed-change <leg> <n>" key (output 1), or
+// output 0 of the child that bumped it, to its "<channel_id>
+// credit-owed-bump <leg> <n>" key.
 type TokenRef struct {
 	Channel string // the channel the state file is of
 	Txid    string
@@ -107,16 +111,27 @@ func Tokens(path string) ([]TokenRef, error) {
 				refunding = true
 			}
 		}
+		// A lapsed owed return (not mined maxReturnWaitBlocks after it went
+		// to the chain) holds only what it spends: it may still be mined.
+		stuck := map[string]bool{}
 		for _, o := range sf.Snap.Owed {
-			if !o.Announced {
+			switch {
+			case !o.Announced && o.Lapsed:
+				for _, in := range o.Inputs {
+					stuck[in] = true
+				}
+				for _, c := range o.Coins {
+					stuck[c] = true
+				}
+			case !o.Announced:
 				refunding = true
-				continue
-			}
-			for _, in := range o.Inputs {
-				refunded[in] = true
-			}
-			for _, c := range o.Coins {
-				spentCoin[c] = true
+			default:
+				for _, in := range o.Inputs {
+					refunded[in] = true
+				}
+				for _, c := range o.Coins {
+					spentCoin[c] = true
+				}
 			}
 		}
 		for _, st := range sf.Snap.Settlements {
@@ -131,6 +146,8 @@ func Tokens(path string) ([]TokenRef, error) {
 			switch {
 			case refunding:
 				r.Held = "a credit refund or owed credit return that may spend it is not on chain yet"
+			case stuck[st.Txid]:
+				r.Held = "a lapsed owed credit return that spends it may still be mined"
 			case owed && (st.Cumulative > sf.Snap.FloorSat || st.Seq == settle.SeqClose) && !refunded[st.Txid]:
 				r.Held = "prepaid credit is still owed back to the payer and this token may hold it"
 			case !sf.Snap.Closed && st.Seq != settle.SeqClose && st.Cumulative > sf.Snap.FloorSat && !refunded[st.Txid] && st.Leg > reckoned:
@@ -140,14 +157,17 @@ func Tokens(path string) ([]TokenRef, error) {
 			}
 			out = append(out, r)
 		}
-		change := func(txid, keyID string, sat uint64) {
-			if spentCoin[txid+":1"] {
+		change := func(txid string, vout uint32, keyID string, sat uint64) {
+			op := txid + ":" + strconv.FormatUint(uint64(vout), 10)
+			if spentCoin[op] {
 				return
 			}
-			r := TokenRef{Channel: ch.String(), Txid: txid, Vout: 1, Payer: c.Parties.Payer.IdentityKey, Sat: sat, Kind: "credit", KeyID: keyID}
+			r := TokenRef{Channel: ch.String(), Txid: txid, Vout: vout, Payer: c.Parties.Payer.IdentityKey, Sat: sat, Kind: "credit", KeyID: keyID}
 			switch {
 			case refunding:
 				r.Held = "an owed credit return that may spend it is not on chain yet"
+			case stuck[op]:
+				r.Held = "a lapsed owed credit return that spends it may still be mined"
 			case owed:
 				r.Held = "prepaid credit is still owed back to the payer and an owed return may spend it"
 			}
@@ -155,12 +175,18 @@ func Tokens(path string) ([]TokenRef, error) {
 		}
 		for _, cr := range sf.Snap.Credits {
 			if cr.Sent && cr.Txid != "" && cr.ChangeSat > 0 {
-				change(cr.Txid, keys.CreditKeyID(ch, cr.Leg), cr.ChangeSat)
+				change(cr.Txid, 1, keys.CreditKeyID(ch, cr.Leg), cr.ChangeSat)
 			}
 		}
 		for _, o := range sf.Snap.Owed {
-			if o.Announced && o.ChangeSat > 0 {
-				change(o.Txid, keys.CreditOwedChangeKeyID(ch, o.Leg, o.N), o.ChangeSat)
+			// The change of an owed return: its output 1, or its bump's
+			// output 0 once mined; none to list while the bump is not.
+			if txid, vout, ok := o.changeCoin(); ok {
+				sat := o.ChangeSat
+				if vout == 0 {
+					sat = o.Bump.Sat
+				}
+				change(txid, vout, o.changeKeyID(ch, vout), sat)
 			}
 		}
 	case contract.RolePayer:

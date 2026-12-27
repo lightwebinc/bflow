@@ -149,6 +149,7 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	minConf := max(p.MinConf, 1)
 	tx := transaction.NewTransaction()
 	var ins []settle.WalletInput
+	var credit []bool
 	idx := []int{}
 	seen := map[string]bool{}
 	var heldSat, held uint64
@@ -227,7 +228,7 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 		}
 		res.InSat += sat
 		seen[at] = true
-		ins, idx = append(ins, in), append(idx, i)
+		ins, idx, credit = append(ins, in), append(idx, i), append(credit, t.Kind == "credit")
 		res.Swept = append(res.Swept, at)
 	}
 	res.Inputs = len(ins)
@@ -253,7 +254,7 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	// The fee is on the signed size; a signature is at most 73 bytes with
 	// its sighash byte, so sign once for the size, then again at the fee.
 	for range 2 {
-		if err := sign(tx, p.Deriver, ins, idx); err != nil {
+		if err := sign(tx, p.Deriver, ins, idx, credit); err != nil {
 			return Result{}, err
 		}
 		size := uint64(len(tx.Bytes())) + uint64(len(ins)) // a DER signature can grow by a byte
@@ -270,7 +271,7 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 		res.OutSat = res.InSat - res.FeeSat
 		tx.Outputs[0].Satoshis = res.OutSat
 	}
-	if err := sign(tx, p.Deriver, ins, idx); err != nil {
+	if err := sign(tx, p.Deriver, ins, idx, credit); err != nil {
 		return Result{}, err
 	}
 	res.Raw, res.Txid = tx.Bytes(), tx.TxID().String()
@@ -293,9 +294,12 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	return res, nil
 }
 
-func sign(tx *transaction.Transaction, d keys.Deriver, ins []settle.WalletInput, idx []int) error {
+// sign signs the inputs: a credit change (credit[k]: output 1 of a credit
+// refund or owed return, or output 0 of an owed return's bump) as P2PKH,
+// a token by its PushDrop lock.
+func sign(tx *transaction.Transaction, d keys.Deriver, ins []settle.WalletInput, idx []int, credit []bool) error {
 	for k, in := range ins {
-		if in.Vout != 0 {
+		if credit[k] {
 			if err := signCreditInput(tx, d, idx[k], in); err != nil {
 				return err
 			}

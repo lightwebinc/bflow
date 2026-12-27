@@ -196,6 +196,7 @@ func TestKeyIDs(t *testing.T) {
 		CreditRefundKeyID(c, 3):        h + " credit-refund 3",
 		CreditOwedKeyID(c, 3, 1):       h + " credit-owed 3 1",
 		CreditOwedChangeKeyID(c, 3, 2): h + " credit-owed-change 3 2",
+		CreditOwedBumpKeyID(c, 3, 2):   h + " credit-owed-bump 3 2",
 		LaneKeyID(c):                   h + " lane",
 		CloseKeyID(c):                  h + " close",
 		NetKeyID(c, 1):                 h + " net 1",
@@ -314,7 +315,7 @@ func TestNetKeyDistinct(t *testing.T) {
 		ids[FundKeyID(c, i)], ids[ChangeKeyID(c, i)], ids[RefundKeyID(c, i)] = true, true, true
 		ids[CreditKeyID(c, i)], ids[CreditRefundKeyID(c, i)] = true, true
 		for n := uint32(1); n <= 4; n++ {
-			ids[CreditOwedKeyID(c, i, n)], ids[CreditOwedChangeKeyID(c, i, n)] = true, true
+			ids[CreditOwedKeyID(c, i, n)], ids[CreditOwedChangeKeyID(c, i, n)], ids[CreditOwedBumpKeyID(c, i, n)] = true, true, true
 		}
 	}
 	seen := map[string]bool{}

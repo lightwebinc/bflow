@@ -302,9 +302,11 @@ type Config struct {
 	WalletBudgetSat uint64
 	// ClearWalletHold, when set, is the key id of the wallet hold in the
 	// state file that Restore is to drop (an operator has looked into the
-	// payment that may exist at that key). Restore refuses a value that is
-	// not the key id of the hold on file, and refuses it when there is no
-	// hold. The amount asked so far stays counted.
+	// payment that may exist at that key). A payer's Restore refuses a value
+	// that is not the key id of the hold on file, and refuses it when there
+	// is no hold; a payee server's (NewServer) clears it in the one channel
+	// that holds it and refuses a key id no channel holds. The amount asked
+	// so far stays counted.
 	ClearWalletHold string
 	StatePath       string // "" keeps state in memory only
 	Now             func() time.Time
@@ -340,6 +342,9 @@ type Station struct {
 	mu   sync.Mutex
 	cfg  Config
 	role contract.Role
+	// holdCleared: a payee's Restore cleared the wallet hold
+	// Config.ClearWalletHold names.
+	holdCleared bool
 
 	c     *contract.Contract
 	cb    []byte
@@ -835,6 +840,19 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 		s.rememberLocked(r.Coin)
 	}
 	if s.role == contract.RolePayee {
+		// A payee server restores every channel with the same config: the
+		// hold to clear is the one channel's whose hold it names (a wallet
+		// key id is the channel's own); NewServer refuses a name no
+		// channel holds.
+		if h := s.snap.Wallet.Hold; h != nil {
+			if cfg.ClearWalletHold != "" && h.KeyID == cfg.ClearWalletHold {
+				s.logLocked("wallet_hold_cleared", "hold cleared by the operator: %d sat asked at %s to key id %q (%s); %d sat stay counted against the budget", h.Sat, h.At, h.KeyID, h.Why, s.snap.Wallet.AskedSat)
+				s.snap.Wallet.Hold = nil
+				s.holdCleared = true
+			} else {
+				s.logLocked("wallet_held", "the wallet is not asked for owed credit returns: %d sat asked at %s to key id %q may have been paid (%s); look into it, then restart once with -wallet-clear-hold %s", h.Sat, h.At, h.KeyID, h.Why, h.KeyID)
+			}
+		}
 		s.recordWalletLocked() // the record on file
 	}
 	if s.role == contract.RolePayer {

@@ -389,7 +389,7 @@ func (s *Station) reckonOwedLocked(leg uint32) {
 	}
 	for i := range s.snap.Credits {
 		e := &s.snap.Credits[i]
-		if e.Leg >= leg || e.OwedSat == 0 || s.owedInFlightLocked(e.Leg) {
+		if e.Leg >= leg || e.OwedSat == 0 || s.owedPendingLocked(e.Leg) {
 			continue
 		}
 		s.logLocked("credit", "leg %d: the %d sat of credit owed back is reckoned with leg %d's settlement", e.Leg, e.OwedSat, leg)

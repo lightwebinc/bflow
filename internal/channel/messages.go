@@ -116,11 +116,16 @@ type LegSettled struct {
 // payer's "<channel_id> credit-owed <leg> <n>" key. The payee sends it only
 // once that transaction is mined to the contract's confirmation depth, and
 // again on every new connection; the transaction on chain is what counts.
+// Late: the return was mined only after the payee counter-signed the next
+// leg on the old base (it waited past its bound, R308): the payee keeps
+// the leg's net where it is and bears the return itself, and the payer
+// does the same.
 type CreditReturned struct {
 	Leg        uint32
 	N          uint32
 	RefundTxid chainhash.Hash
 	RefundSat  uint64
+	Late       bool
 }
 
 // NetSettlement is NET_SETTLEMENT {period, beef}: period's net

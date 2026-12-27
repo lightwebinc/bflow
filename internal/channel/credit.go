@@ -233,8 +233,10 @@ func (p *Payer) checkReturnTx(ctx context.Context, txid chainhash.Hash, beef []b
 // The leg then ends refund_sat lower, and so does the base of the leg after
 // it, which must hold no commitment the payer signed (the payee opens no
 // next leg while a return of this one is not announced, and the payer signs
-// none on it while a CREDIT_RETURNED waits for the chain). The caller keeps
-// each txid once.
+// none on it while a CREDIT_RETURNED waits for the chain). A late return
+// (m.Late: mined only after the payee counter-signed the next leg on the
+// old base) is verified the same way and moves nothing: the payee bears
+// it. The caller keeps each txid once.
 func (p *Payer) CreditReturned(ctx context.Context, m *CreditReturned, beef []byte, tracker chaintracker.ChainTracker) error {
 	if m == nil || m.N == 0 {
 		return fmt.Errorf("%w: no return", ErrSettlement)
@@ -249,7 +251,7 @@ func (p *Payer) CreditReturned(ctx context.Context, m *CreditReturned, beef []by
 		return fmt.Errorf("%w: %d sat returned on leg %d, which ends at %d", ErrSettlement, m.RefundSat, m.Leg, l.baseAfter)
 	}
 	next := p.legs[m.Leg+1]
-	if next != nil && next.signed {
+	if next != nil && next.signed && !m.Late {
 		return fmt.Errorf("%w: leg %d holds commitments signed on the old base", ErrState, m.Leg+1)
 	}
 	key, err := keys.PayerOwedKey(p.d, p.t.Payee, p.t.Channel, m.Leg, m.N)
@@ -258,6 +260,11 @@ func (p *Payer) CreditReturned(ctx context.Context, m *CreditReturned, beef []by
 	}
 	if err := p.checkReturnTx(ctx, m.RefundTxid, beef, tracker, key, m.RefundSat, "owed credit return", false); err != nil {
 		return err
+	}
+	if m.Late {
+		// Mined after the payee counter-signed the next leg on the old
+		// base: the net stays where both sides have it.
+		return nil
 	}
 	l.baseAfter -= m.RefundSat
 	if next != nil && next.funded && p.active == m.Leg+1 {

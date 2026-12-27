@@ -283,7 +283,8 @@ refund (`refund_txid`, `refund_sat`, see
 as owed on a settled leg (under [Prepaid credit](#prepaid-credit)); the
 payee sends it only once that return is mined to `confirmation_depth`, and
 again whenever the payer reconnects; like `LEG_SETTLED` it carries no
-BEEF.
+BEEF. `late: true` says the return was mined only after the payee
+counter-signed the next leg on the old base: neither side moves its net.
 
 ## Contract
 
@@ -670,26 +671,32 @@ in owed returns, as many as it takes:
 | Inputs | any coin of the payee's: settlement and close output 0 tokens first, then its own credit change, then a coin from its wallet (`bflow-payee -wallet`, the lab faucet on the lab chain) for what they do not cover; the payee pays the fee, change to `"<channel_id> credit-owed-change <leg> <n>"` |
 | Part returns | with too little to return it all, a part now (never leaving less than 20 sat owed); the next return, its own n, sends the rest |
 | Sent | on file first; broadcast every step until the chain has it to `confirmation_depth` (an evicted return goes back in) |
-| Announced | only then does the payee move the leg's net down by it (journaled), lower the owed amount and send `CREDIT_RETURNED`, again on every connection |
-| Next leg | while a return of a leg is built and not announced, the payee counter-signs no `CHANNEL_OPEN` of the next leg (its base would move); the payer sends it again |
+| Bump | not mined 6 blocks after it went to the chain, it is bumped once: a child spends its change (output 1) to the payee's `"<channel_id> credit-owed-bump <leg> <n>"` key, its fee raising the pair to 1000 sat/kB (the credit fee cap), at most the change above 20 sat; on file first, sent with the return until mined; the child's output 0 is then the payee's change. No change, or too little to raise the rate: not bumped |
+| Announced | only once mined to depth does the payee move the leg's net down by it (journaled), lower the owed amount and send `CREDIT_RETURNED`, again on every connection |
+| Next leg | while a return of a leg is built and not announced, the payee counter-signs no `CHANNEL_OPEN` of the next leg (its base would move); the payer sends it again. Deferred at most 144 blocks after the return went to the chain, and never until the open's refund lock time is within the payee's minimum refund window plus one block of the tip (the open could then never be taken) |
+| Lapsed | not mined 144 blocks after it went to the chain: the next leg's `CHANNEL_OPEN` is no longer deferred for it and the operator may write the credit off; it is still sent until mined, and its own inputs stay held from the sweep |
+| Late | mined only after the payee counter-signed the next leg (on the old base): the payee moves no net and bears the return; `CREDIT_RETURNED` says `late: true`, and the payer moves nothing either. A write-off it covered is taken back. No credit is kept |
 | Refused | a return the chain refuses is dropped (no net moved) and built again, its own n, without the inputs the chain shows spent elsewhere (all of them, with no view of spends); a wallet coin among them is given up |
 | Bounds | at most one build per step; the wallet is asked for at most 4 coins per credit; with no input left and no wallet the credit stays owed, logged, an audit finding, its tokens and the payee's credit change held from the sweep |
 | Dust | owed below 20 sat is recorded (`dust_sat`), not returned |
-| Write-off | only the operator writes owed credit off (`bflow-claim -write-off-owed <leg> -why ...`): recorded as not returned (`unreturned_sat`), still an audit finding; refused while a return of the leg is on its way |
+| Write-off | only the operator writes owed credit off (`bflow-claim -write-off-owed <leg> -why ...`): recorded as not returned (`unreturned_sat`), still an audit finding; refused while a return of the leg is on its way and not lapsed |
 
 The payer verifies a `CREDIT_RETURNED` on its own chain: SPV to depth, the
 leg settled, `refund_sat` at most what the leg ends at, and exactly
 `refund_sat` paid to that leg's credit-owed key of that n (any inputs). It
 takes each txid once, journals the return, lowers the leg's net, the next
-leg's base and its `credit_short` by it. A return above the shortfall it
-recorded is taken and logged (`credit_return_above_short`, evidence only).
-While a return waits for its chain, the payer signs no commitment on a next
-leg that holds none yet; it drops a return its chain has not proven in 144
-blocks (the payee names it again on the next connection). A
+leg's base and its `credit_short` by it; a late one (`late: true`) lowers
+only `credit_short` (logged `credit_returned_late`). A return above the
+shortfall it recorded is taken and logged (`credit_return_above_short`,
+evidence only). While a return (not late) waits for its chain, the payer
+signs no commitment on a next leg that holds none yet, and keeps asking
+for it however long that takes (the payee sent it only once mined to
+depth); any other return its chain has not proven in 144 blocks is dropped
+(the payee names it again on the next connection). A
 `CREDIT_RETURNED` for a leg it has not seen settled is kept only while that
 leg's `LEG_SETTLED` is pending; otherwise it is dropped. The on-chain return
 is what counts; the message only names it. A verify-only agent mirrors the
-payee's move once per return.
+payee's move once per return (a late one moves nothing).
 
 The payer verifies the refund by SPV to `confirmation_depth`, checks that
 each input is output 0 of a settlement of this channel it has verified,
@@ -727,9 +734,10 @@ token is held from the sweep only until a credit is reckoned on a later leg
 (returned in full, or recorded as not sendable); a credit recorded as still
 owed reckons nothing until an owed return pays it. `bflow-sweep` holds such
 a token, and the payee's credit change, while credit is owed; every token
-of the channel while a credit refund or owed return is not yet on chain;
-and sweeps the payee's credit change (output 1 of either) with the tokens
-otherwise.
+of the channel while a credit refund or owed return is not yet on chain
+(a lapsed owed return: only what it spends); and sweeps the payee's credit
+change (output 1 of either, or output 0 of an owed return's bump once
+mined) with the tokens otherwise.
 
 **Ban budget.** A refusal counts against the channel only when the envelope
 verifies under the payer's identity; otherwise it is charged to the

@@ -118,6 +118,13 @@ func CreditOwedChangeKeyID(c ChannelID, leg, n uint32) string {
 	return c.String() + " credit-owed-change " + strconv.FormatUint(uint64(leg), 10) + " " + strconv.FormatUint(uint64(n), 10)
 }
 
+// CreditOwedBumpKeyID is "<channel_id> credit-owed-bump <leg> <n>": the
+// payee's key for output 0 of the child that bumps the n-th owed credit
+// return of leg (it spends that return's change).
+func CreditOwedBumpKeyID(c ChannelID, leg, n uint32) string {
+	return c.String() + " credit-owed-bump " + strconv.FormatUint(uint64(leg), 10) + " " + strconv.FormatUint(uint64(n), 10)
+}
+
 // PayerOwedKey is the payer's own key for the n-th owed credit return of
 // leg (CreditOwedKeyID).
 func PayerOwedKey(payer Deriver, payee *ec.PublicKey, c ChannelID, leg, n uint32) (*ec.PublicKey, error) {

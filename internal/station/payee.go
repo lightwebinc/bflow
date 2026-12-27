@@ -144,6 +144,10 @@ func NewServer(ctx context.Context, cfg Config, stateDir string) (*Server, error
 	rc.Evict = true
 	sv.replay = lane.NewReplay(rc)
 	if stateDir == "" {
+		if cfg.ClearWalletHold != "" {
+			cancel()
+			return nil, fmt.Errorf("%w: a wallet hold is to be cleared (key id %q) and there is no state directory", ErrConfig, cfg.ClearWalletHold)
+		}
 		return sv, nil
 	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
@@ -155,6 +159,7 @@ func NewServer(ctx context.Context, cfg Config, stateDir string) (*Server, error
 		cancel()
 		return nil, err
 	}
+	cleared := false
 	for _, e := range ents {
 		name := e.Name()
 		if e.IsDir() || !strings.HasSuffix(name, ".json") || len(name) != 64+5 {
@@ -164,12 +169,27 @@ func NewServer(ctx context.Context, cfg Config, stateDir string) (*Server, error
 		c.StatePath = filepath.Join(stateDir, name)
 		st, err := Restore(ctx, c)
 		if err != nil {
+			if cfg.ClearWalletHold != "" && holdsWalletHold(c.StatePath, cfg.ClearWalletHold) {
+				cleared = true // cleared when its restore is retried
+			}
 			sv.restoreFailed(name[:64], c.StatePath, err)
 			continue
 		}
+		cleared = cleared || st.holdCleared
 		sv.install(st)
 	}
+	if cfg.ClearWalletHold != "" && !cleared {
+		cancel()
+		return nil, fmt.Errorf("%w: a wallet hold is to be cleared (key id %q) and no channel's state file holds it", ErrConfig, cfg.ClearWalletHold)
+	}
 	return sv, nil
+}
+
+// holdsWalletHold reports whether the state file at path holds a wallet
+// hold at keyID.
+func holdsWalletHold(path, keyID string) bool {
+	sf, err := readState(path)
+	return err == nil && sf.Snap.Wallet.Hold != nil && sf.Snap.Wallet.Hold.KeyID == keyID
 }
 
 // install registers a restored station.
@@ -763,19 +783,26 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 		}
 		return
 	}
-	if o.Leg > 1 && s.owedInFlightLocked(o.Leg-1) {
-		// A return of credit owed on the leg before is built and not yet
-		// announced: once mined it moves that leg's net, this leg's base
-		// (R308). The payer resends CHANNEL_OPEN.
-		s.logOnceLocked(fmt.Sprintf("open owed %d", o.Leg), "open_deferred", "leg %d: an owed credit return of leg %d is not announced yet; the refund is counter-signed once it is", o.Leg, o.Leg-1)
-		return
-	}
 	h, ok := s.heightOKLocked(ctx)
 	if !ok {
 		// Never counter-sign a refund against an unknown tip: its lock time
 		// may already be final. The payer resends CHANNEL_OPEN.
 		s.logLocked("open_deferred", "leg %d: chain tip unknown, refund not counter-signed yet", o.Leg)
 		return
+	}
+	if o.Leg > 1 && s.owedInFlightLocked(o.Leg-1) {
+		// A return of credit owed on the leg before is built and not yet
+		// announced: once mined it moves that leg's net, this leg's base
+		// (R308). The payer resends CHANNEL_OPEN. Deferred at most until
+		// the return lapses, and never until the open's refund lock time
+		// is too near the tip to be counter-signed: the payer could not
+		// open the leg at all. Counter-signed then, on the old base, a
+		// return mined later is late (the payee bears it).
+		if uint64(o.RefundLockTime) > uint64(h)+uint64(s.payee.MinRefundBlocks())+1 {
+			s.logOnceLocked(fmt.Sprintf("open owed %d", o.Leg), "open_deferred", "leg %d: an owed credit return of leg %d is not announced yet; the refund is counter-signed once it is", o.Leg, o.Leg-1)
+			return
+		}
+		s.logLocked("open_undeferred", "leg %d: an owed credit return of leg %d is not announced yet, and the open's refund lock time %d is near the tip %d: counter-signed now, on the old base", o.Leg, o.Leg-1, o.RefundLockTime, h)
 	}
 	ack, err := s.payee.AckOpen(o, h)
 	if err != nil {

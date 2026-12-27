@@ -463,8 +463,15 @@ func (a *Agent) onEnvLocked(ctx context.Context, data []byte) {
 		// Owed credit returned later (R308): the payee sends it only once
 		// the return is mined to depth, when it moves its own net, and
 		// never while a next leg is open; the agent mirrors that move once
-		// per return (it is sent again on every connection).
+		// per return (it is sent again on every connection). A late one
+		// moves nothing.
 		if a.returned[m.RefundTxid] {
+			return
+		}
+		if m.Late {
+			// Mined after the next leg opened on the old base: the payee
+			// moved nothing, and neither does the agent.
+			a.returned[m.RefundTxid] = true
 			return
 		}
 		if _, ok := a.payee.FundingTxid(m.Leg + 1); ok {

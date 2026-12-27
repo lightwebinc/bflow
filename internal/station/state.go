@@ -47,9 +47,16 @@ const (
 	// the credit stays owed, an audit finding, until an operator acts).
 	maxCreditRebuilds = 4
 	// maxReturnWaitBlocks bounds how many blocks a payer holds a
-	// CREDIT_RETURNED its chain does not prove yet; the payee sends it
-	// again on the next connection.
+	// CREDIT_RETURNED its chain does not prove yet when it holds no
+	// commitment for it (the payee sends it again on the next connection),
+	// and how many blocks after it went to the chain a payee's owed return
+	// not yet mined defers the next leg's CHANNEL_OPEN and an operator's
+	// write-off (OwedReturn.Lapsed).
 	maxReturnWaitBlocks = 144
+	// owedBumpBlocks is how many blocks after it went to the chain an owed
+	// return not yet mined is bumped, once, by a child spending its change
+	// (OwedReturn.Bump).
+	owedBumpBlocks = 6
 	// maxCreditWaitSteps bounds how many steps the close's credit refund
 	// waits for a token that cannot be read; past it the close is
 	// announced and that credit is recorded as owed, for the owed return.
@@ -525,12 +532,44 @@ type OwedReturn struct {
 	At         string `json:"at"`
 	// Rec is the index of the credit record (Credits) it returns.
 	Rec int `json:"rec"`
+	// BuiltHeight is the tip when it was built; FeeSat its fee.
+	BuiltHeight uint32 `json:"built_height,omitempty"`
+	FeeSat      uint64 `json:"fee_sat,omitempty"`
+	// Bump is the child that pays for it, from its change, at a higher
+	// fee rate: built once, owedBumpBlocks after it went to the chain
+	// unmined.
+	Bump *OwedBump `json:"bump,omitempty"`
+	// Lapsed: not mined maxReturnWaitBlocks after it went to the chain.
+	// It no longer defers the next leg's CHANNEL_OPEN or a write-off, and
+	// is still sent until mined.
+	Lapsed bool `json:"lapsed,omitempty"`
+	// Late: mined only after the payee counter-signed the next leg on the
+	// old base. The leg's net was not moved for it: the payee bore it.
+	Late bool `json:"late,omitempty"`
+}
+
+// OwedBump is a child-pays-for-parent of an owed return: it spends the
+// return's change (output 1, the payee's "<channel_id> credit-owed-change
+// <leg> <n>" key) to output 0 at its "<channel_id> credit-owed-bump <leg>
+// <n>" key, its fee raising the pair's rate to channel.MaxCreditFeePerKB.
+// Sent until mined to depth (Mined); then output 0 is the payee's change
+// in place of the return's output 1.
+type OwedBump struct {
+	Txid   string `json:"txid"`
+	Sat    uint64 `json:"sat"`
+	FeeSat uint64 `json:"fee_sat"`
+	Raw    string `json:"raw,omitempty"`
+	Mined  bool   `json:"mined,omitempty"`
+	// Dropped: the chain refused it for good; the return's output 1 is
+	// the change again.
+	Dropped bool `json:"dropped,omitempty"`
 }
 
 // pendingReturn is a CREDIT_RETURNED the payer waits on (its transaction
 // not yet proven to depth on its own chain), with the tip it was first
 // held at: it is dropped maxReturnWaitBlocks later (the payee sends it
-// again on the next connection).
+// again on the next connection), unless it holds the payer's commitments
+// (returnHoldsLocked): then it is kept and asked for until proven.
 type pendingReturn struct {
 	Body   json.RawMessage `json:"body"`
 	Height uint32          `json:"height"`

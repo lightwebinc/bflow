@@ -2,6 +2,7 @@ package channel
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -404,6 +405,19 @@ func TestCreditReturnedChecks(t *testing.T) {
 	if err := ret(c, big, 3, 4_501, c.mined(big)); !errors.Is(err, ErrSettlement) {
 		t.Fatalf("above the leg's end: %v", err)
 	}
+	// A late return (mined after the next leg opened on the old base) is
+	// verified the same way and moves nothing.
+	late := owed(c, c.owedKey(3), 500, true)
+	lb := c.mined(late)
+	if err := c.payer.CreditReturned(c.ctx, &CreditReturned{Leg: 1, N: 3, RefundTxid: *late.TxID(), RefundSat: 501, Late: true}, lb, c.chain.Tracker()); !errors.Is(err, ErrSettlement) {
+		t.Fatalf("late, amount named long: %v", err)
+	}
+	if err := c.payer.CreditReturned(c.ctx, &CreditReturned{Leg: 1, N: 3, RefundTxid: *late.TxID(), RefundSat: 500, Late: true}, lb, c.chain.Tracker()); err != nil {
+		t.Fatalf("late: %v", err)
+	}
+	if got := c.payerL.baseAfter; got != 4_500 {
+		t.Fatalf("a late return moved leg 1 to %d", got)
+	}
 
 	// The credit refund key, not the credit-owed key.
 	c2 := newCreditLab(t)
@@ -426,8 +440,15 @@ func TestCreditReturnedWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := DecodeCreditReturned(b)
-	if err != nil || *got != *m {
-		t.Fatalf("round trip: %+v %v", got, err)
+	if err != nil || *got != *m || strings.Contains(string(b), "late") {
+		t.Fatalf("round trip: %+v %v (%s)", got, err, b)
+	}
+	m.Late = true
+	if b, err = m.Encode(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = DecodeCreditReturned(b); err != nil || *got != *m {
+		t.Fatalf("late round trip: %+v %v", got, err)
 	}
 	for name, w := range map[string]creditReturnedWire{
 		"leg 0":      {Leg: 0, N: 1, RefundTxid: chainhash.Hash{3}.String(), RefundSat: 700},

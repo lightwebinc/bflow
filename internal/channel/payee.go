@@ -243,6 +243,11 @@ func NewPayee(c *contract.Contract, ks KeySource, signer keys.Deriver, pol Payee
 // Terms returns the channel's terms.
 func (p *Payee) Terms() Terms { return p.t }
 
+// MinRefundBlocks is how far above the tip a CHANNEL_OPEN's refund lock
+// time must be for AckOpen to take it (PayeePolicy.MinRefundBlocks with
+// its default).
+func (p *Payee) MinRefundBlocks() uint32 { return p.pol.MinRefundBlocks }
+
 // AckOpen checks CHANNEL_OPEN at lab height and counter-signs the refund
 // (design 3.3 step 3): the contract, the leg number, the deposit and fee, a
 // height lock time far enough ahead, and a refund byte-identical to the one
