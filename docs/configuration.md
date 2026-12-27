@@ -108,7 +108,7 @@ refunds, closes.
 | `-refund-blocks` | `144` | LABELED EXAMPLE: refund lock time above the tip, in blocks; `0` means the default. The payee refuses fewer than the larger of 6 and `confirmation_depth` + 3 |
 | `-reanchor` | off | settle by cooperative re-anchor: when the payee asks to settle, the rest of the leg's deposit becomes the next leg inside the settlement itself, with no new coin and no wait for a block. A re-anchor the payee does not take within 30 seconds, one that would leave less than a settlement fee plus the roll margin, or one that would carry more than `-reanchor-cap`, falls back to a newly funded leg. Off by default because what a re-anchor carries on can be held up by a payee that signs the settlement twice ([protocol.md](protocol.md#what-a-re-anchor-puts-at-risk)) |
 | `-reanchor-cap` | `10` | with `-reanchor`: the most a re-anchor may carry into the next leg, as a percentage of `-deposit`, 1 to 100. Above it the leg is settled and a new leg is funded. With the default the payer re-anchors only when at most 10% of `-deposit` would be carried on. The remainder must also cover a settlement fee plus the roll margin (twice `prepay_cap_sat`), so with a deposit below about 20 times `prepay_cap_sat` nothing passes both tests at the default and every settlement funds a new leg |
-| `-close-after` | `0` (never) | close the channel this long after start. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain. A 1BSV channel-mode consumer is opted out first: close only after the boundary the broker returns for the opt-out has passed. A channel closed while its consumer is still in channel mode is served as `dropped`/`closed` by the edge agent, so delivery to the consumer is refused until the opt-out takes effect (up to two periods) |
+| `-close-after` | `0` (never) | close the channel this long after start. The close pays the final settled floor (or, with nothing owed above the leg's base, the 21 sat close token); prepaid credit above it is not paid, and credit an earlier roll carried is returned by the payee. A close the payee refuses as not final (`close_not_final`: it has reconciled a later period) is signed again over that period. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain. A 1BSV channel-mode consumer is opted out first: close only after the boundary the broker returns for the opt-out has passed. A channel closed while its consumer is still in channel mode is served as `dropped`/`closed` by the edge agent, so delivery to the consumer is refused until the opt-out takes effect (up to two periods) |
 | `-accept-counter-schedule` | none | take a counter-proposal that only switches to this rate-schedule ref; repeatable. Without it the payer refuses any counter that changes pricing, segments or enforcement, and never takes one that changes the channel, the parties or the arrangement |
 | `-lab-mine` | `true` | LAB ONLY: as on the payee |
 | `-payee-lag` | `-1` (auto) | whole periods after its end the payee's summary for a period is expected (its `-meter-lag`); until then an own summary waiting for it holds no commitment and is not sent again. `-1`: `1` with a `usage-tee` meter, else `0`. With a `usage-tee` meter it must be at least `1` (`0` stops the command), and the payer holds each period's close until the payee's summary for it is in or overdue (this lag, `-payee-settle-delay`, the grace and 5 s, on a link up 5 s), then caps its own volume of each subject the payee marks off the channel (`off_channel`) at the payee's (the rise of its signed cumulatives); a mark that comes later is taken back at the next close. Its own counter stamps every period: only the edge's records tell the periods off the channel ([architecture.md](architecture.md)) |
@@ -119,7 +119,9 @@ Fixed in code (labeled examples, `station.Policy`): settle fee 300,
 refund fee 200 and funding fee 100 satoshis, headroom of
 `lookahead_periods` + 2 periods of recent spend within `prepay_cap_sat`
 (the opening commitment, before any period is reconciled, is the whole
-`prepay_cap_sat`),
+`prepay_cap_sat`: prepaid credit, never payment), a credit refund fee rate
+of 100 sat/kB (`CreditFeePerKB`, paid from the payee's share; a refund
+below 20 sat after it is recorded and logged as `credit_unsent`, not sent),
 and a period grace of 2 s. Under `net-settle` the net payer pays the settle
 fee on each net transaction and asks its wallet for three fees more than the
 net (room for two replacements on the same coin, each with a higher fee).
@@ -158,9 +160,14 @@ been found past the ring.
 
 ## bflow-claim
 
-Claims a channel for the payee: completes the best commitment the payee
-holds on the open leg, writes it to the state file, broadcasts it, and waits
-until the chain proves it to the contract's `confirmation_depth`. Use it when
+Claims a channel for the payee: completes the smallest commitment the payee
+holds on the open leg that covers the settled floor (the latest reconciled
+period, rated), writes it to the state file, broadcasts it with a credit
+refund that returns what it pays above the floor to the payer's
+`"<channel_id> refund <leg>"` key, and waits until the chain proves it to
+the contract's `confirmation_depth`. Commitments are the settled floor plus
+prepaid credit: settlement pays the floor, unused credit returns to the
+payer ([protocol.md](protocol.md#close)). Use it when
 a payer is gone and its channel should be settled now. Stop `bflow-payee`
 first: one process at a time owns a state file, and the claim is refused
 (exit `2`) while the payee daemon holds its state directory. Running it
@@ -310,10 +317,16 @@ Collects the settlement commitment tokens a station's state files record
 as paid to it into its wallet (lab chain only): one transaction spends
 every token still unspent to one P2PKH output, the total less the fee.
 Each `-state` is a payee's channel file (its commitments, re-anchors and
-close, each output 0 at `"<channel_id> <seq>"` or `"<channel_id> close"`)
+close, each output 0 at `"<channel_id> <seq>"` or `"<channel_id> close"`,
+and the payee's change of each credit refund, output 1 at
+`"<channel_id> credit <leg>"`)
 or a net-settle payer half (the periods the neighbor paid, output 0 at
 `"<paid half's channel_id> net <period>"`). State files are read, never
-written, so the daemons may keep running. A payer half keeps the periods
+written, so the daemons may keep running. While a channel is open, a
+settlement token above the settled floor (a roll settles at the best, and
+the close returns that credit from the token) is held and reported as a
+skip, as are all of a channel's tokens while a credit refund is not yet on
+chain. A payer half keeps the periods
 the neighbor paid after they leave its recent final periods
 (`net_tokens`, the latest 4096), so a sweep missed for a while loses none.
 
@@ -441,7 +454,8 @@ What differs from the lab chain while running:
 - Coin the channel leaves over is not returned to the wallet. It stays at
   keys derived from the payer's identity key: funding change at key id
   `bflow wallet <random> change`, settlement change at
-  `<channel_id> change <leg>`, a refund at `<channel_id> refund <leg>`. The
+  `<channel_id> change <leg>`, a refund at `<channel_id> refund <leg>` (also
+  where the payee returns unused prepaid credit). The
   payer logs each wallet payment with its key id. The payee's income is at
   its settlement and close keys. Keep the key files: they are the only way
   to that coin.

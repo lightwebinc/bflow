@@ -72,7 +72,7 @@ configuration. bflow: one set of packages; the contract's
 
 | Principle | How bflow holds it |
 | --- | --- |
-| 1. Payment leads service | The first commitment (seq 1) is sent before any service, over the empty summary, and is pure headroom. Every later commitment is the rated reconciled floor plus headroom within `prepay_cap_sat` (design 3.12 R9). The gate compares the best commitment with the payee's own meter plus lookahead. |
+| 1. Payment leads service | The first commitment (seq 1) is sent before any service, over the empty summary, and is pure prepaid credit: the whole `prepay_cap_sat` by default. Every later commitment is the rated reconciled floor plus headroom within `prepay_cap_sat` (design 3.12 R9). The gate compares the best commitment with the payee's own meter plus lookahead. |
 | 2. Two-sided metering is delivery proof | Each side meters on its own adapter, signs a `METER_SUMMARY`, and both reconcile identically (`internal/reconcile`): the lower cumulative settles, divergence beyond tolerance is flagged, persistent divergence raises a dispute with both signed summaries and Merkle proofs. |
 | 3. The settlement layer is unit-blind | `COMMITMENT` carries cumulative satoshis and a summary hash only; units live in leaves and dims, rates in the pinned schedule. |
 | 4. One admission authority | In bound mode the gate is exported state (the feed). The broker suspend path is the named `enforce.Escalator` seam; the listener admission input is a network question (seams.md). |
@@ -275,7 +275,10 @@ net settlement, `NET_SETTLEMENT`, `NET_ACK` and `NET_REFUSED` (under
 Atomic BEEF of at most 64 KiB, a refusal's reason is at most 256 bytes).
 `LEG_SETTLED` carries the txid; the payer fetches the Atomic BEEF from its
 own chain source and SPV-verifies it (PoC choice: the body format is the
-channel package's and carries no BEEF).
+channel package's and carries no BEEF). When the payee returned unused
+prepaid credit with the settlement, `LEG_SETTLED` also names the credit
+refund (`refund_txid`, `refund_sat`, see
+[Prepaid credit](#prepaid-credit)).
 
 ## Contract
 
@@ -329,7 +332,11 @@ shaping sampler. Miner fees come out of the deposit (`settle_fee_sat`, design
 A Spillman commitment spends the funding output, so a settlement ends its
 leg (design 3.12 R1). The payee's trigger sends `SETTLE_INTENT`, the payer
 opens leg k+1, and once k+1 is funded to depth the payee freezes leg k at
-its best, completes and broadcasts it, and sends `LEG_SETTLED`. Service
+its best, completes and broadcasts it, and sends `LEG_SETTLED`. A roll
+settles at the best so that the payer's move below costs it nothing; the
+credit above the settled floor carries on as leg k+1's base, where the next
+commitments count it, and the close returns what is left of it
+([Prepaid credit](#prepaid-credit)). Service
 does not blink: leg k keeps counting until k+1 is confirmed, and the payer
 moves to k+1 without waiting for the settlement to be mined (below). The
 payer also opens k+1 early when leg k nears its deposit. Rolling legs suit a chain that
@@ -385,12 +392,16 @@ funding output under leg k+1's keys, holding what is left of the deposit:
 
 ```text
 input 0 : leg k funding outpoint
-out 0   : cumulative - settled_base -> the commitment token: the payee key
+out 0   : reanchor_cum - settled_base -> the commitment token: the payee key
           "<channel_id> <seq>" and the MCH payload of the settled commitment
 out 1   : deposit - out0 - settle_fee -> bare 2-of-2 of leg k+1's funding keys
 ```
 
-Leg k+1's funding outpoint is `(settlement txid, 1)`. No wallet is asked and
+`reanchor_cum` is the settled floor of the commitment's summary (at least
+the base plus the 21 sat close token, at most the commitment's cumulative):
+a re-anchor pays what was used, and the commitment's unused credit stays in
+output 1, the payer's side of leg k+1, whose base is `reanchor_cum`. Leg
+k+1's funding outpoint is `(settlement txid, 1)`. No wallet is asked and
 no funding transaction waits for a block: commitments continue on leg k+1 at
 once, from the settled cumulative. `seq` and `cumulative_sat` stay
 channel-wide.
@@ -401,7 +412,7 @@ The order, and who holds what after each step:
 | --- | --- | --- | --- |
 | 0 | `SETTLE_INTENT {leg}` | payee | The payee has asked to settle leg k. It signs a re-anchor only of a leg it asked to settle. |
 | 1 | `REANCHOR_PROPOSE {leg, seq}` | payer | The payer names its latest commitment on leg k and signs nothing more on that leg. Nothing is spendable that was not before. |
-| 2 | `REANCHOR_SIGNED {leg, seq, payee_sig}` | payee | The payee has checked that `seq` is the best commitment it holds, rebuilt the re-anchor of it, and signed its half. From here it counts no commitment on leg k. The payer can now complete the settlement and broadcast it whenever it likes; the payee still holds the best commitment, which it can complete alone. |
+| 2 | `REANCHOR_SIGNED {leg, seq, payee_sig}` | payee | The payee has checked that `seq` is the best commitment it holds, rebuilt the re-anchor of it at the settled floor of that commitment's summary, and signed its half. From here it counts no commitment on leg k. The payer can now complete the settlement and broadcast it whenever it likes; the payee still holds the best commitment, which it can complete alone. |
 | 3 | `CHANNEL_OPEN {leg k+1, reanchor_of k, funding_txid, funding_vout 1, refund...}` | payer | The payer has verified `payee_sig`, added its own signature and kept the completed settlement to itself. Its txid fixes output 1's outpoint, so it sends the refund of that output for counter-signature, as at open. |
 | 4 | `CHANNEL_OPEN_ACK {leg k+1, payee_refund_sig}` | payee | The payee has checked that the refund is for output 1 of a re-anchor it signed and for the amount that output carries, and that its lock time, destination and fee are within the bounds of any leg. It has counter-signed it. It cannot check the txid yet: it does not have the payer's signature. The payer now holds a refund of the remaining deposit, good for the settlement the payer completed. |
 | 5 | broadcast | payer | The payer's state file records the release first. Then the payer broadcasts the completed settlement itself. |
@@ -462,7 +473,10 @@ and no coin is lost. There is no refusal message: silence is the refusal.
   believed, whatever the chain view says of it.
   Otherwise it completes the best commitment it holds on leg k and
   broadcasts that, the ordinary settlement with the rest paid to the
-  payer's change key. Only once the chain has taken the commitment does it
+  payer's change key, and returns what it pays above the settled floor with
+  a credit refund ([Prepaid credit](#prepaid-credit)). It takes the best,
+  not the smallest commitment above the floor, because the payer may hold
+  and broadcast the best itself. Only once the chain has taken the commitment does it
   drop the re-anchor and its leg. If the chain refuses the commitment, the
   payer's broadcast may be under way: the payee keeps the re-anchor and
   looks again at its next step. The chain, not the payee's clock, decides
@@ -584,6 +598,52 @@ before it signs and by the payee before it counts (`TestFloorAndCap`). The
 payer's headroom policy (`Policy.HeadroomPeriods`, default
 lookahead_periods + 2 periods of its recent spend, plus the tolerance on the
 floor, within the cap) is a PoC parameter, the `HeadroomPolicy` seam.
+Before any period is reconciled the spend estimate (`InitialSpendSat`)
+defaults to the cap divided by `HeadroomPeriods`, so the opening commitment
+carries the whole `prepay_cap_sat` as headroom.
+
+### Prepaid credit
+
+Commitments are the settled floor plus prepaid credit; settlement pays the
+settled floor; unused credit returns to the payer. The settled floor is
+the latest reconciled summary, rated (the lower count). Headroom is credit,
+never payment.
+
+| Settlement | Cumulative it pays | Credit above the floor |
+| --- | --- | --- |
+| Cooperative close | the final settled floor, or the leg's base plus the 21 sat close token when nothing is owed above the base (below) | credit an earlier roll carried is returned from the earlier settlement tokens, newest first, in the close's credit refund |
+| Payee on its own (refund safety, `bflow-claim`) | the smallest commitment it holds on the leg whose cumulative covers the settled floor | returned from that settlement's token in a credit refund |
+| Re-anchor given up | the best commitment held (the payer may broadcast it) | returned from its token in a credit refund |
+| Cooperative re-anchor | the settled floor of its commitment's summary | stays in output 1, leg k+1's 2-of-2 |
+| Roll (`SETTLE_INTENT`, leg k+1 funded) | the best commitment | carries on as leg k+1's base; the close returns it |
+
+A **credit refund** is a transaction of the payee's that spends the
+settlement token (and, at the close, earlier ones) and pays output 0 to the
+payer's `"<channel_id> refund <leg>"` key (the leg's deposit refund key; the
+two never both reach the chain) and output 1, the payee's change, to its
+`"<channel_id> credit <leg>"` key. The payee pays its fee from its own share
+(`CreditFeePerKB`, 100 sat/kB by default). A credit that would leave less
+than 20 sat after the fee is not sent: it is recorded in the state file and
+logged as `credit_unsent`. The payee broadcasts the credit refund right
+after the settlement and sends `LEG_SETTLED` only once the chain has both;
+a refund the chain refuses for good (an input spent elsewhere) is built
+again from the settlement's own token, or else recorded as not returned.
+The payer verifies the refund by SPV to `confirmation_depth` and checks that
+it pays exactly `refund_sat` to its refund key before it takes
+`LEG_SETTLED`; its next leg's base is the settlement's cumulative less the
+refund, as the payee's is. The early move on `LEG_SETTLED` is refused when
+it names a refund: the payer then waits for the settlement on chain.
+
+The payee refuses a close whose summary is not its latest reconciled one
+(`close_not_final`, not counted against the channel); the payer signs the
+close again over that period once it has reconciled it too. A close below
+the floor of its summary is refused like any commitment. The close is
+exempt from "at least the best" only.
+
+A credit carried by a roll sits in that roll's settlement token until the
+close. `bflow-sweep` holds such a token while the channel is open, and every
+token of the channel while a credit refund is not yet on chain, and sweeps
+the payee's credit change (output 1) with the tokens.
 
 **Ban budget.** A refusal counts against the channel only when the envelope
 verifies under the payer's identity; otherwise it is charged to the
@@ -1006,11 +1066,13 @@ derived key, that no settlement's output 0 key repeats another's, that the agent
 verified the close, and that the sum of output 0 over all settlements equals
 the close cumulative. Contract v3 carries no close output: DESIGN's
 `parties.payee.operator_output` is not a v3 key (see Contract, above).
-Prepaid headroom left at close is at most `prepay_cap_sat`; returning it is
-an accounting matter (seams.md).
+The close pays what was used: its cumulative is the final settled floor,
+not the best commitment signed before it, whose headroom is prepaid credit.
+Credit that earlier rolls carried is returned by the close's credit refund
+([Prepaid credit](#prepaid-credit)).
 
-A leg with nothing owed above its settled base (the floor and the best
-commitment at most the base, as on a leg just rolled to) still closes
+A leg with nothing owed above its settled base (the final floor at most the
+base, as on a leg just rolled to, whatever the payer signed before) still closes
 cooperatively, with no new message or format: the close commitment's
 cumulative is the base plus the close token, 21 sat (one above the 20 sat
 dust floor of `bflow-sweep`). Output 0 pays that token to the close key and
@@ -1039,7 +1101,8 @@ mined, and SPV-verified.
 ### Claim
 
 DESIGN's treasury "claims" by completing and broadcasting the best
-commitment the payee holds, at close or when a payer does not re-anchor. A
+commitment the payee holds, at close or when a payer does not re-anchor;
+bflow pays the settled floor instead ([Prepaid credit](#prepaid-credit)). A
 running `bflow-payee` does this by itself: at close, at the refund-safety
 trigger, and when a re-anchor is given up. `bflow-claim` is the same act
 asked for by an operator, for a channel whose payer is gone and that should
@@ -1048,9 +1111,11 @@ be settled now. It takes a lock on the state file and is refused while
 writer. It restores the payee's station from its state file. If a re-anchor
 is under way it asks the chain first what spent the leg, and takes a
 re-anchor the payer broadcast as the leg's settlement; otherwise it gives
-the re-anchor up. It fixes the open leg at its best commitment, completes
-it, writes the completed transaction to the state file, and only then
-broadcasts it. It then reads the transaction back and verifies it by SPV to
+the re-anchor up. It fixes the open leg at the smallest commitment it holds
+whose cumulative covers the settled floor (at most 256 are held, those below
+the latest floor dropped), completes it with the credit refund of what it
+pays above the floor, writes both to the state file, and only then
+broadcasts them. It then reads the transaction back and verifies it by SPV to
 `confirmation_depth`. Running it again changes nothing: a leg already
 claimed is not claimed twice, and a claim the chain has not taken is sent
 again. A leg with no commitment has nothing to claim; the payer's refund
@@ -1086,6 +1151,9 @@ settlements match what was metered:
    under that seq (or the empty opening summary), the usage root must be
    that summary's, and the cumulative paid must lie between that summary's
    rating and the rating plus `prepay_cap_sat`.
+7. A credit refund on file must be proven to depth, spend the settlement's
+   output 0, and pay its `refund_sat` in output 0. The report's paid amount
+   is net of the credit returned (`returned_sat`).
 
 Anything that does not check is a finding; the command exits 1 with
 findings. A state file with no settlement gives the audit nothing to prove
@@ -1212,7 +1280,7 @@ reconciled period it covers, summary hash) as the input such posting needs.
 | Metering manipulation | Tolerance flags, signed summaries and Merkle proofs as dispute evidence. |
 | Key compromise | Per-period BRC-42 keys; identity keys never on-chain. |
 | Payee disappearance | Counter-signed refund; the payer refunds a matured unsettled leg. |
-| Payer disappearance | The payee's refund-safety trigger settles before the refund matures; `bflow-claim` settles at once. |
+| Payer disappearance | The payee's refund-safety trigger settles before the refund matures; `bflow-claim` settles at once. Either pays the settled floor and returns the credit above it to the payer. |
 | Re-anchor abandoned | The payee signs first and keeps its best commitment; the payer releases its signature only once it holds the continuation refund and the chain has its own copy of the settlement; either side gives up on a timeout and the leg settles the ordinary way. The payee never counter-signs two refunds of one output. |
 | Re-anchor signed twice by the payee | Not closed. The payer broadcasts first, carries at most its cap into a re-anchor, keeps the payee's signed message and stops paying; the remainder can still be held until the two agree ([What a re-anchor puts at risk](#what-a-re-anchor-puts-at-risk)). |
 | Re-anchor with wrong amounts, keys, lock time or a reused seq | Both sides rebuild the transaction and the refund from the contract and their own state; a signature over anything else does not verify. |
@@ -1250,7 +1318,7 @@ operations seam.
 ## The simulation's invariants
 
 Contract propose, reject with counter, accept; refund counter-signed before
-funding; the opening commitment is pure headroom; both stations restart from
+funding; the opening commitment is pure prepaid credit; both stations restart from
 their state files mid-run and carry on; every period reconciled to the same
 summary hash on both sides; tolerance flags exactly on the out-of-tolerance
 periods; one dispute raised after three flagged periods; funded throughout
