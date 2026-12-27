@@ -144,8 +144,18 @@ func (s *sim) reanchorChannel() error {
 	if err != nil {
 		return err
 	}
-	if !r.check(cl.Settlement != nil && !cl.Waiting && cl.Settlement.Leg == 3 && cl.Settlement.Cumulative == best.BestCum && cl.Settlement.Reason == "claim",
-		"the payee claims a leg the payer left", "leg 3 settled with the best commitment held (seq %d, cumulative %d sat)", best.BestSeq, best.BestCum) {
+	// R308: the claim pays the settled floor. It takes the smallest
+	// commitment held that covers it and returns the rest to the payer.
+	var returned uint64
+	for _, cr := range claimer.Info().Credits {
+		if cr.Leg == 3 && cr.Sent {
+			returned += cr.RefundSat
+		}
+	}
+	if !r.check(cl.Settlement != nil && !cl.Waiting && cl.Settlement.Leg == 3 && cl.Settlement.Cumulative >= best.Floor && cl.Settlement.Cumulative <= best.BestCum &&
+		cl.Settlement.Cumulative-returned == best.Floor && cl.Settlement.Reason == "claim",
+		"the payee claims a leg the payer left", "leg 3 settled at the floor of %d sat: the smallest commitment held that covers it (cumulative %d sat; best %d sat), %d sat of unused credit returned to the payer",
+		best.Floor, cl.Settlement.Cumulative, best.BestCum, returned) {
 		return nil
 	}
 	pr, err := claimer.VerifySettlement(ctx, cl.Settlement.Txid)
@@ -165,9 +175,9 @@ func (s *sim) reanchorChannel() error {
 		for _, l := range rep.Settlements {
 			kinds += " " + l.Kind
 		}
-		r.check(rep.OK() && len(rep.Settlements) == 3 && rep.PaidSat == best.BestCum && kinds == " reanchor reanchor commitment",
-			"audit with no key", "from the %s's state file and the chain: %d settlements (%s) proven to depth %d, each leg spending the one before, %d sat paid against %d sat metered through %d signed periods; findings %v",
-			f.who, len(rep.Settlements), kinds[1:], rep.Depth, rep.PaidSat, rep.FloorSat, rep.Periods, rep.Findings)
+		r.check(rep.OK() && len(rep.Settlements) == 3 && rep.PaidSat == best.Floor && rep.ReturnedSat == returned && kinds == " reanchor reanchor commitment",
+			"audit with no key", "from the %s's state file and the chain: %d settlements (%s) proven to depth %d, each leg spending the one before, %d sat paid (%d returned) against %d sat metered through %d signed periods; findings %v",
+			f.who, len(rep.Settlements), kinds[1:], rep.Depth, rep.PaidSat, rep.ReturnedSat, rep.FloorSat, rep.Periods, rep.Findings)
 		if len(rep.Settlements) < 2 || rep.Settlements[1].Period == 0 {
 			continue
 		}

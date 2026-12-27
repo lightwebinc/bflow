@@ -248,3 +248,12 @@ func (l *lab) mine(tx *transaction.Transaction) {
 		l.t.Fatal(err)
 	}
 }
+
+// settleAtBest settles leg at its best commitment, returning nothing.
+func settleAtBest(p *Payee, leg uint32) (*Accepted, error) {
+	var seq uint32
+	if b := p.BestOnLeg(leg); b != nil {
+		seq = b.Commitment.Seq
+	}
+	return p.SettleLeg(leg, seq, 0)
+}

@@ -1,0 +1,158 @@
+package channel
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math"
+
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+
+	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/settle"
+)
+
+// Prepaid credit (R308, design decision F9). A commitment is the settled
+// floor plus prepaid credit; settlement pays the floor, and credit the payee
+// took on chain without using it goes back to the payer. A payee settles
+// what it initiates (a refund-safety settlement, a re-anchor given up) at
+// the smallest commitment at or above its settled floor and returns the
+// excess in a credit refund: one transaction spending the settlement's
+// commitment token (and, at the close, earlier tokens of the channel) to
+// the payer's "<channel_id> refund <leg>" key, with the payee's change to
+// its own "<channel_id> credit <leg>" key. LEG_SETTLED names it, and the
+// payer verifies it on chain before it counts the leg as settled: the leg
+// after it starts from what the payee kept.
+
+// Credit refund sizes, rounded up: a token input with its PushDrop unlock
+// (one signature) and a P2PKH output, over a base of version, counts and
+// lock time.
+const (
+	creditInputBytes  = 115
+	creditOutputBytes = 34
+	creditBaseBytes   = 11
+)
+
+// CreditFee is the fee of a credit refund spending inputs tokens to outputs
+// P2PKH outputs at perKB sat per 1000 bytes, rounded up.
+func CreditFee(inputs, outputs int, perKB uint64) uint64 {
+	size := uint64(creditBaseBytes + creditInputBytes*inputs + creditOutputBytes*outputs)
+	if perKB > math.MaxUint64/size {
+		return math.MaxUint64
+	}
+	return (size*perKB + 999) / 1000
+}
+
+// CreditSplit divides inSat of tokens, spent by inputs inputs, between the
+// payer and the payee when dueSat of it is the payer's unused credit, at
+// perKB: the payer gets dueSat (at most inSat) and the payee pays the fee
+// from what is its own, with its change when that is at least DustSat (a
+// smaller rest goes to the fee). When what is the payee's does not cover
+// the fee, the payer's refund carries the rest of it. ok is false when the
+// refund would be below DustSat: the credit is then not sent (the caller
+// records it).
+func CreditSplit(inSat, dueSat uint64, inputs int, perKB uint64) (refundSat, changeSat uint64, ok bool) {
+	due := min(dueSat, inSat)
+	fee1, fee2 := CreditFee(inputs, 1, perKB), CreditFee(inputs, 2, perKB)
+	own := inSat - due
+	switch {
+	case fee2 <= math.MaxUint64-DustSat && own >= fee2+DustSat:
+		refundSat, changeSat = due, own-fee2
+	case own >= fee1:
+		refundSat = due
+	case inSat > fee1:
+		refundSat = inSat - fee1
+	}
+	return refundSat, changeSat, refundSat >= DustSat
+}
+
+// CreditRefund is a credit refund to build: the tokens it spends (each a
+// commitment token of the payee's, output 0 of a settlement, with its key
+// id and the payer as counterparty) and its two outputs.
+type CreditRefund struct {
+	Tokens    []settle.WalletInput
+	PayerKey  *ec.PublicKey // the payer's "<channel_id> refund <leg>" key
+	RefundSat uint64
+	ChangeKey *ec.PublicKey // the payee's "<channel_id> credit <leg>" key; nil with no change
+	ChangeSat uint64
+}
+
+// BuildCreditRefund builds and signs a credit refund with the payee's
+// deriver: output 0 pays the payer RefundSat, output 1, when ChangeSat is
+// not 0, the payee's change. Each input is checked to be a token locked to
+// the deriver's key under its key id (settle.AddTokenInput).
+func BuildCreditRefund(d keys.Deriver, r CreditRefund) (*transaction.Transaction, error) {
+	if d == nil || r.PayerKey == nil || len(r.Tokens) == 0 || len(r.Tokens) > settle.MaxWalletInputs || r.RefundSat < DustSat {
+		return nil, fmt.Errorf("%w: credit refund of %d sat from %d tokens", ErrState, r.RefundSat, len(r.Tokens))
+	}
+	tx := transaction.NewTransaction()
+	var in uint64
+	idx := make([]int, len(r.Tokens))
+	for i, t := range r.Tokens {
+		sat, k, err := settle.AddTokenInput(tx, d, t)
+		if err != nil {
+			return nil, err
+		}
+		if in > math.MaxUint64-sat {
+			return nil, fmt.Errorf("%w: credit refund inputs overflow", ErrState)
+		}
+		in, idx[i] = in+sat, k
+	}
+	if r.RefundSat > in || in-r.RefundSat < r.ChangeSat {
+		return nil, fmt.Errorf("%w: %d in, refund %d and change %d", ErrState, in, r.RefundSat, r.ChangeSat)
+	}
+	lock, err := settle.P2PKH(r.PayerKey)
+	if err != nil {
+		return nil, err
+	}
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: r.RefundSat, LockingScript: lock})
+	if r.ChangeSat > 0 {
+		if r.ChangeKey == nil {
+			return nil, fmt.Errorf("%w: change without a key", ErrState)
+		}
+		cl, err := settle.P2PKH(r.ChangeKey)
+		if err != nil {
+			return nil, err
+		}
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: r.ChangeSat, LockingScript: cl})
+	}
+	for i, t := range r.Tokens {
+		if err := settle.SignTokenInput(tx, d, idx[i], t); err != nil {
+			return nil, err
+		}
+	}
+	return tx, nil
+}
+
+// checkCreditRefund verifies the credit refund m names for leg l, whose
+// settlement paid out0: the refund transaction, SPV-verified to depth, pays
+// exactly m.RefundSat to the payer's refund key of the leg. It returns what
+// the payer got back (0 when m names none).
+func (p *Payer) checkCreditRefund(ctx context.Context, l *payerLeg, m *LegSettled, out0 uint64, beef []byte, tracker chaintracker.ChainTracker) (uint64, error) {
+	if m.RefundSat == 0 {
+		return 0, nil
+	}
+	if m.RefundSat > l.SettledBase+out0 || (m.Seq != settle.SeqClose && m.RefundSat > out0) {
+		return 0, fmt.Errorf("%w: a credit refund of %d on leg %d, whose settlement paid %d", ErrSettlement, m.RefundSat, l.Index, out0)
+	}
+	proof, err := settle.VerifyAtomicBEEF(ctx, beef, &m.RefundTxid, tracker, p.t.Depth)
+	if err != nil {
+		return 0, fmt.Errorf("%w: credit refund: %w", ErrSettlement, err)
+	}
+	lock, err := settle.P2PKH(l.Keys.PayerRefund)
+	if err != nil {
+		return 0, err
+	}
+	var got uint64
+	for _, o := range proof.Tx.Outputs {
+		if o.LockingScript != nil && bytes.Equal(*o.LockingScript, *lock) {
+			got += o.Satoshis
+		}
+	}
+	if got != m.RefundSat {
+		return 0, fmt.Errorf("%w: the credit refund %s pays %d to leg %d's refund key, LEG_SETTLED says %d", ErrSettlement, m.RefundTxid, got, l.Index, m.RefundSat)
+	}
+	return got, nil
+}

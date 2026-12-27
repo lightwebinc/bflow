@@ -29,9 +29,14 @@ var (
 	ErrSigEncoding     error = &refusal{"sig_encoding"}
 	ErrSummary         error = &refusal{"summary_mismatch"}
 	ErrBelowFloor      error = &refusal{"below_floor"}
-	ErrAboveCap        error = &refusal{"above_prepay_cap"}
-	ErrKeyUnknown      error = &refusal{"settlement_key_unavailable"}
-	ErrSignature       error = &refusal{"bad_signature"}
+	// ErrCloseNotFinal: a close over a summary older than the payee's
+	// latest reconciled one; the close pays the final settled floor, so the
+	// payer closes again over the latest period (R308). Not counted: the
+	// two sides reconcile a period at slightly different moments.
+	ErrCloseNotFinal error = &refusal{"close_not_final"}
+	ErrAboveCap      error = &refusal{"above_prepay_cap"}
+	ErrKeyUnknown    error = &refusal{"settlement_key_unavailable"}
+	ErrSignature     error = &refusal{"bad_signature"}
 )
 
 // Reason returns a refusal's code, or "" when err is not a refusal.
@@ -50,7 +55,7 @@ func Reason(err error) string {
 // settlement key is the payee's own condition (design 3.12 R11).
 func countable(err error) bool {
 	switch {
-	case errors.Is(err, ErrLegFrozen), errors.Is(err, ErrLegRefundWindow), errors.Is(err, ErrClosed), errors.Is(err, ErrBanned), errors.Is(err, ErrKeyUnknown):
+	case errors.Is(err, ErrLegFrozen), errors.Is(err, ErrLegRefundWindow), errors.Is(err, ErrClosed), errors.Is(err, ErrBanned), errors.Is(err, ErrKeyUnknown), errors.Is(err, ErrCloseNotFinal):
 		return false
 	}
 	return Reason(err) != ""

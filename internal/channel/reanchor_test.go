@@ -70,13 +70,15 @@ func (l *lab) settled(leg, seq uint32, txid chainhash.Hash) error {
 	if err != nil {
 		l.t.Fatal(err)
 	}
-	return l.payer.LegSettled(l.ctx, &LegSettled{Leg: leg, Seq: seq, Txid: txid}, beef, l.chain.Tracker())
+	return l.payer.LegSettled(l.ctx, &LegSettled{Leg: leg, Seq: seq, Txid: txid}, beef, nil, l.chain.Tracker())
 }
 
 // TestReanchorTwice re-anchors a channel twice and closes it: three legs on
-// one funded coin, the second and third never returned to a wallet. The
-// settlements conserve the cumulative, each pays a key of its own, and a
-// refund of a leg whose coin moved on is refused.
+// one funded coin, the second and third never returned to a wallet. Each
+// settlement pays the settled floor of its commitment's summary, the
+// prepaid credit above it staying in the coin carried on (R308); together
+// they pay the final floor, each pays a key of its own, and a refund of a
+// leg whose coin moved on is refused.
 func TestReanchorTwice(t *testing.T) {
 	l := newLab(t, 1)
 	l.open(40)
@@ -87,9 +89,9 @@ func TestReanchorTwice(t *testing.T) {
 	if got := len(re1.Outputs); got != 2 {
 		t.Fatalf("outputs %d", got)
 	}
-	want2 := uint64(exDeposit - exSettleFee - 5_000)
-	if re1.Outputs[0].Satoshis != 5_000 || re1.Outputs[1].Satoshis != want2 {
-		t.Fatalf("re-anchor pays %d and carries %d, want 5000 and %d", re1.Outputs[0].Satoshis, re1.Outputs[1].Satoshis, want2)
+	want2 := uint64(exDeposit - exSettleFee - 3_000)
+	if re1.Outputs[0].Satoshis != 3_000 || re1.Outputs[1].Satoshis != want2 {
+		t.Fatalf("re-anchor pays %d and carries %d, want 3000 (the floor) and %d", re1.Outputs[0].Satoshis, re1.Outputs[1].Satoshis, want2)
 	}
 	_, pl, err := settle.DecodeTokenLock(*re1.Outputs[0].LockingScript)
 	if err != nil || pl.Seq != cm2.Seq {
@@ -121,7 +123,7 @@ func TestReanchorTwice(t *testing.T) {
 		t.Fatalf("leg 2 settled: %v", err)
 	}
 
-	cl, err := l.payer.Close(12_500, summary(4, 12_000))
+	cl, err := l.payer.Close(12_000, summary(4, 12_000))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,8 +141,8 @@ func TestReanchorTwice(t *testing.T) {
 	if err := l.settled(3, settle.SeqClose, *ctx.TxID()); err != nil {
 		t.Fatalf("close settled: %v", err)
 	}
-	if sum := re1.Outputs[0].Satoshis + re2.Outputs[0].Satoshis + ctx.Outputs[0].Satoshis; sum != 12_500 {
-		t.Fatalf("settlements pay %d, the close cumulative is 12500", sum)
+	if sum := re1.Outputs[0].Satoshis + re2.Outputs[0].Satoshis + ctx.Outputs[0].Satoshis; sum != 12_000 {
+		t.Fatalf("settlements pay %d, the final floor is 12000", sum)
 	}
 	seen := map[string]bool{}
 	for _, tx := range []*transaction.Transaction{re1, re2, ctx} {
@@ -155,7 +157,7 @@ func TestReanchorTwice(t *testing.T) {
 		seen[k] = true
 	}
 	// What is left went back to the payer's change key of leg 3.
-	if got, want := ctx.Outputs[1].Satoshis, uint64(exDeposit-3*exSettleFee-12_500); got != want {
+	if got, want := ctx.Outputs[1].Satoshis, uint64(exDeposit-3*exSettleFee-12_000); got != want {
 		t.Fatalf("change %d, want %d", got, want)
 	}
 	// Leg 1's coin moved into leg 2: its refund is spent for good.
@@ -185,7 +187,9 @@ func TestReanchorRefundHeld(t *testing.T) {
 	if _, err := l.chain.Submit(r2); err != nil {
 		t.Fatalf("refund at its lock time: %v", err)
 	}
-	if got, want := r2.Outputs[0].Satoshis, uint64(exDeposit-exSettleFee-5_000-exRefundFee); got != want {
+	// Nothing is owed over the empty summary: the re-anchor pays the token,
+	// and the 5000 prepaid stays the payer's in leg 2 (R308).
+	if got, want := r2.Outputs[0].Satoshis, uint64(exDeposit-exSettleFee-CloseTokenSat-exRefundFee); got != want {
 		t.Fatalf("refund returns %d, want %d", got, want)
 	}
 }
@@ -215,8 +219,9 @@ func TestReanchorNeverMined(t *testing.T) {
 }
 
 // TestReanchorDoubleSpend: the re-anchor and the commitment it settles
-// spend the same output; whichever is mined, the payee is paid the same
-// once, and the other is refused.
+// spend the same output; whichever is mined, the other is refused. Both pay
+// the same key and payload; the re-anchor pays the settled floor, the
+// commitment the floor plus the credit prepaid on it (R308).
 func TestReanchorDoubleSpend(t *testing.T) {
 	l := newLab(t, 1)
 	l.open(40)
@@ -227,8 +232,8 @@ func TestReanchorDoubleSpend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(*ctx.Outputs[0].LockingScript, *re.Outputs[0].LockingScript) || ctx.Outputs[0].Satoshis != re.Outputs[0].Satoshis {
-		t.Fatal("the re-anchor and the commitment pay the payee differently")
+	if !bytes.Equal(*ctx.Outputs[0].LockingScript, *re.Outputs[0].LockingScript) || ctx.Outputs[0].Satoshis != 5_000 || re.Outputs[0].Satoshis != CloseTokenSat {
+		t.Fatalf("the commitment pays %d, the re-anchor %d", ctx.Outputs[0].Satoshis, re.Outputs[0].Satoshis)
 	}
 	l.mine(re)
 	if _, err := l.chain.Submit(ctx); !errors.Is(err, labchain.ErrDoubleSpend) {
@@ -298,7 +303,7 @@ func TestReanchorAbandoned(t *testing.T) {
 				if _, err := l.payee.AckOpen(o, l.chain.Height()); !errors.Is(err, ErrOpen) {
 					t.Fatalf("open beside a re-anchor: %v", err)
 				}
-				if best, err = l.payee.AbandonReanchor(1); err != nil {
+				if best, err = l.payee.AbandonReanchor(1, false, 0); err != nil {
 					t.Fatalf("payee abandon: %v", err)
 				}
 				ack, err := l.payee.AckOpen(o, l.chain.Height())
@@ -310,7 +315,7 @@ func TestReanchorAbandoned(t *testing.T) {
 				}
 			} else {
 				var err error
-				if best, err = l.payee.SettleLeg(1); err != nil {
+				if best, err = settleAtBest(l.payee, 1); err != nil {
 					t.Fatal(err)
 				}
 				l.clock = l.clock.Add(0)
@@ -369,7 +374,7 @@ func TestReanchorPayeeFallsBackAfterRelease(t *testing.T) {
 	if _, err := l.payer.OpenLeg(l.openParams(40)); !errors.Is(err, ErrState) {
 		t.Fatalf("open beside an unsettled re-anchor: %v", err)
 	}
-	best, err := l.payee.AbandonReanchor(leg)
+	best, err := l.payee.AbandonReanchor(leg, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,7 +605,9 @@ func TestReanchorRefusals(t *testing.T) {
 	t.Run("payer: nothing to carry on", func(t *testing.T) {
 		l := newLab(t, 1)
 		l.open(40)
-		l.commit(exDeposit-exSettleFee, Summary{Hash: h32("s"), UsageRoot: h32("r"), FloorSat: exDeposit - exSettleFee - exCap})
+		// The re-anchor pays the settled floor (R308): with the floor at the
+		// whole deposit nothing is left to carry on.
+		l.commit(exDeposit-exSettleFee, Summary{Hash: h32("s"), UsageRoot: h32("r"), FloorSat: exDeposit - exSettleFee})
 		if _, err := l.payer.ProposeReanchor(); !errors.Is(err, ErrReanchor) {
 			t.Fatalf("got %v", err)
 		}

@@ -188,7 +188,8 @@ func TestReanchorOverRealChain(t *testing.T) {
 
 // TestClaimOverRealChain: after two re-anchors the payer goes silent on leg
 // 3 and the payee's daemon is stopped. The claim, from the state file and
-// on a chain of its own, settles leg 3 with the commitment held and waits
+// on a chain of its own, settles leg 3 with the smallest commitment held
+// that covers the settled floor, returns the rest to the payer and waits
 // for the block; the audit follows.
 func TestClaimOverRealChain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -206,14 +207,16 @@ func TestClaimOverRealChain(t *testing.T) {
 	r.runReanchor(time.Minute, block, false)
 	best := r.payee().Info()
 	_, st := r.claim(chainOver(n, &lagging{t: n.c.Tracker()}), time.Minute, block)
-	if st.Leg != 3 || st.Reason != "claim" || st.Cumulative != best.BestCum || n.sentCount(st.Txid) != 1 {
-		t.Fatalf("claim %+v, best %d", st, best.BestCum)
+	// R308: the claim takes the smallest commitment held that covers the
+	// settled floor, not the best, and returns the rest to the payer.
+	if st.Leg != 3 || st.Reason != "claim" || st.Cumulative < best.Floor || st.Cumulative >= best.BestCum || n.sentCount(st.Txid) != 1 {
+		t.Fatalf("claim %+v, best %d, floor %d", st, best.BestCum, best.Floor)
 	}
 	reader := chainOver(n, &lagging{t: n.c.Tracker()})
 	reader.ReadOnly, reader.Settler, reader.Status = true, nil, nil
 	rep := r.auditChannel(reader, r.payeeState(), "reanchor", "reanchor", "commitment")
-	if rep.PaidSat != best.BestCum {
-		t.Fatalf("audit paid %d, best %d", rep.PaidSat, best.BestCum)
+	if rep.PaidSat != best.Floor || rep.ReturnedSat != st.Cumulative-best.Floor {
+		t.Fatalf("audit paid %d returned %d, floor %d, claimed %d", rep.PaidSat, rep.ReturnedSat, best.Floor, st.Cumulative)
 	}
 }
 

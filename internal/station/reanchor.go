@@ -50,16 +50,16 @@ import (
 // waits for the payee's LEG_SETTLED: it names the re-anchor, or the
 // commitment the payee settled with instead, and the payer follows either.
 
-// reanchorWorthLocked reports whether settling leg at the payer's best
-// leaves enough to carry on: after the settlement and its fee, the next
-// leg's own settle fee plus the roll margin. Below that the channel needs
-// new coin anyway.
+// reanchorWorthLocked reports whether settling leg by re-anchor (at the
+// settled floor of the payer's last commitment, R308) leaves enough to
+// carry on: after the settlement and its fee, the next leg's own settle fee
+// plus the roll margin. Below that the channel needs new coin anyway.
 func (s *Station) reanchorWorthLocked(li *legInfo) bool {
-	_, best := s.payer.Best()
-	if best <= li.Base {
+	cum, ok := s.payer.ReanchorCumulative(li.Index)
+	if !ok || cum <= li.Base {
 		return false
 	}
-	spent := satAdd(best-li.Base, li.SettleFeeSat)
+	spent := satAdd(cum-li.Base, li.SettleFeeSat)
 	if spent >= li.DepositSat {
 		return false
 	}
@@ -115,9 +115,10 @@ func (s *Station) settleAskedLocked(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	_, cum := s.payer.Best()
+	cum, _ := s.payer.ReanchorCumulative(prop.Leg)
+	_, best := s.payer.Best()
 	s.snap.Reanchor = &reanchorRec{Leg: prop.Leg, Seq: prop.Seq, Cum: cum, State: reProposed, At: fmtTime(s.now()), Body: b}
-	s.logLocked("reanchor", "leg %d: re-anchor proposed at seq %d (cumulative %d)", prop.Leg, prop.Seq, cum)
+	s.logLocked("reanchor", "leg %d: re-anchor proposed at seq %d: it pays the settled floor (cumulative %d); the credit up to the best, %d, rides on in the next leg", prop.Leg, prop.Seq, cum, best)
 	// On file before the payee hears of it: from the proposal on this side
 	// signs nothing on the leg, and a restart must know why.
 	if err := s.durableLocked(); err != nil {
@@ -403,7 +404,10 @@ func (s *Station) completeReanchorLocked(ctx context.Context, m *channel.Reancho
 	s.journal(op{K: opPReComplete, A: append(json.RawMessage(nil), body...)})
 	s.rememberTxLocked(tx)
 	s.snap.Reanchor, s.snap.IntentLeg = nil, 0
-	cum := best.Commitment.CumulativeSat
+	// The re-anchor pays the settled floor of the commitment's summary
+	// (R308): its output 0, on the leg's base.
+	out0 := tx.Outputs[0].Satoshis
+	cum := best.Commitment.CumulativeSat - best.Out0Sat() + out0
 	raw := hex.EncodeToString(tx.Bytes())
 	w := &reWatch{Leg: m.Leg, Next: m.Leg + 1, Txid: tx.TxID().String(), Raw: raw}
 	if li := s.snap.Legs[m.Leg]; li != nil {
@@ -420,7 +424,7 @@ func (s *Station) completeReanchorLocked(ctx context.Context, m *channel.Reancho
 	s.pushDescriptorsLocked(m.Leg + 1)
 	s.publishDurableLocked(ctx, pendingTx{
 		Leg: m.Leg, Seq: best.Commitment.Seq, Raw: raw, Reason: "reanchor",
-		Cum: cum, Out0: best.Out0Sat(), Period: s.snap.SeqPeriod[best.Commitment.Seq],
+		Cum: cum, Out0: out0, Period: s.snap.SeqPeriod[best.Commitment.Seq],
 		SummaryHash: hex.EncodeToString(best.Summary.Hash[:]),
 	})
 	return true
@@ -473,23 +477,23 @@ func (s *Station) reanchorFromChainLocked(ctx context.Context, leg uint32) bool 
 	// it, and it cannot be completed here: the refund of its output 1 was
 	// never counter-signed (the payer broadcast before asking), or was
 	// counter-signed for another txid. The leg is settled by it all the
-	// same, and it pays this side what the commitment would have. No leg
-	// follows from it.
-	best, err := s.payee.AbandonReanchor(leg)
+	// same, at the settled floor it pays (R308). No leg follows from it.
+	best, err := s.payee.AbandonReanchor(leg, true, 0)
 	if err != nil || best == nil {
 		s.logLocked("error", "give up re-anchor of leg %d: %v", leg, err)
 		return false
 	}
-	s.journal(op{K: opPReAbandon, Leg: leg})
+	s.journal(op{K: opPReAbandon, Leg: leg, N: 1})
 	s.forgetReanchorLegLocked(leg)
 	s.snap.Reanchor, s.snap.IntentLeg = nil, 0
 	if li := s.snap.Legs[leg]; li != nil {
 		li.State = "settled"
 	}
-	s.logLocked("reanchor", "leg %d: the payer broadcast a re-anchor of seq %d (%s) whose output 1 has no refund counter-signed here; it pays this side the same %d sat and is taken as the leg's settlement", leg, best.Commitment.Seq, tx.TxID(), best.Out0Sat())
+	out0 := tx.Outputs[0].Satoshis
+	s.logLocked("reanchor", "leg %d: the payer broadcast a re-anchor of seq %d (%s) whose output 1 has no refund counter-signed here; it pays this side the settled floor, %d sat, and is taken as the leg's settlement", leg, best.Commitment.Seq, tx.TxID(), out0)
 	s.byPayerLocked(ctx, pendingTx{
 		Leg: leg, Seq: best.Commitment.Seq,
-		Cum: best.Commitment.CumulativeSat, Out0: best.Out0Sat(), Period: s.snap.SeqPeriod[best.Commitment.Seq],
+		Cum: best.Commitment.CumulativeSat - best.Out0Sat() + out0, Out0: out0, Period: s.snap.SeqPeriod[best.Commitment.Seq],
 		SummaryHash: hex.EncodeToString(best.Summary.Hash[:]),
 	}, tx)
 	return true
@@ -540,11 +544,13 @@ func (s *Station) settledElsewhereLocked(ctx context.Context, p pendingTx) {
 	if err != nil || by == nil || *by.TxID() == *tx.TxID() {
 		return
 	}
-	// Output 0, the commitment token, is the payment and the payload.
+	// Output 0, the commitment token, is the payment and the payload. The
+	// re-anchor of the same commitment pays the same key and payload, at
+	// the settled floor (R308): no more than the commitment.
 	same := len(by.Outputs) >= 1
 	if same {
 		a, b := by.Outputs[0], tx.Outputs[0]
-		same = a.Satoshis == b.Satoshis && a.LockingScript != nil && b.LockingScript != nil && bytes.Equal(*a.LockingScript, *b.LockingScript)
+		same = a.Satoshis > 0 && a.Satoshis <= b.Satoshis && a.LockingScript != nil && b.LockingScript != nil && bytes.Equal(*a.LockingScript, *b.LockingScript)
 	}
 	if !same {
 		s.logOnceLocked(fmt.Sprintf("spent %d", p.Leg), "settlement_lost", "leg %d: its funding output was spent by %s, which does not pay what the settlement of seq %d pays; the settlement stays on file", p.Leg, by.TxID(), p.Seq)
@@ -555,7 +561,18 @@ func (s *Station) settledElsewhereLocked(ctx context.Context, p pendingTx) {
 		return
 	}
 	s.dropUnbroadcastLocked(p.Raw)
-	s.logLocked("reanchor", "leg %d: the payer broadcast a re-anchor of seq %d (%s) that pays this side the same %d sat; it is taken as the leg's settlement", p.Leg, p.Seq, by.TxID(), p.Out0)
+	if out0 := by.Outputs[0].Satoshis; out0 != p.Out0 {
+		// The re-anchor at the settled floor: the leg paid that, nothing
+		// above it, so no credit goes back.
+		cum := p.Cum - p.Out0 + out0
+		if err := s.payee.Rebase(p.Leg, cum); err != nil {
+			s.logLocked("error", "leg %d: settled by the re-anchor %s at %d: %v", p.Leg, by.TxID(), cum, err)
+			return
+		}
+		s.journal(op{K: opRebase, Leg: p.Leg, Cum: cum})
+		p.Cum, p.Out0, p.Refund = cum, out0, nil
+	}
+	s.logLocked("reanchor", "leg %d: the payer broadcast a re-anchor of seq %d (%s) that pays this side %d sat; it is taken as the leg's settlement", p.Leg, p.Seq, by.TxID(), p.Out0)
 	s.byPayerLocked(ctx, p, by)
 }
 
@@ -603,16 +620,19 @@ func (s *Station) stepPayeeReanchorLocked(ctx context.Context, h uint32) {
 		}
 		s.forgetLocked("reanchor fallback")
 	}
-	best, err := s.payee.AbandonReanchor(re.Leg)
+	// The leg is settled with the commitment held, the payee's own move:
+	// what it pays above the settled floor goes back (R308).
+	c := s.creditForLocked(s.payee.BestOnLeg(re.Leg))
+	best, err := s.payee.AbandonReanchor(re.Leg, false, c.refund)
 	if err != nil {
 		s.logLocked("error", "give up re-anchor of leg %d: %v", re.Leg, err)
 		return
 	}
-	s.journal(op{K: opPReAbandon, Leg: re.Leg})
+	s.journal(op{K: opPReAbandon, Leg: re.Leg, Cum: c.refund})
 	s.forgetReanchorLegLocked(re.Leg)
 	s.snap.Reanchor = nil
 	s.logLocked("reanchor_abandoned", "leg %d: re-anchor given up (%s); the leg is settled with the commitment held", re.Leg, why)
-	s.settleBestLocked(ctx, re.Leg, best, "reanchor_abandoned")
+	s.settleBestLocked(ctx, re.Leg, best, "reanchor_abandoned", &c)
 }
 
 // forgetReanchorLegLocked drops the station's record of the leg a re-anchor

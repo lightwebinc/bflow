@@ -17,6 +17,7 @@ import (
 
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/lane"
 	"github.com/lightwebinc/bflow/internal/settle"
@@ -304,6 +305,11 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		}
 		if r.Reason != channel.ResultAccepted {
 			s.logLocked("commitment_refused", "seq %d refused: %s", r.Seq, r.Reason)
+		}
+		if r.Seq == settle.SeqClose && r.Reason == channel.Reason(channel.ErrCloseNotFinal) {
+			// The payee reconciled a later period: the close is signed again
+			// over it once this side has it too.
+			s.closeAgainLocked(ctx)
 		}
 		switch r.Reason {
 		case "leg_inactive", "leg_not_funded":
@@ -628,7 +634,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	}
 	keep := func() { s.pendSettledLocked(m.Leg, body) }
 	done := func() { s.unpendSettledLocked(m.Leg) }
-	var beef []byte
+	var beef, refundBEEF []byte
 	if m.Seq != 0 {
 		if beef, err = s.cfg.Chain.AtomicBEEF(ctx, m.Txid); err != nil {
 			keep()
@@ -636,8 +642,16 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 			return
 		}
 	}
+	if m.RefundSat != 0 {
+		// The credit the payee returns with the settlement (R308): the leg
+		// is settled at what the payee kept, once the refund is on chain.
+		if refundBEEF, err = s.cfg.Chain.AtomicBEEF(ctx, m.RefundTxid); err != nil {
+			keep()
+			return
+		}
+	}
 	rt := s.recTrackerLocked()
-	if err := s.payer.LegSettled(ctx, m, beef, rt); err != nil {
+	if err := s.payer.LegSettled(ctx, m, beef, refundBEEF, rt); err != nil {
 		if settle.Retryable(err) {
 			keep()
 			s.leaveLegLocked(ctx, m, body)
@@ -655,7 +669,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		}
 		return
 	}
-	s.journal(op{K: opLegSettled, A: body, X: hex.EncodeToString(beef), P: rt.proof()})
+	s.journal(op{K: opLegSettled, A: body, X: hex.EncodeToString(beef), Y: hex.EncodeToString(refundBEEF), P: rt.proof()})
 	done()
 	if s.snap.ReanchorRefused == m.Leg {
 		s.snap.ReanchorRefused = 0
@@ -665,10 +679,11 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		li.SettleTxid = m.Txid.String()
 	}
 	reason := "leg_settled"
+	var reCum uint64
 	if re := s.snap.Reanchor; re != nil && re.Leg == m.Leg {
 		s.snap.Reanchor = nil
 		if re.State == reReleased && m.Txid.String() == re.Txid {
-			reason = "reanchor"
+			reason, reCum = "reanchor", re.Cum
 		} else {
 			// The payee settled the leg with a commitment: the re-anchor is
 			// over and the leg it made never existed.
@@ -694,6 +709,21 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		}
 		cum = signed
 	}
+	if reason == "reanchor" {
+		// The re-anchor paid the settled floor of the commitment's summary
+		// (R308); the credit above it rode on in the next leg.
+		cum = reCum
+	}
+	gross := cum
+	if m.RefundSat != 0 {
+		s.snap.Credits = append(s.snap.Credits, CreditRec{
+			Leg: m.Leg, Seq: m.Seq, RefundSat: m.RefundSat, Txid: m.RefundTxid.String(), Sent: true, At: fmtTime(s.now()),
+		})
+		s.logLocked("credit_returned", "leg %d: the payee returned %d sat of unused prepaid credit with seq %d, txid %s, to the payer's %q key: SPV verified to depth %d", m.Leg, m.RefundSat, m.Seq, m.RefundTxid, keys.RefundKeyID(s.ch, m.Leg), s.c.Settlement.ConfirmationDepth)
+		if m.Seq != settle.SeqClose {
+			cum -= min(m.RefundSat, cum)
+		}
+	}
 	li.BaseAfter = cum
 	if m.Seq == settle.SeqClose {
 		s.snap.Closed, s.snap.Status = true, StatusClosed
@@ -712,7 +742,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	}
 	if m.Seq != 0 {
 		s.snap.Settlements = append(s.snap.Settlements, Settlement{
-			Leg: m.Leg, Seq: m.Seq, Txid: m.Txid.String(), Cumulative: cum, Out0Sat: cum - li.Base,
+			Leg: m.Leg, Seq: m.Seq, Txid: m.Txid.String(), Cumulative: gross, Out0Sat: gross - min(li.Base, gross),
 			Period: s.snap.SeqPeriod[m.Seq], Reason: reason, At: fmtTime(s.now()), Verified: true,
 		})
 		s.logLocked("settlement_verified", "leg %d settled by seq %d, txid %s: SPV verified to depth %d", m.Leg, m.Seq, m.Txid, s.c.Settlement.ConfirmationDepth)
@@ -937,12 +967,20 @@ func (s *Station) recordSignedLocked(seq uint32, cum, period uint64) {
 	}
 }
 
-// closeLocked sends CLOSE and the close commitment: cumulative at least the
-// best and the final floor, output 0 to the payee's derived "<channel_id>
-// close" key (design decision F9).
+// closeLocked sends CLOSE and the close commitment, output 0 to the payee's
+// derived "<channel_id> close" key (design decision F9). It pays what was
+// used (R308): its cumulative is the final reconciled summary's settled
+// floor, or the leg's base plus the close token when nothing is owed above
+// the base (R277), never the best signed, whose headroom is prepaid credit
+// (channel.SettledCumulative). A payee that has reconciled a later period
+// refuses it (close_not_final); the payer then closes again over that
+// period (closeAgainLocked).
 func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	if s.snap.Closed || s.snap.Status != StatusAccepted {
 		return fmt.Errorf("%w: channel is %s", ErrNotYet, s.snap.Status)
+	}
+	if s.snap.Closing != "" && s.rec.Last() <= s.snap.ClosePeriod && len(s.snap.Pending) > 0 {
+		return s.sendLocked(channel.TypeCommitment, s.snap.Pending) // signed already over the latest period
 	}
 	if s.netSettleLocked() {
 		return s.netClosePayerLocked(reason)
@@ -957,15 +995,14 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	if err != nil {
 		return err
 	}
-	_, best := s.payer.Best()
-	cum := max(best, floor)
-	zero := cum <= li.Base
-	if zero {
-		// Nothing owed above the leg's base: the close still settles
-		// cooperatively, paying the payee the minimal commitment token and
-		// the payer the rest less the settle fee (R277).
-		cum = li.Base + channel.CloseTokenSat
+	cum, ok := channel.SettledCumulative(li.Base, floor)
+	if !ok {
+		return fmt.Errorf("%w: leg %d's base %d", ErrNotYet, leg, li.Base)
 	}
+	// Nothing owed above the leg's base: the close still settles
+	// cooperatively, paying the payee the minimal commitment token and the
+	// payer the rest less the settle fee (R277).
+	zero := channel.ZeroOwedClose(settle.SeqClose, cum, li.Base, floor)
 	if b, err := (&channel.Close{Reason: reason}).Encode(); err == nil {
 		_ = s.sendLocked(channel.TypeClose, b)
 	}
@@ -979,6 +1016,7 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	}
 	s.journal(op{K: opCloseCommit, Cum: cum, S: refOf(sum)})
 	s.recordSignedLocked(cm.Seq, cum, period)
+	s.snap.Closing, s.snap.ClosePeriod = reason, period
 	b, err := cm.Encode()
 	if err != nil {
 		return err
@@ -987,9 +1025,21 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	if zero {
 		s.logLocked("close", "close commitment signed: nothing owed on leg %d, cumulative %d pays the %d sat close token over period %d (%s)", leg, cum, channel.CloseTokenSat, period, reason)
 	} else {
-		s.logLocked("close", "close commitment signed: cumulative %d over period %d (%s)", cum, period, reason)
+		s.logLocked("close", "close commitment signed: cumulative %d, the settled floor over period %d (%s); prepaid credit above it is not paid", cum, period, reason)
 	}
 	return s.sendLocked(channel.TypeCommitment, b)
+}
+
+// closeAgainLocked signs the close again over the latest reconciled period
+// when the payee refused the one signed (close_not_final) and a later period
+// has reconciled since.
+func (s *Station) closeAgainLocked(ctx context.Context) {
+	if s.snap.Closing == "" || s.snap.Closed || len(s.snap.Pending) > 0 || s.rec.Last() <= s.snap.ClosePeriod {
+		return
+	}
+	if err := s.closeLocked(ctx, s.snap.Closing); err != nil {
+		s.logOnceLocked("close again", "error", "close again over period %d: %v", s.rec.Last(), err)
+	}
 }
 
 // refundMaturedLocked takes back the deposit of each leg whose refund has
@@ -1119,6 +1169,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 		_ = s.sendLocked(channel.TypeCommitment, s.snap.Pending)
 	}
 	s.pendingSeen = len(s.snap.Pending) > 0
+	s.closeAgainLocked(ctx)
 	s.settleAskedLocked(ctx)
 	// Behind (an own summary waits for the payee's): hold the commitment for
 	// the catch-up's own, but at most stepBehindHold steps, so a payee that

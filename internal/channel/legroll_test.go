@@ -82,20 +82,20 @@ func TestLeaveLeg(t *testing.T) {
 	}
 	// The leg is not settled until the chain says so, and only by the
 	// commitment that was named.
-	if err := l.payer.LegSettled(l.ctx, msg, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
+	if err := l.payer.LegSettled(l.ctx, msg, nil, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
 		t.Fatalf("with no proof: %v", err)
 	}
-	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: first.Seq, Txid: msg.Txid}, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) || settle.Retryable(err) {
+	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: first.Seq, Txid: msg.Txid}, nil, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) || settle.Retryable(err) {
 		t.Fatalf("another seq than the one named: %v", err)
 	}
 	m, beef := l.settledMsg(1, last.Seq, tx)
-	if err := l.payer.LegSettled(l.ctx, m, beef, l.chain.Tracker()); err != nil {
+	if err := l.payer.LegSettled(l.ctx, m, beef, nil, l.chain.Tracker()); err != nil {
 		t.Fatal(err)
 	}
 	if l.payer.ActiveLeg() != 2 || l.payerLegCopy(2).SettledBase != 6_000 {
 		t.Fatalf("after the proof: active %d, leg 2 base %d", l.payer.ActiveLeg(), l.payerLegCopy(2).SettledBase)
 	}
-	if err := l.payer.LegSettled(l.ctx, m, beef, l.chain.Tracker()); !errors.Is(err, ErrState) {
+	if err := l.payer.LegSettled(l.ctx, m, beef, nil, l.chain.Tracker()); !errors.Is(err, ErrState) {
 		t.Fatalf("settled twice: %v", err)
 	}
 	l.commit(8_000, emptySummary())
@@ -130,7 +130,7 @@ func TestLeaveLegNotOnAnOlderCommitment(t *testing.T) {
 		t.Fatalf("moved on an older commitment: %v, active %d", err, l.payer.ActiveLeg())
 	}
 	m, beef := l.settledMsg(1, held.Seq, tx)
-	if err := l.payer.LegSettled(l.ctx, m, beef, l.chain.Tracker()); err != nil {
+	if err := l.payer.LegSettled(l.ctx, m, beef, nil, l.chain.Tracker()); err != nil {
 		t.Fatal(err)
 	}
 	if l.payer.ActiveLeg() != 2 || l.payerLegCopy(2).SettledBase != 6_000 {
@@ -201,7 +201,7 @@ func TestLeaveLegNotPastProvisional(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1}, nil, l.chain.Tracker()); err != nil {
+	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1}, nil, nil, l.chain.Tracker()); err != nil {
 		t.Fatal(err)
 	}
 	if _, prov := l.payer.Provisional(1); !prov {
@@ -261,7 +261,7 @@ func TestLeftLegSettledByOlderCommitment(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := &LegSettled{Leg: 1, Seq: first.Seq, Txid: *tx.TxID()}
-	if err := l.payer.LegSettled(l.ctx, m, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
+	if err := l.payer.LegSettled(l.ctx, m, nil, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
 		t.Fatalf("an older commitment, not proven: %v", err)
 	}
 	for name, bad := range map[string]*LegSettled{
@@ -269,17 +269,17 @@ func TestLeftLegSettledByOlderCommitment(t *testing.T) {
 		"a seq signed on leg two": {Leg: 1, Seq: last.Seq + 1, Txid: m.Txid},
 		"a close":                 {Leg: 1, Seq: settle.SeqClose, Txid: m.Txid},
 	} {
-		if err := l.payer.LegSettled(l.ctx, bad, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) || settle.Retryable(err) {
+		if err := l.payer.LegSettled(l.ctx, bad, nil, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) || settle.Retryable(err) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	m, beef := l.settledMsg(1, first.Seq, tx)
 	// The proof of the older commitment does not settle the leg under the
 	// name of the last one.
-	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: last.Seq, Txid: m.Txid}, beef, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
+	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: last.Seq, Txid: m.Txid}, beef, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
 		t.Fatalf("the older commitment under the last seq: %v", err)
 	}
-	if err := l.payer.LegSettled(l.ctx, m, beef, l.chain.Tracker()); err != nil {
+	if err := l.payer.LegSettled(l.ctx, m, beef, nil, l.chain.Tracker()); err != nil {
 		t.Fatalf("an older commitment, proven: %v", err)
 	}
 	l.payer.mu.Lock()
@@ -288,7 +288,7 @@ func TestLeftLegSettledByOlderCommitment(t *testing.T) {
 	if !settled || left || after != 5_000 || l.payer.ActiveLeg() != 2 || l.payerLegCopy(2).SettledBase != 6_000 {
 		t.Fatalf("leg 1 settled %v left %v at %d; active %d, leg 2 base %d", settled, left, after, l.payer.ActiveLeg(), l.payerLegCopy(2).SettledBase)
 	}
-	if err := l.payer.LegSettled(l.ctx, m, beef, l.chain.Tracker()); !errors.Is(err, ErrState) {
+	if err := l.payer.LegSettled(l.ctx, m, beef, nil, l.chain.Tracker()); !errors.Is(err, ErrState) {
 		t.Fatalf("settled twice: %v", err)
 	}
 }

@@ -2,7 +2,6 @@ package station
 
 import (
 	"context"
-	"encoding/hex"
 	"fmt"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -57,22 +56,28 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 	}
 	leg := s.payee.ActiveLeg()
 	var best *channel.Accepted
+	var c credit
 	switch re := s.snap.Reanchor; {
 	case re != nil:
-		b, err := s.payee.AbandonReanchor(re.Leg)
+		c = s.creditForLocked(s.payee.BestOnLeg(re.Leg))
+		b, err := s.payee.AbandonReanchor(re.Leg, false, c.refund)
 		if err != nil {
 			return nil, err
 		}
-		s.journal(op{K: opPReAbandon, Leg: re.Leg})
+		s.journal(op{K: opPReAbandon, Leg: re.Leg, Cum: c.refund})
 		s.forgetReanchorLegLocked(re.Leg)
 		s.snap.Reanchor = nil
 		leg, best = re.Leg, b
 	case leg != 0 && !s.snap.Closed:
-		b, err := s.payee.SettleLeg(leg)
+		// The smallest commitment at or above the settled floor, the
+		// credit above it returned (R308).
+		var a *channel.Accepted
+		a, c = s.creditChoiceLocked(leg)
+		b, err := s.payee.SettleLeg(leg, seqOf(a), c.refund)
 		if err != nil {
 			return nil, err
 		}
-		s.journal(op{K: opSettleLeg, Leg: leg})
+		s.journal(op{K: opSettleLeg, Leg: leg, N: uint64(seqOf(a)), Cum: c.refund})
 		best = b
 	default:
 		leg = 0
@@ -85,18 +90,14 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 		}
 		if best == nil {
 			s.logLocked("claim", "leg %d: no commitment held, nothing to claim", leg)
-			s.settleBestLocked(ctx, leg, nil, "claim")
+			s.settleBestLocked(ctx, leg, nil, "claim", nil)
 			return out, s.durableLocked()
 		}
-		tx, err := channel.Complete(best, s.cfg.Deriver)
+		p, err := s.pendingForLocked(leg, best, "claim", &c)
 		if err != nil {
 			return nil, err
 		}
-		s.snap.Unbroadcast = append(s.snap.Unbroadcast, pendingTx{
-			Leg: leg, Seq: best.Commitment.Seq, Raw: hex.EncodeToString(tx.Bytes()), Reason: "claim",
-			Cum: best.Commitment.CumulativeSat, Out0: best.Out0Sat(), Period: s.snap.SeqPeriod[best.Commitment.Seq],
-			SummaryHash: hex.EncodeToString(best.Summary.Hash[:]),
-		})
+		s.snap.Unbroadcast = append(s.snap.Unbroadcast, p)
 		s.logLocked("claim", "leg %d: claiming seq %d, %d sat to the payee key", leg, best.Commitment.Seq, best.Out0Sat())
 		if err := s.durableLocked(); err != nil {
 			return nil, err // not on file: not broadcast

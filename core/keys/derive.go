@@ -85,6 +85,16 @@ func RefundKeyID(c ChannelID, leg uint32) string {
 	return c.String() + " refund " + strconv.FormatUint(uint64(leg), 10)
 }
 
+// CreditKeyID is "<channel_id> credit <leg>": the payee's own key for the
+// change of a credit refund it makes when it settles leg (the payer's
+// unused prepaid credit goes back to the payer's "<channel_id> refund <leg>"
+// key, RefundKeyID: that leg's deposit refund and its settlement never both
+// reach the chain, so the key is used once). Its own word "credit" keeps it
+// apart from every other key id.
+func CreditKeyID(c ChannelID, leg uint32) string {
+	return c.String() + " credit " + strconv.FormatUint(uint64(leg), 10)
+}
+
 // NetKeyID is "<channel_id> net <period>": the net payee's key for a net
 // settlement's output 0 (sovereign net-settle, DESIGN "Net settlement"), the
 // channel id being the net payer's own half-channel. Its own word "net"

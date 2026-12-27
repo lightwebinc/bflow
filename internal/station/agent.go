@@ -745,8 +745,26 @@ func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
 	if a.payee.ActiveLeg() != m.Leg {
 		return
 	}
-	if _, err := a.payee.Freeze(m.Leg); err != nil {
-		if _, err := a.payee.SettleLeg(m.Leg); err != nil {
+	// A roll settles the best (Freeze, with the next leg funded); a
+	// settlement the payee made on its own names the commitment it took and
+	// the credit it returned (R308), and the next leg starts from the net.
+	var err error
+	b := a.payee.BestOnLeg(m.Leg)
+	if m.RefundSat == 0 && b != nil && b.Commitment.Seq == m.Seq {
+		_, err = a.payee.Freeze(m.Leg)
+		if id, ok := a.payee.FundingTxid(m.Leg + 1); err == nil && ok && id == m.Txid {
+			// A re-anchor: its output 1 is the next leg, and it paid the
+			// settled floor of the commitment's summary (R308).
+			base := b.Commitment.CumulativeSat - b.Out0Sat()
+			if cum, ok := channel.ReanchorCumulative(base, b.Summary.FloorSat, b.Commitment.CumulativeSat); ok {
+				if err := a.payee.Rebase(m.Leg, cum); err != nil {
+					a.logLocked("error", "leg %d re-anchored: %v", m.Leg, err)
+				}
+			}
+		}
+	}
+	if err != nil || m.RefundSat != 0 || a.payee.ActiveLeg() == m.Leg {
+		if _, err := a.payee.SettleLeg(m.Leg, m.Seq, m.RefundSat); err != nil {
 			a.logLocked("error", "leg %d settled: %v", m.Leg, err)
 		}
 	}
@@ -814,10 +832,7 @@ func (a *Agent) evaluateLocked(now time.Time) {
 	if err != nil {
 		return
 	}
-	in := enforce.Inputs{OwedSat: owed, LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected())}
-	if b := a.payee.Best(); b != nil {
-		in.BestSat = b.Commitment.CumulativeSat
-	}
+	in := enforce.Inputs{OwedSat: owed, LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected()), BestSat: a.payee.Enforceable()}
 	before := a.gate.Status()
 	after := a.gate.Evaluate(now, in)
 	if before.State != after.State || before.Action != after.Action {

@@ -74,7 +74,11 @@ type Policy struct {
 	// DefaultUnfundedTTL / 2).
 	FirstLegWindow time.Duration
 	// InitialSpendSat: the payer's spend estimate before any period has been
-	// reconciled (sizes the opening, pure-headroom commitment).
+	// reconciled (sizes the opening, pure-headroom commitment). The default
+	// makes the opening headroom the whole prepay_cap_sat (R308): prepaid
+	// credit costs the payer nothing it does not use (settlement pays the
+	// settled floor and unused credit returns), and a smaller opening
+	// throttles a consumer whose first period costs more than it.
 	InitialSpendSat uint64
 	// HeadroomPeriods: the payer's headroom is this many periods of recent
 	// spend plus the tolerance on the settled floor, within prepay_cap_sat
@@ -109,7 +113,13 @@ type Policy struct {
 	// Payee.
 	// RefuseReanchor: the payee signs no re-anchor (it answers nothing; the
 	// payer then funds its next leg).
-	RefuseReanchor  bool
+	RefuseReanchor bool
+	// CreditFeePerKB: the fee rate of a credit refund, the unused prepaid
+	// credit a payee returns to the payer when it settles a leg itself or
+	// the channel closes (R308), in sat per 1000 bytes (default
+	// DefaultCreditFeePerKB). The payee pays it from its own share where
+	// that covers it.
+	CreditFeePerKB  uint64
 	SafetyBlocks    uint32 // refund-safety margin, trigger and Accept alike (default 1)
 	MinRefundBlocks uint32 // channel.PayeePolicy.MinRefundBlocks (default there)
 	BanBudget       uint32
@@ -190,6 +200,10 @@ type Policy struct {
 	MineOnBroadcast bool // lab: mine confirmation_depth blocks after each broadcast (net: at least 6)
 }
 
+// DefaultCreditFeePerKB is Policy.CreditFeePerKB's default (bflow-sweep's
+// default rate).
+const DefaultCreditFeePerKB = 100
+
 // DefaultReanchorCapPct is Policy.ReanchorCapPct's default.
 const DefaultReanchorCapPct = 10
 
@@ -245,6 +259,9 @@ func (p *Policy) defaults(c *contract.Contract) {
 	if p.CatchUpPeriods <= 0 {
 		p.CatchUpPeriods = DefaultCatchUpPeriods
 	}
+	if p.CreditFeePerKB == 0 {
+		p.CreditFeePerKB = DefaultCreditFeePerKB
+	}
 	if c != nil {
 		if p.HeadroomPeriods == 0 {
 			p.HeadroomPeriods = c.Settlement.LookaheadPeriods + 2
@@ -253,7 +270,9 @@ func (p *Policy) defaults(c *contract.Contract) {
 			p.RollMarginSat = 2 * c.Settlement.PrepayCapSat
 		}
 		if p.InitialSpendSat == 0 {
-			p.InitialSpendSat = c.Settlement.PrepayCapSat / (p.HeadroomPeriods + 1)
+			// HeadroomPeriods of it are the whole cap (rounded up; the
+			// headroom is capped at prepay_cap_sat).
+			p.InitialSpendSat = (c.Settlement.PrepayCapSat + p.HeadroomPeriods - 1) / p.HeadroomPeriods
 		}
 	}
 }
@@ -947,11 +966,15 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		if err != nil {
 			return err
 		}
+		refundBEEF, err := hex.DecodeString(o.Y)
+		if err != nil {
+			return err
+		}
 		tr, err := s.trackerFor(o)
 		if err != nil {
 			return err
 		}
-		return s.payer.LegSettled(ctx, m, beef, tr)
+		return s.payer.LegSettled(ctx, m, beef, refundBEEF, tr)
 	case opAckOpen:
 		op, err := channel.DecodeOpen(o.A)
 		if err != nil {
@@ -985,7 +1008,7 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		_, err := s.payee.Freeze(o.Leg)
 		return err
 	case opSettleLeg:
-		_, err := s.payee.SettleLeg(o.Leg)
+		_, err := s.payee.SettleLeg(o.Leg, uint32(o.N), o.Cum)
 		return err
 	case opComplete:
 		_, err := s.payee.CompleteBest()
@@ -1031,8 +1054,10 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		}
 		s.rememberTxLocked(tx)
 		return nil
+	case opRebase:
+		return s.payee.Rebase(o.Leg, o.Cum)
 	case opPReAbandon:
-		_, err := s.payee.AbandonReanchor(o.Leg)
+		_, err := s.payee.AbandonReanchor(o.Leg, o.N == 1, o.Cum)
 		return err
 	}
 	return fmt.Errorf("unknown journal kind %q", o.K)
@@ -2193,17 +2218,20 @@ func (s *Station) triggerLocked(leg uint32) (*settle.Trigger, error) {
 
 // Info is a read-only view of a station.
 type Info struct {
-	Role          contract.Role
-	Channel       string
-	Status        string
-	Reconciled    uint64
-	MeterClosed   uint64
-	BestSeq       uint32
-	BestCum       uint64
-	ActiveLeg     uint32
-	Legs          []LegView
-	Settlements   []Settlement
-	Pending       bool // a payer commitment awaits its result, a leg awaits funding, or a settlement awaits depth
+	Role        contract.Role
+	Channel     string
+	Status      string
+	Reconciled  uint64
+	MeterClosed uint64
+	BestSeq     uint32
+	BestCum     uint64
+	ActiveLeg   uint32
+	Legs        []LegView
+	Settlements []Settlement
+	// Credits are the credit refunds of the channel (R308): unused prepaid
+	// credit returned to the payer, or recorded as not sent.
+	Credits       []CreditRec `json:"credits,omitempty"`
+	Pending       bool        // a payer commitment awaits its result, a leg awaits funding, or a settlement awaits depth
 	Closed        bool
 	Flagged       uint64
 	FlaggedN      []uint64
@@ -2247,7 +2275,7 @@ func (s *Station) Info() Info {
 func (s *Station) infoLocked() Info {
 	in := Info{
 		Role: s.role, Channel: s.ch.String(), Status: s.snap.Status, Reconciled: s.rec.Last(), MeterClosed: s.m.Closed(),
-		Settlements: append([]Settlement(nil), s.snap.Settlements...), Closed: s.snap.Closed,
+		Settlements: append([]Settlement(nil), s.snap.Settlements...), Credits: append([]CreditRec(nil), s.snap.Credits...), Closed: s.snap.Closed,
 		Flagged: s.snap.Flagged, FlaggedN: append([]uint64(nil), s.snap.FlaggedN...), Disputes: len(s.snap.Disputes), Results: map[string]uint64{}, Sent: s.sent, Handled: s.handled,
 		Withhold: s.snap.Withhold,
 	}

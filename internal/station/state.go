@@ -69,18 +69,20 @@ var ErrRetry = errors.New("station: restore needs the chain; retry later")
 
 // op is one journalled core call.
 type op struct {
-	K    string          `json:"k"`
-	At   string          `json:"at,omitempty"`
-	H    uint32          `json:"h,omitempty"`
-	N    uint64          `json:"n,omitempty"`
-	Leg  uint32          `json:"leg,omitempty"`
-	Cum  uint64          `json:"cum,omitempty"`
-	S    *sumRef         `json:"s,omitempty"`
-	A    json.RawMessage `json:"a,omitempty"`
-	B    json.RawMessage `json:"b,omitempty"`
-	X    string          `json:"x,omitempty"`
-	Open *openRec        `json:"open,omitempty"`
-	Read *readingRec     `json:"read,omitempty"`
+	K   string          `json:"k"`
+	At  string          `json:"at,omitempty"`
+	H   uint32          `json:"h,omitempty"`
+	N   uint64          `json:"n,omitempty"`
+	Leg uint32          `json:"leg,omitempty"`
+	Cum uint64          `json:"cum,omitempty"`
+	S   *sumRef         `json:"s,omitempty"`
+	A   json.RawMessage `json:"a,omitempty"`
+	B   json.RawMessage `json:"b,omitempty"`
+	X   string          `json:"x,omitempty"`
+	// Y: opLegSettled, the credit refund's Atomic BEEF (hex).
+	Y    string      `json:"y,omitempty"`
+	Open *openRec    `json:"open,omitempty"`
+	Read *readingRec `json:"read,omitempty"`
 	// Adj and Marks are what an opMeterClose applied first: volume taken
 	// back per key and period, and the payee's off marks applied (payer,
 	// AwaitPayeeOff).
@@ -214,6 +216,7 @@ const (
 	opPReSign     = "p_re_sign"     // payee SignReanchor
 	opPReComplete = "p_re_complete" // payee CompleteReanchor
 	opPReAbandon  = "p_re_abandon"  // payee AbandonReanchor
+	opRebase      = "rebase"        // payee Rebase: a leg settled on chain by its re-anchor
 )
 
 // Re-anchor states of a station's record (reanchorRec.State).
@@ -472,6 +475,22 @@ type Settlement struct {
 	Verified    bool   `json:"verified"` // payer: SPV-verified to depth
 }
 
+// CreditRec is a credit refund (R308): unused prepaid credit a settlement
+// returned to the payer, to the payer's "<channel_id> refund <leg>" key,
+// with the payee's change to its "<channel_id> credit <leg>" key.
+type CreditRec struct {
+	Leg       uint32 `json:"leg"`
+	Seq       uint32 `json:"seq"`        // the settlement it goes with
+	DueSat    uint64 `json:"due_sat"`    // the credit above the settled floor
+	RefundSat uint64 `json:"refund_sat"` // what the payer gets (0: not sent)
+	ChangeSat uint64 `json:"change_sat,omitempty"`
+	Txid      string `json:"txid,omitempty"`
+	Raw       string `json:"raw,omitempty"` // payee: the signed refund, until the chain has it
+	Sent      bool   `json:"sent,omitempty"`
+	Why       string `json:"why,omitempty"` // why it was not sent
+	At        string `json:"at"`
+}
+
 // pendingTx is a completed settlement waiting for a successful broadcast.
 type pendingTx struct {
 	Leg         uint32 `json:"leg"`
@@ -483,6 +502,9 @@ type pendingTx struct {
 	Period      uint64 `json:"period"`
 	SummaryHash string `json:"summary_hash"`
 	Close       bool   `json:"close,omitempty"`
+	// Refund: the credit refund that goes with the settlement (R308),
+	// broadcast after it; LEG_SETTLED names it.
+	Refund *CreditRec `json:"refund,omitempty"`
 }
 
 // Event is one line of a station's report log.
@@ -559,11 +581,25 @@ type snapshot struct {
 	Results       map[string]uint64          `json:"results"` // COMMITMENT_RESULT reasons received or sent
 	Withhold      bool                       `json:"withhold"`
 	Closed        bool                       `json:"closed"`
-	DescCounter   uint64                     `json:"desc_counter"`
-	KeysThrough   uint32                     `json:"keys_through"`
-	Tee           []TeeRecord                `json:"tee,omitempty"`
-	TeeNext       uint64                     `json:"tee_next"`
-	Events        []Event                    `json:"events"`
+	// Closing: payer, the reason of the close signed and not yet settled,
+	// and ClosePeriod the reconciled period it was signed over. A payee
+	// that reconciled a later period refuses it (close_not_final), and the
+	// payer closes again over that one.
+	Closing     string `json:"closing,omitempty"`
+	ClosePeriod uint64 `json:"close_period,omitempty"`
+	// FloorSat: payee, the settled floor, the rated latest reconciled
+	// summary (the lower count). Credit is what settlements paid above it;
+	// the tokens that hold it are kept from the sweeper (Tokens) until the
+	// credit is used or returned.
+	FloorSat uint64 `json:"floor_sat,omitempty"`
+	// Credits: the credit refunds of the channel: payee, those it built and
+	// sent or left unsent (below dust); payer, those it verified on chain.
+	Credits     []CreditRec `json:"credits,omitempty"`
+	DescCounter uint64      `json:"desc_counter"`
+	KeysThrough uint32      `json:"keys_through"`
+	Tee         []TeeRecord `json:"tee,omitempty"`
+	TeeNext     uint64      `json:"tee_next"`
+	Events      []Event     `json:"events"`
 	// Net: a net-settle payer half, the sovereign station's net ledger
 	// (periods not yet final) and its base (net.go). NetTips: each ended
 	// period's deadline base h_p, this station's header tip at the first

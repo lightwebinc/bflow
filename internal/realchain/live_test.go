@@ -302,7 +302,7 @@ func TestLiveReanchor(t *testing.T) {
 }
 
 // liveSums checks that the audited settlements account for the whole
-// deposit, and returns the fees and the payer's last change.
+// deposit (paid, unused credit returned, fees and change), and returns the fees and the payer's last change.
 func liveSums(t *testing.T, rep *station.AuditReport) (fees, change uint64) {
 	t.Helper()
 	for _, l := range rep.Settlements {
@@ -310,8 +310,8 @@ func liveSums(t *testing.T, rep *station.AuditReport) (fees, change uint64) {
 	}
 	last := rep.Settlements[len(rep.Settlements)-1]
 	change = last.InputSat - last.Out0Sat - last.FeeSat
-	if rep.Settlements[0].InputSat != testDeposit || rep.PaidSat+fees+change != testDeposit {
-		t.Fatalf("deposit %d: paid %d, fees %d, change %d", testDeposit, rep.PaidSat, fees, change)
+	if rep.Settlements[0].InputSat != testDeposit || rep.PaidSat+rep.ReturnedSat+fees+change != testDeposit {
+		t.Fatalf("deposit %d: paid %d, returned %d, fees %d, change %d", testDeposit, rep.PaidSat, rep.ReturnedSat, fees, change)
 	}
 	return fees, change
 }
@@ -343,8 +343,9 @@ func TestLiveRoll(t *testing.T) {
 // TestLiveClaim runs the same channel through two cooperative re-anchors,
 // then the payer goes silent on leg 3 and the payee's daemon stops. The
 // claim, from the payee's state file and on a chain of its own that never
-// saw the channel, completes the best commitment held on leg 3, broadcasts
-// it and waits for the block; the audit follows. Same settings and coin as
+// saw the channel, completes the smallest commitment held on leg 3 that
+// covers the settled floor, returns the rest to the payer, broadcasts it and
+// waits for the block; the audit follows. Same settings and coin as
 // TestLiveReanchor. It mines nothing.
 func TestLiveClaim(t *testing.T) {
 	r, cfg, w, wait, block := liveRig(t, "claim")
@@ -356,8 +357,8 @@ func TestLiveClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, st := r.claim(claimChain, wait, block)
-	if st.Leg != 3 || st.Reason != "claim" || st.Cumulative != best.BestCum {
-		t.Fatalf("claim %+v, best %d", st, best.BestCum)
+	if st.Leg != 3 || st.Reason != "claim" || st.Cumulative < best.Floor || st.Cumulative > best.BestCum {
+		t.Fatalf("claim %+v, best %d, floor %d", st, best.BestCum, best.Floor)
 	}
 	reader, err := OpenReader(ctx, cfg)
 	if err != nil {
@@ -365,8 +366,8 @@ func TestLiveClaim(t *testing.T) {
 	}
 	rep := r.auditChannel(reader, r.payeeState(), "reanchor", "reanchor", "commitment")
 	fees, change := liveSums(t, rep)
-	if rep.PaidSat != best.BestCum || w.Asked() != testNeed {
-		t.Fatalf("audit paid %d, best %d; wallet asked %d", rep.PaidSat, best.BestCum, w.Asked())
+	if rep.PaidSat+rep.ReturnedSat != st.Cumulative || rep.PaidSat < best.Floor || w.Asked() != testNeed {
+		t.Fatalf("audit paid %d returned %d, claimed %d, floor %d; wallet asked %d", rep.PaidSat, rep.ReturnedSat, st.Cumulative, best.Floor, w.Asked())
 	}
 	t.Logf("wallet asked for %d sat in all, once; deposit %d sat = %d sat paid to the payee's keys (three outputs) + %d sat settlement fees + %d sat payer change; funding change and fee %d sat",
 		w.Asked(), testDeposit, rep.PaidSat, fees, change, testNeed-testDeposit)

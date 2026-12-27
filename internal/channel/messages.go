@@ -91,11 +91,16 @@ type SettleIntent struct {
 
 // LegSettled is LEG_SETTLED (design 3.9 step 4). Seq 0 with a zero Txid
 // says the leg was frozen with nothing to settle (the payer's refund covers
-// its deposit).
+// its deposit). RefundSat, when not 0, is the unused prepaid credit the
+// payee returned with the settlement, paid to the payer's "<channel_id>
+// refund <leg>" key by RefundTxid (R308): the payer counts the leg settled
+// once both are on chain, at the settlement less the refund.
 type LegSettled struct {
-	Leg  uint32
-	Seq  uint32
-	Txid chainhash.Hash
+	Leg        uint32
+	Seq        uint32
+	Txid       chainhash.Hash
+	RefundTxid chainhash.Hash
+	RefundSat  uint64
 }
 
 // NetSettlement is NET_SETTLEMENT {period, beef}: period's net

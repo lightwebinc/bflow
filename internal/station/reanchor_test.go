@@ -231,7 +231,10 @@ func TestReanchorSilentPeer(t *testing.T) {
 			r.period(n+1, 2_000_000, 10_000)
 			pi, qi = r.payer.Info(), r.payee().Info()
 			l2 := pi.Legs[1]
-			if l2.ReanchorOf != 0 || l2.Base != qi.Settlements[0].Cumulative || pi.BestCum != qi.BestCum || qi.Gate.Action != "funded" {
+			// The leg was settled by the payee on its own (the re-anchor
+			// given up): the credit above the floor went back, and leg 2
+			// starts from what the payee kept (R308).
+			if l2.ReanchorOf != 0 || l2.Base != qi.Settlements[0].Cumulative-returnedOn(qi, 1) || pi.BestCum != qi.BestCum || qi.Gate.Action != "funded" {
 				t.Fatalf("after the fallback: leg 2 %+v, payer best %d, payee best %d, gate %+v", l2, pi.BestCum, qi.BestCum, qi.Gate)
 			}
 			// Leg 1 was settled on chain: its refund is spent.

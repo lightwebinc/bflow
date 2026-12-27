@@ -63,7 +63,7 @@ func TestReanchorNoSecondRefund(t *testing.T) {
 	if _, err := l.payee.AckOpen(oA, h0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.payee.AbandonReanchor(1); err != nil {
+	if _, err := l.payee.AbandonReanchor(1, false, 0); err != nil {
 		t.Fatal(err)
 	}
 	// The same output again, as an ordinary leg with a far lock time.
@@ -318,7 +318,7 @@ func TestReanchorSettledChecks(t *testing.T) {
 	l.commit(2_000, emptySummary())
 	cm := l.commit(5_000, emptySummary())
 	re := l.reanchor(40)
-	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1}, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) || !strings.Contains(err.Error(), "not settled with nothing") {
+	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1}, nil, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) || !strings.Contains(err.Error(), "not settled with nothing") {
 		t.Fatalf("settled with nothing: %v", err)
 	}
 	l.mine(re)

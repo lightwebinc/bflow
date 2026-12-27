@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
@@ -149,11 +150,18 @@ type payeeLeg struct {
 	Leg
 	funded, frozen bool
 	best           *Accepted
-	first          time.Time
+	// held are the commitments accepted on the leg that a settlement at the
+	// settled floor may still take, in seq order (so in cumulative order):
+	// the smallest whose cumulative is at least the floor (SettleChoice).
+	// One below a summary floor already accepted can never be that one
+	// again (floors only rise) and is dropped; the best is always held.
+	held  []*Accepted
+	first time.Time
 	// baseAfter is the settled base the successor leg starts from, fixed
 	// when the leg is frozen: the cumulative of the commitment the payee
-	// settles it with (its best at the freeze, which Accept can no longer
-	// change), or the leg's own base when it had none.
+	// settles it with, less the credit it returns to the payer with it
+	// (SettleLeg), or the leg's own base when it had none. A re-anchor
+	// signed on the leg fixes it at the re-anchor's cumulative.
 	baseAfter uint64
 	// re is the re-anchor of this leg the payee has signed and not yet
 	// completed or given up.
@@ -394,6 +402,90 @@ func (p *Payee) freezeLocked(l *payeeLeg) {
 	}
 }
 
+// holdLocked keeps a just accepted on the leg for SettleChoice and drops
+// what can no longer be chosen: a commitment below the floor of a summary
+// accepted since (floors only rise), and past MaxHeld the oldest.
+func (l *payeeLeg) holdLocked(a *Accepted) {
+	floor := a.Summary.FloorSat
+	kept := l.held[:0]
+	for _, h := range l.held {
+		if h.Commitment.CumulativeSat >= floor {
+			kept = append(kept, h)
+		}
+	}
+	l.held = append(kept, a)
+	if n := len(l.held); n > MaxHeld {
+		l.held = append([]*Accepted(nil), l.held[n-MaxHeld:]...)
+	}
+}
+
+// MaxHeld bounds the commitments a payee holds per leg for a settlement at
+// the settled floor: a payer signs one per period at most, and one whose
+// cumulative is below a later summary's floor is dropped, so at most about
+// prepay_cap_sat over one period's spend are ever held.
+const MaxHeld = 256
+
+// SettleChoice is the commitment a payee-initiated settlement of leg takes
+// at the settled floor floorSat (R308): the smallest held whose cumulative
+// is at least the floor, so the least unused credit is paid; when none
+// reaches the floor (the payer fell behind), the best. Nil when the leg
+// holds none. It changes nothing: SettleLeg does.
+func (p *Payee) SettleChoice(leg uint32, floorSat uint64) *Accepted {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.legs[leg]
+	if l == nil {
+		return nil
+	}
+	for _, h := range l.held {
+		if h.Commitment.CumulativeSat >= floorSat {
+			return h
+		}
+	}
+	return l.best
+}
+
+// heldLocked is leg l's held commitment of seq, or nil.
+func (l *payeeLeg) heldLocked(seq uint32) *Accepted {
+	for _, h := range l.held {
+		if h.Commitment.Seq == seq {
+			return h
+		}
+	}
+	if l.best != nil && l.best.Commitment.Seq == seq {
+		return l.best
+	}
+	return nil
+}
+
+// Enforceable is what the payee can take on chain without the payer: the
+// active leg's best commitment, or, with none on it, the settled base it
+// starts from (what the settlements before it paid, net of credit
+// returned). While a re-anchor of the active leg is signed it is the
+// re-anchor's cumulative: the payer may complete that settlement in place
+// of the best. The gate's funded predicate reads it (BestSat): credit a
+// settlement returned, or did not take, no longer funds service.
+func (p *Payee) Enforceable() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if l := p.legs[p.active]; l != nil {
+		switch {
+		case l.re != nil:
+			return l.baseAfter
+		case l.best != nil:
+			return l.best.Commitment.CumulativeSat
+		}
+		return l.SettledBase
+	}
+	var paid uint64
+	for _, l := range p.legs {
+		if l.frozen && l.baseAfter > paid {
+			paid = l.baseAfter
+		}
+	}
+	return paid
+}
+
 // observeLocked raises the payee's view of the tip.
 func (p *Payee) observeLocked(h uint32) {
 	if h > p.tip {
@@ -493,6 +585,7 @@ func (p *Payee) Accept(cm *Commitment, s Summary, env EnvelopeCheck) (Attributio
 		l.first = a.At
 	}
 	l.best = a
+	l.holdLocked(a)
 	p.best = a
 	p.bestSeq, p.bestCum = cm.Seq, cm.CumulativeSat
 	if cm.Seq == settle.SeqClose {
@@ -526,7 +619,9 @@ func (p *Payee) checkLocked(cm *Commitment, s Summary) (*Accepted, error) {
 	if cm.Seq == 0 || cm.Seq <= p.bestSeq {
 		return nil, fmt.Errorf("%w: %d, best %d", ErrSeq, cm.Seq, p.bestSeq)
 	}
-	if cm.CumulativeSat < p.bestCum {
+	if cm.CumulativeSat < p.bestCum && cm.Seq != settle.SeqClose {
+		// The close pays the settled floor, not the credit signed before it
+		// (R308): it may be below the best, never below its summary's floor.
 		return nil, fmt.Errorf("%w: %d, best %d", ErrCumulative, cm.CumulativeSat, p.bestCum)
 	}
 	// 4. the leg's bounds.
@@ -549,7 +644,7 @@ func (p *Payee) checkLocked(cm *Commitment, s Summary) (*Accepted, error) {
 	if cm.CumulativeSat < s.FloorSat {
 		return nil, fmt.Errorf("%w: %d below %d", ErrBelowFloor, cm.CumulativeSat, s.FloorSat)
 	}
-	if cm.CumulativeSat-s.FloorSat > p.t.PrepayCapSat && !ZeroOwedClose(cm.Seq, cm.CumulativeSat, l.SettledBase, s.FloorSat, p.bestCum) {
+	if cm.CumulativeSat-s.FloorSat > p.t.PrepayCapSat && !ZeroOwedClose(cm.Seq, cm.CumulativeSat, l.SettledBase, s.FloorSat) {
 		return nil, fmt.Errorf("%w: %d above %d plus %d", ErrAboveCap, cm.CumulativeSat, s.FloorSat, p.t.PrepayCapSat)
 	}
 	// 8. the signature, over the transaction paying the payee's key for the
@@ -656,26 +751,107 @@ func (p *Payee) CompleteBest() (*transaction.Transaction, error) {
 
 // SettleLeg ends the active leg without requiring a funded successor
 // (design 3.9: a payer that never opens leg k+1 is settled at the
-// refund-safety trigger at the latest). Like Freeze it fixes the leg at its
-// best and refuses later commitments on it (leg_frozen, not counted), so
-// Best stops moving; the returned commitment is the one to complete and
-// broadcast (nil when the leg had none). If leg k+1 is already funded it
-// becomes active; otherwise no leg is active until one is funded, and that
-// leg starts from this settlement's cumulative (the same base the payer
-// derives from the mined settlement in LegSettled).
-func (p *Payee) SettleLeg(leg uint32) (*Accepted, error) {
+// refund-safety trigger at the latest). Like Freeze it fixes the leg and
+// refuses later commitments on it (leg_frozen, not counted), so Best stops
+// moving; the returned commitment is the one to complete and broadcast (nil
+// when the leg had none). If leg k+1 is already funded it becomes active;
+// otherwise no leg is active until one is funded, and that leg starts from
+// this settlement's net (the same base the payer derives from the mined
+// settlement and refund in LegSettled).
+//
+// It settles at seq, a commitment held on the leg (SettleChoice: the
+// smallest at or above the settled floor), or 0 when the leg holds none,
+// and returns refundSat of it to the payer as credit it did not use (R308):
+// the successor starts from the commitment's cumulative less refundSat, the
+// net the payee keeps. refundSat is at most what the commitment pays on the
+// leg; the payee must then send it (CreditRefund) and name it in
+// LEG_SETTLED, which the payer verifies on chain before it moves on.
+func (p *Payee) SettleLeg(leg, seq uint32, refundSat uint64) (*Accepted, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	l := p.legs[leg]
 	if l == nil || leg != p.active || l.frozen {
 		return nil, fmt.Errorf("%w: leg %d is not the active open leg", ErrState, leg)
 	}
-	p.settleLocked(l)
-	return l.best, nil
+	a, err := l.settleAtLocked(seq, refundSat)
+	if err != nil {
+		return nil, err
+	}
+	l.freezeAtLocked(a, refundSat)
+	p.leaveFrozenLocked(l)
+	return a, nil
+}
+
+// settleAtLocked checks a settlement of l at seq returning refundSat.
+func (l *payeeLeg) settleAtLocked(seq uint32, refundSat uint64) (*Accepted, error) {
+	if seq == 0 {
+		if refundSat != 0 {
+			return nil, fmt.Errorf("%w: nothing settled on leg %d, nothing to return", ErrState, l.Index)
+		}
+		return nil, nil
+	}
+	a := l.heldLocked(seq)
+	switch {
+	case a == nil:
+		return nil, fmt.Errorf("%w: leg %d holds no commitment of seq %d", ErrState, l.Index, seq)
+	case refundSat > a.Out0Sat():
+		return nil, fmt.Errorf("%w: returning %d of the %d seq %d pays", ErrState, refundSat, a.Out0Sat(), seq)
+	}
+	return a, nil
+}
+
+// freezeAtLocked fixes the frozen leg l's settlement at a, refundSat of it
+// returned.
+func (l *payeeLeg) freezeAtLocked(a *Accepted, refundSat uint64) {
+	l.frozen = true
+	l.baseAfter = l.SettledBase
+	if a != nil {
+		l.baseAfter = a.Commitment.CumulativeSat - refundSat
+	}
 }
 
 func (p *Payee) settleLocked(l *payeeLeg) {
 	p.freezeLocked(l)
+	p.leaveFrozenLocked(l)
+}
+
+// FundingTxid is the txid of leg's funding outpoint, when the leg is known:
+// for a leg a re-anchor made, the re-anchor settlement of the leg before.
+func (p *Payee) FundingTxid(leg uint32) (chainhash.Hash, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if l := p.legs[leg]; l != nil {
+		return l.Outpoint.Txid, true
+	}
+	return chainhash.Hash{}, false
+}
+
+// Rebase records that the frozen leg was settled on chain by another
+// spend than the one the payee chose, paying it cumulativeSat in all: the
+// re-anchor it had signed, which pays the settled floor (R308), mined in
+// place of the commitment it settled the leg with after giving the
+// re-anchor up. The leg after it starts from there; it is refused once that
+// leg holds a commitment, which was signed on the old base.
+func (p *Payee) Rebase(leg uint32, cumulativeSat uint64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.legs[leg]
+	if l == nil || !l.frozen || cumulativeSat <= l.SettledBase {
+		return fmt.Errorf("%w: leg %d is not settled", ErrState, leg)
+	}
+	if next := p.legs[leg+1]; next != nil && p.active == leg+1 {
+		if next.best != nil {
+			return fmt.Errorf("%w: leg %d holds commitments on the old base", ErrState, leg+1)
+		}
+		next.SettledBase = cumulativeSat
+	}
+	l.baseAfter = cumulativeSat
+	return nil
+}
+
+// leaveFrozenLocked moves on from the frozen active leg l: to its funded
+// successor, or to no active leg.
+func (p *Payee) leaveFrozenLocked(l *payeeLeg) {
 	if next := p.legs[l.Index+1]; next != nil && next.funded && !p.closed {
 		p.activateLocked(l.Index + 1)
 		return
@@ -686,8 +862,11 @@ func (p *Payee) settleLocked(l *payeeLeg) {
 // Freeze ends leg (design 3.9 step 4): it requires the next leg funded to
 // depth, freezes leg at its best commitment (later commitments on it are
 // refused leg_frozen and not counted), sets the next leg's settled base to
-// that commitment's cumulative (prepaid headroom included, so it carries
-// forward), and makes the next leg active. SettleLeg is the same without a
+// that commitment's cumulative (prepaid credit included: it carries forward
+// as credit the next leg's commitments count on, and what is left of it at
+// the end is returned, CreditDue), and makes the next leg active. The payer
+// moves to the next leg on this settlement before it is mined only because
+// it is the best (Payer.LeaveLeg). SettleLeg is the same without a
 // funded successor. It returns the best commitment to
 // complete and broadcast, or nil when the leg had none (the payer's refund
 // then recovers its deposit).

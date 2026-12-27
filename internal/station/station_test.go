@@ -630,8 +630,11 @@ func TestSettlementBroadcastRetried(t *testing.T) {
 }
 
 // TestRefundSafetySettlesAndChannelContinues: with no successor leg, the
-// payee settles at the refund-safety trigger; the payer verifies it, opens
-// the next leg from the settled cumulative, and the channel carries on.
+// payee settles at the refund-safety trigger, on its own: at the smallest
+// commitment at or above its settled floor, returning what it paid above
+// the floor in a credit refund to the payer's leg 1 refund key (R308). The
+// payer verifies both on chain, opens the next leg from what the payee
+// kept, and the channel carries on.
 func TestRefundSafetySettlesAndChannelContinues(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
@@ -660,14 +663,32 @@ func TestRefundSafetySettlesAndChannelContinues(t *testing.T) {
 	if len(qi.Settlements) != 1 || qi.Settlements[0].Reason != "refund_safety" {
 		t.Fatalf("settlements %+v", qi.Settlements)
 	}
-	settled := qi.Settlements[0].Cumulative
+	st := qi.Settlements[0]
+	if len(qi.Credits) != 1 || !qi.Credits[0].Sent || qi.Credits[0].Leg != 1 || qi.Credits[0].Seq != st.Seq {
+		t.Fatalf("credits %+v", qi.Credits)
+	}
+	cr := qi.Credits[0]
+	// Settled at the floor: the commitment less the credit due is the
+	// floor, and the payer got all of it back (the payee's share paid the
+	// fee).
+	if st.Cumulative-cr.DueSat != qi.Floor || cr.RefundSat != cr.DueSat || st.Cumulative >= qi.BestCum {
+		t.Fatalf("settled %+v, credit %+v, floor %d, best %d", st, cr, qi.Floor, qi.BestCum)
+	}
+	settled := st.Cumulative - cr.RefundSat
 	r.period(2, 2_000_000, 10_000)
 	pi, qi := r.payer.Info(), r.payee().Info()
 	if pi.ActiveLeg != 2 || qi.ActiveLeg != 2 || qi.BestSeq <= 2 || qi.BestCum <= settled {
 		t.Fatalf("after the refund-safety settlement: payer %+v payee %+v", pi, qi)
 	}
-	if pi.Legs[1].Base != settled {
-		t.Fatalf("leg 2 base %d, settled %d", pi.Legs[1].Base, settled)
+	if pi.Legs[1].Base != settled || qi.Legs[1].Base != settled {
+		t.Fatalf("leg 2 base %d (payee %d), settled net %d", pi.Legs[1].Base, qi.Legs[1].Base, settled)
+	}
+	if len(pi.Credits) != 1 || pi.Credits[0].Txid != cr.Txid || pi.Credits[0].RefundSat != cr.RefundSat {
+		t.Fatalf("payer credits %+v", pi.Credits)
+	}
+	id, _ := chainhash.NewHashFromHex(cr.Txid)
+	if st := r.chain.TxStatus(*id); !st.Known || st.Confirmations < 1 {
+		t.Fatalf("credit refund %s not mined", cr.Txid)
 	}
 	// The refund of leg 1 can never be mined now: its funding is spent.
 	if _, err := r.payer.Refund(r.ctx, 1); err == nil {
@@ -854,4 +875,16 @@ func TestTeeClientUnknown(t *testing.T) {
 	if _, err := cl.Tee(context.Background(), "c", 0); err == nil || errors.Is(err, ErrTeeUnknown) {
 		t.Fatalf("503: %v", err)
 	}
+}
+
+// returnedOn is the credit a station's info records returned with leg's
+// settlement (R308).
+func returnedOn(i Info, leg uint32) uint64 {
+	var n uint64
+	for _, c := range i.Credits {
+		if c.Leg == leg && c.Sent {
+			n += c.RefundSat
+		}
+	}
+	return n
 }
