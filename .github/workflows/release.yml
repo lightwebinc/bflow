@@ -67,14 +67,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      # A fresh directory per run: this job has no checkout, so on our own
+      # runners a workspace dist/ keeps an earlier release's tarballs (one
+      # was attached to v0.9.0).
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: dist
+          path: ${{ runner.temp }}/dist-${{ github.run_id }}-${{ github.run_attempt }}
           merge-multiple: true
       - name: Checksums
         run: |
           set -eux
-          cd dist
+          cd "${{ runner.temp }}/dist-${{ github.run_id }}-${{ github.run_attempt }}"
           cat *.sha256 | sort -k2 > SHA256SUMS
           rm -f *.tar.gz.sha256
           ls -l
@@ -82,5 +85,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/*.tar.gz
-            dist/SHA256SUMS
+            ${{ runner.temp }}/dist-${{ github.run_id }}-${{ github.run_attempt }}/*.tar.gz
+            ${{ runner.temp }}/dist-${{ github.run_id }}-${{ github.run_attempt }}/SHA256SUMS
