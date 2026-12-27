@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"github.com/lightwebinc/bcommon/sigbackend"
@@ -63,7 +64,8 @@ func run(args []string) int {
 	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELED EXAMPLE: the feed's throttle bytes per second")
 	noReanchor := fs.Bool("no-reanchor", false, "sign no cooperative re-anchor: every leg is settled once the payer funds the next one with new coin")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
-	settleDelay := fs.Duration("settle-delay", 30*time.Second, "how long after its end a period waits for the meter's record before it closes without it; above the meter path's delay (an aggregator tee scraped every 15 s). With the record in, the period closes 2 s after its end. The gate is not delayed. Must be under the contract's period (settlement.interval_sec); a channel whose period is not longer is refused")
+	settleDelay := fs.Duration("settle-delay", 30*time.Second, "how long after its end (plus -meter-lag periods) a period waits for the meter's record before it closes without it; above the meter path's delay (an aggregator tee scraped every 15 s). With the record in, the period closes 2 s after its end. The gate is not delayed. Must be under the contract's period (settlement.interval_sec); a channel whose period is not longer is refused")
+	meterLag := fs.Int("meter-lag", -1, "whole periods after its end the meter's source ships a period's record; a period waits this many periods plus -settle-delay for it. -1: 1 for usage-tee (the 1BSV listener in channel mode ships each period's record at the next period's end), else 0")
 	closedGrace := fs.Duration("closed-grace", enforce.DefaultClosedGrace, "LABELED EXAMPLE: how long a closed channel stays listed in the feed (0: the default)")
 	var real realchain.Flags
 	real.Register(fs, true, false)
@@ -72,6 +74,14 @@ func run(args []string) int {
 	if *settleDelay < 0 {
 		fmt.Fprintf(os.Stderr, "bflow-payee: -settle-delay %s is negative\n", *settleDelay)
 		return 2
+	}
+	if *meterLag < -1 || *meterLag > station.MaxMeterLagPeriods {
+		fmt.Fprintf(os.Stderr, "bflow-payee: -meter-lag %d is not -1 or 0 to %d\n", *meterLag, station.MaxMeterLagPeriods)
+		return 2
+	}
+	lag := uint64(max(*meterLag, 0))
+	if *meterLag < 0 && strings.HasPrefix(*meterSpec, "usage-tee:") {
+		lag = 1
 	}
 	if err := install(*backend); err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
@@ -123,7 +133,7 @@ func run(args []string) int {
 	cfg := station.Config{
 		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board, Session: *session,
 		Escalator: &enforce.RecordEscalator{Path: *escalations},
-		Policy:    station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay},
+		Policy:    station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, MeterLagPeriods: lag},
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
 		},

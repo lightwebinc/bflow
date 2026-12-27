@@ -1,6 +1,7 @@
 package station
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -209,5 +210,103 @@ func TestLostSummaryBelowReconciledHeals(t *testing.T) {
 		if ph != qh {
 			t.Fatalf("period %d: the two sides reconciled different summaries", n)
 		}
+	}
+}
+
+// R307 (R263, channel mode on the lab edge): the 1BSV listener in channel
+// mode ships each period's record at the next period's end (lagged mode),
+// so the edge's record for period n reaches the payee a whole period after
+// n ended, past any settle delay under the period. Without MeterLagPeriods
+// the payee closes n without it and books it into n+1: its period n holds
+// the edge's n-1, every steady period is flagged at 5,000 bp and a dispute
+// is raised every third period. With MeterLagPeriods 1 the payee waits for
+// n's own record and both sides agree on every period.
+func TestLaggedEdgeRecord(t *testing.T) {
+	t.Parallel()
+	const periods = 9
+	run := func(t *testing.T, lag uint64) (Info, Info) {
+		r := newRig(t, nil)
+		r.qcfg.Policy.SettleDelay = 30 * time.Second
+		r.qcfg.Policy.MeterLagPeriods = lag
+		r.start()
+		p := r.payer.Contract().Period()
+		for n := uint64(1); n <= periods; n++ {
+			_, pe, _ := summary.PeriodBounds(r.payer.Contract(), n)
+			r.clock.Set(pe)
+			// The payer's own meter is prompt; the edge's record for n-1
+			// arrives now, at n's end.
+			r.ingestSide("payer", n, 2_000_000)
+			if n > 1 {
+				r.ingestSide("payee", n-1, 2_000_000)
+			}
+			r.clock.Set(pe.Add(3 * time.Second))
+			r.step()
+			r.clock.Set(pe.Add(31 * time.Second))
+			r.step()
+		}
+		_, pe, _ := summary.PeriodBounds(r.payer.Contract(), periods)
+		r.clock.Set(pe.Add(p))
+		r.ingestSide("payee", periods, 2_000_000)
+		r.clock.Set(pe.Add(p + 3*time.Second))
+		r.step()
+		r.step()
+		return r.payer.Info(), r.payee().Info()
+	}
+
+	t.Run("no lag: one period behind", func(t *testing.T) {
+		t.Parallel()
+		pi, qi := run(t, 0)
+		if qi.Flagged != periods || qi.Disputes != periods/3 {
+			t.Fatalf("expected the one-period lag to flag every period and dispute every third: payer %+v payee %+v", pi, qi)
+		}
+	})
+
+	t.Run("lag of one period", func(t *testing.T) {
+		t.Parallel()
+		pi, qi := run(t, 1)
+		if qi.Reconciled != periods || pi.Reconciled != periods {
+			t.Fatalf("not reconciled through %d: payer %+v payee %+v", periods, pi, qi)
+		}
+		if qi.Flagged != 0 || pi.Flagged != 0 || qi.Disputes != 0 || pi.Disputes != 0 {
+			t.Fatalf("lagged records flagged: payer flagged %v disputes %d, payee flagged %v disputes %d", pi.FlaggedN, pi.Disputes, qi.FlaggedN, qi.Disputes)
+		}
+		if pi.BestCum != qi.BestCum || qi.Gate.Action != enforce.ActionFunded {
+			t.Fatalf("after %d periods: payer %+v payee %+v", periods, pi, qi)
+		}
+	})
+
+	t.Run("lag of one period, record missing", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t, nil)
+		r.qcfg.Policy.SettleDelay = 30 * time.Second
+		r.qcfg.Policy.MeterLagPeriods = 1
+		r.start()
+		p := r.payer.Contract().Period()
+		_, pe, _ := summary.PeriodBounds(r.payer.Contract(), 1)
+		r.clock.Set(pe)
+		r.ingestSide("payer", 1, 2_000_000)
+		r.clock.Set(pe.Add(p + 29*time.Second))
+		r.step()
+		if got := r.payee().Info().Reconciled; got != 0 {
+			t.Fatalf("period 1 closed before a period plus the settle delay (reconciled %d)", got)
+		}
+		r.clock.Set(pe.Add(p + 31*time.Second))
+		r.step()
+		if got := r.payee().Info().Reconciled; got != 1 {
+			t.Fatalf("period 1 not closed past a period plus the settle delay (reconciled %d)", got)
+		}
+	})
+}
+
+func TestMeterLagBound(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.MeterLagPeriods = MaxMeterLagPeriods + 1
+	if _, err := NewPayer(r.pcfg); !errors.Is(err, ErrConfig) {
+		t.Fatalf("a meter lag of %d periods: %v", MaxMeterLagPeriods+1, err)
+	}
+	r.pcfg.Policy.MeterLagPeriods = MaxMeterLagPeriods
+	if _, err := NewPayer(r.pcfg); err != nil {
+		t.Fatalf("a meter lag of %d periods: %v", MaxMeterLagPeriods, err)
 	}
 }
