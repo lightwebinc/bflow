@@ -184,10 +184,9 @@ type Reconciler struct {
 	segIndex int
 	base     summary.SegmentBase
 	streak   []uint64
-	// own holds, per party (0 payer, 1 payee), the last leaf it reported
-	// for each key: the second base a period's delta is measured from when
-	// the payer's is the larger (the flag rule in Reconcile).
-	own [2]map[string]leaf.Leaf
+	// own holds the payer's last reported leaf of each key: a second base
+	// for the payer's delta on that key (payerBase).
+	own map[string]leaf.Leaf
 }
 
 // New returns a Reconciler at period 0.
@@ -468,30 +467,120 @@ func (r *Reconciler) settledBase(k string) leaf.Leaf {
 	return nil
 }
 
-// ownBase is the leaf party i last reported for a key (nil if none).
-func (r *Reconciler) ownBase(i int) func(string) leaf.Leaf {
-	return func(k string) leaf.Leaf {
-		if l, ok := r.own[i][k]; ok {
-			return l
+// payerBase is the base the payer's delta on key k is measured from: the
+// settled leaf, or the payer's own last report of k where that is higher
+// (the payer counted more than the payee there) and its delta from it is
+// nearer the payee's delta from the settled leaf. A one-time excess of the
+// payer on a key is then not carried into every later delta. A key the
+// payer counted less on has its own report at the settled cumulative, so
+// the gap it left stays in the payee's delta and keeps being flagged. The
+// choice is per key: an excess on one key never offsets a shortfall on
+// another. cur and peer are the payer's and payee's values of the unit,
+// get reads that unit from a leaf.
+func (r *Reconciler) payerBase(k string, cur, peer uint64, get func(leaf.Leaf) uint64) uint64 {
+	var base uint64
+	if sl := r.settledBase(k); sl != nil {
+		base = get(sl)
+	}
+	ol, ok := r.own[k]
+	if !ok {
+		return base
+	}
+	o := get(ol)
+	if o <= base {
+		return base
+	}
+	a, b, c := rise(cur, base), rise(peer, base), rise(cur, o)
+	if absDiff(c, b) < absDiff(a, b) {
+		return o
+	}
+	return base
+}
+
+func rise(cur, base uint64) uint64 {
+	if cur > base {
+		return cur - base
+	}
+	return 0
+}
+
+func absDiff(a, b uint64) uint64 {
+	if a > b {
+		return a - b
+	}
+	return b - a
+}
+
+func primaryOf(l leaf.Leaf) uint64 {
+	if l == nil {
+		return 0
+	}
+	_, c, _ := l.Primary()
+	return c
+}
+
+func dimOf(name string) func(leaf.Leaf) uint64 {
+	return func(l leaf.Leaf) uint64 {
+		if l == nil {
+			return 0
 		}
-		return nil
+		for _, d := range l.Dims() {
+			if d.Name == name {
+				return d.Cum
+			}
+		}
+		return 0
 	}
 }
 
-// noteOwn records the leaves each party reported this period as its own
-// base for the next (a key not reported keeps its last; at most
-// MaxStateKeys keys a party).
-func (r *Reconciler) noteOwn(sides ...*parsed) {
-	for i, p := range sides {
-		if r.own[i] == nil {
-			r.own[i] = map[string]leaf.Leaf{}
+// payerDelta is the payer's per-direction delta, each key from payerBase.
+func (r *Reconciler) payerDelta(pp, qp *parsed, dir string) uint64 {
+	var total uint64
+	for k, l := range pp.leaves {
+		if l.Direction() != dir {
+			continue
 		}
-		for k, l := range p.leaves {
-			if _, known := r.own[i][k]; !known && len(r.own[i]) >= MaxStateKeys {
+		_, cur, ok := l.Primary()
+		if !ok {
+			continue
+		}
+		base := r.payerBase(k, cur, primaryOf(qp.leaves[k]), primaryOf)
+		total = satAdd(total, rise(cur, base))
+	}
+	return total
+}
+
+// payerDims is sideDims for the payer, each key and dimension from
+// payerBase.
+func (r *Reconciler) payerDims(pp, qp *parsed, checked map[string]string) map[string]uint64 {
+	out := map[string]uint64{}
+	for k, l := range pp.leaves {
+		for _, dm := range l.Dims() {
+			if _, ok := checked[dm.Name]; !ok {
 				continue
 			}
-			r.own[i][k] = l
+			get := dimOf(dm.Name)
+			base := r.payerBase(k, dm.Cum, get(qp.leaves[k]), get)
+			if dm.Cum > base {
+				out[dm.Name] = satAdd(out[dm.Name], dm.Cum-base)
+			}
 		}
+	}
+	return out
+}
+
+// noteOwn records the payer's report of each key as its own base for the
+// next period, in key order and for at most MaxStateKeys keys, so every
+// party, restore and audit records the same.
+func (r *Reconciler) noteOwn(pp *parsed) {
+	if r.own == nil {
+		r.own = map[string]leaf.Leaf{}
+	}
+	for _, k := range sortedKeys(pp.leaves) {
+		if _, known := r.own[k]; !known && len(r.own) >= MaxStateKeys {
+			continue
+		}
+		r.own[k] = pp.leaves[k]
 	}
 }
 
@@ -616,36 +705,23 @@ func (r *Reconciler) Reconcile(n uint64, seq uint32, payer, payee Side) (*Result
 
 	bp := r.c.Settlement.ReconciliationToleranceBp
 	// Each side's delta is measured from the settled (lower) cumulative,
-	// so a payer that keeps counting a little low is flagged once the gap
-	// it leaves passes the tolerance. A gap where the payer counted more
-	// (a record the payee never got, an off mark taken back too late) is
-	// flagged only in the period it opens: the payee is paid its own count,
-	// and measured from the settled cumulative every later delta of the
-	// payer would carry that one-time gap, flagging each period and raising
-	// a dispute every third. So when the payer's delta is the larger, the
-	// period is flagged only if the deltas from each side's own last
-	// reported cumulatives diverge too.
-	own0, own1 := r.ownBase(0), r.ownBase(1)
+	// so a payer that keeps counting a little low on a key is flagged once
+	// the gap it leaves passes the tolerance. The payer's delta on a key it
+	// once counted more on is measured from its own last report instead
+	// (payerBase): the payee is paid its own count there, and from the
+	// settled cumulative every later delta would carry that one-time gap,
+	// flagging each period and raising a dispute every third.
 	for _, d := range r.metered {
-		a, b := sideDelta(pp, d, r.settledBase), sideDelta(qp, d, r.settledBase)
-		over, div := beyond(a, b, bp)
-		if over && a > b {
-			over, _ = beyond(sideDelta(pp, d, own0), sideDelta(qp, d, own1), bp)
-		}
-		if over {
+		a, b := r.payerDelta(pp, qp, d), sideDelta(qp, d, r.settledBase)
+		if over, div := beyond(a, b, bp); over {
 			res.Flags = append(res.Flags, Flag{DivergenceBp: div, Direction: d, PayeeDelta: b, PayerDelta: a})
 		}
 	}
 	checked := r.checkedDims(ref, pp, qp)
-	pd, qd := sideDims(pp, checked, r.settledBase), sideDims(qp, checked, r.settledBase)
-	po, qo := sideDims(pp, checked, own0), sideDims(qp, checked, own1)
+	pd, qd := r.payerDims(pp, qp, checked), sideDims(qp, checked, r.settledBase)
 	for _, name := range sortedKeys(checked) {
 		a, b := pd[name], qd[name]
-		over, div := beyond(a, b, bp)
-		if over && a > b {
-			over, _ = beyond(po[name], qo[name], bp)
-		}
-		if over {
+		if over, div := beyond(a, b, bp); over {
 			res.Flags = append(res.Flags, Flag{Dim: name, DivergenceBp: div, Direction: checked[name], PayeeDelta: b, PayerDelta: a})
 		}
 	}
@@ -782,7 +858,7 @@ func (r *Reconciler) Reconcile(n uint64, seq uint32, payer, payee Side) (*Result
 	for k, s := range stage {
 		r.state[k] = s
 	}
-	r.noteOwn(pp, qp)
+	r.noteOwn(pp)
 	r.last, r.prev, r.segIndex, r.base, r.streak = n, sum, segIndex, base, streak
 	return res, nil
 }

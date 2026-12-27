@@ -247,6 +247,49 @@ func TestOneTimeGapFlagsOnce(t *testing.T) {
 	}
 }
 
+// TestShaveBehindOneTimeExcess: a payer that once reports a huge
+// cumulative on another key (one the payee never reports, or a real one
+// that settles at the payee's count) and then shaves a real key by under
+// the tolerance each period is still flagged once the shaved gap passes
+// it, and disputes follow: an excess on one key never offsets a shortfall
+// on another.
+func TestShaveBehindOneTimeExcess(t *testing.T) {
+	c := usageContract()
+	for _, payeeReportsDecoy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("payee reports the decoy %v", payeeReportsDecoy), func(t *testing.T) {
+			r := newRec(t, c)
+			flags, disputes := 0, 0
+			const periods = 30
+			for n := uint64(1); n <= periods; n++ {
+				truth := n * 100_000
+				shaved := truth - n*500 // 0.5 percent a period, under the 1 percent tolerance
+				decoyPayer, decoyPayee := n*1000, n*1000
+				if n >= 2 {
+					decoyPayer += 1_000_000_000
+				}
+				payer := []leaf.Leaf{u(c, n, cu1, leaf.ClassAll, leaf.DirEgress, shaved), u(c, n, cu2, leaf.ClassAll, leaf.DirEgress, decoyPayer)}
+				payee := []leaf.Leaf{u(c, n, cu1, leaf.ClassAll, leaf.DirEgress, truth)}
+				if payeeReportsDecoy {
+					payee = append(payee, u(c, n, cu2, leaf.ClassAll, leaf.DirEgress, decoyPayee))
+				}
+				res, err := r.Reconcile(n, uint32(n+1), side(t, c, n, Payer, payer...), side(t, c, n, Payee, payee...))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(res.Flags) > 0 {
+					flags++
+				}
+				if res.Dispute != nil {
+					disputes++
+				}
+			}
+			if flags < periods/2 || disputes == 0 {
+				t.Fatalf("shaving hidden: %d of %d periods flagged, %d disputes", flags, periods, disputes)
+			}
+		})
+	}
+}
+
 // TestOneSidedKeys: a key only one party reports settles nothing and does
 // not enter the tree; volume reaches settlement only through a key both
 // report.

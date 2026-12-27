@@ -341,7 +341,7 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 	}
 	m.markReached(r, raw)
 	m.stats.Accepted++
-	if raw != n {
+	if raw != n && len(r.Leaves) > 0 {
 		m.stats.Late++
 	}
 	return true, nil

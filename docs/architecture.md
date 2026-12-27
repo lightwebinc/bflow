@@ -663,4 +663,4 @@ is refused as an unknown key, and the refusal names it
   measured from the previous settled (lower) cumulative, so a payer meter
   that reads persistently low is flagged every period until the cumulatives
   realign ([protocol.md](protocol.md#metering)). A gap where the payer
-  counted more is flagged only in the period it opens.
+  counted more on a key is flagged only in the period it opens.
