@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -76,8 +77,14 @@ type AuditLine struct {
 	// NextLegSat is output 1 of a re-anchor: the next leg's deposit.
 	NextLegSat uint64 `json:"next_leg_sat,omitempty"`
 	FeeSat     uint64 `json:"fee_sat"`
-	// PaidSat is every out0 through this settlement: the cumulative paid.
+	// PaidSat is every out0 through this settlement less the credit
+	// returned before it: the cumulative paid, which the commitment
+	// settled carries.
 	PaidSat uint64 `json:"paid_sat"`
+	// ReturnedSat is the unused prepaid credit returned with this
+	// settlement (R308): a credit refund proven on chain that spends its
+	// output 0.
+	ReturnedSat uint64 `json:"returned_sat,omitempty"`
 	// Period is the reconciled period whose summary the payload hashes (0:
 	// the empty opening summary), and FloorSat that summary's rating.
 	Period    uint64 `json:"period"`
@@ -96,7 +103,10 @@ type AuditReport struct {
 	Periods     uint64      `json:"periods"`
 	Flagged     uint64      `json:"flagged"`
 	Settlements []AuditLine `json:"settlements"`
-	PaidSat     uint64      `json:"paid_sat"`
+	// PaidSat is what the settlements paid, net of the credit returned
+	// (ReturnedSat).
+	PaidSat     uint64 `json:"paid_sat"`
+	ReturnedSat uint64 `json:"returned_sat,omitempty"`
 	// FloorSat is the rating of the latest reconciled summary: what the
 	// meters say is owed. PrepayCapSat is how far above the floor a
 	// commitment may go.
@@ -289,7 +299,33 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		closed   bool
 		seenTxid = map[string]bool{}
 	)
+	// Credit refunds of legs that ended with nothing settled (seq 0): the
+	// credit an earlier roll carried, returned before the next leg's
+	// settlements count on the lower base (R308).
+	applied := map[int]bool{}
+	nothing := func(before uint32) {
+		for k, cr := range a.sf.Snap.Credits {
+			if cr.Seq != 0 || !cr.Sent || cr.Txid == "" || applied[k] || cr.Leg >= before {
+				continue
+			}
+			applied[k] = true
+			back := a.creditOfNothing(r, cr, verified)
+			r.PaidSat -= min(back, r.PaidSat)
+			r.ReturnedSat += back
+		}
+	}
+	for _, cr := range a.sf.Snap.Credits {
+		if cr.OwedSat > 0 {
+			// Prepaid credit the payee could not return when it settled
+			// (R308): the channel paid that much above the settled floor.
+			r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, cr.OwedSat)
+		}
+		if cr.UnreturnedSat > 0 {
+			r.find("leg %d: %d sat of unused prepaid credit was written off, not returned to the payer (%s)", cr.Leg, cr.UnreturnedSat, cr.Why)
+		}
+	}
 	for i, st := range a.sf.Snap.Settlements {
+		nothing(st.Leg)
 		name := fmt.Sprintf("settlement %d (leg %d seq %d, %.12s)", i+1, st.Leg, st.Seq, st.Txid)
 		if closed {
 			r.find("%s: recorded after the close", name)
@@ -413,6 +449,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		if r.PaidSat != st.Cumulative {
 			r.find("%s: %d sat paid on chain through it, cumulative %d sat on file", name, r.PaidSat, st.Cumulative)
 		}
+		returned := a.creditReturned(r, name, st, verified)
 		// The payload against the signed summaries.
 		line.UsageRoot = hex.EncodeToString(p.UsageRoot[:])
 		sm, period, ok := a.summaryOf(p.Seq, p.SummaryHash)
@@ -432,14 +469,129 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 			switch {
 			case r.PaidSat < floor:
 				r.find("%s: %d sat paid through it, below the %d sat metered through period %d", name, r.PaidSat, floor, period)
-			case r.PaidSat-floor > a.c.Settlement.PrepayCapSat && !zeroOwedCloseLine(p.Seq, r.PaidSat, line.Out0Sat, floor):
-				r.find("%s: %d sat paid through it, more than the %d sat metered through period %d plus the prepay cap %d", name, r.PaidSat, floor, period, a.c.Settlement.PrepayCapSat)
+			case r.PaidSat-floor > a.c.Settlement.PrepayCapSat+a.lateBefore(st.Leg) && !zeroOwedCloseLine(p.Seq, r.PaidSat, line.Out0Sat, floor):
+				r.find("%s: %d sat paid through it, more than the %d sat metered through period %d plus the prepay cap %d and %d sat of late owed returns", name, r.PaidSat, floor, period, a.c.Settlement.PrepayCapSat, a.lateBefore(st.Leg))
 			}
 		}
+		line.ReturnedSat = returned
+		r.PaidSat -= min(returned, r.PaidSat)
+		r.ReturnedSat += returned
 		r.Settlements = append(r.Settlements, line)
 		prevLeg, prevSeq = st.Leg, st.Seq
 	}
+	nothing(math.MaxUint32)
+	// Credit owed back and returned later (CREDIT_RETURNED, R308): proven
+	// to depth and paying its refund in output 0. Its inputs may be any
+	// coin of the payee's (the payer's key it pays has no other payment).
+	for _, o := range a.sf.Snap.Owed {
+		if !o.Announced {
+			r.find("leg %d: the owed credit return %d (%.12s) is not mined to depth and announced yet", o.Leg, o.N, o.Txid)
+			continue
+		}
+		back := a.owedReturned(r, o, verified)
+		r.PaidSat -= min(back, r.PaidSat)
+		r.ReturnedSat += back
+	}
 	return r, nil
+}
+
+// lateBefore is the total of late owed returns (R308) of legs before leg:
+// mined after the next leg opened, they are paid back while the cumulative
+// still counts them, so a settlement of a later leg carries them above the
+// floor. Each is checked on chain with the other owed returns.
+func (a *auditState) lateBefore(leg uint32) uint64 {
+	var sat uint64
+	for _, o := range a.sf.Snap.Owed {
+		if o.Late && o.Announced && o.Leg < leg {
+			sat += o.RefundSat
+		}
+	}
+	return sat
+}
+
+// creditOfNothing is the credit refund of a leg that ended with nothing
+// settled (seq 0, R308), checked on chain: proven to depth, spending output
+// 0 of a settlement on file, paying the refund recorded in its output 0.
+// 0 when it does not check (a finding).
+func (a *auditState) creditOfNothing(r *AuditReport, cr CreditRec, verified func(chainhash.Hash) (*settle.Proof, error)) uint64 {
+	name := fmt.Sprintf("leg %d's credit refund %.12s", cr.Leg, cr.Txid)
+	id, err := chainhash.NewHashFromHex(cr.Txid)
+	if err != nil {
+		r.find("%s: bad txid", name)
+		return 0
+	}
+	proof, err := verified(*id)
+	if err != nil {
+		r.find("%s: not proven on chain to depth %d: %v", name, r.Depth, err)
+		return 0
+	}
+	ours := map[string]bool{}
+	for _, st := range a.sf.Snap.Settlements {
+		ours[st.Txid] = true
+	}
+	spends := len(proof.Tx.Inputs) > 0
+	for _, in := range proof.Tx.Inputs {
+		spends = spends && in.SourceTXID != nil && ours[in.SourceTXID.String()] && in.SourceTxOutIndex == 0
+	}
+	if !spends || len(proof.Tx.Outputs) < 1 || proof.Tx.Outputs[0].Satoshis != cr.RefundSat {
+		r.find("%s: does not spend settlement tokens on file and return %d sat", name, cr.RefundSat)
+		return 0
+	}
+	return cr.RefundSat
+}
+
+// owedReturned is the owed credit return o, checked on chain: proven to
+// depth, paying the refund recorded in its output 0. 0 when it does not
+// check (a finding).
+func (a *auditState) owedReturned(r *AuditReport, o OwedReturn, verified func(chainhash.Hash) (*settle.Proof, error)) uint64 {
+	name := fmt.Sprintf("leg %d's owed credit return %d (%.12s)", o.Leg, o.N, o.Txid)
+	id, err := chainhash.NewHashFromHex(o.Txid)
+	if err != nil {
+		r.find("%s: bad txid", name)
+		return 0
+	}
+	proof, err := verified(*id)
+	if err != nil {
+		r.find("%s: not proven on chain to depth %d: %v", name, r.Depth, err)
+		return 0
+	}
+	if len(proof.Tx.Outputs) < 1 || proof.Tx.Outputs[0].Satoshis != o.RefundSat {
+		r.find("%s: does not return %d sat in its output 0", name, o.RefundSat)
+		return 0
+	}
+	return o.RefundSat
+}
+
+// creditReturned is the credit refund the state file records with st
+// (R308), checked on chain: proven to depth, spending st's output 0, paying
+// the refund recorded in its output 0. 0 when there is none, or it does not
+// check (a finding).
+func (a *auditState) creditReturned(r *AuditReport, name string, st Settlement, verified func(chainhash.Hash) (*settle.Proof, error)) uint64 {
+	for _, cr := range a.sf.Snap.Credits {
+		if cr.Leg != st.Leg || cr.Seq != st.Seq || cr.Txid == "" || !cr.Sent {
+			continue
+		}
+		id, err := chainhash.NewHashFromHex(cr.Txid)
+		if err != nil {
+			r.find("%s: credit refund: bad txid", name)
+			return 0
+		}
+		proof, err := verified(*id)
+		if err != nil {
+			r.find("%s: its credit refund %.12s is not proven on chain to depth %d: %v", name, cr.Txid, r.Depth, err)
+			return 0
+		}
+		spends := false
+		for _, in := range proof.Tx.Inputs {
+			spends = spends || (in.SourceTXID != nil && in.SourceTXID.String() == st.Txid && in.SourceTxOutIndex == 0)
+		}
+		if !spends || len(proof.Tx.Outputs) < 1 || proof.Tx.Outputs[0].Satoshis != cr.RefundSat {
+			r.find("%s: its credit refund %.12s does not spend its output 0 and return %d sat", name, cr.Txid, cr.RefundSat)
+			return 0
+		}
+		return cr.RefundSat
+	}
+	return 0
 }
 
 // AuditProve builds, from a state file and with no key, the disclosure proof
@@ -547,5 +699,5 @@ func zeroOwedCloseLine(seq uint32, paid, out0, floor uint64) bool {
 		return false
 	}
 	base := paid - out0
-	return channel.ZeroOwedClose(seq, paid, base, floor, base)
+	return channel.ZeroOwedClose(seq, paid, base, floor)
 }

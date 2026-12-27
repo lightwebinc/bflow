@@ -38,11 +38,11 @@ func TestSettleWithoutSuccessor(t *testing.T) {
 		l.commit(5_000, emptySummary())
 		l.commit(8_000, summary(1, 3_000))
 		if explicit {
-			best, err := l.payee.SettleLeg(1)
+			best, err := settleAtBest(l.payee, 1)
 			if err != nil || best == nil || best.Commitment.Seq != 2 {
 				t.Fatalf("settle leg: %v %+v", err, best)
 			}
-			if _, err := l.payee.SettleLeg(1); !errors.Is(err, ErrState) {
+			if _, err := settleAtBest(l.payee, 1); !errors.Is(err, ErrState) {
 				t.Fatalf("settled twice: %v", err)
 			}
 		}
@@ -69,7 +69,7 @@ func TestSettleWithoutSuccessor(t *testing.T) {
 		}
 
 		// The payer sees the settlement with no leg 2: settled and lapsed.
-		if err := l.payer.LegSettled(l.ctx, msg, beef, l.chain.Tracker()); err != nil {
+		if err := l.payer.LegSettled(l.ctx, msg, beef, nil, l.chain.Tracker()); err != nil {
 			t.Fatal(err)
 		}
 		if l.payer.ActiveLeg() != 0 {
@@ -106,7 +106,7 @@ func TestSettleLegWithFundedSuccessor(t *testing.T) {
 	l.open(50)
 	l.commit(5_000, emptySummary())
 	l.open(60)
-	best, err := l.payee.SettleLeg(1)
+	best, err := settleAtBest(l.payee, 1)
 	if err != nil || best == nil || best.Commitment.Seq != 1 {
 		t.Fatalf("settle: %v %+v", err, best)
 	}
@@ -118,7 +118,7 @@ func TestSettleLegWithFundedSuccessor(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg, beef := l.settledMsg(1, 1, tx)
-	if err := l.payer.LegSettled(l.ctx, msg, beef, l.chain.Tracker()); err != nil {
+	if err := l.payer.LegSettled(l.ctx, msg, beef, nil, l.chain.Tracker()); err != nil {
 		t.Fatal(err)
 	}
 	if cm := l.commit(7_000, summary(1, 5_000)); cm.Leg != 2 || l.payee.Best().Out0Sat() != 2_000 {
@@ -236,7 +236,7 @@ func TestSeqZeroAfterLostCommitment(t *testing.T) {
 		if err != nil || best != nil {
 			t.Fatalf("freeze: %v %v", err, best)
 		}
-		if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1}, nil, l.chain.Tracker()); err != nil {
+		if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1}, nil, nil, l.chain.Tracker()); err != nil {
 			t.Fatalf("seq 0: %v", err)
 		}
 		if exp, ok := l.payer.Provisional(1); !ok || exp != 4_000 {
@@ -281,10 +281,10 @@ func TestSeqZeroLieResolved(t *testing.T) {
 	tx, _ := Complete(best, l.payeeD)
 	msg, beef := l.settledMsg(1, 2, tx)
 	// The lie: "nothing settled". A seq 0 naming a transaction is refused.
-	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Txid: msg.Txid}, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
+	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Txid: msg.Txid}, nil, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
 		t.Fatalf("seq 0 with a txid: %v", err)
 	}
-	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1}, nil, l.chain.Tracker()); err != nil {
+	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1}, nil, nil, l.chain.Tracker()); err != nil {
 		t.Fatal(err)
 	}
 	// The sides disagree on leg 2's base: refused.

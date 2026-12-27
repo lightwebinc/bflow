@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 
@@ -172,7 +173,13 @@ type Agent struct {
 	// bound it from the pinned header, with no commitment history.
 	coldWrap bool
 	hold     string // the caller's hold reason (SetHold)
-	held     string // the hold last applied to the gate
+	// returned: the owed credit returns (CREDIT_RETURNED txids) mirrored.
+	returned map[chainhash.Hash]bool
+	// late: the late owed returns the payee named (R308); its core admits
+	// commitments that much higher above the floor, and its gate counts
+	// them as owed, as the payee's does.
+	late uint64
+	held string // the hold last applied to the gate
 }
 
 // Settled reports whether the agent's channel no longer needs to hold its
@@ -235,7 +242,7 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	}
 	return &Agent{cfg: cfg, desc: dv, keys: map[uint32]*ec.PublicKey{}, lastSeq: map[string]uint64{},
 		own: map[uint64]json.RawMessage{}, peer: map[uint64]json.RawMessage{}, results: map[uint64]*reconcile.Result{},
-		refused: map[string]uint64{}, spend: enforce.NewSpend(enforce.DefaultSpendPeriods)}, nil
+		refused: map[string]uint64{}, returned: map[chainhash.Hash]bool{}, spend: enforce.NewSpend(enforce.DefaultSpendPeriods)}, nil
 }
 
 func (a *Agent) logLocked(kind, format string, args ...any) {
@@ -449,6 +456,43 @@ func (a *Agent) onEnvLocked(ctx context.Context, data []byte) {
 			return
 		}
 		a.onLegSettledLocked(m)
+	case channel.TypeCreditReturned:
+		if !fromPayee {
+			return
+		}
+		m, err := channel.DecodeCreditReturned(e.Body)
+		if err != nil {
+			return
+		}
+		// Owed credit returned later (R308): the payee sends it only once
+		// the return is mined to depth, when it moves its own net, and
+		// never while a next leg is open; the agent mirrors that move once
+		// per return (it is sent again on every connection). A late one
+		// moves nothing.
+		if a.returned[m.RefundTxid] {
+			return
+		}
+		if m.Late {
+			// Mined after the next leg opened on the old base: the payee
+			// moved nothing, and neither does the agent; commitments may
+			// carry it above the floor (R308).
+			a.returned[m.RefundTxid] = true
+			a.late += m.RefundSat
+			a.payee.SetLate(a.late)
+			return
+		}
+		if _, ok := a.payee.FundingTxid(m.Leg + 1); ok {
+			a.refused["credit_returned"]++
+			a.logLocked("refused", "leg %d: CREDIT_RETURNED %s with leg %d open", m.Leg, m.RefundTxid, m.Leg+1)
+			return
+		}
+		if net, ok := a.payee.Net(m.Leg); ok {
+			if err := a.payee.Rebase(m.Leg, net-min(m.RefundSat, net)); err != nil {
+				a.logLocked("error", "leg %d credit returned: %v", m.Leg, err)
+				return
+			}
+			a.returned[m.RefundTxid] = true
+		}
 	}
 }
 
@@ -702,17 +746,22 @@ func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope) {
 	}
 	var sum channel.Summary
 	last := a.rec.Last()
-	cands := []*summary.Summary{}
+	type cand struct {
+		sm     *summary.Summary
+		period uint64
+	}
+	cands := []cand{}
 	for n := last; n > 0 && n+3 > last; n-- {
 		if r := a.results[n]; r != nil {
-			cands = append(cands, r.Summary)
+			cands = append(cands, cand{r.Summary, n})
 		}
 	}
 	if last == 0 {
-		cands = append(cands, summary.Empty(a.c, 1))
+		cands = append(cands, cand{summary.Empty(a.c, 1), 0})
 	}
-	for _, sm := range cands {
-		w := sm.WithSeq(cm.Seq)
+	period := last
+	for _, c := range cands {
+		w := c.sm.WithSeq(cm.Seq)
 		h, err := w.Hash()
 		if err != nil || h != cm.SummaryHash {
 			continue
@@ -722,8 +771,15 @@ func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope) {
 		if err != nil {
 			continue
 		}
-		sum = channel.Summary{Hash: h, UsageRoot: root, FloorSat: floor}
+		sum, period = channel.Summary{Hash: h, UsageRoot: root, FloorSat: floor}, c.period
 		break
+	}
+	if cm.Seq == settle.SeqClose && sum.Hash == cm.SummaryHash && period < last {
+		// R308, as the station: the close pays the final settled floor, so
+		// its summary must be the latest reconciled period.
+		a.refused[channel.Reason(channel.ErrCloseNotFinal)]++
+		a.logLocked("refused", "close over period %d: period %d is reconciled, the close must cover it", period, last)
+		return
 	}
 	if _, err := a.payee.Accept(cm, sum, nil); err != nil {
 		a.refused[channel.Reason(err)]++
@@ -745,8 +801,26 @@ func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
 	if a.payee.ActiveLeg() != m.Leg {
 		return
 	}
-	if _, err := a.payee.Freeze(m.Leg); err != nil {
-		if _, err := a.payee.SettleLeg(m.Leg); err != nil {
+	// A roll settles the best (Freeze, with the next leg funded); a
+	// settlement the payee made on its own names the commitment it took and
+	// the credit it returned (R308), and the next leg starts from the net.
+	var err error
+	b := a.payee.BestOnLeg(m.Leg)
+	if m.RefundSat == 0 && b != nil && b.Commitment.Seq == m.Seq {
+		_, err = a.payee.Freeze(m.Leg)
+		if id, ok := a.payee.FundingTxid(m.Leg + 1); err == nil && ok && id == m.Txid {
+			// A re-anchor: its output 1 is the next leg, and it paid the
+			// settled floor of the commitment's summary (R308).
+			base := b.Commitment.CumulativeSat - b.Out0Sat()
+			if cum, ok := channel.ReanchorCumulative(base, b.Summary.FloorSat, b.Commitment.CumulativeSat); ok {
+				if err := a.payee.Rebase(m.Leg, cum); err != nil {
+					a.logLocked("error", "leg %d re-anchored: %v", m.Leg, err)
+				}
+			}
+		}
+	}
+	if err != nil || m.RefundSat != 0 || a.payee.ActiveLeg() == m.Leg {
+		if _, err := a.payee.SettleLeg(m.Leg, m.Seq, m.RefundSat); err != nil {
 			a.logLocked("error", "leg %d settled: %v", m.Leg, err)
 		}
 	}
@@ -814,10 +888,8 @@ func (a *Agent) evaluateLocked(now time.Time) {
 	if err != nil {
 		return
 	}
-	in := enforce.Inputs{OwedSat: owed, LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected())}
-	if b := a.payee.Best(); b != nil {
-		in.BestSat = b.Commitment.CumulativeSat
-	}
+	// Late owed returns (R308) are owed on top, as at the payee's own gate.
+	in := enforce.Inputs{OwedSat: satAdd(owed, a.late), LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected()), BestSat: a.payee.Enforceable()}
 	before := a.gate.Status()
 	after := a.gate.Evaluate(now, in)
 	if before.State != after.State || before.Action != after.Action {

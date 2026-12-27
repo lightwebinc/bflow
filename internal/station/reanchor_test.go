@@ -105,6 +105,12 @@ func TestReanchorChannel(t *testing.T) {
 	if want := pi.Legs[0].DepositSat - 300 - qi.Settlements[0].Out0Sat; l2.DepositSat != want {
 		t.Fatalf("leg 2 holds %d, want %d", l2.DepositSat, want)
 	}
+	// R308: the re-anchor pays the settled floor, not the best; the unused
+	// credit stays in leg 2's 2-of-2 and the payer's commitments go on
+	// above it.
+	if st := qi.Settlements[0]; st.Cumulative > qi.Floor || st.Cumulative >= pi.BestCum || pi.BestCum <= l2.Base || len(qi.Credits) != 0 {
+		t.Fatalf("re-anchor settled %+v, floor %d, best %d, leg 2 base %d, credits %+v", st, qi.Floor, pi.BestCum, l2.Base, qi.Credits)
+	}
 	if w.count() != 1 {
 		t.Fatalf("the wallet was asked %d times", w.count())
 	}
@@ -231,7 +237,10 @@ func TestReanchorSilentPeer(t *testing.T) {
 			r.period(n+1, 2_000_000, 10_000)
 			pi, qi = r.payer.Info(), r.payee().Info()
 			l2 := pi.Legs[1]
-			if l2.ReanchorOf != 0 || l2.Base != qi.Settlements[0].Cumulative || pi.BestCum != qi.BestCum || qi.Gate.Action != "funded" {
+			// The leg was settled by the payee on its own (the re-anchor
+			// given up): the credit above the floor went back, and leg 2
+			// starts from what the payee kept (R308).
+			if l2.ReanchorOf != 0 || l2.Base != qi.Settlements[0].Cumulative-returnedOn(qi, 1) || pi.BestCum != qi.BestCum || qi.Gate.Action != "funded" {
 				t.Fatalf("after the fallback: leg 2 %+v, payer best %d, payee best %d, gate %+v", l2, pi.BestCum, qi.BestCum, qi.Gate)
 			}
 			// Leg 1 was settled on chain: its refund is spent.
@@ -365,6 +374,24 @@ func TestReanchorOnlyWhenAsked(t *testing.T) {
 		r.run(&n, func() bool { return r.payer.Info().ActiveLeg == 2 })
 		qi := r.payee().Info()
 		if got := reasons(qi); len(got) != 1 || got[0] != "leg_roll" || w.count() != 2 {
+			t.Fatalf("settlements %v, wallet asked %d times", got, w.count())
+		}
+	})
+	t.Run("late owed returns", func(t *testing.T) {
+		// A re-anchor settles at the floor alone; with late owed returns
+		// outstanding (R308) the payee signs none: the leg rolls.
+		r, w := reRig(t)
+		r.start()
+		q := r.payee()
+		q.mu.Lock()
+		q.snap.LateSat = 500
+		q.mu.Unlock()
+		var n uint64
+		r.run(&n, func() bool { return r.payer.Info().Reanchor == reProposed })
+		r.wait(31 * time.Second)
+		r.run(&n, func() bool { return r.payer.Info().ActiveLeg == 2 })
+		qi := r.payee().Info()
+		if got := reasons(qi); len(got) != 1 || got[0] != "leg_roll" || w.count() != 2 || countEvents(r.payee(), "reanchor_refused", "late owed returns") == 0 {
 			t.Fatalf("settlements %v, wallet asked %d times", got, w.count())
 		}
 	})

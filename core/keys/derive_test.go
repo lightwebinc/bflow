@@ -71,6 +71,18 @@ func buildVectors(t *testing.T) derivationFile {
 		add(FundKeyID(c, leg), "payee", "2-of-2 second key", pk.PayeeFund, ek.PayeeFund)
 		add(ChangeKeyID(c, leg), "payer", "commitment output 1", pk.PayerChange, ek.PayerChange)
 		add(RefundKeyID(c, leg), "payer", "refund output", pk.PayerRefund, ek.PayerRefund)
+		add(CreditRefundKeyID(c, leg), "payer", "credit refund output", pk.PayerCredit, ek.PayerCredit)
+		for _, n := range []uint32{1, 2} {
+			a, err := PayerOwedKey(payer, payeeID, c, leg, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := PayerOwedKeyByPayee(payee, payerID, c, leg, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			add(CreditOwedKeyID(c, leg, n), "payer", "owed credit return output", a, b)
+		}
 	}
 	for _, seq := range []uint32{1, 2, 4294967294} {
 		a, err := PayeeSettlementKeyByPayer(payer, payeeID, c, seq)
@@ -180,6 +192,11 @@ func TestKeyIDs(t *testing.T) {
 		FundKeyID(c, 12):               h + " fund 12",
 		ChangeKeyID(c, 3):              h + " change 3",
 		RefundKeyID(c, 3):              h + " refund 3",
+		CreditKeyID(c, 3):              h + " credit 3",
+		CreditRefundKeyID(c, 3):        h + " credit-refund 3",
+		CreditOwedKeyID(c, 3, 1):       h + " credit-owed 3 1",
+		CreditOwedChangeKeyID(c, 3, 2): h + " credit-owed-change 3 2",
+		CreditOwedBumpKeyID(c, 3, 2):   h + " credit-owed-bump 3 2",
 		LaneKeyID(c):                   h + " lane",
 		CloseKeyID(c):                  h + " close",
 		NetKeyID(c, 1):                 h + " net 1",
@@ -234,7 +251,7 @@ func TestLegKeysDistinct(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen := map[string]bool{}
-	for _, p := range []*ec.PublicKey{k.PayerFund, k.PayeeFund, k.PayerChange, k.PayerRefund} {
+	for _, p := range []*ec.PublicKey{k.PayerFund, k.PayeeFund, k.PayerChange, k.PayerRefund, k.PayerCredit} {
 		s := PubKeyHex(p)
 		if seen[s] {
 			t.Fatal("two leg keys coincide")
@@ -296,6 +313,10 @@ func TestNetKeyDistinct(t *testing.T) {
 	for i := uint32(0); i < 64; i++ {
 		ids[SettlementKeyID(c, i)] = true
 		ids[FundKeyID(c, i)], ids[ChangeKeyID(c, i)], ids[RefundKeyID(c, i)] = true, true, true
+		ids[CreditKeyID(c, i)], ids[CreditRefundKeyID(c, i)] = true, true
+		for n := uint32(1); n <= 4; n++ {
+			ids[CreditOwedKeyID(c, i, n)], ids[CreditOwedChangeKeyID(c, i, n)], ids[CreditOwedBumpKeyID(c, i, n)] = true, true, true
+		}
 	}
 	seen := map[string]bool{}
 	for n := uint64(1); n <= 64; n++ {

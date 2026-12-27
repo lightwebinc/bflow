@@ -326,16 +326,50 @@ func multisigUnlock(payerDER, payeeDER []byte) (*script.Script, error) {
 // CloseTokenSat is output 0 of a zero-owed close: a leg with nothing owed
 // above its settled base still closes cooperatively, paying the payee this
 // minimal commitment token, one satoshi above the 20 sat dust floor
-// (internal/sweep.Dust), and the rest of the deposit less the settle fee to
-// the payer's change (R277). It is signed and verified as any close.
+// (DustSat), and the rest of the deposit less the settle fee to the payer's
+// change (R277). It is signed and verified as any close.
 const CloseTokenSat = 21
+
+// DustSat is the least an output the channel builds on its own carries: a
+// credit refund or its change below it is not made (internal/sweep.Dust is
+// the same floor).
+const DustSat = 20
+
+// SettledCumulative is what a settlement that pays the settled floor
+// carries, on a leg whose settled base is base: the floor itself, or, when
+// the floor is not above the base by more than the token, the base plus
+// CloseTokenSat (output 0 must carry something). The close and the
+// re-anchor settle at it: commitments are the settled floor plus prepaid
+// credit, and settlement pays the floor (design decision F9). It returns
+// false when the base is so large the token overflows.
+func SettledCumulative(base, floor uint64) (uint64, bool) {
+	if base > math.MaxUint64-CloseTokenSat {
+		return 0, false
+	}
+	return max(floor, base+CloseTokenSat), true
+}
+
+// ReanchorCumulative is what a re-anchor settlement of a commitment at
+// cumulative, over a summary whose floor is floor, carries on a leg whose
+// settled base is base: SettledCumulative, never more than the commitment
+// itself. A re-anchor settles the leg at the settled floor; the credit the
+// commitment prepaid above it stays in the 2-of-2 that output 1 carries on
+// (R308).
+func ReanchorCumulative(base, floor, cumulative uint64) (uint64, bool) {
+	c, ok := SettledCumulative(base, floor)
+	if !ok || cumulative <= base {
+		return 0, false
+	}
+	return min(c, cumulative), true
+}
 
 // ZeroOwedClose reports whether a commitment of seq at cumulative is the
 // zero-owed close: the close, with nothing owed above the leg's settled base
-// (the floor and the best at most the base), paying exactly CloseTokenSat.
-// Only this case may exceed the prepay cap above the floor, and only by the
-// token.
-func ZeroOwedClose(seq uint32, cumulative, base, floor, best uint64) bool {
-	return seq == settle.SeqClose && floor <= base && best <= base && base <= math.MaxUint64-CloseTokenSat &&
-		cumulative == base+CloseTokenSat
+// beyond the token (the floor at most the base plus the token), paying
+// exactly CloseTokenSat. Only this case may exceed the prepay cap above the
+// floor, and only by the token. What the payer signed before (its best) does
+// not count: the close pays the settled floor, never unused credit (R308).
+func ZeroOwedClose(seq uint32, cumulative, base, floor uint64) bool {
+	return seq == settle.SeqClose && base <= math.MaxUint64-CloseTokenSat &&
+		cumulative == base+CloseTokenSat && floor <= cumulative
 }

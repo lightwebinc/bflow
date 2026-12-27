@@ -690,7 +690,8 @@ func TestReanchorBroadcastEarly(t *testing.T) {
 	if len(qi.Settlements) != 1 || qi.Settlements[0].Txid != tx.TxID().String() || qi.Settlements[0].Reason != "reanchor_by_payer" || qi.Pending {
 		t.Fatalf("payee %+v events %v", qi, q.Events())
 	}
-	if s := qi.Settlements[0]; s.Cumulative != held.BestCum || s.Seq != held.BestSeq || s.Out0Sat != tx.Outputs[0].Satoshis {
+	// The re-anchor pays the settled floor (R308), not the commitment held.
+	if s := qi.Settlements[0]; s.Cumulative != tx.Outputs[0].Satoshis || s.Cumulative >= held.BestCum || s.Seq != held.BestSeq || s.Out0Sat != tx.Outputs[0].Satoshis || len(qi.Credits) != 0 {
 		t.Fatalf("settlement %+v, held seq %d cum %d", s, held.BestSeq, held.BestCum)
 	}
 	// The refund of its output 1 was never counter-signed, and is not now.
@@ -726,7 +727,7 @@ func TestClaimReanchorOnChain(t *testing.T) {
 		t.Fatalf("claim %+v, %v", cl, err)
 	}
 	i := q.Info()
-	if len(i.Settlements) != 1 || i.Settlements[0].Reason != "reanchor" || i.Settlements[0].Leg != 1 || i.Settlements[0].Cumulative != qi.BestCum || i.Pending {
+	if len(i.Settlements) != 1 || i.Settlements[0].Reason != "reanchor" || i.Settlements[0].Leg != 1 || i.Settlements[0].Cumulative >= qi.BestCum || i.Settlements[0].Cumulative != i.Legs[1].Base || i.Pending {
 		t.Fatalf("payee after the claim: %+v", i)
 	}
 	if countEvents(q, "reanchor", "found on chain") != 1 {

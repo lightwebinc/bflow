@@ -6,6 +6,7 @@
 package sweep
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -148,6 +149,7 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	minConf := max(p.MinConf, 1)
 	tx := transaction.NewTransaction()
 	var ins []settle.WalletInput
+	var credit []bool
 	idx := []int{}
 	seen := map[string]bool{}
 	var heldSat, held uint64
@@ -155,7 +157,12 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 		res.Skips = append(res.Skips, Skip{Txid: t.Txid, KeyID: t.KeyID, Reason: why})
 	}
 	for _, t := range p.Tokens {
-		if seen[t.Txid] {
+		if t.Held != "" {
+			skip(t, "held: "+t.Held)
+			continue
+		}
+		at := fmt.Sprintf("%s:%d", t.Txid, t.Vout)
+		if seen[at] {
 			continue // spent already in this sweep (another key id may name it: recovery)
 		}
 		if len(ins) == settle.MaxWalletInputs {
@@ -186,7 +193,7 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 			skip(t, "the chain's BEEF is not this transaction")
 			continue
 		}
-		spender, err := ch.SpentBy(ctx, transaction.Outpoint{Txid: *id, Index: 0})
+		spender, err := ch.SpentBy(ctx, transaction.Outpoint{Txid: *id, Index: t.Vout})
 		if err != nil {
 			skip(t, "spent check: "+err.Error())
 			continue
@@ -195,8 +202,14 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 			skip(t, "spent by "+spender.TxID().String())
 			continue
 		}
-		in := settle.WalletInput{Tx: src, Vout: 0, KeyID: t.KeyID, Counterparty: keys.Other(payer)}
-		sat, i, err := settle.AddTokenInput(tx, p.Deriver, in)
+		in := settle.WalletInput{Tx: src, Vout: t.Vout, KeyID: t.KeyID, Counterparty: keys.Other(payer)}
+		var sat uint64
+		var i int
+		if t.Kind == "credit" {
+			sat, i, err = addCreditInput(tx, p.Deriver, in)
+		} else {
+			sat, i, err = settle.AddTokenInput(tx, p.Deriver, in)
+		}
 		if err != nil {
 			skip(t, err.Error())
 			continue
@@ -214,9 +227,9 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 			continue
 		}
 		res.InSat += sat
-		seen[t.Txid] = true
-		ins, idx = append(ins, in), append(idx, i)
-		res.Swept = append(res.Swept, t.Txid+":0")
+		seen[at] = true
+		ins, idx, credit = append(ins, in), append(idx, i), append(credit, t.Kind == "credit")
+		res.Swept = append(res.Swept, at)
 	}
 	res.Inputs = len(ins)
 	if len(ins) == 0 {
@@ -241,7 +254,7 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	// The fee is on the signed size; a signature is at most 73 bytes with
 	// its sighash byte, so sign once for the size, then again at the fee.
 	for range 2 {
-		if err := sign(tx, p.Deriver, ins, idx); err != nil {
+		if err := sign(tx, p.Deriver, ins, idx, credit); err != nil {
 			return Result{}, err
 		}
 		size := uint64(len(tx.Bytes())) + uint64(len(ins)) // a DER signature can grow by a byte
@@ -258,7 +271,7 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 		res.OutSat = res.InSat - res.FeeSat
 		tx.Outputs[0].Satoshis = res.OutSat
 	}
-	if err := sign(tx, p.Deriver, ins, idx); err != nil {
+	if err := sign(tx, p.Deriver, ins, idx, credit); err != nil {
 		return Result{}, err
 	}
 	res.Raw, res.Txid = tx.Bytes(), tx.TxID().String()
@@ -281,11 +294,78 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	return res, nil
 }
 
-func sign(tx *transaction.Transaction, d keys.Deriver, ins []settle.WalletInput, idx []int) error {
+// sign signs the inputs: a credit change (credit[k]: output 1 of a credit
+// refund or owed return, or output 0 of an owed return's bump) as P2PKH,
+// a token by its PushDrop lock.
+func sign(tx *transaction.Transaction, d keys.Deriver, ins []settle.WalletInput, idx []int, credit []bool) error {
 	for k, in := range ins {
+		if credit[k] {
+			if err := signCreditInput(tx, d, idx[k], in); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := settle.SignTokenInput(tx, d, idx[k], in); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// addCreditInput appends the payee's change of a credit refund (R308):
+// output in.Vout of in.Tx, a P2PKH to d's key under in.KeyID.
+func addCreditInput(tx *transaction.Transaction, d keys.Deriver, in settle.WalletInput) (uint64, int, error) {
+	if in.Tx == nil || int(in.Vout) >= len(in.Tx.Outputs) {
+		return 0, 0, errors.New("sweep: no credit change output")
+	}
+	pub, err := d.DerivePublicKey(in.KeyID, in.Counterparty, true)
+	if err != nil {
+		return 0, 0, err
+	}
+	lock, err := settle.P2PKH(pub)
+	if err != nil {
+		return 0, 0, err
+	}
+	src := in.Tx.Outputs[in.Vout]
+	if src.LockingScript == nil || !bytes.Equal(*src.LockingScript, *lock) {
+		return 0, 0, fmt.Errorf("sweep: the credit change is not locked to key %q", in.KeyID)
+	}
+	if src.Satoshis > contract.MaxMoneySat {
+		return 0, 0, errors.New("sweep: value above the money supply")
+	}
+	tx.AddInput(&transaction.TransactionInput{
+		SourceTXID: in.Tx.TxID(), SourceTxOutIndex: in.Vout, SourceTransaction: in.Tx,
+		SequenceNumber: transaction.DefaultSequenceNumber,
+	})
+	return src.Satoshis, len(tx.Inputs) - 1, nil
+}
+
+// signCreditInput signs input index, a credit change added by
+// addCreditInput: <sig||0x41> <pubkey>.
+func signCreditInput(tx *transaction.Transaction, d keys.Deriver, index int, in settle.WalletInput) error {
+	sh, err := tx.CalcInputSignatureHash(uint32(index), settle.SigHash)
+	if err != nil {
+		return err
+	}
+	sig, err := d.SignDigest(in.KeyID, in.Counterparty, sh)
+	if err != nil {
+		return err
+	}
+	der, err := sig.ToDER()
+	if err != nil {
+		return err
+	}
+	pub, err := d.DerivePublicKey(in.KeyID, in.Counterparty, true)
+	if err != nil {
+		return err
+	}
+	u := &script.Script{}
+	if err := u.AppendPushData(append(der, byte(settle.SigHash))); err != nil {
+		return err
+	}
+	if err := u.AppendPushData(pub.Compressed()); err != nil {
+		return err
+	}
+	tx.Inputs[index].UnlockingScript = u
 	return nil
 }

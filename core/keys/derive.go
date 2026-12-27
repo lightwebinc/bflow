@@ -85,6 +85,63 @@ func RefundKeyID(c ChannelID, leg uint32) string {
 	return c.String() + " refund " + strconv.FormatUint(uint64(leg), 10)
 }
 
+// CreditKeyID is "<channel_id> credit <leg>": the payee's own key for the
+// change of a credit refund it makes when it settles leg (the payer's
+// unused prepaid credit goes back to the payer's own "<channel_id>
+// credit-refund <leg>" key, CreditRefundKeyID). Its own word "credit" keeps
+// it apart from every other key id.
+func CreditKeyID(c ChannelID, leg uint32) string {
+	return c.String() + " credit " + strconv.FormatUint(uint64(leg), 10)
+}
+
+// CreditRefundKeyID is "<channel_id> credit-refund <leg>": the payer's key
+// for the unused prepaid credit a payee returns when it settles leg (R308).
+// It is not the leg's deposit refund key (RefundKeyID): a leg ended with
+// nothing settled on it has both its deposit refund and a credit refund on
+// chain, and no transaction but a credit refund ever pays this key.
+func CreditRefundKeyID(c ChannelID, leg uint32) string {
+	return c.String() + " credit-refund " + strconv.FormatUint(uint64(leg), 10)
+}
+
+// CreditOwedKeyID is "<channel_id> credit-owed <leg> <n>": the payer's key
+// for the n-th return (n from 1) of prepaid credit of leg that the payee
+// could not return when it settled the leg (R308: no credit is kept for
+// good). Only an owed credit return pays it, and each n pays one return:
+// neither the deposit refund key nor the credit refund key is ever one.
+func CreditOwedKeyID(c ChannelID, leg, n uint32) string {
+	return c.String() + " credit-owed " + strconv.FormatUint(uint64(leg), 10) + " " + strconv.FormatUint(uint64(n), 10)
+}
+
+// CreditOwedChangeKeyID is "<channel_id> credit-owed-change <leg> <n>": the
+// payee's key for its change of the n-th owed credit return of leg.
+func CreditOwedChangeKeyID(c ChannelID, leg, n uint32) string {
+	return c.String() + " credit-owed-change " + strconv.FormatUint(uint64(leg), 10) + " " + strconv.FormatUint(uint64(n), 10)
+}
+
+// CreditOwedBumpKeyID is "<channel_id> credit-owed-bump <leg> <n>": the
+// payee's key for output 0 of the child that bumps the n-th owed credit
+// return of leg (it spends that return's change).
+func CreditOwedBumpKeyID(c ChannelID, leg, n uint32) string {
+	return c.String() + " credit-owed-bump " + strconv.FormatUint(uint64(leg), 10) + " " + strconv.FormatUint(uint64(n), 10)
+}
+
+// PayerOwedKey is the payer's own key for the n-th owed credit return of
+// leg (CreditOwedKeyID).
+func PayerOwedKey(payer Deriver, payee *ec.PublicKey, c ChannelID, leg, n uint32) (*ec.PublicKey, error) {
+	if payee == nil {
+		return nil, errors.New("keys: nil payee key")
+	}
+	return payer.DerivePublicKey(CreditOwedKeyID(c, leg, n), Other(payee), true)
+}
+
+// PayerOwedKeyByPayee is that key as the payee computes it.
+func PayerOwedKeyByPayee(payee Deriver, payer *ec.PublicKey, c ChannelID, leg, n uint32) (*ec.PublicKey, error) {
+	if payer == nil {
+		return nil, errors.New("keys: nil payer key")
+	}
+	return payee.DerivePublicKey(CreditOwedKeyID(c, leg, n), Other(payer), false)
+}
+
 // NetKeyID is "<channel_id> net <period>": the net payee's key for a net
 // settlement's output 0 (sovereign net-settle, DESIGN "Net settlement"), the
 // channel id being the net payer's own half-channel. Its own word "net"
@@ -198,6 +255,8 @@ type LegKeys struct {
 	PayeeFund   *ec.PublicKey // second key of the 2-of-2
 	PayerChange *ec.PublicKey // commitment output 1
 	PayerRefund *ec.PublicKey // refund output
+	// PayerCredit is the payer's credit refund key (CreditRefundKeyID).
+	PayerCredit *ec.PublicKey
 }
 
 // PayerLegKeys derives a leg's keys on the payer's side.
@@ -231,6 +290,9 @@ func legKeys(self Deriver, other *ec.PublicKey, c ChannelID, leg uint32, selfIsP
 		return LegKeys{}, err
 	}
 	if k.PayerRefund, err = payerOwned(RefundKeyID(c, leg)); err != nil {
+		return LegKeys{}, err
+	}
+	if k.PayerCredit, err = payerOwned(CreditRefundKeyID(c, leg)); err != nil {
 		return LegKeys{}, err
 	}
 	return k, nil

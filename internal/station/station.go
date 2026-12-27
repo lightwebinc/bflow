@@ -74,7 +74,11 @@ type Policy struct {
 	// DefaultUnfundedTTL / 2).
 	FirstLegWindow time.Duration
 	// InitialSpendSat: the payer's spend estimate before any period has been
-	// reconciled (sizes the opening, pure-headroom commitment).
+	// reconciled (sizes the opening, pure-headroom commitment). The default
+	// makes the opening headroom the whole prepay_cap_sat (R308): prepaid
+	// credit costs the payer nothing it does not use (settlement pays the
+	// settled floor and unused credit returns), and a smaller opening
+	// throttles a consumer whose first period costs more than it.
 	InitialSpendSat uint64
 	// HeadroomPeriods: the payer's headroom is this many periods of recent
 	// spend plus the tolerance on the settled floor, within prepay_cap_sat
@@ -109,7 +113,13 @@ type Policy struct {
 	// Payee.
 	// RefuseReanchor: the payee signs no re-anchor (it answers nothing; the
 	// payer then funds its next leg).
-	RefuseReanchor  bool
+	RefuseReanchor bool
+	// CreditFeePerKB: the fee rate of a credit refund, the unused prepaid
+	// credit a payee returns to the payer when it settles a leg itself or
+	// the channel closes (R308), in sat per 1000 bytes (default
+	// DefaultCreditFeePerKB, at most channel.MaxCreditFeePerKB). The payee
+	// pays it from its own share where that covers it.
+	CreditFeePerKB  uint64
 	SafetyBlocks    uint32 // refund-safety margin, trigger and Accept alike (default 1)
 	MinRefundBlocks uint32 // channel.PayeePolicy.MinRefundBlocks (default there)
 	BanBudget       uint32
@@ -190,6 +200,10 @@ type Policy struct {
 	MineOnBroadcast bool // lab: mine confirmation_depth blocks after each broadcast (net: at least 6)
 }
 
+// DefaultCreditFeePerKB is Policy.CreditFeePerKB's default (bflow-sweep's
+// default rate).
+const DefaultCreditFeePerKB = 100
+
 // DefaultReanchorCapPct is Policy.ReanchorCapPct's default.
 const DefaultReanchorCapPct = 10
 
@@ -245,6 +259,10 @@ func (p *Policy) defaults(c *contract.Contract) {
 	if p.CatchUpPeriods <= 0 {
 		p.CatchUpPeriods = DefaultCatchUpPeriods
 	}
+	p.CreditFeePerKB = min(p.CreditFeePerKB, channel.MaxCreditFeePerKB)
+	if p.CreditFeePerKB == 0 {
+		p.CreditFeePerKB = DefaultCreditFeePerKB
+	}
 	if c != nil {
 		if p.HeadroomPeriods == 0 {
 			p.HeadroomPeriods = c.Settlement.LookaheadPeriods + 2
@@ -253,7 +271,9 @@ func (p *Policy) defaults(c *contract.Contract) {
 			p.RollMarginSat = 2 * c.Settlement.PrepayCapSat
 		}
 		if p.InitialSpendSat == 0 {
-			p.InitialSpendSat = c.Settlement.PrepayCapSat / (p.HeadroomPeriods + 1)
+			// HeadroomPeriods of it are the whole cap (rounded up; the
+			// headroom is capped at prepay_cap_sat).
+			p.InitialSpendSat = (c.Settlement.PrepayCapSat + p.HeadroomPeriods - 1) / p.HeadroomPeriods
 		}
 	}
 }
@@ -267,7 +287,14 @@ type Config struct {
 	Contract  *contract.Contract
 	Schedules map[string]*summary.Schedule
 	Chain     Chain
-	Wallet    Wallet // payer
+	// Wallet: a payer's leg funding; a payee's coin for an owed credit
+	// return the channel's own tokens and credit change do not cover
+	// (R308). Optional for a payee: without one such a return waits.
+	Wallet Wallet
+	// NewWallet, when set and Wallet is not, gives each station of a
+	// server its own wallet (a RecordedWallet keeps its record in that
+	// channel's state file).
+	NewWallet func() Wallet
 	// WalletBudgetSat, when not 0, is the most the payer's wallet will be
 	// asked for in this run (a real wallet's budget). A budget below one
 	// leg's need (Policy.LegNeedSat) could never fund a leg: the station is
@@ -275,9 +302,11 @@ type Config struct {
 	WalletBudgetSat uint64
 	// ClearWalletHold, when set, is the key id of the wallet hold in the
 	// state file that Restore is to drop (an operator has looked into the
-	// payment that may exist at that key). Restore refuses a value that is
-	// not the key id of the hold on file, and refuses it when there is no
-	// hold. The amount asked so far stays counted.
+	// payment that may exist at that key). A payer's Restore refuses a value
+	// that is not the key id of the hold on file, and refuses it when there
+	// is no hold; a payee server's (NewServer) clears it in the one channel
+	// that holds it and refuses a key id no channel holds. The amount asked
+	// so far stays counted.
 	ClearWalletHold string
 	StatePath       string // "" keeps state in memory only
 	Now             func() time.Time
@@ -313,6 +342,9 @@ type Station struct {
 	mu   sync.Mutex
 	cfg  Config
 	role contract.Role
+	// holdCleared: a payee's Restore cleared the wallet hold
+	// Config.ClearWalletHold names.
+	holdCleared bool
 
 	c     *contract.Contract
 	cb    []byte
@@ -504,6 +536,12 @@ func newStation(cfg Config, c *contract.Contract) (*Station, error) {
 	}
 	s := &Station{cfg: cfg, role: role, trig: map[uint32]*settle.Trigger{}, results: map[uint64]*reconcile.Result{},
 		changed: make(chan struct{}), snap: newSnapshot(), openSeen: map[uint32]bool{}}
+	if s.cfg.Wallet == nil && s.cfg.NewWallet != nil {
+		s.cfg.Wallet = s.cfg.NewWallet()
+	}
+	if role == contract.RolePayee {
+		s.recordWalletLocked()
+	}
 	s.cfg.Policy.defaults(c)
 	if b, need := cfg.WalletBudgetSat, s.cfg.Policy.LegNeedSat(); cfg.Role == contract.RolePayer && b != 0 && b < need {
 		return nil, fmt.Errorf("%w: wallet budget %d sat is below one leg's need of %d sat (deposit %d, funding fee %d, change floor %d)",
@@ -768,6 +806,14 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Late owed returns (R308) widen what a commitment may carry above the
+	// floor; the total only grows, so the last one admits every commitment
+	// the journal holds.
+	if s.payer != nil {
+		s.payer.SetLate(sf.Snap.LateSat)
+	} else if s.payee != nil {
+		s.payee.SetLate(sf.Snap.LateSat)
+	}
 	s.replaying = true
 	for i := range sf.Ops {
 		if err := s.replayOp(ctx, &sf.Ops[i]); err != nil {
@@ -800,6 +846,22 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 	s.rememberLocked(s.snap.WalletCoin)
 	for _, r := range s.snap.Net {
 		s.rememberLocked(r.Coin)
+	}
+	if s.role == contract.RolePayee {
+		// A payee server restores every channel with the same config: the
+		// hold to clear is the one channel's whose hold it names (a wallet
+		// key id is the channel's own); NewServer refuses a name no
+		// channel holds.
+		if h := s.snap.Wallet.Hold; h != nil {
+			if cfg.ClearWalletHold != "" && h.KeyID == cfg.ClearWalletHold {
+				s.logLocked("wallet_hold_cleared", "hold cleared by the operator: %d sat asked at %s to key id %q (%s); %d sat stay counted against the budget", h.Sat, h.At, h.KeyID, h.Why, s.snap.Wallet.AskedSat)
+				s.snap.Wallet.Hold = nil
+				s.holdCleared = true
+			} else {
+				s.logLocked("wallet_held", "the wallet is not asked for owed credit returns: %d sat asked at %s to key id %q may have been paid (%s); look into it, then restart once with -wallet-clear-hold %s", h.Sat, h.At, h.KeyID, h.Why, h.KeyID)
+			}
+		}
+		s.recordWalletLocked() // the record on file
 	}
 	if s.role == contract.RolePayer {
 		if s.snap.AcceptedAt == "" && s.snap.Status == StatusAccepted {
@@ -947,11 +1009,15 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		if err != nil {
 			return err
 		}
+		refundBEEF, err := hex.DecodeString(o.Y)
+		if err != nil {
+			return err
+		}
 		tr, err := s.trackerFor(o)
 		if err != nil {
 			return err
 		}
-		return s.payer.LegSettled(ctx, m, beef, tr)
+		return s.payer.LegSettled(ctx, m, beef, refundBEEF, tr)
 	case opAckOpen:
 		op, err := channel.DecodeOpen(o.A)
 		if err != nil {
@@ -985,7 +1051,7 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		_, err := s.payee.Freeze(o.Leg)
 		return err
 	case opSettleLeg:
-		_, err := s.payee.SettleLeg(o.Leg)
+		_, err := s.payee.SettleLeg(o.Leg, uint32(o.N), o.Cum)
 		return err
 	case opComplete:
 		_, err := s.payee.CompleteBest()
@@ -1031,8 +1097,24 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		}
 		s.rememberTxLocked(tx)
 		return nil
+	case opRebase:
+		return s.payee.Rebase(o.Leg, o.Cum)
+	case opCreditReturned:
+		m, err := channel.DecodeCreditReturned(o.A)
+		if err != nil {
+			return err
+		}
+		beef, err := hex.DecodeString(o.Y)
+		if err != nil {
+			return err
+		}
+		tr, err := s.trackerFor(o)
+		if err != nil {
+			return err
+		}
+		return s.payer.CreditReturned(ctx, m, beef, tr)
 	case opPReAbandon:
-		_, err := s.payee.AbandonReanchor(o.Leg)
+		_, err := s.payee.AbandonReanchor(o.Leg, o.N == 1, o.Cum)
 		return err
 	}
 	return fmt.Errorf("unknown journal kind %q", o.K)
@@ -1186,7 +1268,7 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 	// until the payee acknowledges it, close or no close.
 	// A CLOSE too: a close notice may arrive after the close itself.
 	netMsg := e.Type == channel.TypeNetSettlement || e.Type == channel.TypeNetAck || e.Type == channel.TypeNetRefused || e.Type == channel.TypeClose
-	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && !(netMsg && s.netSettleLocked())) {
+	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && e.Type != channel.TypeCreditReturned && !(netMsg && s.netSettleLocked())) {
 		return
 	}
 	if s.role == contract.RolePayer {
@@ -2193,17 +2275,22 @@ func (s *Station) triggerLocked(leg uint32) (*settle.Trigger, error) {
 
 // Info is a read-only view of a station.
 type Info struct {
-	Role          contract.Role
-	Channel       string
-	Status        string
-	Reconciled    uint64
-	MeterClosed   uint64
-	BestSeq       uint32
-	BestCum       uint64
-	ActiveLeg     uint32
-	Legs          []LegView
-	Settlements   []Settlement
-	Pending       bool // a payer commitment awaits its result, a leg awaits funding, or a settlement awaits depth
+	Role        contract.Role
+	Channel     string
+	Status      string
+	Reconciled  uint64
+	MeterClosed uint64
+	BestSeq     uint32
+	BestCum     uint64
+	ActiveLeg   uint32
+	Legs        []LegView
+	Settlements []Settlement
+	// Credits are the credit refunds of the channel (R308): unused prepaid
+	// credit returned to the payer, or recorded as not sent.
+	Credits []CreditRec `json:"credits,omitempty"`
+	// OwedReturns: payee, later returns of credit still owed (R308).
+	OwedReturns   []OwedReturn `json:"owed_returns,omitempty"`
+	Pending       bool         // a payer commitment awaits its result, a leg awaits funding, or a settlement awaits depth
 	Closed        bool
 	Flagged       uint64
 	FlaggedN      []uint64
@@ -2217,7 +2304,9 @@ type Info struct {
 	Reanchor string
 	Floor    uint64
 	Owed     uint64
-	LastErr  string
+	// LateSat: late owed returns, settled on top of the floor (R308).
+	LateSat uint64
+	LastErr string
 	// SaveFailing: the last save of the state file failed; the station
 	// answers no commitment accepted until a save succeeds.
 	SaveFailing bool
@@ -2229,6 +2318,7 @@ type LegView struct {
 	State          string // opened, acked, broadcast, funded, settled, refunded
 	DepositSat     uint64
 	Base           uint64
+	BaseAfter      uint64 // a settled leg: what the channel had paid in all when it ended, net of credit returned
 	RefundLockTime uint32
 	FundingTxid    string
 	FundingVout    uint32
@@ -2247,7 +2337,8 @@ func (s *Station) Info() Info {
 func (s *Station) infoLocked() Info {
 	in := Info{
 		Role: s.role, Channel: s.ch.String(), Status: s.snap.Status, Reconciled: s.rec.Last(), MeterClosed: s.m.Closed(),
-		Settlements: append([]Settlement(nil), s.snap.Settlements...), Closed: s.snap.Closed,
+		Settlements: append([]Settlement(nil), s.snap.Settlements...), Credits: append([]CreditRec(nil), s.snap.Credits...), OwedReturns: append([]OwedReturn(nil), s.snap.Owed...), Closed: s.snap.Closed,
+		LateSat: s.snap.LateSat,
 		Flagged: s.snap.Flagged, FlaggedN: append([]uint64(nil), s.snap.FlaggedN...), Disputes: len(s.snap.Disputes), Results: map[string]uint64{}, Sent: s.sent, Handled: s.handled,
 		Withhold: s.snap.Withhold,
 	}
@@ -2255,7 +2346,7 @@ func (s *Station) infoLocked() Info {
 		in.Results[k] = v
 	}
 	for _, l := range s.sortedLegs() {
-		in.Legs = append(in.Legs, LegView{Index: l.Index, State: l.State, DepositSat: l.DepositSat, Base: l.Base,
+		in.Legs = append(in.Legs, LegView{Index: l.Index, State: l.State, DepositSat: l.DepositSat, Base: l.Base, BaseAfter: l.BaseAfter,
 			RefundLockTime: l.RefundLockTime, FundingTxid: l.FundingTxid, FundingVout: l.FundingVout, ReanchorOf: l.ReanchorOf,
 			SettleTxid: l.SettleTxid, RefundTxid: l.RefundTxid})
 	}

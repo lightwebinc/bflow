@@ -85,6 +85,22 @@ type Payer struct {
 	bestSeq uint32
 	bestCum uint64
 	closed  bool
+	// tokens are the settlements of this channel the payer has verified
+	// (each output 0 a commitment token of the payee's): the only outputs
+	// a credit refund may spend (R308).
+	tokens map[chainhash.Hash]bool
+	// late is the total of late owed returns this payer verified (R308):
+	// commitments may carry that much more above the floor (SetLate).
+	late uint64
+}
+
+// SetLate raises the total of late owed returns to sat (R308; never
+// lowered): commitments may then be up to the floor plus sat plus the
+// prepay cap.
+func (p *Payer) SetLate(sat uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.late = max(p.late, sat)
 }
 
 // NewPayer starts the payer's side of c with the payer's deriver.
@@ -96,7 +112,7 @@ func NewPayer(c *contract.Contract, d keys.Deriver) (*Payer, error) {
 	if d == nil || !d.IdentityKey().IsEqual(t.Payer) {
 		return nil, fmt.Errorf("%w: deriver is not the contract's payer", ErrState)
 	}
-	return &Payer{t: t, d: d, legs: map[uint32]*payerLeg{}, next: 1}, nil
+	return &Payer{t: t, d: d, legs: map[uint32]*payerLeg{}, next: 1, tokens: map[chainhash.Hash]bool{}}, nil
 }
 
 // Terms returns the channel's terms.
@@ -338,12 +354,33 @@ func (p *Payer) Commit(cumulativeSat uint64, s Summary) (*Commitment, error) {
 
 // Close signs the close commitment (seq 0xFFFFFFFF, design 3.11) over the
 // final summary, output 0 to the payee's derived "<channel_id> close" key
-// (design decision F9). The payer signs nothing after it.
+// (design decision F9). It pays what was used: its cumulative is the final
+// summary's settled floor (SettledCumulative), not the best signed, whose
+// headroom is prepaid credit (R308). It is the one commitment that may be
+// below the best; it is never below the summary's floor.
+//
+// The payer signs no other commitment after it. The close itself may be
+// signed again, over a later summary, while the leg is not settled: a payee
+// that has reconciled a later period than the one closed over refuses the
+// close (close_not_final), and the payer closes again over that period. The
+// cumulative never goes down from one close to the next.
 func (p *Payer) Close(cumulativeSat uint64, s Summary) (*Commitment, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed && p.bestSeq == settle.SeqClose {
+		if l := p.legs[p.active]; l == nil || l.settled {
+			return nil, fmt.Errorf("%w: channel closed", ErrState)
+		}
+		if cumulativeSat < p.bestCum {
+			return nil, fmt.Errorf("%w: %d below the close already signed (%d)", ErrCumulative, cumulativeSat, p.bestCum)
+		}
+		p.closed = false
+	}
 	cm, err := p.signLocked(settle.SeqClose, cumulativeSat, s)
 	if err != nil {
+		if p.bestSeq == settle.SeqClose {
+			p.closed = true
+		}
 		return nil, err
 	}
 	p.closed = true
@@ -373,14 +410,15 @@ func (p *Payer) signLocked(seq uint32, cum uint64, s Summary) (*Commitment, erro
 		// counts nothing more on this leg.
 		return nil, fmt.Errorf("%w: leg %d is being re-anchored", ErrState, l.Index)
 	}
-	if cum < p.bestCum {
+	if cum < p.bestCum && seq != settle.SeqClose {
+		// The close pays the settled floor, not the credit signed before it.
 		return nil, fmt.Errorf("%w: %d below best %d", ErrCumulative, cum, p.bestCum)
 	}
 	if cum < s.FloorSat {
 		return nil, fmt.Errorf("%w: %d below floor %d", ErrBelowFloor, cum, s.FloorSat)
 	}
-	if cum-s.FloorSat > p.t.PrepayCapSat && !ZeroOwedClose(seq, cum, l.SettledBase, s.FloorSat, p.bestCum) {
-		return nil, fmt.Errorf("%w: %d above floor %d plus cap %d", ErrAboveCap, cum, s.FloorSat, p.t.PrepayCapSat)
+	if cum-s.FloorSat > p.t.PrepayCapSat+p.late && !ZeroOwedClose(seq, cum, l.SettledBase, s.FloorSat) {
+		return nil, fmt.Errorf("%w: %d above floor %d plus cap %d (and %d late)", ErrAboveCap, cum, s.FloorSat, p.t.PrepayCapSat, p.late)
 	}
 	key, err := p.payeeKey(seq)
 	if err != nil {
@@ -431,7 +469,12 @@ func (p *Payer) signLocked(seq uint32, cum uint64, s Summary) (*Commitment, erro
 // the question, a commitment raises the successor's base by what it paid. A
 // payer unwilling to carry the exposure waits for ResolveLeg before it signs
 // on leg k+1 (payer policy, design section 7).
-func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef []byte, tracker chaintracker.ChainTracker) error {
+//
+// A LEG_SETTLED that names a credit refund (RefundSat, R308) is taken only
+// with the refund's Atomic BEEF (refundBEEF) verified to depth too, paying
+// exactly that to the leg's refund key: the leg's settled base after it is
+// then the settlement less the refund, what the payee kept.
+func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef, refundBEEF []byte, tracker chaintracker.ChainTracker) error {
 	if m == nil {
 		return fmt.Errorf("%w: nil message", ErrSettlement)
 	}
@@ -439,7 +482,7 @@ func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef []byte, trac
 	defer p.mu.Unlock()
 	l := p.legs[m.Leg]
 	if l != nil && !l.settled && l.re != nil && l.re.released {
-		return p.reanchorSettledLocked(ctx, l, m, beef, tracker)
+		return p.reanchorSettledLocked(ctx, l, m, beef, refundBEEF, tracker)
 	}
 	if l != nil && l.left && !l.settled {
 		// Commitments already moved on (LeaveLeg), on the word that the
@@ -449,8 +492,8 @@ func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef []byte, trac
 		// older commitment pays it less, and the successor's base, which
 		// its commitments were signed on, stays). baseAfter is what the
 		// chain shows was paid.
-		if m.Seq == 0 || m.Seq > l.lastSeq {
-			return fmt.Errorf("%w: leg %d was announced settled by seq %d, not %d", ErrSettlement, m.Leg, l.lastSeq, m.Seq)
+		if m.Seq == 0 || m.Seq > l.lastSeq || m.RefundSat != 0 {
+			return fmt.Errorf("%w: leg %d was announced settled by seq %d with nothing returned, not %d", ErrSettlement, m.Leg, l.lastSeq, m.Seq)
 		}
 		out0, _, err := p.checkSettlement(ctx, l, m, beef, tracker)
 		if err != nil {
@@ -469,12 +512,28 @@ func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef []byte, trac
 		return fmt.Errorf("%w: seq 0 names a transaction", ErrSettlement)
 	}
 	base := l.SettledBase
+	if m.Seq == 0 && m.RefundSat != 0 {
+		// Nothing settled on the leg, but the credit an earlier roll
+		// carried as its base is returned (R308): the leg ends at its base
+		// less the refund.
+		back, err := p.checkCreditRefund(ctx, l, m, 0, refundBEEF, tracker)
+		if err != nil {
+			return err
+		}
+		base -= min(back, base)
+	}
 	if m.Seq != 0 {
 		out0, _, err := p.checkSettlement(ctx, l, m, beef, tracker)
 		if err != nil {
 			return err
 		}
-		base += out0
+		back, err := p.checkCreditRefund(ctx, l, m, out0, refundBEEF, tracker)
+		if err != nil {
+			return err
+		}
+		// What the payee kept; at the close the refund may also return
+		// credit earlier legs paid, below this leg's base.
+		base = base + out0 - min(back, base+out0)
 	}
 	if l.re != nil {
 		// The payee settled the leg while a re-anchor of it was not yet
@@ -541,6 +600,10 @@ func (p *Payer) LeaveLeg(m *LegSettled) error {
 		return fmt.Errorf("%w: leg %d is not funded", ErrState, m.Leg+1)
 	case m.Seq == 0 || m.Seq > settle.MaxSeq || m.Txid == (chainhash.Hash{}):
 		return fmt.Errorf("%w: leg %d: no commitment named", ErrSettlement, m.Leg)
+	case m.RefundSat != 0:
+		// The successor starts from what the payee kept, which the refund
+		// decides: it waits for the refund on chain (LegSettled).
+		return fmt.Errorf("%w: leg %d: the settlement returns %d sat of credit; the move waits for it on chain", ErrSettlement, m.Leg, m.RefundSat)
 	case m.Seq != l.lastSeq || l.lastCum != p.bestCum || l.lastCum <= l.SettledBase || l.lastCum-l.SettledBase < l.maxSignedOut0:
 		return fmt.Errorf("%w: seq %d is not the last commitment signed on leg %d (seq %d)", ErrSettlement, m.Seq, m.Leg, l.lastSeq)
 	}
@@ -668,5 +731,6 @@ func (p *Payer) checkSettlement(ctx context.Context, l *payerLeg, m *LegSettled,
 	if out0 < 1 || out0 > l.maxOut0() {
 		return 0, nil, fmt.Errorf("%w: output 0 %d outside the leg", ErrSettlement, out0)
 	}
+	p.tokens[m.Txid] = true
 	return out0, tx, nil
 }

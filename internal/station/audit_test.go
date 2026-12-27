@@ -369,8 +369,14 @@ func TestClaim(t *testing.T) {
 		t.Fatalf("claim %+v, %v", cl, err)
 	}
 	st := *cl.Settlement
-	if st.Reason != "claim" || st.Cumulative != qi.BestCum || st.Seq != qi.BestSeq || st.Out0Sat != qi.BestCum {
-		t.Fatalf("settlement %+v, best %d seq %d", st, qi.BestCum, qi.BestSeq)
+	// A claim is the payee's own settlement: the smallest commitment at or
+	// above the settled floor, the credit above the floor returned (R308).
+	qa := q.Info()
+	if st.Reason != "claim" || st.Cumulative > qi.BestCum || st.Seq > qi.BestSeq || st.Out0Sat != st.Cumulative || st.Cumulative < qa.Floor {
+		t.Fatalf("settlement %+v, best %d seq %d, floor %d", st, qi.BestCum, qi.BestSeq, qa.Floor)
+	}
+	if due := st.Cumulative - qa.Floor; due > 0 && (len(qa.Credits) != 1 || qa.Credits[0].DueSat != due || !qa.Credits[0].Sent) {
+		t.Fatalf("credits %+v, due %d", qa.Credits, due)
 	}
 	pr, err := q.VerifySettlement(r.ctx, st.Txid)
 	if err != nil || pr.Confirmations < uint32(r.c.Settlement.ConfirmationDepth) {
@@ -386,7 +392,7 @@ func TestClaim(t *testing.T) {
 	if again, err = q.Claim(r.ctx); err != nil || again.Settlement == nil || again.Settlement.Txid != st.Txid || len(q.Info().Settlements) != 1 {
 		t.Fatalf("claim after restart %+v, %v", again, err)
 	}
-	if rep := r.audit(r.payeeState()); !rep.OK() || len(rep.Settlements) != 1 || rep.Settlements[0].Kind != "commitment" || rep.PaidSat != qi.BestCum {
+	if rep := r.audit(r.payeeState()); !rep.OK() || len(rep.Settlements) != 1 || rep.Settlements[0].Kind != "commitment" || rep.PaidSat != st.Cumulative-returnedOn(q.Info(), 1) || rep.PaidSat != q.Info().Floor {
 		t.Fatalf("audit %+v", rep)
 	}
 	// The payer's refund of the claimed leg is spent for good.

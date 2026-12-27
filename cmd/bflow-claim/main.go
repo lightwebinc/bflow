@@ -20,8 +20,17 @@
 //	    -header-source http://127.0.0.1:8090 -settle arcade:http://192.0.2.10:8080 \
 //	    -chain-view asset:http://192.0.2.11:8090 -wait 30m
 //
-// Exit status: 0 claimed and proven to depth (or nothing was owed), 3
-// claimed but not proven within -wait (run it again), 1 or 2 on an error.
+// With -write-off-owed it claims nothing: it records the prepaid credit the
+// payee still owes back on that leg (R308) as written off, not returned,
+// with the -why given. The payee returns owed credit on its own; this is
+// the operator's choice to stop, for credit it cannot return (no wallet,
+// every return refused). The audit reports what is written off.
+//
+//	bflow-claim -lab-key payee -state <file> -write-off-owed 2 -why "payer asked"
+//
+// Exit status: 0 claimed and proven to depth (or nothing was owed, or the
+// credit written off), 3 claimed but not proven within -wait (run it
+// again), 1 or 2 on an error.
 package main
 
 import (
@@ -53,6 +62,8 @@ func run(args []string) int {
 	wait := fs.Duration("wait", 0, "how long to wait for the claim to be proven to the contract's confirmation depth (0: do not wait)")
 	poll := fs.Duration("poll", 5*time.Second, "how often to ask the chain while waiting")
 	mine := fs.Bool("lab-mine", false, "LAB ONLY: mine confirmation_depth blocks after the broadcast; coinbase: only on the synthetic lab chain (development and tests)")
+	writeOff := fs.Uint("write-off-owed", 0, "write off the credit owed back on this leg (not returned; an audit finding) instead of claiming")
+	why := fs.String("why", "", "with -write-off-owed: the reason, kept in the state file (required)")
 	var real realchain.Flags
 	real.Register(fs, true, false)
 	_ = fs.Parse(args)
@@ -110,6 +121,17 @@ func run(args []string) int {
 	})
 	if err != nil {
 		return fail(1, err)
+	}
+	if *writeOff != 0 {
+		if *writeOff > 1<<32-1 {
+			return fail(2, fmt.Errorf("-write-off-owed %d is not a leg", *writeOff))
+		}
+		sat, err := st.WriteOffOwed(uint32(*writeOff), *why)
+		if err != nil {
+			return fail(1, err)
+		}
+		fmt.Printf("leg %d: %d sat of credit owed back written off (%s)\n", *writeOff, sat, *why)
+		return 0
 	}
 	deadline := time.Now().Add(*wait)
 	claimed := false

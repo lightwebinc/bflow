@@ -83,6 +83,21 @@ feed and the tee. It holds the payee key (the claim and treasury stand-in).
 | `-meter-lag` | `-1` (auto) | whole periods after its end the meter's source ships a period's record; a period waits this many periods plus `-settle-delay` for it. `-1`: `1` for `usage-tee`, else `0`. The 1BSV listener in channel mode (aligned and stamped) ships each period's record at the period's end plus its `-meter-grace` (10 s); listener releases before that ship it at the next period's end, and against those a lag of `0` lands every edge record after its period closed and books it into the next: each period is flagged at about 5,000 bp and every third raises a dispute. `1` is safe for both, since the wait ends as soon as the record is in. `0` suits the newer listener only while `-settle-delay` stays above its grace plus the tee path's delay. At most `3` |
 | `-no-reanchor` | off | sign no cooperative re-anchor: every leg is settled once the payer has funded the next one with new coin |
 | `-settle`, `-chain-view` | none | with `-header-source`: see [A real chain](#a-real-chain) |
+| `-wallet`, `-wallet-budget`, `-wallet-clear-hold` | none | with `-header-source`, optional: the wallet that funds an owed credit return the channel's tokens and the payee's credit change do not cover, its budget per channel, and the release of a wallet hold ([A real chain](#a-real-chain)). On the lab chain the lab faucet does this |
+
+Prepaid credit the payee could not return when it settled is owed back
+and returned later on its own (R308, [protocol.md](protocol.md#prepaid-credit)):
+from the channel's tokens and the payee's credit change first, from the
+wallet for what they do not cover. Without `-wallet` on a real chain such a
+return waits, logged, and the audit reports the credit still owed; only
+`bflow-claim -write-off-owed` stops it. A return not mined in 6 blocks is
+bumped once by a child from its change; the payer's next leg waits for it
+at most 144 blocks (`credit_return_lapsed`), and never so long that the
+open's refund lock time could no longer be taken (`open_undeferred`). A
+return mined after that leg opened is late (`credit_returned_late`): the
+payee keeps the leg's net and deducts the return from the next credit due
+(the close and every own settlement pay at least the floor plus the late
+returns; the payer's commitments target floor + late total + headroom).
 
 The payee accepts any valid contract that names it and pins a schedule it
 holds, within subject ownership and its admission bounds. It has no
@@ -108,7 +123,7 @@ refunds, closes.
 | `-refund-blocks` | `144` | LABELED EXAMPLE: refund lock time above the tip, in blocks; `0` means the default. The payee refuses fewer than the larger of 6 and `confirmation_depth` + 3 |
 | `-reanchor` | off | settle by cooperative re-anchor: when the payee asks to settle, the rest of the leg's deposit becomes the next leg inside the settlement itself, with no new coin and no wait for a block. A re-anchor the payee does not take within 30 seconds, one that would leave less than a settlement fee plus the roll margin, or one that would carry more than `-reanchor-cap`, falls back to a newly funded leg. Off by default because what a re-anchor carries on can be held up by a payee that signs the settlement twice ([protocol.md](protocol.md#what-a-re-anchor-puts-at-risk)) |
 | `-reanchor-cap` | `10` | with `-reanchor`: the most a re-anchor may carry into the next leg, as a percentage of `-deposit`, 1 to 100. Above it the leg is settled and a new leg is funded. With the default the payer re-anchors only when at most 10% of `-deposit` would be carried on. The remainder must also cover a settlement fee plus the roll margin (twice `prepay_cap_sat`), so with a deposit below about 20 times `prepay_cap_sat` nothing passes both tests at the default and every settlement funds a new leg |
-| `-close-after` | `0` (never) | close the channel this long after start. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain. A 1BSV channel-mode consumer is opted out first: close only after the boundary the broker returns for the opt-out has passed. A channel closed while its consumer is still in channel mode is served as `dropped`/`closed` by the edge agent, so delivery to the consumer is refused until the opt-out takes effect (up to two periods) |
+| `-close-after` | `0` (never) | close the channel this long after start. The close pays the final settled floor (or, with nothing owed above the leg's base, the 21 sat close token); prepaid credit above it is not paid, and credit an earlier roll carried is returned by the payee. A close the payee refuses as not final (`close_not_final`: it has reconciled a later period, or holds late owed returns the payer has not verified yet) is signed again over that period, or once the payer has verified them. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain. A 1BSV channel-mode consumer is opted out first: close only after the boundary the broker returns for the opt-out has passed. A channel closed while its consumer is still in channel mode is served as `dropped`/`closed` by the edge agent, so delivery to the consumer is refused until the opt-out takes effect (up to two periods) |
 | `-accept-counter-schedule` | none | take a counter-proposal that only switches to this rate-schedule ref; repeatable. Without it the payer refuses any counter that changes pricing, segments or enforcement, and never takes one that changes the channel, the parties or the arrangement |
 | `-lab-mine` | `true` | LAB ONLY: as on the payee |
 | `-payee-lag` | `-1` (auto) | whole periods after its end the payee's summary for a period is expected (its `-meter-lag`); until then an own summary waiting for it holds no commitment and is not sent again. `-1`: `1` with a `usage-tee` meter, else `0`. With a `usage-tee` meter it must be at least `1` (`0` stops the command), and the payer holds each period's close until the payee's summary for it is in or overdue (this lag, `-payee-settle-delay`, the grace and 5 s, on a link up 5 s), then caps its own volume of each subject the payee marks off the channel (`off_channel`) at the payee's (the rise of its signed cumulatives); a mark that comes later is taken back at the next close. Its own counter stamps every period: only the edge's records tell the periods off the channel ([architecture.md](architecture.md)) |
@@ -119,7 +134,12 @@ Fixed in code (labeled examples, `station.Policy`): settle fee 300,
 refund fee 200 and funding fee 100 satoshis, headroom of
 `lookahead_periods` + 2 periods of recent spend within `prepay_cap_sat`
 (the opening commitment, before any period is reconciled, is the whole
-`prepay_cap_sat`),
+`prepay_cap_sat`: prepaid credit, never payment; the gate wants owed plus
+`lookahead_periods` of spend, so no opening avoids a throttle at a rate above
+`prepay_cap_sat` / (1 + `lookahead_periods`) per period: size the cap above
+that), a credit refund fee rate
+of 100 sat/kB (`CreditFeePerKB`, paid from the payee's share; a refund
+below 20 sat after it is recorded and logged as `credit_unsent`, not sent),
 and a period grace of 2 s. Under `net-settle` the net payer pays the settle
 fee on each net transaction and asks its wallet for three fees more than the
 net (room for two replacements on the same coin, each with a higher fee).
@@ -158,9 +178,14 @@ been found past the ring.
 
 ## bflow-claim
 
-Claims a channel for the payee: completes the best commitment the payee
-holds on the open leg, writes it to the state file, broadcasts it, and waits
-until the chain proves it to the contract's `confirmation_depth`. Use it when
+Claims a channel for the payee: completes the smallest commitment the payee
+holds on the open leg that covers the settled floor (the latest reconciled
+period, rated), writes it to the state file, broadcasts it with a credit
+refund that returns what it pays above the floor to the payer's
+`"<channel_id> credit-refund <leg>"` key, and waits until the chain proves it to
+the contract's `confirmation_depth`. Commitments are the settled floor plus
+prepaid credit: settlement pays the floor, unused credit returns to the
+payer ([protocol.md](protocol.md#close)). Use it when
 a payer is gone and its channel should be settled now. Stop `bflow-payee`
 first: one process at a time owns a state file, and the claim is refused
 (exit `2`) while the payee daemon holds its state directory. Running it
@@ -176,10 +201,12 @@ again is safe.
 | `-wait` | `0` | how long to wait for the claim to be proven to depth |
 | `-poll` | `5s` | how often to ask the chain while waiting |
 | `-lab-mine` | `false` | LAB ONLY: mine `confirmation_depth` blocks after the broadcast (coinbase: only on the synthetic lab chain, for development and tests) |
+| `-write-off-owed <leg>` | none | claim nothing: write off the prepaid credit the payee still owes back on that leg. It is recorded as not returned (`unreturned_sat`, an audit finding) with `-why`, and its tokens are released to the sweep. The payee returns owed credit on its own; this is the operator's choice to stop (no wallet, every return refused, a return never mined). Refused while a return of the leg is on its way and not lapsed (144 blocks after it went to the chain), and when nothing is owed on it. A lapsed return mined after all takes back what it returns from the amount written off |
+| `-why` | none | with `-write-off-owed`, **required**: the reason, kept in the state file |
 
-Exit status: `0` claimed and proven to depth, or nothing was owed; `3`
-claimed but not proven within `-wait` (run it again); `1` or `2` on an
-error.
+Exit status: `0` claimed and proven to depth, or nothing was owed, or the
+credit written off; `3` claimed but not proven within `-wait` (run it
+again); `1` or `2` on an error.
 
 ## bflow-audit
 
@@ -310,10 +337,23 @@ Collects the settlement commitment tokens a station's state files record
 as paid to it into its wallet (lab chain only): one transaction spends
 every token still unspent to one P2PKH output, the total less the fee.
 Each `-state` is a payee's channel file (its commitments, re-anchors and
-close, each output 0 at `"<channel_id> <seq>"` or `"<channel_id> close"`)
+close, each output 0 at `"<channel_id> <seq>"` or `"<channel_id> close"`,
+and the payee's change of each credit refund, output 1 at
+`"<channel_id> credit <leg>"`, or of each owed return, output 1 at
+`"<channel_id> credit-owed-change <leg> <n>"`, or output 0 of its bump at
+`"<channel_id> credit-owed-bump <leg> <n>"` once mined)
 or a net-settle payer half (the periods the neighbor paid, output 0 at
 `"<paid half's channel_id> net <period>"`). State files are read, never
-written, so the daemons may keep running. A payer half keeps the periods
+written, so the daemons may keep running. While a channel is open, a
+settlement token above the settled floor (a roll settles at the best, and
+the close returns that credit from the token) is held and reported as a
+skip, as are all of a channel's tokens while a credit refund or owed
+return is not yet announced (or not yet built; a lapsed owed return holds
+only what it spends), and its tokens above the
+floor, its close token and the payee's credit change while any credit is
+recorded as still owed back; the payee returns owed credit on its own
+(`CREDIT_RETURNED`, [protocol.md](protocol.md#prepaid-credit)), and they
+are released once nothing is owed. A payer half keeps the periods
 the neighbor paid after they leave its recent final periods
 (`net_tokens`, the latest 4096), so a sweep missed for a while loses none.
 
@@ -354,9 +394,9 @@ applications built on it.
 | `-regtest` | payee, payer, agent | the chain is a test chain with no work floor: a header is held to its own target. Without it only a source held to mainnet's difficulty floor is taken, so a test chain's headers are refused and so is `woc:test`. Also what allows `-lab-key` on a real chain |
 | `-settle` | payee, payer | the broadcaster: `arcade:<url>` or `arc:<url>`. A leg that gives no answer (`tcp:`, `rpc:`) is refused: the daemon must know the network took a transaction. **Required** |
 | `-chain-view` | payee, payer | where transactions and proofs are read by txid: `asset:<url>` for a node's asset API, `woc:main` or `woc:test`, or several separated by commas. Every proof it answers is checked against the header source. **Required** |
-| `-wallet` | payer | the BRC-100 wallet that funds each leg: `json+http://127.0.0.1:3321` for a desktop wallet's JSON interface, `http://127.0.0.1:<port>` for the wallet wire. This host only: the host must be a loopback IP literal, and a wallet on another machine (`auth+https://...`) is refused at start. The wallet may ask its user to approve each payment. **Required** |
-| `-wallet-budget` | payer | the most satoshis this channel may take from the wallet. Each leg takes the deposit, the funding fee and 1,000 satoshis; every settlement needs a new leg. **Required**, no default; a budget below one leg's need is refused at start. What was asked so far is kept in the state file, so the count carries on across restarts; give a larger budget to let more legs roll |
-| `-wallet-clear-hold <key id>` | payer | when resuming a state file: drop the hold left by a payment the wallet may have made and the payer does not hold. Its value is the key id of that hold, as the log line `wallet_held` names it (with the amount and the time). Give it for one start, after looking into that payment in the wallet. Refused at start, exit `2`, when the key id is not the one of the hold on file, when no hold is on file, and when there is no state file, so it cannot stay in a service's command line. The amount stays counted against the budget |
+| `-wallet` | payer; payee, optional | the BRC-100 wallet that funds each leg (payer), or an owed credit return the channel's tokens do not cover (payee): `json+http://127.0.0.1:3321` for a desktop wallet's JSON interface, `http://127.0.0.1:<port>` for the wallet wire. This host only: the host must be a loopback IP literal, and a wallet on another machine (`auth+https://...`) is refused at start. The wallet may ask its user to approve each payment. **Required** on the payer |
+| `-wallet-budget` | payer; payee with `-wallet` | the payee's: the most satoshis each channel may take from the wallet for owed credit returns, kept in that channel's state file (required with `-wallet`; a channel asks for at most 4 coins per credit). The payer's: the most satoshis this channel may take from the wallet. Each leg takes the deposit, the funding fee and 1,000 satoshis; every settlement needs a new leg. **Required**, no default; a budget below one leg's need is refused at start. What was asked so far is kept in the state file, so the count carries on across restarts; give a larger budget to let more legs roll |
+| `-wallet-clear-hold <key id>` | payer; payee with `-wallet` | when resuming state: drop the hold left by a payment the wallet may have made and the station does not hold. Its value is the key id of that hold, as the log line `wallet_held` names it (with the amount and the time). Give it for one start, after looking into that payment in the wallet. The payer's: refused at start, exit `2`, when the key id is not the one of the hold on file, when no hold is on file, and when there is no state file. The payee's: cleared in the one channel whose state file holds it (a wallet key id is that channel's own); refused at start when no channel's state file holds it, and without `-state-dir`. Either way it cannot stay in a service's command line. The amount stays counted against the budget |
 
 Refused at start, exit `2`: any of these flags without `-header-source`;
 `-header-source` together with `-chain` or `-lab-mine=true`; a missing
@@ -404,7 +444,9 @@ What differs from the lab chain while running:
   while the wallet is answering comes back held. A restart keeps a hold and
   logs it (`wallet_held`). Look in the wallet for a payment of that amount
   to that key id, then start the payer once with
-  `-wallet-clear-hold "<that key id>"`.
+  `-wallet-clear-hold "<that key id>"`. A payee's wallet holds the same
+  way for an owed credit return (that channel's owed returns wait for the
+  wallet meanwhile); start the payee once with the same flag.
 - A start at which the budget left does not cover another leg logs
   `wallet_budget`: the channel runs on the legs it has until a larger
   `-wallet-budget` is given.
@@ -441,7 +483,9 @@ What differs from the lab chain while running:
 - Coin the channel leaves over is not returned to the wallet. It stays at
   keys derived from the payer's identity key: funding change at key id
   `bflow wallet <random> change`, settlement change at
-  `<channel_id> change <leg>`, a refund at `<channel_id> refund <leg>`. The
+  `<channel_id> change <leg>`, a deposit refund at `<channel_id> refund <leg>`,
+  unused prepaid credit the payee returns at `<channel_id> credit-refund <leg>`,
+  and credit it returns later (owed) at `<channel_id> credit-owed <leg> <n>`. The
   payer logs each wallet payment with its key id. The payee's income is at
   its settlement and close keys. Keep the key files: they are the only way
   to that coin.

@@ -18,6 +18,9 @@ const (
 	TypeSettleIntent     = "SETTLE_INTENT"
 	TypeLegSettled       = "LEG_SETTLED"
 	TypeClose            = "CLOSE"
+	// TypeCreditReturned names a later return of prepaid credit the payee
+	// could not return when it settled a leg (R308, CREDIT_RETURNED).
+	TypeCreditReturned = "CREDIT_RETURNED"
 	// TypeNetSettlement and TypeNetAck carry a sovereign net settlement
 	// (contract v4 discipline net-settle): the net payer sends its mined
 	// net transaction with its Merkle proof on its own half-channel's lane,
@@ -91,11 +94,41 @@ type SettleIntent struct {
 
 // LegSettled is LEG_SETTLED (design 3.9 step 4). Seq 0 with a zero Txid
 // says the leg was frozen with nothing to settle (the payer's refund covers
-// its deposit).
+// its deposit). RefundSat, when not 0, is the unused prepaid credit the
+// payee returned with the settlement, paid to the payer's "<channel_id>
+// refund <leg>" key by RefundTxid (R308): the payer counts the leg settled
+// once both are on chain, at the settlement less the refund. With seq 0 the
+// refund returns credit an earlier roll carried as this leg's base (a payer
+// gone before it signed on the leg): the leg ends at its base less the
+// refund. LateSat, when not 0, is what the payee took off the credit due
+// back for late owed returns (CREDIT_RETURNED late: returned already while
+// this leg's base still counted them).
 type LegSettled struct {
-	Leg  uint32
-	Seq  uint32
-	Txid chainhash.Hash
+	Leg        uint32
+	Seq        uint32
+	Txid       chainhash.Hash
+	RefundTxid chainhash.Hash
+	RefundSat  uint64
+	LateSat    uint64
+}
+
+// CreditReturned is CREDIT_RETURNED {leg, n, refund_txid, refund_sat}: the
+// payee returned refund_sat of prepaid credit it still owed on leg (credit
+// it could not return when it settled the leg, CreditRec.OwedSat) in the
+// transaction refund_txid, its n-th such return on the leg, which pays the
+// payer's "<channel_id> credit-owed <leg> <n>" key. The payee sends it only
+// once that transaction is mined to the contract's confirmation depth, and
+// again on every new connection; the transaction on chain is what counts.
+// Late: the return was mined only after the payee counter-signed the next
+// leg on the old base (it waited past its bound, R308): the payee keeps
+// the leg's net where it is and takes the return off the next credit due
+// back (LegSettled.LateSat), and the payer does the same.
+type CreditReturned struct {
+	Leg        uint32
+	N          uint32
+	RefundTxid chainhash.Hash
+	RefundSat  uint64
+	Late       bool
 }
 
 // NetSettlement is NET_SETTLEMENT {period, beef}: period's net

@@ -607,7 +607,7 @@ func TestLegRoll(t *testing.T) {
 	l.mine(settlement)
 	msg := &LegSettled{Leg: 1, Seq: 3, Txid: *settlement.TxID()}
 	sbeef, _ := l.chain.AtomicBEEF(*settlement.TxID())
-	if err := l.payer.LegSettled(l.ctx, msg, sbeef, l.chain.Tracker()); !errors.Is(err, ErrSettlement) || !settle.Retryable(err) {
+	if err := l.payer.LegSettled(l.ctx, msg, sbeef, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) || !settle.Retryable(err) {
 		t.Fatalf("settlement at one confirmation: %v", err)
 	}
 	_ = l.chain.MineEmpty(1)
@@ -616,13 +616,13 @@ func TestLegRoll(t *testing.T) {
 		"wrong seq":  {Leg: 1, Seq: 2, Txid: msg.Txid},
 		"wrong txid": {Leg: 1, Seq: 3, Txid: *ftx.TxID()},
 	} {
-		if err := l.payer.LegSettled(l.ctx, m, sbeef, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
+		if err := l.payer.LegSettled(l.ctx, m, sbeef, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	// A bare "nothing settled" on a leg the payer signed on is taken only
 	// provisionally (TestSeqZeroLieResolved covers a payee that lies).
-	if err := l.payer.LegSettled(l.ctx, msg, sbeef, l.chain.Tracker()); err != nil {
+	if err := l.payer.LegSettled(l.ctx, msg, sbeef, nil, l.chain.Tracker()); err != nil {
 		t.Fatal(err)
 	}
 	if l.payer.ActiveLeg() != 2 || l.payee.ActiveLeg() != 2 {
@@ -655,7 +655,7 @@ func TestFreezeEmptyLeg(t *testing.T) {
 	if err != nil || best != nil {
 		t.Fatalf("freeze empty leg: %v %v", err, best)
 	}
-	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1}, nil, l.chain.Tracker()); err != nil {
+	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1}, nil, nil, l.chain.Tracker()); err != nil {
 		t.Fatal(err)
 	}
 	cm := l.commit(4_000, emptySummary())
@@ -671,20 +671,32 @@ func TestClose(t *testing.T) {
 	l.commit(9_000, summary(1, 4_000))
 	leg := l.payerLegCopy(1)
 
-	// A close below the best is refused by both sides; the payee's best
-	// ordinary commitment remains broadcastable.
-	if _, err := l.payer.Close(8_000, summary(2, 4_000)); !errors.Is(err, ErrCumulative) {
-		t.Fatalf("payer close below best: %v", err)
+	// The close pays the settled floor, not the credit signed before it
+	// (R308): below the best is fine, below its summary's floor is refused
+	// by both sides.
+	if _, err := l.payer.Close(4_999, summary(2, 5_000)); !errors.Is(err, ErrBelowFloor) {
+		t.Fatalf("payer close below the floor: %v", err)
 	}
-	low := l.forge(leg, settle.SeqClose, 8_000, summary(2, 4_000))
-	if _, err := l.payee.Accept(low, summary(2, 4_000), nil); !errors.Is(err, ErrCumulative) {
-		t.Fatalf("payee close below best: %v", err)
+	low := l.forge(leg, settle.SeqClose, 4_999, summary(2, 5_000))
+	if _, err := l.payee.Accept(low, summary(2, 5_000), nil); !errors.Is(err, ErrBelowFloor) {
+		t.Fatalf("payee close below the floor: %v", err)
 	}
 	if l.payee.Closed() {
 		t.Fatal("closed on a refused close")
 	}
 	final := Summary{Hash: h32("final summary"), UsageRoot: h32("final root"), FloorSat: 5_000}
-	cm, err := l.payer.Close(9_500, final)
+	// A first close over an older summary, then (refused as not final, say)
+	// again over the final one: never lower than the close before it.
+	if _, err := l.payer.Close(4_500, summary(1, 4_000)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.payer.Close(4_400, final); !errors.Is(err, ErrCumulative) {
+		t.Fatalf("second close below the first: %v", err)
+	}
+	if _, err := l.payer.Commit(9_500, final); !errors.Is(err, ErrState) {
+		t.Fatalf("commitment after a close: %v", err)
+	}
+	cm, err := l.payer.Close(5_000, final)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -700,7 +712,7 @@ func TestClose(t *testing.T) {
 	}
 	closeKey, _ := keys.PayeeCloseKey(l.payeeD, keys.LabKey("payer").PubKey(), l.payee.Terms().Channel)
 	tokenKey, pl, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
-	if err != nil || !tokenKey.IsEqual(closeKey) || tx.Outputs[0].Satoshis != 9_500 {
+	if err != nil || !tokenKey.IsEqual(closeKey) || tx.Outputs[0].Satoshis != 5_000 {
 		t.Fatalf("close does not pay the payee's derived close key: %v", err)
 	}
 	if pl.Seq != settle.SeqClose {
@@ -708,7 +720,7 @@ func TestClose(t *testing.T) {
 	}
 	l.mine(tx)
 	beef, _ := l.chain.AtomicBEEF(*tx.TxID())
-	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: settle.SeqClose, Txid: *tx.TxID()}, beef, l.chain.Tracker()); err != nil {
+	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: settle.SeqClose, Txid: *tx.TxID()}, beef, nil, l.chain.Tracker()); err != nil {
 		t.Fatal(err)
 	}
 	// Nothing after close.
@@ -728,8 +740,8 @@ func TestCloseRefusedBroadcastBest(t *testing.T) {
 	l.open(50)
 	l.commit(5_000, emptySummary())
 	l.commit(9_000, summary(1, 4_000))
-	low := l.forge(l.payerLegCopy(1), settle.SeqClose, 6_000, summary(2, 4_000))
-	if _, err := l.payee.Accept(low, summary(2, 4_000), nil); !errors.Is(err, ErrCumulative) {
+	low := l.forge(l.payerLegCopy(1), settle.SeqClose, 4_500, summary(2, 5_000))
+	if _, err := l.payee.Accept(low, summary(2, 5_000), nil); !errors.Is(err, ErrBelowFloor) {
 		t.Fatal(err)
 	}
 	tx, err := l.payee.CompleteBest()
@@ -907,7 +919,7 @@ func TestCloseKey(t *testing.T) {
 	}
 	l.mine(forgedTx)
 	beef, _ := l.chain.AtomicBEEF(*forgedTx.TxID())
-	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: settle.SeqClose, Txid: *forgedTx.TxID()}, beef, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
+	if err := l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: settle.SeqClose, Txid: *forgedTx.TxID()}, beef, nil, l.chain.Tracker()); !errors.Is(err, ErrSettlement) {
 		t.Fatalf("payer took a close paying a fixed output: %v", err)
 	}
 }
@@ -1070,7 +1082,7 @@ func TestPayerSettlementChecks(t *testing.T) {
 			}
 			l.mine(tx)
 			beef, _ := l.chain.AtomicBEEF(*tx.TxID())
-			err = l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: f.seq, Txid: *tx.TxID()}, beef, l.chain.Tracker())
+			err = l.payer.LegSettled(l.ctx, &LegSettled{Leg: 1, Seq: f.seq, Txid: *tx.TxID()}, beef, nil, l.chain.Tracker())
 			switch {
 			case f.want == "" && err != nil:
 				t.Fatalf("refused: %v", err)

@@ -77,7 +77,9 @@ func checkClose(t *testing.T, r *rig, l LegView, wantOut0 uint64) {
 	}
 	for _, path := range []string{r.payeeState(), r.pcfg.StatePath} {
 		rep := r.audit(path)
-		if !rep.OK() || rep.PaidSat != st.Cumulative || rep.Settlements[len(rep.Settlements)-1].Kind != "close" {
+		// Paid in all: the close's cumulative, less the credit earlier
+		// settlements carried that the close returned (R308).
+		if !rep.OK() || rep.PaidSat+rep.ReturnedSat != st.Cumulative || rep.Settlements[len(rep.Settlements)-1].Kind != "close" {
 			t.Fatalf("%s: audit %+v", path, rep)
 		}
 	}
@@ -132,6 +134,15 @@ func TestZeroOwedCloseCooperative(t *testing.T) {
 		}
 	}
 	l := activeLeg(t, r)
+	// Until the close, the roll's token holds the credit it carried: the
+	// sweeper must leave it.
+	refs, err := Tokens(r.payeeState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) == 0 || refs[0].Held == "" {
+		t.Fatalf("the roll's token is not held: %+v", refs)
+	}
 	if err := r.payer.Close(r.ctx, "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -141,9 +152,35 @@ func TestZeroOwedCloseCooperative(t *testing.T) {
 		t.Fatalf("close refused: %v", r.payee().Events())
 	}
 	checkClose(t, r, l, channel.CloseTokenSat)
+	if refs, err = Tokens(r.payeeState()); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range refs {
+		if ref.Held != "" {
+			t.Fatalf("token held after the close: %+v", ref)
+		}
+	}
+	// The leg roll settled leg 1 at the payer's best and carried the credit
+	// above the floor on as leg 2's base; nothing used it, so the close
+	// returns it (R308): the payer pays the final floor and the close token.
+	qi, pi := r.payee().Info(), r.payer.Info()
+	due := l.Base - qi.Floor
+	if l.Base <= qi.Floor || len(qi.Credits) != 1 || qi.Credits[0].DueSat != due || qi.Credits[0].RefundSat != due || !qi.Credits[0].Sent {
+		t.Fatalf("credits %+v, base %d, floor %d", qi.Credits, l.Base, qi.Floor)
+	}
+	if len(pi.Credits) != 1 || pi.Credits[0].Txid != qi.Credits[0].Txid {
+		t.Fatalf("payer credits %+v", pi.Credits)
+	}
+	if rep := r.audit(r.payeeState()); rep.PaidSat != qi.Floor+channel.CloseTokenSat || rep.ReturnedSat != due {
+		t.Fatalf("audit %+v", rep)
+	}
+	p2, q2 := r.replayed()
+	sameMoney(t, "payer", pi, p2)
+	sameMoney(t, "payee", qi, q2)
 }
 
-// An ordinary close (something owed) pays what is owed, unchanged by R277.
+// An ordinary close (something owed) pays what is owed, unchanged by R277:
+// the final settled floor, not the best signed before it (R308).
 func TestOwedCloseUnchanged(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
@@ -162,37 +199,47 @@ func TestOwedCloseUnchanged(t *testing.T) {
 	r.quiesce()
 	r.step()
 	st, _ := closeTx(t, r)
-	if st.Cumulative < pi.BestCum || st.Cumulative-l.Base == channel.CloseTokenSat {
-		t.Fatalf("ordinary close cumulative %d, best before %d", st.Cumulative, pi.BestCum)
+	qi := r.payee().Info()
+	if st.Cumulative >= pi.BestCum || st.Cumulative != qi.Floor || st.Cumulative-l.Base == channel.CloseTokenSat || len(qi.Credits) != 0 {
+		t.Fatalf("ordinary close cumulative %d, best before %d, floor %d, credits %+v", st.Cumulative, pi.BestCum, qi.Floor, qi.Credits)
 	}
 	checkClose(t, r, l, st.Cumulative-l.Base)
 }
 
 // The zero-owed close is exactly the close at base plus the token, with
-// nothing owed above the base; nothing else passes the cap exemption.
+// nothing owed above the base beyond the token; nothing else passes the cap
+// exemption. What the payer signed before does not count (R308).
 func TestZeroOwedCloseRule(t *testing.T) {
 	t.Parallel()
 	const base, tok = 34_280, channel.CloseTokenSat
 	for _, c := range []struct {
-		name             string
-		seq              uint32
-		cum, floor, best uint64
-		want             bool
+		name       string
+		seq        uint32
+		cum, floor uint64
+		want       bool
 	}{
-		{"zero owed", settle.SeqClose, base + tok, 32_000, base, true},
-		{"floor at base", settle.SeqClose, base + tok, base, base, true},
-		{"one more than the token", settle.SeqClose, base + tok + 1, 32_000, base, false},
-		{"one less than the token", settle.SeqClose, base + tok - 1, 32_000, base, false},
-		{"not the close", 7, base + tok, 32_000, base, false},
-		{"floor above base", settle.SeqClose, base + tok, base + 1, base, false},
-		{"best above base", settle.SeqClose, base + tok, 32_000, base + 1, false},
+		{"zero owed", settle.SeqClose, base + tok, 32_000, true},
+		{"floor at base", settle.SeqClose, base + tok, base, true},
+		{"floor inside the token", settle.SeqClose, base + tok, base + 1, true},
+		{"floor at the token", settle.SeqClose, base + tok, base + tok, true},
+		{"one more than the token", settle.SeqClose, base + tok + 1, 32_000, false},
+		{"one less than the token", settle.SeqClose, base + tok - 1, 32_000, false},
+		{"not the close", 7, base + tok, 32_000, false},
+		{"floor above the token", settle.SeqClose, base + tok, base + tok + 1, false},
 	} {
-		if got := channel.ZeroOwedClose(c.seq, c.cum, base, c.floor, c.best); got != c.want {
+		if got := channel.ZeroOwedClose(c.seq, c.cum, base, c.floor); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
-	if channel.ZeroOwedClose(settle.SeqClose, 0, ^uint64(0)-1, 0, 0) {
+	if channel.ZeroOwedClose(settle.SeqClose, 0, ^uint64(0)-1, 0) {
 		t.Error("overflowing base accepted")
+	}
+	for _, c := range []struct{ base, floor, want uint64 }{
+		{base, 32_000, base + tok}, {base, base, base + tok}, {base, base + 5, base + tok}, {base, base + 100, base + 100},
+	} {
+		if got, ok := channel.SettledCumulative(c.base, c.floor); !ok || got != c.want {
+			t.Errorf("SettledCumulative(%d, %d) = %d, want %d", c.base, c.floor, got, c.want)
+		}
 	}
 }
 

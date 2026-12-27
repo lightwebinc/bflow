@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/settle"
 	"github.com/lightwebinc/bflow/internal/station"
@@ -243,5 +244,108 @@ func TestSweepCloseToken(t *testing.T) {
 	only, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{tok}, To: to, FeePerKB: 174, DryRun: true})
 	if !errors.Is(err, ErrNothing) || only.MaxFeePerKB != res.MaxFeePerKB || len(only.Skips) != 1 {
 		t.Fatalf("all held: want the %d sat/kB hint: %+v %v", res.MaxFeePerKB, only, err)
+	}
+}
+
+// TestSweepCreditChange: the payee's change of a credit refund (R308),
+// output 1, a P2PKH to its "<channel_id> credit <leg>" key, sweeps with a
+// token in one transaction; a token marked held is left out with its reason.
+func TestSweepCreditChange(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	tok := r.net(1, 5_000, true)
+	id, _ := chainhash.NewHashFromHex(tok.Txid)
+	src, err := r.chain.Transaction(*id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := keys.Other(r.payer.IdentityKey())
+	changeKey, _ := r.payee.DerivePublicKey(keys.CreditKeyID(r.ch, 1), other, true)
+	refund, err := channel.BuildCreditRefund(r.payee, channel.CreditRefund{
+		Tokens:   []settle.WalletInput{{Tx: src, Vout: 0, KeyID: tok.KeyID, Counterparty: other}},
+		PayerKey: r.payer.IdentityKey(), RefundSat: 1_000, ChangeKey: changeKey, ChangeSat: 3_900,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.client.Submit(ctx, refund.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	held := r.net(2, 4_000, false)
+	if _, err := r.client.Mine(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	held.Held = "it carries prepaid credit"
+	credit := station.TokenRef{Txid: refund.TxID().String(), Vout: 1, KeyID: keys.CreditKeyID(r.ch, 1), Payer: tok.Payer, Sat: 3_900, Kind: "credit"}
+	other2 := r.net(3, 2_000, true)
+	to, _ := settle.P2PKH(r.payee.IdentityKey())
+	// Named under another key, the change is not spent.
+	wrong := credit
+	wrong.KeyID = keys.CreditKeyID(r.ch, 2)
+	if _, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{wrong}, To: to, FeePerKB: 100}); !errors.Is(err, ErrNothing) {
+		t.Fatalf("wrong key: %v", err)
+	}
+	res, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{credit, held, other2}, To: to, FeePerKB: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Sent || res.Inputs != 2 || res.InSat != 5_900 || len(res.Skips) != 1 || !strings.HasPrefix(res.Skips[0].Reason, "held: ") ||
+		res.Swept[0] != credit.Txid+":1" {
+		t.Fatalf("sweep %+v", res)
+	}
+}
+
+// TestSweepBumpedChange: the payee's change of an owed credit return that a
+// child bumped (R308) is output 0 of that child, a P2PKH to its
+// "<channel_id> credit-owed-bump <leg> <n>" key: it sweeps as a credit
+// change, not as a token, though it is output 0.
+func TestSweepBumpedChange(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	tok := r.net(1, 5_000, true)
+	id, _ := chainhash.NewHashFromHex(tok.Txid)
+	src, err := r.chain.Transaction(*id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := keys.Other(r.payer.IdentityKey())
+	keyID := keys.CreditOwedChangeKeyID(r.ch, 1, 1)
+	changeKey, _ := r.payee.DerivePublicKey(keyID, other, true)
+	ret, err := channel.BuildCreditRefund(r.payee, channel.CreditRefund{
+		Tokens:   []settle.WalletInput{{Tx: src, Vout: 0, KeyID: tok.KeyID, Counterparty: other}},
+		PayerKey: r.payer.IdentityKey(), RefundSat: 1_000, ChangeKey: changeKey, ChangeSat: 3_900,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := []settle.WalletInput{{Tx: ret, Vout: 1, KeyID: keyID, Counterparty: other}}
+	bump := transaction.NewTransaction()
+	_, pubs, err := settle.AddWalletInputs(bump, r.payee, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bumpID := keys.CreditOwedBumpKeyID(r.ch, 1, 1)
+	bumpKey, _ := r.payee.DerivePublicKey(bumpID, other, true)
+	lock, _ := settle.P2PKH(bumpKey)
+	bump.AddOutput(&transaction.TransactionOutput{Satoshis: 3_600, LockingScript: lock})
+	if err := settle.SignWalletInputs(bump, r.payee, in, pubs); err != nil {
+		t.Fatal(err)
+	}
+	for _, tx := range []*transaction.Transaction{ret, bump} {
+		if _, err := r.client.Submit(ctx, tx.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.client.Mine(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	change := station.TokenRef{Txid: bump.TxID().String(), Vout: 0, KeyID: bumpID, Payer: tok.Payer, Sat: 3_600, Kind: "credit"}
+	to, _ := settle.P2PKH(r.payee.IdentityKey())
+	res, err := Run(ctx, r.client, Params{Deriver: r.payee, Tokens: []station.TokenRef{change}, To: to, FeePerKB: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Sent || res.Inputs != 1 || res.InSat != 3_600 || res.Swept[0] != change.Txid+":0" {
+		t.Fatalf("sweep %+v", res)
 	}
 }

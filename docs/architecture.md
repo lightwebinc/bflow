@@ -174,15 +174,20 @@ inter-domain peers is a seam.
    which the payee SPV-verifies to `confirmation_depth` before it counts any
    commitment.
 3. **Commitments.** The first commitment (seq 1) is sent before any service,
-   over the empty summary, and is pure headroom: payment leads service.
+   over the empty summary, and is pure prepaid credit (the whole
+   `prepay_cap_sat` by default): payment leads service.
    Every later commitment is `COMMITMENT {channel_id, leg, seq,
    cumulative_sat, usage_summary_hash, payer_sig}` with
    `rate(summary) <= cumulative_sat <= rate(summary) + prepay_cap_sat`. The
    payee verifies cheapest first, ECDSA last, and keeps the best.
+   Commitments are the settled floor plus prepaid credit; settlement pays
+   the settled floor; unused credit returns to the payer
+   ([protocol.md](protocol.md#prepaid-credit)).
 4. **Legs.** A commitment spends the funding output, so a settlement ends
    its leg. The payee's trigger sends `SETTLE_INTENT`; the payer opens leg
    k+1; once k+1 is funded to depth, the payee settles leg k at its best
-   commitment and sends `LEG_SETTLED`. The payer moves to k+1 on that
+   commitment and sends `LEG_SETTLED`; the credit above the settled floor
+   carries on as leg k+1's base, and the close returns what is left of it. The payer moves to k+1 on that
    message, when it names the last commitment signed on leg k, and checks
    the settlement by SPV once it is mined
    ([protocol.md](protocol.md#legs-a-reading)). Service
@@ -209,7 +214,39 @@ inter-domain peers is a seam.
    seq `0xFFFFFFFF` paying the payee's freshly derived BRC-42 key
    `"<channel_id> close"` (design decision F9: addresses are never reused, so
    the contract carries no fixed close output); the payee completes and
-   broadcasts it, closes the gate and sends `LEG_SETTLED`.
+   broadcasts it, closes the gate and sends `LEG_SETTLED`. The close pays
+   what was used: the final reconciled summary's settled floor, or the leg's
+   base plus the 21 sat close token when nothing is owed above it (R277).
+   It is exempt from "at least the best" but never below its summary's
+   floor, and the payee refuses a close over any summary but its latest
+   reconciled one (`close_not_final`); the payer closes again over that
+   period. Credit earlier rolls carried is returned to the payer's
+   `"<channel_id> credit-refund <leg>"` key (never the deposit refund key)
+   in a credit refund that spends their tokens. Credit a settlement could
+   not return (a token unreadable at the window, a refund refused) is
+   recorded as owed and returned later, in as many owed returns as it
+   takes, each to its own `"<channel_id> credit-owed <leg> <n>"` key, from
+   any coin of the payee's (its wallet funds what the tokens do not); each
+   is announced by `CREDIT_RETURNED`, and the leg's net moved, only once
+   mined to depth (bumped once by a child from its change if not mined in
+   6 blocks). The next leg waits for it at most 144 blocks; one mined after
+   the next leg opened is late: no net moves, and it is deducted from the
+   next credit due (every later settlement but a roll, and the close, pays
+   at least the floor plus the late returns; the payer's commitments target
+   floor + late total + headroom; no re-anchor while any are outstanding). No credit is kept for good: only an operator writes it off.
+   A payee that settles on its own (refund safety, `bflow-claim`) takes the
+   smallest commitment it holds that covers the settled floor and returns
+   all the channel paid above the floor (a roll's carried credit included)
+   in a credit refund; `LEG_SETTLED` names it,
+   and the payer SPV-verifies it before it takes the next leg's base (the
+   settlement less the refund). A credit below 20 sat after its fee is
+   recorded and logged, not sent. A leg the payer left with no commitment
+   on it right after a roll is frozen at the refund-safety height all the
+   same, and `LEG_SETTLED` seq 0 names the refund of the credit the roll
+   carried. A re-anchor pays the settled floor of its commitment's summary
+   and leaves the credit in leg k+1.
+   The close covers reconciled periods only: a period delivered but not yet
+   reconciled when the channel closes is not paid. The payee bears it.
 6. **Refund.** A leg whose refund has matured while unsettled (the payee
    missed its refund-safety settlement, or vanished) is refunded by the
    payer at its next step.
@@ -338,8 +375,10 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
 - **Receipts:** every settlement is SPV-verified by the payer; a settlement
   whose broadcast fails is kept and retried every step, never dropped.
 - **Claim:** `bflow-claim` settles a channel's open leg now, from the
-  payee's state file and with the payee key: it completes the best
-  commitment held, records it, broadcasts it and verifies it by SPV. It is
+  payee's state file and with the payee key: it completes the smallest
+  commitment held that covers the settled floor, with the credit refund of
+  what it pays above the floor, records both, broadcasts them and verifies
+  the settlement by SPV. It is
   for a payer that is gone; a running payee settles by itself at the
   refund-safety trigger at the latest. A state file has one writer: the
   daemons and the claim lock it, and the claim is refused while the payee
@@ -598,7 +637,7 @@ comments.
 | F4 | rolling funding legs are a lab-only reading | built, and the default; the cooperative re-anchor used outside the lab is built behind the payer's `-reanchor`, with the rolling leg as its fallback |
 | F7 | a stale funded-state feed holds `stale_windows` credit windows (one for contract v3), then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; the feed's `channels` entry carries the contract's `stale_windows` for a router to apply (bgateway reads one window today) |
 | F8 | an exhausted payee key window throttles after the stale hold (`stale_windows` credit windows) | the agent reads it as a stale control input and evaluates nothing meanwhile |
-| F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; close pays `"<channel_id> close"`, carried in every key window; contract v3 has no `operator_output` |
+| F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; the headroom is prepaid credit, never payment (R308): the opening commitment carries the whole cap, settlement pays the settled floor (the close its final floor, a payee's own settlement the smallest commitment covering it, a re-anchor its commitment's floor), and unused credit returns to the payer in a credit refund to `"<channel_id> credit-refund <leg>"` (spending only settlement tokens of the channel) or stays in its 2-of-2; close pays `"<channel_id> close"`, carried in every key window; contract v3 has no `operator_output` |
 | | shared routines come from bcommon rather than being duplicated | `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `headers`, `publish`, `nodeapi`, `producer`, `walletfund`, `jsonwallet` and `guard` (a real chain); not `verify`, the carrier SPV with no finality rule: funding and settlement are payments and go through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)) |
 
 Contract v3 has no `operator_output`: a contract carrying it on either party

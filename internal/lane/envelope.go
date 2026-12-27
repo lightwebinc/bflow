@@ -48,6 +48,7 @@ var Types = map[string]bool{
 	channel.TypeCommitmentResult: true,
 	channel.TypeSettleIntent:     true,
 	channel.TypeLegSettled:       true,
+	channel.TypeCreditReturned:   true,
 	channel.TypeClose:            true,
 	channel.TypeReanchorPropose:  true,
 	channel.TypeReanchorSigned:   true,

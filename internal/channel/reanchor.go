@@ -139,11 +139,32 @@ func (p *Payer) ProposeReanchor() (*ReanchorPropose, error) {
 		return nil, fmt.Errorf("%w: leg %d is already opened", ErrState, l.Index+1)
 	case l.lastSeq == 0 || l.lastSeq != p.bestSeq || l.lastSeq > settle.MaxSeq:
 		return nil, fmt.Errorf("%w: no commitment on leg %d to settle", ErrReanchor, l.Index)
-	case l.lastCum <= l.SettledBase || l.maxOut0() <= l.lastCum-l.SettledBase:
+	}
+	cum, ok := ReanchorCumulative(l.SettledBase, l.lastSum.FloorSat, l.lastCum)
+	if !ok || l.maxOut0() <= cum-l.SettledBase {
 		return nil, fmt.Errorf("%w: nothing left of leg %d's deposit to carry on", ErrReanchor, l.Index)
 	}
-	l.re = &payerReanchor{seq: l.lastSeq, cum: l.lastCum, sum: l.lastSum}
+	l.re = &payerReanchor{seq: l.lastSeq, cum: cum, sum: l.lastSum}
 	return &ReanchorPropose{Leg: l.Index, Seq: l.lastSeq}, nil
+}
+
+// ReanchorCumulative is what a re-anchor of the active leg would settle it
+// at now, or the one proposed on leg: the settled floor of the last
+// commitment's summary (R308, ReanchorCumulative). ok is false when there
+// is none to make.
+func (p *Payer) ReanchorCumulative(leg uint32) (cum uint64, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.legs[leg]
+	switch {
+	case l == nil:
+		return 0, false
+	case l.re != nil:
+		return l.re.cum, true
+	case l.lastSeq == 0 || l.lastSeq > settle.MaxSeq:
+		return 0, false
+	}
+	return ReanchorCumulative(l.SettledBase, l.lastSum.FloorSat, l.lastCum)
 }
 
 // reanchorTxLocked rebuilds leg l's unsigned re-anchor settlement.
@@ -291,7 +312,7 @@ func (p *Payer) ReanchorTx(leg uint32) (*transaction.Transaction, bool) {
 // existed and is dropped (the next leg is funded anew and starts from this
 // settlement). Anything else that spent the funding output is refused, and
 // that includes the re-anchor under another txid.
-func (p *Payer) reanchorSettledLocked(ctx context.Context, l *payerLeg, m *LegSettled, beef []byte, tracker chaintracker.ChainTracker) error {
+func (p *Payer) reanchorSettledLocked(ctx context.Context, l *payerLeg, m *LegSettled, beef, refundBEEF []byte, tracker chaintracker.ChainTracker) error {
 	if m.Seq == 0 {
 		return fmt.Errorf("%w: a re-anchored leg is not settled with nothing", ErrSettlement)
 	}
@@ -299,9 +320,15 @@ func (p *Payer) reanchorSettledLocked(ctx context.Context, l *payerLeg, m *LegSe
 		if m.Seq != l.re.seq {
 			return fmt.Errorf("%w: the re-anchor settles seq %d, not %d", ErrSettlement, l.re.seq, m.Seq)
 		}
+		if m.RefundSat != 0 {
+			return fmt.Errorf("%w: a re-anchor pays the settled floor and returns nothing", ErrSettlement)
+		}
 		if _, err := settle.VerifyAtomicBEEF(ctx, beef, &m.Txid, tracker, p.t.Depth); err != nil {
 			return fmt.Errorf("%w: %w", ErrSettlement, err)
 		}
+		// Its output 0 is the payee's commitment token: credit a roll
+		// carried may come back from it (R308).
+		p.tokens[m.Txid] = true
 		l.settled, l.baseAfter = true, l.re.cum
 		return nil
 	}
@@ -315,7 +342,11 @@ func (p *Payer) reanchorSettledLocked(ctx context.Context, l *payerLeg, m *LegSe
 	if err := commitmentShape(l, tx); err != nil {
 		return err
 	}
-	l.settled, l.baseAfter = true, l.SettledBase+out0
+	back, err := p.checkCreditRefund(ctx, l, m, out0, refundBEEF, tracker)
+	if err != nil {
+		return err
+	}
+	l.settled, l.baseAfter = true, l.SettledBase+out0-back
 	p.dropReanchorLocked(l)
 	return nil
 }
@@ -387,7 +418,11 @@ func (p *Payee) SignReanchor(m *ReanchorPropose, height uint32) (*ReanchorSigned
 		return nil, err
 	}
 	b := l.best
-	tx, err := BuildReanchorTx(&p.t, &l.Leg, b.Commitment.Seq, b.Commitment.CumulativeSat, b.Summary, b.key, next)
+	cum, ok := ReanchorCumulative(l.SettledBase, b.Summary.FloorSat, b.Commitment.CumulativeSat)
+	if !ok {
+		return nil, fmt.Errorf("%w: leg %d's base %d", ErrReanchor, m.Leg, l.SettledBase)
+	}
+	tx, err := BuildReanchorTx(&p.t, &l.Leg, b.Commitment.Seq, cum, b.Summary, b.key, next)
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +430,9 @@ func (p *Payee) SignReanchor(m *ReanchorPropose, height uint32) (*ReanchorSigned
 	if err != nil {
 		return nil, err
 	}
-	p.freezeLocked(l)
+	// Frozen at the re-anchor: the settled floor of the commitment's
+	// summary is what it pays, and the next leg starts from it.
+	l.frozen, l.baseAfter = true, cum
 	l.re = &payeeReanchor{seq: m.Seq, tx: tx, sig: sig, out1: tx.Outputs[ReanchorVout].Satoshis}
 	return &ReanchorSigned{Leg: m.Leg, Seq: m.Seq, PayeeSig: append([]byte(nil), sig...)}, nil
 }
@@ -537,23 +574,44 @@ func (p *Payee) CompleteReanchor(m *ReanchorComplete) (*transaction.Transaction,
 
 // AbandonReanchor gives up a re-anchor the payee signed and never saw
 // completed: the leg it would have created is dropped, and leg ends as
-// SettleLeg ends one. The returned commitment is the one to complete and
-// broadcast: the payee's signature on the re-anchor is out, so the leg
-// cannot be used again.
-func (p *Payee) AbandonReanchor(leg uint32) (*Accepted, error) {
+// SettleLeg ends one, at its best commitment (the one the payee may already
+// have broadcast in the re-anchor's place), with refundSat of it returned to
+// the payer as credit it did not use (R308). The returned commitment is the
+// one to complete and broadcast: the payee's signature on the re-anchor is
+// out, so the leg cannot be used again.
+//
+// byReanchor says the re-anchor itself settled the leg after all (the payer
+// broadcast it before its output 1's refund was counter-signed): the leg
+// then ends at the re-anchor's cumulative, the settled floor, and nothing
+// is returned.
+func (p *Payee) AbandonReanchor(leg uint32, byReanchor bool, refundSat uint64) (*Accepted, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	l := p.reanchorLocked()
 	if l == nil || l.Index != leg {
 		return nil, fmt.Errorf("%w: no re-anchor of leg %d is signed", ErrState, leg)
 	}
+	var seq uint32
+	if l.best != nil {
+		seq = l.best.Commitment.Seq
+	}
+	if byReanchor && refundSat != 0 {
+		return nil, fmt.Errorf("%w: a re-anchor pays the settled floor and returns nothing", ErrState)
+	}
+	a, err := l.settleAtLocked(seq, refundSat)
+	if err != nil {
+		return nil, err
+	}
 	if next := p.legs[leg+1]; next != nil && next.reanchorOf == leg {
 		delete(p.legs, leg+1)
 		p.next = leg + 1
 	}
 	l.re = nil
-	p.settleLocked(l)
-	return l.best, nil
+	if !byReanchor {
+		l.freezeAtLocked(a, refundSat)
+	}
+	p.leaveFrozenLocked(l)
+	return a, nil
 }
 
 // Reanchoring is the leg whose re-anchor the payee has signed and not yet

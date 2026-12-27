@@ -238,7 +238,8 @@ Rules of this path:
 
 What it does not do: it does not sweep coin back to the wallet. Funding
 change goes to the key id `bflow wallet <random> change`, settlement change
-to `<channel_id> change <leg>`, a refund to `<channel_id> refund <leg>`, and
+to `<channel_id> change <leg>`, a refund to `<channel_id> refund <leg>`,
+returned prepaid credit to `<channel_id> credit-refund <leg>`, and
 the payee's income to its settlement and close keys, all derived from the
 party's identity key (counterparty anyone for the wallet keys). The coin is
 spendable with that identity key and nothing in bflow spends it yet.

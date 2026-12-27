@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/settle"
 )
@@ -295,14 +296,21 @@ func DecodeSettleIntent(b []byte) (*SettleIntent, error) {
 }
 
 type legSettledWire struct {
-	Leg  uint32 `json:"leg"`
-	Seq  uint32 `json:"seq"`
-	Txid string `json:"txid"`
+	Leg        uint32 `json:"leg"`
+	Seq        uint32 `json:"seq"`
+	Txid       string `json:"txid"`
+	RefundTxid string `json:"refund_txid,omitempty"`
+	RefundSat  uint64 `json:"refund_sat,omitempty"`
+	LateSat    uint64 `json:"late_sat,omitempty"`
 }
 
 // Encode writes LEG_SETTLED's canonical body.
 func (s *LegSettled) Encode() ([]byte, error) {
-	return canon.Marshal(legSettledWire{Leg: s.Leg, Seq: s.Seq, Txid: s.Txid.String()})
+	w := legSettledWire{Leg: s.Leg, Seq: s.Seq, Txid: s.Txid.String(), LateSat: s.LateSat}
+	if s.RefundSat != 0 {
+		w.RefundTxid, w.RefundSat = s.RefundTxid.String(), s.RefundSat
+	}
+	return canon.Marshal(w)
 }
 
 // DecodeLegSettled reads a canonical LEG_SETTLED body.
@@ -318,7 +326,49 @@ func DecodeLegSettled(b []byte) (*LegSettled, error) {
 	if (w.Seq == 0) != (txid == chainhash.Hash{}) {
 		return nil, wireErr("seq 0 goes with a zero txid, and only it")
 	}
-	return &LegSettled{Leg: w.Leg, Seq: w.Seq, Txid: txid}, nil
+	if w.LateSat > contract.MaxMoneySat {
+		return nil, wireErr("leg settled: late_sat above the money supply")
+	}
+	m := &LegSettled{Leg: w.Leg, Seq: w.Seq, Txid: txid, LateSat: w.LateSat}
+	if w.RefundSat != 0 || w.RefundTxid != "" {
+		if m.RefundTxid, err = txidField("refund_txid", w.RefundTxid); err != nil {
+			return nil, err
+		}
+		if w.RefundSat == 0 || m.RefundTxid == (chainhash.Hash{}) || w.RefundSat > contract.MaxMoneySat {
+			return nil, wireErr("a credit refund names a transaction and an amount, on a settlement")
+		}
+		m.RefundSat = w.RefundSat
+	}
+	return m, nil
+}
+
+type creditReturnedWire struct {
+	Leg        uint32 `json:"leg"`
+	N          uint32 `json:"n"`
+	RefundTxid string `json:"refund_txid"`
+	RefundSat  uint64 `json:"refund_sat"`
+	Late       bool   `json:"late,omitempty"`
+}
+
+// Encode writes CREDIT_RETURNED's canonical body.
+func (c *CreditReturned) Encode() ([]byte, error) {
+	return canon.Marshal(creditReturnedWire{Leg: c.Leg, N: c.N, RefundTxid: c.RefundTxid.String(), RefundSat: c.RefundSat, Late: c.Late})
+}
+
+// DecodeCreditReturned reads a canonical CREDIT_RETURNED body.
+func DecodeCreditReturned(b []byte) (*CreditReturned, error) {
+	var w creditReturnedWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("credit returned: %v", err)
+	}
+	txid, err := txidField("refund_txid", w.RefundTxid)
+	if err != nil {
+		return nil, err
+	}
+	if w.Leg == 0 || w.N == 0 || txid == (chainhash.Hash{}) || w.RefundSat == 0 || w.RefundSat > contract.MaxMoneySat {
+		return nil, wireErr("credit returned names a leg, a return number, a transaction and an amount")
+	}
+	return &CreditReturned{Leg: w.Leg, N: w.N, RefundTxid: txid, RefundSat: w.RefundSat, Late: w.Late}, nil
 }
 
 type closeWire struct {
