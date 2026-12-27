@@ -134,6 +134,15 @@ func TestZeroOwedCloseCooperative(t *testing.T) {
 		}
 	}
 	l := activeLeg(t, r)
+	// Until the close, the roll's token holds the credit it carried: the
+	// sweeper must leave it.
+	refs, err := Tokens(r.payeeState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) == 0 || refs[0].Held == "" {
+		t.Fatalf("the roll's token is not held: %+v", refs)
+	}
 	if err := r.payer.Close(r.ctx, "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -143,6 +152,14 @@ func TestZeroOwedCloseCooperative(t *testing.T) {
 		t.Fatalf("close refused: %v", r.payee().Events())
 	}
 	checkClose(t, r, l, channel.CloseTokenSat)
+	if refs, err = Tokens(r.payeeState()); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range refs {
+		if ref.Held != "" {
+			t.Fatalf("token held after the close: %+v", ref)
+		}
+	}
 	// The leg roll settled leg 1 at the payer's best and carried the credit
 	// above the floor on as leg 2's base; nothing used it, so the close
 	// returns it (R308): the payer pays the final floor and the close token.

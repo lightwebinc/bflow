@@ -100,8 +100,9 @@ func TestFirstPeriodAboveThirdOfCapNotThrottled(t *testing.T) {
 	}
 }
 
-// A busy channel closes at exactly the settled floor of the final
-// reconciled period, and the replayed journals agree.
+// A busy channel pays exactly the settled floor of the final reconciled
+// period (and the close token when a roll carried the base past it), and
+// the replayed journals agree.
 func TestBusyClosePaysFloorAndReplays(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
@@ -118,8 +119,17 @@ func TestBusyClosePaysFloorAndReplays(t *testing.T) {
 	r.step()
 	st, _ := closeTx(t, r)
 	pi, qi := r.payer.Info(), r.payee().Info()
-	if st.Cumulative != qi.Floor || qi.Floor != pi.Floor || st.Cumulative >= best {
-		t.Fatalf("close %d, floor %d (payer %d), best before %d", st.Cumulative, qi.Floor, pi.Floor, best)
+	// Paid in all: the floor, or, when a roll carried the leg's base past
+	// it, the floor and the close token, with the carried credit returned.
+	want := qi.Floor
+	if l.Base >= qi.Floor {
+		want += channel.CloseTokenSat
+	}
+	if st.Cumulative != max(qi.Floor, l.Base+channel.CloseTokenSat) || qi.Floor != pi.Floor || st.Cumulative >= best {
+		t.Fatalf("close %d, floor %d (payer %d), base %d, best before %d", st.Cumulative, qi.Floor, pi.Floor, l.Base, best)
+	}
+	if rep := r.audit(r.payeeState()); rep.PaidSat != want || rep.PaidSat+rep.ReturnedSat != st.Cumulative {
+		t.Fatalf("audit paid %d returned %d, want paid %d", rep.PaidSat, rep.ReturnedSat, want)
 	}
 	checkClose(t, r, l, st.Cumulative-l.Base)
 	p2, q2 := r.replayed()

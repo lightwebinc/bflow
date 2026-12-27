@@ -694,6 +694,22 @@ func TestRefundSafetySettlesAndChannelContinues(t *testing.T) {
 	if _, err := r.payer.Refund(r.ctx, 1); err == nil {
 		t.Fatal("refund of a settled leg accepted")
 	}
+	// The sweeper's list: the payee's change of the credit refund, output
+	// 1 under its credit key; the settlement token it spent is not held.
+	refs, err := Tokens(r.payeeState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var change bool
+	for _, ref := range refs {
+		if ref.Held != "" {
+			t.Fatalf("token held after its credit was returned: %+v", ref)
+		}
+		change = change || (ref.Kind == "credit" && ref.Txid == cr.Txid && ref.Vout == 1 && ref.Sat == cr.ChangeSat)
+	}
+	if cr.ChangeSat == 0 || !change {
+		t.Fatalf("credit change not listed: %+v, credit %+v", refs, cr)
+	}
 	// Journal replay: both sides restore the settlement net of the credit
 	// refund, and the credit record with it.
 	pi, qi = r.payer.Info(), r.payee().Info()

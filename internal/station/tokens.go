@@ -9,17 +9,23 @@ import (
 )
 
 // TokenRef is a settlement commitment token a state file records as paid to
-// this station: output 0 of Txid, locked to the station's key derived under
-// KeyID with Payer (the paying party's identity key) as counterparty. It
-// names the token only; the sweeper checks the lock before it spends.
+// this station: output Vout (0) of Txid, locked to the station's key derived
+// under KeyID with Payer (the paying party's identity key) as counterparty.
+// It names the token only; the sweeper checks the lock before it spends. A
+// "credit" ref is the payee's change of a credit refund (R308), output 1, a
+// plain P2PKH to its "<channel_id> credit <leg>" key.
 type TokenRef struct {
 	Channel string // the channel the state file is of
 	Txid    string
+	Vout    uint32
 	KeyID   string
 	Payer   string // the counterparty's identity key, hex
 	Sat     uint64 // the value on file (the chain's output is what is spent)
-	Kind    string // "settlement", "close" or "net"
+	Kind    string // "settlement", "close", "credit" or "net"
 	Period  uint64 // a net token's period
+	// Held, when set, says why the token must not be swept yet: it holds
+	// prepaid credit the payee still owes back (R308).
+	Held string
 }
 
 // NetTokenKey is the token key id of a net-settle payer half's period
@@ -47,7 +53,8 @@ func NetTokenKey(path string, period uint64) (keyID, payer string, err error) {
 
 // Tokens lists the commitment tokens a station's state file records as paid
 // to it, without restoring the file: a payee's settlements (each commitment,
-// re-anchor and the close), and a net-settle payer half's final periods the
+// re-anchor and the close, a token holding credit owed back marked Held),
+// the payee's change of its credit refunds, and a net-settle payer half's final periods the
 // peer paid (net payments to this station, under the paired paid half's
 // channel id), including those kept past the recent final periods
 // (net_tokens, up to maxNetTokens).
@@ -67,6 +74,20 @@ func Tokens(path string) ([]TokenRef, error) {
 	var out []TokenRef
 	switch contract.Role(sf.Role) {
 	case contract.RolePayee:
+		refunded := map[uint32]bool{} // legs whose settlement token a credit refund spent
+		for _, cr := range sf.Snap.Credits {
+			if cr.Txid != "" {
+				refunded[cr.Leg] = true
+			}
+		}
+		// A credit refund not yet on chain spends tokens: hold them all
+		// until it is.
+		refunding := false
+		for _, p := range sf.Snap.Unbroadcast {
+			if p.Refund != nil && !p.Refund.Sent {
+				refunding = true
+			}
+		}
 		for _, st := range sf.Snap.Settlements {
 			if st.Txid == "" || st.Out0Sat == 0 {
 				continue
@@ -76,7 +97,21 @@ func Tokens(path string) ([]TokenRef, error) {
 			if st.Seq == settle.SeqClose {
 				r.KeyID, r.Kind = keys.CloseKeyID(ch), "close"
 			}
+			switch {
+			case refunding:
+				r.Held = "a credit refund that may spend it is not on chain yet"
+			case !sf.Snap.Closed && st.Seq != settle.SeqClose && st.Cumulative > sf.Snap.FloorSat && !refunded[st.Leg]:
+				// A roll settled above the settled floor: the credit it
+				// carries is returned from this token at the close.
+				r.Held = fmt.Sprintf("it carries prepaid credit above the settled floor (%d > %d) that the close returns", st.Cumulative, sf.Snap.FloorSat)
+			}
 			out = append(out, r)
+		}
+		for _, cr := range sf.Snap.Credits {
+			if cr.Sent && cr.Txid != "" && cr.ChangeSat > 0 {
+				out = append(out, TokenRef{Channel: ch.String(), Txid: cr.Txid, Vout: 1, Payer: c.Parties.Payer.IdentityKey, Sat: cr.ChangeSat, Kind: "credit",
+					KeyID: keys.CreditKeyID(ch, cr.Leg)})
+			}
 		}
 	case contract.RolePayer:
 		if sf.Snap.NetPaid == "" {

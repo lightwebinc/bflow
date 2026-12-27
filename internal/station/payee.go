@@ -1151,16 +1151,15 @@ func (s *Station) triggerEvalLocked(ctx context.Context, h uint32) {
 // (SettleLeg: the refund-safety trigger, a claim): at the smallest
 // commitment at or above the settled floor, returning what it pays above
 // the floor to the payer (R308).
-func (s *Station) settleOwnLocked(ctx context.Context, leg uint32, reason string) (*channel.Accepted, error) {
+func (s *Station) settleOwnLocked(ctx context.Context, leg uint32, reason string) {
 	a, c := s.creditChoiceLocked(leg)
 	best, err := s.payee.SettleLeg(leg, seqOf(a), c.refund)
 	if err != nil {
 		s.logLocked("error", "settle leg %d: %v", leg, err)
-		return nil, err
+		return
 	}
 	s.journal(op{K: opSettleLeg, Leg: leg, N: uint64(seqOf(a)), Cum: c.refund})
 	s.settleBestLocked(ctx, leg, best, reason, &c)
-	return best, nil
 }
 
 // settleBestLocked completes the commitment a frozen leg is settled with
