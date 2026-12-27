@@ -90,7 +90,7 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 		}
 		if best == nil {
 			s.logLocked("claim", "leg %d: no commitment held, nothing to claim", leg)
-			s.settleBestLocked(ctx, leg, nil, "claim", nil)
+			s.settleBestLocked(ctx, leg, nil, "claim", &c)
 			return out, s.durableLocked()
 		}
 		p, err := s.pendingForLocked(leg, best, "claim", &c)

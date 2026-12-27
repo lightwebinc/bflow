@@ -119,7 +119,10 @@ Fixed in code (labeled examples, `station.Policy`): settle fee 300,
 refund fee 200 and funding fee 100 satoshis, headroom of
 `lookahead_periods` + 2 periods of recent spend within `prepay_cap_sat`
 (the opening commitment, before any period is reconciled, is the whole
-`prepay_cap_sat`: prepaid credit, never payment), a credit refund fee rate
+`prepay_cap_sat`: prepaid credit, never payment; the gate wants owed plus
+`lookahead_periods` of spend, so no opening avoids a throttle at a rate above
+`prepay_cap_sat` / (1 + `lookahead_periods`) per period: size the cap above
+that), a credit refund fee rate
 of 100 sat/kB (`CreditFeePerKB`, paid from the payee's share; a refund
 below 20 sat after it is recorded and logged as `credit_unsent`, not sent),
 and a period grace of 2 s. Under `net-settle` the net payer pays the settle

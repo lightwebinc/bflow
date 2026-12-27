@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -298,7 +299,23 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		closed   bool
 		seenTxid = map[string]bool{}
 	)
+	// Credit refunds of legs that ended with nothing settled (seq 0): the
+	// credit an earlier roll carried, returned before the next leg's
+	// settlements count on the lower base (R308).
+	applied := map[int]bool{}
+	nothing := func(before uint32) {
+		for k, cr := range a.sf.Snap.Credits {
+			if cr.Seq != 0 || !cr.Sent || cr.Txid == "" || applied[k] || cr.Leg >= before {
+				continue
+			}
+			applied[k] = true
+			back := a.creditOfNothing(r, cr, verified)
+			r.PaidSat -= min(back, r.PaidSat)
+			r.ReturnedSat += back
+		}
+	}
 	for i, st := range a.sf.Snap.Settlements {
+		nothing(st.Leg)
 		name := fmt.Sprintf("settlement %d (leg %d seq %d, %.12s)", i+1, st.Leg, st.Seq, st.Txid)
 		if closed {
 			r.find("%s: recorded after the close", name)
@@ -452,7 +469,39 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		r.Settlements = append(r.Settlements, line)
 		prevLeg, prevSeq = st.Leg, st.Seq
 	}
+	nothing(math.MaxUint32)
 	return r, nil
+}
+
+// creditOfNothing is the credit refund of a leg that ended with nothing
+// settled (seq 0, R308), checked on chain: proven to depth, spending output
+// 0 of a settlement on file, paying the refund recorded in its output 0.
+// 0 when it does not check (a finding).
+func (a *auditState) creditOfNothing(r *AuditReport, cr CreditRec, verified func(chainhash.Hash) (*settle.Proof, error)) uint64 {
+	name := fmt.Sprintf("leg %d's credit refund %.12s", cr.Leg, cr.Txid)
+	id, err := chainhash.NewHashFromHex(cr.Txid)
+	if err != nil {
+		r.find("%s: bad txid", name)
+		return 0
+	}
+	proof, err := verified(*id)
+	if err != nil {
+		r.find("%s: not proven on chain to depth %d: %v", name, r.Depth, err)
+		return 0
+	}
+	ours := map[string]bool{}
+	for _, st := range a.sf.Snap.Settlements {
+		ours[st.Txid] = true
+	}
+	spends := len(proof.Tx.Inputs) > 0
+	for _, in := range proof.Tx.Inputs {
+		spends = spends && in.SourceTXID != nil && ours[in.SourceTXID.String()] && in.SourceTxOutIndex == 0
+	}
+	if !spends || len(proof.Tx.Outputs) < 1 || proof.Tx.Outputs[0].Satoshis != cr.RefundSat {
+		r.find("%s: does not spend settlement tokens on file and return %d sat", name, cr.RefundSat)
+		return 0
+	}
+	return cr.RefundSat
 }
 
 // creditReturned is the credit refund the state file records with st

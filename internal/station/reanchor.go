@@ -560,7 +560,7 @@ func (s *Station) settledElsewhereLocked(ctx context.Context, p pendingTx) {
 		s.logOnceLocked(fmt.Sprintf("spender %d", p.Leg), "settlement_lost", "leg %d: the chain view names %s as the spender of the leg, and the leg's two signatures do not verify on it; the settlement of seq %d stays on file and is broadcast again: %v", p.Leg, by.TxID(), p.Seq, err)
 		return
 	}
-	s.dropUnbroadcastLocked(p.Raw)
+	s.dropUnbroadcastLocked(p)
 	if out0 := by.Outputs[0].Satoshis; out0 != p.Out0 {
 		// The re-anchor at the settled floor: the leg paid that, nothing
 		// above it, so no credit goes back.

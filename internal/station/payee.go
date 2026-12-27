@@ -1130,6 +1130,20 @@ func (s *Station) triggerEvalLocked(ctx context.Context, h uint32) {
 		return
 	}
 	d := t.Evaluate(prog)
+	if !d.Fire && prog.OwedSinceSettleSat == 0 && s.payee.BestOnLeg(leg) == nil {
+		// Nothing owed on the leg, so no trigger fires; but a base above the
+		// settled floor is credit an earlier roll carried, owed back to the
+		// payer (R308). At the refund-safety height the leg is frozen with
+		// nothing settled and that credit returned (a payer gone right
+		// after a roll).
+		if li := s.snap.Legs[leg]; li != nil && li.Base > s.settledFloorLocked() {
+			idle := prog
+			idle.OwedSinceSettleSat = 1
+			if dd := t.Evaluate(idle); dd.Fire && dd.Reason == settle.ReasonRefundSafety {
+				d = dd
+			}
+		}
+	}
 	if !d.Fire {
 		return
 	}
@@ -1172,14 +1186,14 @@ func (s *Station) settleBestLocked(ctx context.Context, leg uint32, best *channe
 		li.State = "settled"
 	}
 	if best == nil {
-		if li := s.snap.Legs[leg]; li != nil {
-			li.BaseAfter = li.Base
-		}
 		s.logLocked("settlement", "leg %d frozen with nothing to settle (%s)", leg, reason)
-		if b, err := (&channel.LegSettled{Leg: leg}).Encode(); err == nil {
-			s.snap.LastSettled = b
-			_ = s.sendLocked(channel.TypeLegSettled, b)
+		if p := s.pendingNothingLocked(leg, reason, c); p != nil {
+			// The credit an earlier roll carried as the leg's base goes
+			// back (R308); LEG_SETTLED seq 0 names it once the chain has it.
+			s.publishDurableLocked(ctx, *p)
+			return
 		}
+		s.settledNothingLocked(pendingTx{Leg: leg, Reason: reason})
 		return
 	}
 	p, err := s.pendingForLocked(leg, best, reason, c)
@@ -1228,7 +1242,7 @@ func (s *Station) closeSettleLocked(ctx context.Context) {
 func (s *Station) publishDurableLocked(ctx context.Context, p pendingTx) {
 	held := false
 	for _, q := range s.snap.Unbroadcast {
-		held = held || q.Raw == p.Raw
+		held = held || q.same(p)
 	}
 	if !held {
 		s.snap.Unbroadcast = append(s.snap.Unbroadcast, p)
@@ -1241,10 +1255,10 @@ func (s *Station) publishDurableLocked(ctx context.Context, p pendingTx) {
 
 // dropUnbroadcastLocked takes a settlement off the list of those waiting
 // for the chain.
-func (s *Station) dropUnbroadcastLocked(raw string) {
+func (s *Station) dropUnbroadcastLocked(p pendingTx) {
 	kept := s.snap.Unbroadcast[:0]
 	for _, q := range s.snap.Unbroadcast {
-		if q.Raw != raw {
+		if !q.same(p) {
 			kept = append(kept, q)
 		}
 	}
@@ -1270,6 +1284,10 @@ func (s *Station) republishLocked(ctx context.Context) {
 // it, records it and announces LEG_SETTLED. A broadcast that fails is kept
 // and retried every step: a frozen leg's settlement is never dropped.
 func (s *Station) publishLocked(ctx context.Context, p pendingTx) {
+	if p.nothing() {
+		s.publishNothingLocked(ctx, p)
+		return
+	}
 	raw, err := hex.DecodeString(p.Raw)
 	if err != nil {
 		return
@@ -1281,7 +1299,7 @@ func (s *Station) publishLocked(ctx context.Context, p pendingTx) {
 	if err := s.broadcastLocked(ctx, tx); err != nil && !strings.Contains(err.Error(), labchain.ErrKnown.Error()) {
 		held := false
 		for _, q := range s.snap.Unbroadcast {
-			held = held || q.Raw == p.Raw
+			held = held || q.same(p)
 		}
 		if !held {
 			s.snap.Unbroadcast = append(s.snap.Unbroadcast, p)
@@ -1296,7 +1314,7 @@ func (s *Station) publishLocked(ctx context.Context, p pendingTx) {
 		// which names the refund, waits for it.
 		held := false
 		for i, q := range s.snap.Unbroadcast {
-			if q.Raw == p.Raw {
+			if q.same(p) {
 				s.snap.Unbroadcast[i], held = p, true
 			}
 		}
@@ -1305,8 +1323,56 @@ func (s *Station) publishLocked(ctx context.Context, p pendingTx) {
 		}
 		return
 	}
-	s.dropUnbroadcastLocked(p.Raw)
+	s.dropUnbroadcastLocked(p)
 	s.settledLocked(p, *tx.TxID())
+}
+
+// publishNothingLocked sends the credit refund of a leg frozen with nothing
+// settled on it and, once the chain has it, announces LEG_SETTLED seq 0
+// naming it. Kept and retried every step until then.
+func (s *Station) publishNothingLocked(ctx context.Context, p pendingTx) {
+	if !s.sendCreditLocked(ctx, &p) {
+		for i, q := range s.snap.Unbroadcast {
+			if q.same(p) {
+				s.snap.Unbroadcast[i] = p
+			}
+		}
+		return
+	}
+	s.dropUnbroadcastLocked(p)
+	s.settledNothingLocked(p)
+}
+
+// settledNothingLocked records that p's leg ended with nothing settled on
+// it, less the credit refund p carries when sent, and announces LEG_SETTLED
+// seq 0.
+func (s *Station) settledNothingLocked(p pendingTx) {
+	m := &channel.LegSettled{Leg: p.Leg}
+	li := s.snap.Legs[p.Leg]
+	net := uint64(0)
+	if li != nil {
+		net = li.Base
+	}
+	if r := p.Refund; r != nil && r.Sent {
+		rec := *r
+		rec.Raw = ""
+		s.snap.Credits = append(s.snap.Credits, rec)
+		if id, err := chainhash.NewHashFromHex(r.Txid); err == nil {
+			m.RefundTxid, m.RefundSat = *id, r.RefundSat
+		}
+		net -= min(r.RefundSat, net)
+		if next := s.snap.Legs[p.Leg+1]; next != nil {
+			next.Base = net
+		}
+		s.logLocked("credit_returned", "leg %d: %d sat of prepaid credit an earlier roll carried, above the settled floor (%d due), returned to the payer's %q key, txid %s", p.Leg, r.RefundSat, r.DueSat, keys.RefundKeyID(s.ch, p.Leg), r.Txid)
+	}
+	if li != nil {
+		li.State, li.BaseAfter = "settled", net
+	}
+	if b, err := m.Encode(); err == nil {
+		s.snap.LastSettled = b
+		_ = s.sendLocked(channel.TypeLegSettled, b)
+	}
 }
 
 // settledLocked records the settlement of p's leg by the transaction txid

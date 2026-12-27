@@ -2257,6 +2257,7 @@ type LegView struct {
 	State          string // opened, acked, broadcast, funded, settled, refunded
 	DepositSat     uint64
 	Base           uint64
+	BaseAfter      uint64 // a settled leg: what the channel had paid in all when it ended, net of credit returned
 	RefundLockTime uint32
 	FundingTxid    string
 	FundingVout    uint32
@@ -2283,7 +2284,7 @@ func (s *Station) infoLocked() Info {
 		in.Results[k] = v
 	}
 	for _, l := range s.sortedLegs() {
-		in.Legs = append(in.Legs, LegView{Index: l.Index, State: l.State, DepositSat: l.DepositSat, Base: l.Base,
+		in.Legs = append(in.Legs, LegView{Index: l.Index, State: l.State, DepositSat: l.DepositSat, Base: l.Base, BaseAfter: l.BaseAfter,
 			RefundLockTime: l.RefundLockTime, FundingTxid: l.FundingTxid, FundingVout: l.FundingVout, ReanchorOf: l.ReanchorOf,
 			SettleTxid: l.SettleTxid, RefundTxid: l.RefundTxid})
 	}

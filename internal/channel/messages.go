@@ -94,7 +94,10 @@ type SettleIntent struct {
 // its deposit). RefundSat, when not 0, is the unused prepaid credit the
 // payee returned with the settlement, paid to the payer's "<channel_id>
 // refund <leg>" key by RefundTxid (R308): the payer counts the leg settled
-// once both are on chain, at the settlement less the refund.
+// once both are on chain, at the settlement less the refund. With seq 0 the
+// refund returns credit an earlier roll carried as this leg's base (a payer
+// gone before it signed on the leg): the leg ends at its base less the
+// refund.
 type LegSettled struct {
 	Leg        uint32
 	Seq        uint32

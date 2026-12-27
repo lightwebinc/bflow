@@ -786,8 +786,10 @@ func (p *Payee) SettleLeg(leg, seq uint32, refundSat uint64) (*Accepted, error) 
 // settleAtLocked checks a settlement of l at seq returning refundSat.
 func (l *payeeLeg) settleAtLocked(seq uint32, refundSat uint64) (*Accepted, error) {
 	if seq == 0 {
-		if refundSat != 0 {
-			return nil, fmt.Errorf("%w: nothing settled on leg %d, nothing to return", ErrState, l.Index)
+		// Nothing settled on the leg; credit an earlier roll carried as its
+		// base may still be returned (R308).
+		if refundSat > l.SettledBase {
+			return nil, fmt.Errorf("%w: returning %d of leg %d's base %d", ErrState, refundSat, l.Index, l.SettledBase)
 		}
 		return nil, nil
 	}
@@ -805,7 +807,7 @@ func (l *payeeLeg) settleAtLocked(seq uint32, refundSat uint64) (*Accepted, erro
 // returned.
 func (l *payeeLeg) freezeAtLocked(a *Accepted, refundSat uint64) {
 	l.frozen = true
-	l.baseAfter = l.SettledBase
+	l.baseAfter = l.SettledBase - refundSat
 	if a != nil {
 		l.baseAfter = a.Commitment.CumulativeSat - refundSat
 	}
@@ -837,7 +839,7 @@ func (p *Payee) Rebase(leg uint32, cumulativeSat uint64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	l := p.legs[leg]
-	if l == nil || !l.frozen || cumulativeSat <= l.SettledBase {
+	if l == nil || !l.frozen || cumulativeSat < l.SettledBase {
 		return fmt.Errorf("%w: leg %d is not settled", ErrState, leg)
 	}
 	if next := p.legs[leg+1]; next != nil && p.active == leg+1 {

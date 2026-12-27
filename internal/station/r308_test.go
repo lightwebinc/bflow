@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/settle"
@@ -245,4 +247,95 @@ func TestRefundSafetyAfterRollReturnsAllCredit(t *testing.T) {
 	p2, q2 := r.replayed()
 	sameMoney(t, "payer", pi, p2)
 	sameMoney(t, "payee", qi, q2)
+}
+
+// A payer gone right after a roll, before it signed anything on the new
+// leg: the refund-safety trigger freezes that leg with nothing settled on
+// it, and LEG_SETTLED seq 0 names the credit refund that returns all the
+// credit the roll carried above the settled floor, from the roll's token.
+func TestRefundSafetyNothingOnLegReturnsRolledCredit(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	r.start()
+	zero := func() bool {
+		pi := r.payer.Info()
+		if pi.ActiveLeg != 2 || len(pi.Legs) < 2 {
+			return false
+		}
+		l := pi.Legs[1]
+		return l.State == "funded" && pi.BestCum <= l.Base && r.payee().Info().ActiveLeg == 2
+	}
+	for n := uint64(1); !zero(); n++ {
+		if n > 16 {
+			t.Fatalf("no empty leg 2 reached: %+v", r.payer.Info())
+		}
+		r.period(n, 2_000_000, 10_000)
+		if n == 2 {
+			r.payer.SetWithhold(r.ctx, true) // the payer signs nothing more
+		}
+	}
+	qi := r.payee().Info()
+	roll := qi.Settlements[0]
+	base := qi.Legs[1].Base
+	if base <= qi.Floor || roll.Cumulative != base {
+		t.Fatalf("the roll carried no credit: %+v, leg 2 base %d, floor %d", roll, base, qi.Floor)
+	}
+	refs, err := Tokens(r.payeeState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 1 || refs[0].Held == "" {
+		t.Fatalf("the roll's token is not held while its credit is owed: %+v", refs)
+	}
+	lock := r.payer.Info().Legs[1].RefundLockTime
+	for {
+		h, err := r.client.CurrentHeight(r.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h+2 >= lock {
+			break
+		}
+		if _, err := r.client.Mine(r.ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.step()
+	qi = r.payee().Info()
+	if len(qi.Settlements) != 1 || len(qi.Credits) != 1 {
+		t.Fatalf("settlements %+v, credits %+v, legs %+v, events %v", qi.Settlements, qi.Credits, qi.Legs, r.payee().Events())
+	}
+	cr := qi.Credits[0]
+	if cr.Leg != 2 || cr.Seq != 0 || !cr.Sent || cr.RefundSat != base-qi.Floor || len(cr.Inputs) != 1 || cr.Inputs[0] != roll.Txid {
+		t.Fatalf("credit %+v, leg 2 base %d, floor %d", cr, base, qi.Floor)
+	}
+	if got := qi.Legs[1].BaseAfter; got != qi.Floor {
+		t.Fatalf("payee: leg 2 ends at %d, want the floor %d", got, qi.Floor)
+	}
+	pi := r.payer.Info()
+	if len(pi.Credits) != 1 || pi.Credits[0].Txid != cr.Txid || pi.Credits[0].RefundSat != cr.RefundSat || pi.Legs[1].BaseAfter != qi.Floor {
+		t.Fatalf("payer credits %+v, leg 2 %+v", pi.Credits, pi.Legs[1])
+	}
+	id, _ := chainhash.NewHashFromHex(cr.Txid)
+	if st := r.chain.TxStatus(*id); !st.Known || st.Confirmations < 1 {
+		t.Fatalf("credit refund %s not mined", cr.Txid)
+	}
+	if rep := r.audit(r.payeeState()); !rep.OK() || rep.PaidSat != qi.Floor || rep.ReturnedSat != cr.RefundSat {
+		t.Fatalf("audit %+v", rep)
+	}
+	if refs, err = Tokens(r.payeeState()); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range refs {
+		if ref.Held != "" {
+			t.Fatalf("token held past the settlement that returned its credit: %+v", ref)
+		}
+	}
+	p2, q2 := r.replayed()
+	sameMoney(t, "payer", pi, p2)
+	sameMoney(t, "payee", qi, q2)
+	if q2.Legs[1].BaseAfter != qi.Floor || p2.Legs[1].BaseAfter != qi.Floor {
+		t.Fatalf("replayed leg 2 ends at %d (payer %d), want %d", q2.Legs[1].BaseAfter, p2.Legs[1].BaseAfter, qi.Floor)
+	}
 }

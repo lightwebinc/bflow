@@ -229,8 +229,13 @@ inter-domain peers is a seam.
    in a credit refund; `LEG_SETTLED` names it,
    and the payer SPV-verifies it before it takes the next leg's base (the
    settlement less the refund). A credit below 20 sat after its fee is
-   recorded and logged, not sent. A re-anchor pays the settled floor of its
-   commitment's summary and leaves the credit in leg k+1.
+   recorded and logged, not sent. A leg the payer left with no commitment
+   on it right after a roll is frozen at the refund-safety height all the
+   same, and `LEG_SETTLED` seq 0 names the refund of the credit the roll
+   carried. A re-anchor pays the settled floor of its commitment's summary
+   and leaves the credit in leg k+1.
+   The close covers reconciled periods only: a period delivered but not yet
+   reconciled when the channel closes is not paid. The payee bears it.
 6. **Refund.** A leg whose refund has matured while unsettled (the payee
    missed its refund-safety settlement, or vanished) is refunded by the
    payer at its next step.

@@ -496,6 +496,16 @@ func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef, refundBEEF 
 		return fmt.Errorf("%w: seq 0 names a transaction", ErrSettlement)
 	}
 	base := l.SettledBase
+	if m.Seq == 0 && m.RefundSat != 0 {
+		// Nothing settled on the leg, but the credit an earlier roll
+		// carried as its base is returned (R308): the leg ends at its base
+		// less the refund.
+		back, err := p.checkCreditRefund(ctx, l, m, 0, refundBEEF, tracker)
+		if err != nil {
+			return err
+		}
+		base -= min(back, base)
+	}
 	if m.Seq != 0 {
 		out0, _, err := p.checkSettlement(ctx, l, m, beef, tracker)
 		if err != nil {

@@ -330,7 +330,7 @@ func DecodeLegSettled(b []byte) (*LegSettled, error) {
 		if m.RefundTxid, err = txidField("refund_txid", w.RefundTxid); err != nil {
 			return nil, err
 		}
-		if w.RefundSat == 0 || w.Seq == 0 || m.RefundTxid == (chainhash.Hash{}) || w.RefundSat > contract.MaxMoneySat {
+		if w.RefundSat == 0 || m.RefundTxid == (chainhash.Hash{}) || w.RefundSat > contract.MaxMoneySat {
 			return nil, wireErr("a credit refund names a transaction and an amount, on a settlement")
 		}
 		m.RefundSat = w.RefundSat

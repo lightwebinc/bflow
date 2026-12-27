@@ -59,7 +59,34 @@ func (s *Station) settledFloorLocked() uint64 {
 // returns from its own token: what it pays above the floor.
 func (s *Station) creditChoiceLocked(ctx context.Context, leg uint32) (*channel.Accepted, credit) {
 	a := s.payee.SettleChoice(leg, s.settledFloorLocked())
+	if a == nil {
+		return nil, s.creditOfBaseLocked(ctx, leg)
+	}
 	return a, s.creditForLocked(ctx, a)
+}
+
+// creditOfBaseLocked is the credit a leg frozen with nothing settled on it
+// returns: its base above the settled floor, the credit an earlier roll
+// carried (a payer gone before it signed on the leg), paid from the earlier
+// settlement tokens that hold it.
+func (s *Station) creditOfBaseLocked(ctx context.Context, leg uint32) credit {
+	floor := s.settledFloorLocked()
+	li := s.snap.Legs[leg]
+	if li == nil || li.Base <= floor {
+		return credit{}
+	}
+	c := credit{due: li.Base - floor}
+	var in uint64
+	c.extra, in = s.earlierTokensLocked(ctx, floor, 0, c.due, 0)
+	c.inputs = len(c.extra)
+	if c.inputs == 0 {
+		return c // nothing to spend it from: recorded, not sent
+	}
+	c.refund, c.change, c.ok = channel.CreditSplit(in, c.due, c.inputs, s.cfg.Policy.CreditFeePerKB)
+	if !c.ok {
+		c.refund, c.change, c.extra = 0, 0, nil
+	}
+	return c
 }
 
 // creditForLocked is the credit a settlement at a returns: what the channel
@@ -140,6 +167,25 @@ func (s *Station) pendingForLocked(leg uint32, a *channel.Accepted, reason strin
 	return p, nil
 }
 
+// pendingNothingLocked is the credit refund of leg, frozen with nothing
+// settled on it, as an entry to publish (no settlement transaction: Raw is
+// empty, Seq 0), or nil when no refund is sent (noted instead).
+func (s *Station) pendingNothingLocked(leg uint32, reason string, c *credit) *pendingTx {
+	if c == nil || c.due == 0 {
+		return nil
+	}
+	r := s.creditRecLocked(leg, 0, *c, c.extra)
+	if r.Raw == "" {
+		s.noteCreditLocked(r)
+		return nil
+	}
+	base := uint64(0)
+	if li := s.snap.Legs[leg]; li != nil {
+		base = li.Base
+	}
+	return &pendingTx{Leg: leg, Reason: reason, Cum: base, Refund: r}
+}
+
 // seqOf is a's seq, 0 for none.
 func seqOf(a *channel.Accepted) uint32 {
 	if a == nil {
@@ -163,6 +209,10 @@ func (s *Station) tokenIn(tx *transaction.Transaction, seq uint32) settle.Wallet
 // nothing is sent.
 func (s *Station) creditRecLocked(leg, seq uint32, c credit, tokens []settle.WalletInput) *CreditRec {
 	r := &CreditRec{Leg: leg, Seq: seq, DueSat: c.due, At: fmtTime(s.now())}
+	if len(tokens) == 0 {
+		r.Why = "no settlement token on file holds it"
+		return r
+	}
 	if !c.ok {
 		r.Why = fmt.Sprintf("below %d sat after the fee at %d sat/kB", channel.DustSat, s.cfg.Policy.CreditFeePerKB)
 		return r

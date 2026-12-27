@@ -494,6 +494,16 @@ type CreditRec struct {
 	At     string   `json:"at"`
 }
 
+// same reports whether q and p are one entry: the same settlement, or the
+// credit refund of the same leg frozen with nothing settled.
+func (q pendingTx) same(p pendingTx) bool {
+	return q.Raw == p.Raw && (q.Raw != "" || q.Leg == p.Leg)
+}
+
+// nothing reports whether p carries no settlement: only the credit refund
+// of a leg frozen with nothing settled on it (R308).
+func (q pendingTx) nothing() bool { return q.Raw == "" && q.Seq == 0 && q.Refund != nil }
+
 // pendingTx is a completed settlement waiting for a successful broadcast.
 type pendingTx struct {
 	Leg         uint32 `json:"leg"`
