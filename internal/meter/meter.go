@@ -111,6 +111,9 @@ type Stats struct {
 	// OffMarked counts Off readings taken: periods a subject was off the
 	// channel by the source's record.
 	OffMarked uint64
+	// Late counts readings accepted after their period closed: their
+	// volume went into the open period.
+	Late uint64
 	// KeysRefused counts samples of a new key refused because the meter
 	// already tracks MaxKeys keys: their use is not metered here.
 	KeysRefused uint64
@@ -338,6 +341,9 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 	}
 	m.markReached(r, raw)
 	m.stats.Accepted++
+	if raw != n {
+		m.stats.Late++
+	}
 	return true, nil
 }
 

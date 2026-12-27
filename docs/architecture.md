@@ -311,11 +311,13 @@ So that the common path needs no correction, the payer holds each period's
 close until the payee's summary for it is in, or until it is overdue: the
 payee's lag (`-payee-lag`, at least 1 with a usage tee) and settle delay
 (`-payee-settle-delay`) past the period's end, plus the grace and 5 s, on a
-link up for at least 5 s (a payee resends its summaries on a new link). It
-holds at most 64 periods, the readings it takes ahead of its open period.
-A mark that still arrives after its period closed flags the periods the
-payer closed before it came (one, with the waits above) and is then taken
-back; three such periods in a row would raise a dispute.
+link up for at least 5 s (a payee resends its summaries on a new link; on
+a link that keeps dropping, 5 s summed over its connections since the
+summary fell due). It holds at most 64 periods, the readings it takes ahead
+of its open period. A mark that still arrives after its period closed flags
+that period only and is then taken back. One that comes more than 63
+periods late, or from a payee away more than 64 periods, is never applied: the payer's count keeps that
+volume, the period is flagged once, and the payee is paid its own count.
 
 Known residuals: a payee away for more than 64 periods, or a mark more than
 63 periods late, is not applied; a period partly off the channel whose
@@ -660,4 +662,5 @@ is refused as an unknown key, and the refusal names it
 - **Reconciliation of a meter that reads low.** Each side's delta is
   measured from the previous settled (lower) cumulative, so a payer meter
   that reads persistently low is flagged every period until the cumulatives
-  realign ([protocol.md](protocol.md#metering)).
+  realign ([protocol.md](protocol.md#metering)). A gap where the payer
+  counted more is flagged only in the period it opens.

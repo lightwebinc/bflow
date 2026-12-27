@@ -184,6 +184,10 @@ type Reconciler struct {
 	segIndex int
 	base     summary.SegmentBase
 	streak   []uint64
+	// own holds, per party (0 payer, 1 payee), the last leaf it reported
+	// for each key: the second base a period's delta is measured from when
+	// the payer's is the larger (the flag rule in Reconcile).
+	own [2]map[string]leaf.Leaf
 }
 
 // New returns a Reconciler at period 0.
@@ -430,19 +434,10 @@ func (r *Reconciler) prevCums(stage map[string]*settled, k string, n int) []uint
 	return make([]uint64, n)
 }
 
-func (r *Reconciler) prevPrimary(k string) uint64 {
-	if s, ok := r.state[k]; ok {
-		if _, c, ok := s.leaf.Primary(); ok {
-			return c
-		}
-	}
-	return 0
-}
-
 // sideDelta is a party's per-direction cumulative delta: over the keys it
-// reported, its primary cumulative less the key's settled primary
-// cumulative (a key it did not report contributes zero).
-func (r *Reconciler) sideDelta(p *parsed, dir string) uint64 {
+// reported, its primary cumulative less base(k) (a key it did not report
+// contributes zero).
+func sideDelta(p *parsed, dir string, base func(string) leaf.Leaf) uint64 {
 	var total uint64
 	for k, l := range p.leaves {
 		if l.Direction() != dir {
@@ -452,11 +447,52 @@ func (r *Reconciler) sideDelta(p *parsed, dir string) uint64 {
 		if !ok {
 			continue
 		}
-		if prev := r.prevPrimary(k); c > prev {
+		var prev uint64
+		if b := base(k); b != nil {
+			if _, pc, ok := b.Primary(); ok {
+				prev = pc
+			}
+		}
+		if c > prev {
 			total = satAdd(total, c-prev)
 		}
 	}
 	return total
+}
+
+// settledBase is a key's settled leaf (nil if none).
+func (r *Reconciler) settledBase(k string) leaf.Leaf {
+	if s, ok := r.state[k]; ok {
+		return s.leaf
+	}
+	return nil
+}
+
+// ownBase is the leaf party i last reported for a key (nil if none).
+func (r *Reconciler) ownBase(i int) func(string) leaf.Leaf {
+	return func(k string) leaf.Leaf {
+		if l, ok := r.own[i][k]; ok {
+			return l
+		}
+		return nil
+	}
+}
+
+// noteOwn records the leaves each party reported this period as its own
+// base for the next (a key not reported keeps its last; at most
+// MaxStateKeys keys a party).
+func (r *Reconciler) noteOwn(sides ...*parsed) {
+	for i, p := range sides {
+		if r.own[i] == nil {
+			r.own[i] = map[string]leaf.Leaf{}
+		}
+		for k, l := range p.leaves {
+			if _, known := r.own[i][k]; !known && len(r.own[i]) >= MaxStateKeys {
+				continue
+			}
+			r.own[i][k] = l
+		}
+	}
 }
 
 // checkedDims is the priced dimensions of schedule ref, by name, with their
@@ -490,18 +526,18 @@ func (r *Reconciler) checkedDims(ref string, sides ...*parsed) map[string]string
 }
 
 // sideDims is a party's cumulative delta per checked dimension: over the
-// keys it reported, the leaf's dimension less the key's settled one (a key
-// it did not report contributes zero, so an omitted or zeroed priced class
-// or field shows as divergence).
-func (r *Reconciler) sideDims(p *parsed, checked map[string]string) map[string]uint64 {
+// keys it reported, the leaf's dimension less base(k)'s (a key it did not
+// report contributes zero, so an omitted or zeroed priced class or field
+// shows as divergence).
+func sideDims(p *parsed, checked map[string]string, base func(string) leaf.Leaf) map[string]uint64 {
 	out := map[string]uint64{}
 	if len(checked) == 0 {
 		return out
 	}
 	for k, l := range p.leaves {
 		var prev []leaf.Dim
-		if s, ok := r.state[k]; ok {
-			prev = s.leaf.Dims()
+		if b := base(k); b != nil {
+			prev = b.Dims()
 		}
 		for _, dm := range l.Dims() {
 			if _, ok := checked[dm.Name]; !ok {
@@ -579,17 +615,37 @@ func (r *Reconciler) Reconcile(n uint64, seq uint32, payer, payee Side) (*Result
 	res := &Result{Period: n, Faults: append(pf, qf...), Trees: map[string]*leaf.Tree{}}
 
 	bp := r.c.Settlement.ReconciliationToleranceBp
+	// Each side's delta is measured from the settled (lower) cumulative,
+	// so a payer that keeps counting a little low is flagged once the gap
+	// it leaves passes the tolerance. A gap where the payer counted more
+	// (a record the payee never got, an off mark taken back too late) is
+	// flagged only in the period it opens: the payee is paid its own count,
+	// and measured from the settled cumulative every later delta of the
+	// payer would carry that one-time gap, flagging each period and raising
+	// a dispute every third. So when the payer's delta is the larger, the
+	// period is flagged only if the deltas from each side's own last
+	// reported cumulatives diverge too.
+	own0, own1 := r.ownBase(0), r.ownBase(1)
 	for _, d := range r.metered {
-		a, b := r.sideDelta(pp, d), r.sideDelta(qp, d)
-		if over, div := beyond(a, b, bp); over {
+		a, b := sideDelta(pp, d, r.settledBase), sideDelta(qp, d, r.settledBase)
+		over, div := beyond(a, b, bp)
+		if over && a > b {
+			over, _ = beyond(sideDelta(pp, d, own0), sideDelta(qp, d, own1), bp)
+		}
+		if over {
 			res.Flags = append(res.Flags, Flag{DivergenceBp: div, Direction: d, PayeeDelta: b, PayerDelta: a})
 		}
 	}
 	checked := r.checkedDims(ref, pp, qp)
-	pd, qd := r.sideDims(pp, checked), r.sideDims(qp, checked)
+	pd, qd := sideDims(pp, checked, r.settledBase), sideDims(qp, checked, r.settledBase)
+	po, qo := sideDims(pp, checked, own0), sideDims(qp, checked, own1)
 	for _, name := range sortedKeys(checked) {
 		a, b := pd[name], qd[name]
-		if over, div := beyond(a, b, bp); over {
+		over, div := beyond(a, b, bp)
+		if over && a > b {
+			over, _ = beyond(po[name], qo[name], bp)
+		}
+		if over {
 			res.Flags = append(res.Flags, Flag{Dim: name, DivergenceBp: div, Direction: checked[name], PayeeDelta: b, PayerDelta: a})
 		}
 	}
@@ -726,6 +782,7 @@ func (r *Reconciler) Reconcile(n uint64, seq uint32, payer, payee Side) (*Result
 	for k, s := range stage {
 		r.state[k] = s
 	}
+	r.noteOwn(pp, qp)
 	r.last, r.prev, r.segIndex, r.base, r.streak = n, sum, segIndex, base, streak
 	return res, nil
 }

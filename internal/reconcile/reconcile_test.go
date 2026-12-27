@@ -191,6 +191,62 @@ func TestLostPayeeRecordHeals(t *testing.T) {
 	}
 }
 
+// TestOneTimeGapFlagsOnce: a payer that once counts more than the payee (a
+// record the payee dropped, an off mark taken back too late) leaves a
+// constant gap. That period is flagged and no later one: measured only from
+// the lower settled cumulative, every later payer delta carries the gap
+// and three periods raise a dispute. A payer that takes volume back is not
+// flagged for it, one that keeps reading high still is every period, and
+// so is one that once read low: the payee is short until the cumulatives
+// realign.
+func TestOneTimeGapFlagsOnce(t *testing.T) {
+	c := usageContract()
+	for _, tc := range []struct {
+		name         string
+		payer, payee []uint64
+		flagged      []bool
+	}{
+		{"payer once higher",
+			[]uint64{1000, 2500, 3500, 4500, 5500}, []uint64{1000, 2000, 3000, 4000, 5000},
+			[]bool{false, true, false, false, false}},
+		{"payer once low",
+			[]uint64{1000, 1500, 2500, 3500, 4500}, []uint64{1000, 2000, 3000, 4000, 5000},
+			[]bool{false, true, true, true, true}},
+		{"payer takes back",
+			[]uint64{1000, 2500, 3000, 4000, 5000}, []uint64{1000, 2000, 3000, 4000, 5000},
+			[]bool{false, true, false, false, false}},
+		{"payer keeps reading high",
+			[]uint64{1000, 2500, 4000, 5500, 7000}, []uint64{1000, 2000, 3000, 4000, 5000},
+			[]bool{false, true, true, true, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRec(t, c)
+			disputes := 0
+			for i := range tc.payer {
+				n := uint64(i + 1)
+				res, err := r.Reconcile(n, uint32(n+1),
+					side(t, c, n, Payer, u(c, n, cu1, leaf.ClassAll, leaf.DirEgress, tc.payer[i])),
+					side(t, c, n, Payee, u(c, n, cu1, leaf.ClassAll, leaf.DirEgress, tc.payee[i])))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (len(res.Flags) > 0) != tc.flagged[i] {
+					t.Fatalf("period %d flags %v", n, res.Flags)
+				}
+				if res.Dispute != nil {
+					disputes++
+				}
+				if want := min(tc.payer[i], tc.payee[i]); i > 0 && egressAll(res) < want && tc.payer[i] >= tc.payee[i] {
+					t.Fatalf("period %d settled %d below the payee's %d", n, egressAll(res), want)
+				}
+			}
+			if want := tc.name == "payer keeps reading high" || tc.name == "payer once low"; (disputes > 0) != want {
+				t.Fatalf("%d disputes", disputes)
+			}
+		})
+	}
+}
+
 // TestOneSidedKeys: a key only one party reports settles nothing and does
 // not enter the tree; volume reaches settlement only through a key both
 // report.

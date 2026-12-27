@@ -221,11 +221,17 @@ func TestLostSummaryBelowReconciledHeals(t *testing.T) {
 // the edge's n-1, every steady period is flagged at 5,000 bp and a dispute
 // is raised every third period. With MeterLagPeriods 1 the payee waits for
 // n's own record and both sides agree on every period.
+//
+// The lagged payee's cumulative trails the payer's by one period's use, a
+// steady gap where the payer counted more: the reconciliation flags the
+// period it opens and no later one (no dispute), and the payee says each
+// record it books late.
 func TestLaggedEdgeRecord(t *testing.T) {
 	t.Parallel()
 	const periods = 9
 	// run returns both sides' Info and how many own summaries the payer
 	// sent again (resendAheadLocked; the first send is not counted).
+	var lateSaid atomic.Int64
 	run := func(t *testing.T, lag, peerLag uint64) (Info, Info, int) {
 		r := newRig(t, nil)
 		r.qcfg.Policy.SettleDelay = 30 * time.Second
@@ -262,14 +268,25 @@ func TestLaggedEdgeRecord(t *testing.T) {
 		r.clock.Set(pe.Add(p + 3*time.Second))
 		r.step()
 		r.step()
+		if lag == 0 {
+			for _, e := range r.payee().Events() {
+				if e.Kind == "late_record" {
+					lateSaid.Add(1)
+				}
+			}
+		}
 		return r.payer.Info(), r.payee().Info(), int(resends.Load())
 	}
 
 	t.Run("no lag: one period behind", func(t *testing.T) {
 		t.Parallel()
 		pi, qi, _ := run(t, 0, 0)
-		if qi.Flagged != periods || qi.Disputes != periods/3 {
-			t.Fatalf("expected the one-period lag to flag every period and dispute every third: payer %+v payee %+v", pi, qi)
+		if qi.Flagged != 1 || qi.Disputes != 0 || pi.Flagged != 1 || pi.Disputes != 0 {
+			t.Fatalf("expected the one-period lag to flag the first period only: payer flagged %v disputes %d, payee flagged %v disputes %d",
+				pi.FlaggedN, pi.Disputes, qi.FlaggedN, qi.Disputes)
+		}
+		if got := lateSaid.Load(); got < periods-1 {
+			t.Fatalf("payee said %d late records, want one per period from 2", got)
 		}
 	})
 

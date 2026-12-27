@@ -162,8 +162,8 @@ type Policy struct {
 	// once the record is in (Reached). A period waits this many periods plus
 	// SettleDelay for its own record; with the record in, it closes at its
 	// end plus Grace. Without the lag a lagged record always lands after
-	// its period closed, is booked into the next, and every period then
-	// differs from the peer's by one period's use. At most
+	// its period closed, is booked into the next (said: late_record), and
+	// the payee's cumulative trails the peer's by one period's use. At most
 	// MaxMeterLagPeriods. 0: the source ships at the period's end.
 	MeterLagPeriods uint64
 	// PeerLagPeriods is the peer's MeterLagPeriods: its summary for a
@@ -367,6 +367,13 @@ type Station struct {
 	conn *lane.Conn // where this station sends
 	// attachedAt is when conn was attached (payeeOverdueLocked).
 	attachedAt time.Time
+	// linkUp is the link's up-time summed over its connections, as sampled
+	// by linkUpLocked at upAt; dueN is the period whose payee summary was
+	// last found due and dueUp linkUp then (payeeOverdueLocked, R316).
+	linkUp time.Duration
+	upAt   time.Time
+	dueN   uint64
+	dueUp  time.Duration
 	// peerDeltas holds the payee's volume by key of the last
 	// summary.OffWindow reconciled periods (payer, AwaitPayeeOff), derived
 	// from its signed cumulatives (payeeVolumes): what an off mark arriving
@@ -1326,11 +1333,21 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 func (s *Station) Ingest(r meter.Reading) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	late := s.m.Stats().Late
 	ok, err := s.m.Ingest(r)
 	if err != nil {
 		return false, err
 	}
 	s.journal(op{K: opIngest, Read: readingRecOf(r)})
+	if s.m.Stats().Late > late {
+		// Its use is billed one period late. Steady late records mean the
+		// period closes before the meter's record is in: a gap the
+		// reconciliation flags only once (the payer then counts more).
+		if raw, ok := summary.PeriodOf(s.c, r.PeriodEnd); ok {
+			s.logOnceLocked("late record", "late_record",
+				"a meter record of period %d came after the period closed and is booked into period %d: if this repeats, raise -meter-lag or -settle-delay", raw, s.m.Closed()+1)
+		}
+	}
 	if s.m.Stats().KeysRefused > 0 {
 		// The meter tracks as many flows as a summary can carry, over the
 		// channel's life. Use on a flow past that is not metered on this
@@ -1565,11 +1582,44 @@ const payerMaxAhead = summary.OffWindow
 // due (peerDueLocked, the payee's lag and settle delay included) on a link
 // up for at least peerLagSlack (a payee resends its summaries on a new
 // link), or when holding longer would refuse readings (payerMaxAhead).
+//
+// On a link that flaps faster than peerLagSlack no one connection lasts
+// that long: the summary is then overdue once the link has been up that
+// long in all since it fell due (R316), so the close does not wait for the
+// read-ahead bound.
 func (s *Station) payeeOverdueLocked(n uint64) bool {
 	if cur, ok := summary.PeriodOf(s.c, s.now()); ok && cur+1 >= n+payerMaxAhead {
 		return true
 	}
-	return s.connectedLocked() && !s.now().Before(s.attachedAt.Add(peerLagSlack)) && s.peerDueLocked(n)
+	up := s.linkUpLocked()
+	if !s.peerDueLocked(n) {
+		return false
+	}
+	if s.dueN != n {
+		s.dueN, s.dueUp = n, up
+	}
+	if s.connectedLocked() && !s.now().Before(s.attachedAt.Add(peerLagSlack)) {
+		return true
+	}
+	return up-s.dueUp >= peerLagSlack
+}
+
+// linkUpLocked is the link's summed up-time: each call adds the time since
+// the last one, or since the live connection attached when that is later
+// (a connection that died between calls adds nothing for that stretch).
+func (s *Station) linkUpLocked() time.Duration {
+	now := s.now()
+	if s.connectedLocked() && !s.upAt.IsZero() {
+		from := s.upAt
+		if s.attachedAt.After(from) {
+			from = s.attachedAt
+		}
+		if d := now.Sub(from); d > 0 {
+			s.linkUp += d
+		}
+	}
+	s.upAt = now
+	return s.linkUp
 }
 
 // payeeAdjustLocked is, for a payer awaiting the payee's off marks, what
