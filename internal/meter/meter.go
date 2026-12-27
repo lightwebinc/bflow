@@ -66,7 +66,8 @@ type Reading struct {
 	// Off says the source's record for the period puts Subject off this
 	// channel (the 1BSV edge's record carries no stamp, or another
 	// channel's): it carries no leaves, marks the period's source as
-	// reported (Reached) and marks Subject off for it (OffChannel).
+	// reported (Reached) and marks Subject off for the periods it covers
+	// (OffMarks), a period already closed included.
 	Off bool
 }
 
@@ -176,10 +177,18 @@ type Meter struct {
 	// reading wholly in a later period does not mark an earlier one (R290).
 	// Pruned on Close; bounded by maxAhead.
 	reached map[uint64]struct{}
-	// off holds, per open period, the subjects an Off reading marked off
-	// this channel. Pruned on Close; bounded by maxAhead.
+	// off holds, per period, the subjects an Off reading marked off this
+	// channel, for the last summary.OffWindow closed periods and the open
+	// ones. Pruned on Close.
 	off map[uint64]map[string]bool
-	now func() time.Time
+	// hist holds, per closed period of the last summary.OffWindow, what
+	// Close folded into each key's channel-local cumulative (nonzero only):
+	// what a late off mark takes back (Adjust).
+	hist map[uint64]map[string][]uint64
+	// applied holds the off marks a payer has applied, per period of the
+	// last summary.OffWindow closed ones and the open one.
+	applied map[uint64]map[string]bool
+	now     func() time.Time
 }
 
 // New returns a Meter for c.
@@ -359,14 +368,27 @@ func (m *Meter) markReached(r Reading, raw uint64) {
 	}
 }
 
-// markOff marks r.Subject off the channel in every open period r covers
-// (as markReached counts covering), raw being r's period.
+// markOff marks r.Subject off the channel in every period r covers (as
+// markReached counts covering: the period's end inside r, so a record never
+// marks the period before it), a closed one of the last summary.OffWindow
+// included: a late Off record still marks its own period.
 func (m *Meter) markOff(r Reading, raw uint64) {
-	lo := raw
+	lo := uint64(1)
 	if q, ok := summary.PeriodOf(m.c, r.PeriodStart); ok {
 		lo = q
 	}
-	for q := max(lo, m.closed+1); q <= raw; q++ {
+	end := r.PeriodEnd
+	if lim := m.now().Add(m.c.Period()); end.After(lim) {
+		end = lim
+	}
+	if m.closed >= summary.OffWindow {
+		lo = max(lo, m.closed-summary.OffWindow+1)
+	}
+	for q := lo; q <= raw; q++ {
+		_, pe, err := summary.PeriodBounds(m.c, q)
+		if err != nil || pe.After(end) || !r.PeriodStart.Before(pe) {
+			continue
+		}
 		if m.off == nil {
 			m.off = map[uint64]map[string]bool{}
 		}
@@ -377,51 +399,110 @@ func (m *Meter) markOff(r Reading, raw uint64) {
 	}
 }
 
-// OffChannel lists, sorted, the subjects an Off reading marked off the
-// channel in period n that no reading of the channel touched there: the
-// source says they were off it the whole period. Call it before Close(n).
-func (m *Meter) OffChannel(n uint64) []string {
+// OffMarks lists the off marks of periods n-summary.OffWindow+1 through n,
+// sorted by period then subject, the newest summary.MaxOffMarks of them: a
+// payee's summary of period n repeats them all, so a mark that missed the
+// payer's close of its period still reaches it. A subject a channel reading
+// also touched in the period is listed too: the payer then caps its own
+// volume of the period at the payee's leaves for it.
+func (m *Meter) OffMarks(n uint64) []summary.OffMark {
+	var out []summary.OffMark
+	for q, subs := range m.off {
+		if q > n || q+summary.OffWindow <= n {
+			continue
+		}
+		for s := range subs {
+			out = append(out, summary.OffMark{Period: q, Subject: s})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Period != out[j].Period {
+			return out[i].Period < out[j].Period
+		}
+		return out[i].Subject < out[j].Subject
+	})
+	if len(out) > summary.MaxOffMarks {
+		out = out[len(out)-summary.MaxOffMarks:]
+	}
+	return out
+}
+
+// SubjectKeys lists, sorted, the keys of subject the meter holds.
+func (m *Meter) SubjectKeys(subject string) []string {
 	var out []string
-	for subj := range m.off[n] {
-		if !m.touchedSubject(n, subj) {
-			out = append(out, subj)
+	for k, st := range m.keys {
+		if st.tmpl != nil && st.tmpl.Subject() == subject {
+			out = append(out, k)
 		}
 	}
 	sort.Strings(out)
 	return out
 }
 
-func (m *Meter) touchedSubject(n uint64, subj string) bool {
-	for _, st := range m.keys {
-		if st.tmpl == nil || st.tmpl.Subject() != subj {
-			continue
+// PeriodAdds is what period q adds to key: the pending volume of the open
+// period (q = Closed()+1), or what Close folded in for a closed one of the
+// last summary.OffWindow (nil if none).
+func (m *Meter) PeriodAdds(q uint64, key string) []uint64 {
+	if q == m.closed+1 {
+		if st := m.keys[key]; st != nil {
+			return append([]uint64(nil), st.pending[q]...)
 		}
-		if st.touched[n] {
-			return true
-		}
+		return nil
 	}
-	return false
+	return append([]uint64(nil), m.hist[q][key]...)
 }
 
-// Drop discards what period n holds for the keys of subjects, before
-// Close(n): the payee marked them off the channel for n, so this side's
-// volume for them there is not the channel's. The source cumulatives keep
-// their marks, so the next reading adds only its own period.
-func (m *Meter) Drop(n uint64, subjects []string) {
-	if len(subjects) == 0 || n != m.closed+1 {
-		return
+// Adjust takes sub back from what period q added to key: from the open
+// period's pending volume (q = Closed()+1), or, for a closed period of the
+// last summary.OffWindow, from the key's channel-local cumulative at the
+// next close (it never takes more than q added). A payer applies a payee's
+// off mark this way.
+func (m *Meter) Adjust(q uint64, key string, sub []uint64) error {
+	st := m.keys[key]
+	if st == nil || len(sub) != len(st.local) {
+		return fmt.Errorf("%w: adjust of an unknown key", ErrReading)
 	}
-	drop := map[string]bool{}
-	for _, s := range subjects {
-		drop[s] = true
+	var from []uint64
+	if q == m.closed+1 {
+		from = st.pending[q]
+	} else {
+		from = m.hist[q][key]
 	}
-	for _, st := range m.keys {
-		if st.tmpl != nil && drop[st.tmpl.Subject()] {
-			delete(st.pending, n)
-			delete(st.touched, n)
+	if from == nil {
+		return fmt.Errorf("%w: period %d added nothing to the key", ErrReading, q)
+	}
+	for i := range sub {
+		if sub[i] > from[i] {
+			return fmt.Errorf("%w: adjust above what period %d added", ErrReading, q)
 		}
 	}
+	for i := range sub {
+		from[i] -= sub[i]
+		if q != m.closed+1 {
+			st.local[i] -= sub[i]
+			st.emitted[i] -= sub[i]
+		}
+	}
+	if q != m.closed+1 {
+		st.touched[m.closed+1] = true // the lowered cumulative is sent at the next close
+	}
+	return nil
 }
+
+// MarkApplied records that the off mark of subject for period q was
+// applied; Applied reports it.
+func (m *Meter) MarkApplied(q uint64, subject string) {
+	if m.applied == nil {
+		m.applied = map[uint64]map[string]bool{}
+	}
+	if m.applied[q] == nil {
+		m.applied[q] = map[string]bool{}
+	}
+	m.applied[q][subject] = true
+}
+
+// Applied reports whether the off mark of subject for period q was applied.
+func (m *Meter) Applied(q uint64, subject string) bool { return m.applied[q][subject] }
 
 func (m *Meter) sample(r Reading, s Sample, n uint64, inChannel bool) (bool, error) {
 	l := s.Leaf
@@ -573,6 +654,22 @@ func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
 				}
 			}
 			delete(st.pending, q)
+			if !allZero(add) {
+				if m.hist == nil {
+					m.hist = map[uint64]map[string][]uint64{}
+				}
+				if m.hist[n] == nil {
+					m.hist[n] = map[string][]uint64{}
+				}
+				h := m.hist[n][k]
+				if h == nil {
+					h = make([]uint64, len(add))
+				}
+				for i := range add {
+					h[i] += add[i]
+				}
+				m.hist[n][k] = h
+			}
 		}
 		touched := false
 		for q := range st.touched {
@@ -602,8 +699,18 @@ func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
 		}
 	}
 	for q := range m.off {
-		if q <= n {
+		if q+summary.OffWindow <= n {
 			delete(m.off, q)
+		}
+	}
+	for q := range m.applied {
+		if q+summary.OffWindow <= n {
+			delete(m.applied, q)
+		}
+	}
+	for q := range m.hist {
+		if q+summary.OffWindow <= n {
+			delete(m.hist, q)
 		}
 	}
 	m.closed = n
@@ -646,6 +753,15 @@ func (m *Meter) units(pending bool) map[string]uint64 {
 		}
 	}
 	return out
+}
+
+func allZero(xs []uint64) bool {
+	for _, x := range xs {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func satAdd(a, b uint64) uint64 {

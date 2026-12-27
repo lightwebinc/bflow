@@ -81,9 +81,11 @@ type op struct {
 	X    string          `json:"x,omitempty"`
 	Open *openRec        `json:"open,omitempty"`
 	Read *readingRec     `json:"read,omitempty"`
-	// Off is what an opMeterClose dropped first (meter Drop): the subjects
-	// the payee's summary marked off the channel for the period.
-	Off []string `json:"off,omitempty"`
+	// Adj and Marks are what an opMeterClose applied first: volume taken
+	// back per key and period, and the payee's off marks applied (payer,
+	// AwaitPayeeOff).
+	Adj   []adjRec  `json:"adj,omitempty"`
+	Marks []markRec `json:"marks,omitempty"`
 	// P is what the chain answered while a funding or settlement proof was
 	// SPV-verified live (opFunded, opMarkFunded, opLegSettled): restore
 	// replays the check against these answers, not the chain, so a station
@@ -340,6 +342,19 @@ func (r *openRec) params() (channel.OpenParams, error) {
 		o.ChangeLock = &s
 	}
 	return o, nil
+}
+
+// adjRec is volume a payer took back from what period Q added to a key.
+type adjRec struct {
+	Q   uint64   `json:"q"`
+	Key string   `json:"key"`
+	Sub []uint64 `json:"sub"`
+}
+
+// markRec is one payee off mark a payer applied.
+type markRec struct {
+	Q uint64 `json:"q"`
+	S string `json:"s"`
 }
 
 type sampleRec struct {

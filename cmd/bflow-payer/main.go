@@ -69,6 +69,7 @@ func run(args []string) int {
 	reanchor := fs.Bool("reanchor", false, "settle by cooperative re-anchor: when the payee asks to settle, the rest of the leg's deposit becomes the next leg in the settlement itself, with no new coin; a re-anchor the payee does not take falls back to a newly funded leg")
 	reanchorCap := fs.Uint64("reanchor-cap", station.DefaultReanchorCapPct, "with -reanchor: the most a re-anchor may carry into the next leg, as a percentage of -deposit (1 to 100). What is carried can be held up by a payee that signs the settlement twice; above the cap the leg is settled and a new leg is funded")
 	payeeLag := fs.Int("payee-lag", -1, "whole periods after its end the payee's summary for a period is expected (its -meter-lag): until then an own summary waiting for it holds no commitment and is not sent again. -1: 1 with a usage-tee meter (a 1BSV channel, whose payee reads the edge's lagged records), else 0")
+	payeeSettle := fs.Duration("payee-settle-delay", 30*time.Second, "the payee's -settle-delay: its summary of a period whose record is late comes that much later, so this side waits that much longer for it")
 	closeAfter := fs.Duration("close-after", 0, "close the channel after this long (0: run until interrupted)")
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
 	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast; coinbase: only on the synthetic lab chain (development and tests)")
@@ -155,10 +156,14 @@ func run(args []string) int {
 	// The payer's own receive counter stamps every period; only the payee's
 	// edge records say which periods were off the channel (R312).
 	awaitOff := strings.HasPrefix(*meterSpec, "usage-tee:")
+	if awaitOff && peerLag == 0 {
+		fmt.Fprintln(os.Stderr, "bflow-payer: -payee-lag 0 with a usage-tee meter: the payee's off marks would always come after the close; use 1 or more")
+		return 2
+	}
 	cfg := station.Config{
 		Role: contract.RolePayer, Deriver: d, Schedules: sch, Chain: chain,
 		Wallet: wallet, StatePath: *statePath, Session: *session,
-		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine, Reanchor: *reanchor, ReanchorCapPct: *reanchorCap, PeerLagPeriods: peerLag, AwaitPayeeOff: awaitOff},
+		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine, Reanchor: *reanchor, ReanchorCapPct: *reanchorCap, PeerLagPeriods: peerLag, PeerSettleDelay: *payeeSettle, AwaitPayeeOff: awaitOff},
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
 		},

@@ -111,7 +111,8 @@ refunds, closes.
 | `-close-after` | `0` (never) | close the channel this long after start. A close that is not yet possible (a leg that has just rolled owes nothing yet) is retried every tick. The payer exits `0` once the channel is closed on-chain. A 1BSV channel-mode consumer is opted out first: close only after the boundary the broker returns for the opt-out has passed. A channel closed while its consumer is still in channel mode is served as `dropped`/`closed` by the edge agent, so delivery to the consumer is refused until the opt-out takes effect (up to two periods) |
 | `-accept-counter-schedule` | none | take a counter-proposal that only switches to this rate-schedule ref; repeatable. Without it the payer refuses any counter that changes pricing, segments or enforcement, and never takes one that changes the channel, the parties or the arrangement |
 | `-lab-mine` | `true` | LAB ONLY: as on the payee |
-| `-payee-lag` | `-1` (auto) | whole periods after its end the payee's summary for a period is expected (its `-meter-lag`); until then an own summary waiting for it holds no commitment and is not sent again. `-1`: `1` with a `usage-tee` meter, else `0`. With a `usage-tee` meter the payer also holds each period's close until the payee's summary for it is in, at most until it is due, and drops its own volume of the subjects the payee marks off the channel (`off_channel`): its own counter stamps every period, only the edge's records tell the periods off the channel. A period whose payee summary is overdue closes as on the channel |
+| `-payee-lag` | `-1` (auto) | whole periods after its end the payee's summary for a period is expected (its `-meter-lag`); until then an own summary waiting for it holds no commitment and is not sent again. `-1`: `1` with a `usage-tee` meter, else `0`. With a `usage-tee` meter it must be at least `1` (`0` stops the command), and the payer holds each period's close until the payee's summary for it is in or overdue (this lag, `-payee-settle-delay`, the grace and 5 s, on a link up 5 s), then caps its own volume of each subject the payee marks off the channel (`off_channel`) at the payee's leaves; a mark that comes later is taken back at the next close. Its own counter stamps every period: only the edge's records tell the periods off the channel ([architecture.md](architecture.md)) |
+| `-payee-settle-delay` | `30s` | the payee's `-settle-delay`: its summary of a period whose record is late comes that much later, so the payer waits that much longer for it before taking the summary as overdue. Under the contract's period |
 | `-settle`, `-chain-view`, `-wallet`, `-wallet-budget`, `-wallet-clear-hold` | none | with `-header-source`: see [A real chain](#a-real-chain) |
 
 Fixed in code (labeled examples, `station.Policy`): settle fee 300,
@@ -491,6 +492,11 @@ by label, the example schedule pinned, a fresh channel id, a 30-day term.
 `bflow-lab` takes no flags; it prints what replaces it and exits 2.
 
 ## Meter specs
+
+**Rollout for a usage tee (R312).** The edge runs the listener's first
+release after v0.50.0 (channel-local totals and `channel_series`) before
+any bflow reads its tee. Then upgrade payers before payees: a payee's
+`METER_SUMMARY` may carry `off_channel`, which an older payer refuses.
 
 `-meter` selects the adapter a daemon reads its own meter from. The adapter
 must match the contract's `leaf_schema`.

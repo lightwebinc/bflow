@@ -646,10 +646,12 @@ func TestUsageTeeChannelIngress(t *testing.T) {
 	}
 }
 
-// TestMeterOffChannel: an Off reading marks its subject off for the period
-// unless a reading of the channel touched the subject there, and Drop
-// takes a period's volume of a subject out before it closes while the
-// source marks move on.
+// TestMeterOffChannel: an Off reading marks its subject for the period
+// whose end it covers, never the period before it (R312 review finding 2),
+// a late one marks its own closed period, OffMarks repeats the window, and
+// Adjust takes volume back from the open period or, for a closed one, from
+// the channel-local cumulative at the next close, never more than the period
+// added.
 func TestMeterOffChannel(t *testing.T) {
 	ch := usageContract().ChannelID
 	at := func(i int) string { return fmt.Sprintf("2026-09-28T00:%02d:00Z", i) }
@@ -657,45 +659,89 @@ func TestMeterOffChannel(t *testing.T) {
 		teeRec(1, ch, 1, 10, at(0), at(1)),
 		teeRec(2, "", 1, 1010, at(1), at(2)),
 		teeRec(3, ch, 1, 20, at(2), at(3)),
+		teeRec(4, ch, 1, 30, at(3), at(4)),
 	)
 	rs, err := tee.Poll(context.Background())
-	if err != nil || len(rs) != 3 || !rs[1].Off {
+	if err != nil || len(rs) != 4 || !rs[1].Off {
 		t.Fatalf("%v %v", recIDs(rs), err)
 	}
 	m, _ := New(Config{Contract: usageContract(), MaxAhead: 16})
-	for _, r := range rs {
+	n1, _ := summary.PeriodOf(m.c, rs[0].PeriodEnd)
+	sub := "cu_lab000000001"
+	for _, r := range rs[:2] {
 		if _, err := m.Ingest(r); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// A stray Off reading for period 3, which the channel touched.
-	off3 := rs[1]
-	off3.RecordID, off3.PeriodStart, off3.PeriodEnd = "stray", rs[2].PeriodStart, rs[2].PeriodEnd
-	if _, err := m.Ingest(off3); err != nil {
-		t.Fatal(err)
+	// The free record of period n1+1 marks n1+1 only, not n1 (its start is
+	// n1's end).
+	if got := m.OffMarks(n1 + 1); len(got) != 1 || got[0] != (summary.OffMark{Period: n1 + 1, Subject: sub}) || !m.Reached(n1+1) {
+		t.Fatalf("marks %v", got)
 	}
-	n1, _ := summary.PeriodOf(m.c, rs[0].PeriodEnd)
-	if got := m.OffChannel(n1 + 1); len(got) != 1 || got[0] != "cu_lab000000001" || !m.Reached(n1+1) {
-		t.Fatalf("period 2 off %v", got)
+	if got := m.OffMarks(n1); len(got) != 0 {
+		t.Fatalf("period %d marked: %v", n1, got)
 	}
-	if got := m.OffChannel(n1 + 2); len(got) != 0 {
-		t.Fatalf("period 3 off %v", got)
+	for _, r := range rs[2:] {
+		if _, err := m.Ingest(r); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if m.Stats().OffMarked != 2 {
-		t.Fatalf("stats %+v", m.Stats())
-	}
-	// Drop period 3's volume of the subject: it closes with period 1's only,
-	// and a later reading adds just its own period.
-	for q := uint64(1); q <= n1+1; q++ {
+	// Close through n1+2; a late Off record for n1+2 still marks n1+2.
+	for q := uint64(1); q <= n1+2; q++ {
 		if _, err := m.Close(q); err != nil {
 			t.Fatal(err)
 		}
 	}
-	m.Drop(n1+2, []string{"cu_lab000000001"})
-	if _, err := m.Close(n1 + 2); err != nil {
+	late := rs[1]
+	late.RecordID, late.PeriodStart, late.PeriodEnd = "late", rs[2].PeriodStart, rs[2].PeriodEnd
+	if _, err := m.Ingest(late); err != nil {
 		t.Fatal(err)
 	}
-	if got := m.ClosedUnits()["egress.bytes"]; got != 10 {
-		t.Fatalf("after drop %d", got)
+	want := []summary.OffMark{{Period: n1 + 1, Subject: sub}, {Period: n1 + 2, Subject: sub}}
+	if got := m.OffMarks(n1 + 3); !reflect.DeepEqual(got, want) {
+		t.Fatalf("marks %v, want %v", got, want)
+	}
+	if got := m.OffMarks(n1 + 1 + summary.OffWindow); !reflect.DeepEqual(got, want[1:]) {
+		t.Fatalf("window: %v", got)
+	}
+	keys := m.SubjectKeys(sub)
+	var all string
+	for _, k := range keys {
+		if strings.Contains(k, `"all"`) && strings.Contains(k, "egress") {
+			all = k
+		}
+	}
+	if all == "" {
+		t.Fatalf("keys %q", keys)
+	}
+	// n1+2 added 10 bytes; taking back more is refused, 10 is not.
+	added := m.PeriodAdds(n1+2, all)
+	if added == nil || added[0] != 10 {
+		t.Fatalf("n1+2 added %v", added)
+	}
+	over := append([]uint64(nil), added...)
+	over[0]++
+	if err := m.Adjust(n1+2, all, over); err == nil {
+		t.Fatal("adjust above what the period added")
+	}
+	if err := m.Adjust(n1+2, all, added); err != nil {
+		t.Fatal(err)
+	}
+	// The open period n1+3 holds 10 bytes: take back 4 of them.
+	open := m.PeriodAdds(n1+3, all)
+	take := make([]uint64, len(open))
+	take[0] = 4
+	if err := m.Adjust(n1+3, all, take); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Close(n1 + 3); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.ClosedUnits()["egress.bytes"]; got != 10+0+0+6 {
+		t.Fatalf("after adjust %d", got)
+	}
+	m.MarkApplied(n1+2, sub)
+	if !m.Applied(n1+2, sub) || m.Applied(n1+1, sub) {
+		t.Fatal("applied marks")
 	}
 }

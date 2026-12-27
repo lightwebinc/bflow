@@ -247,16 +247,41 @@ same fields.
 
 An unstamped or other-channel record is not billed; it becomes an off
 reading (`Reading.Off`) that marks its subject off the channel for the
-period. The payee's `METER_SUMMARY` lists those subjects in `off_channel`
-(a subject a channel reading touched in the period is never listed). The
-payer's own counter (`rxmeter`) cannot tell such a period from a channel
+period whose end it covers (never the period before it), a period the
+payee already closed included. Every payee `METER_SUMMARY` lists the marks
+of its period and the 63 before it in `off_channel`, as (period, subject)
+pairs, so a mark that missed the payer's close still reaches it. The
+payer's own counter (`rxmeter`) cannot tell an off period from a channel
 one, so a payer on a usage tee (`Policy.AwaitPayeeOff`, set by `bflow-payer`
-for `-meter usage-tee:`) holds each period's close until the payee's summary
-for it is in, at most until it is due (`-payee-lag`), and drops its own
-volume of the listed subjects for that period first. The drop is
-journalled with the close and replays exactly. A period whose payee summary
-is overdue closes as on the channel. `off_channel` can only lower what the
-payee is paid, so the payer takes it unchecked.
+for `-meter usage-tee:`) applies each mark once: it caps what it counted
+for the subject in that period at the payee's leaves for it (none: it takes
+the whole period back). For the open period it takes the volume out before
+closing; for a closed one it lowers the channel-local cumulative at its
+next close, from the volume it journalled per period. Every adjustment is
+journalled with the close and replays exactly. `off_channel` can only lower
+what the payee is paid, so the payer takes it unchecked; a mark with leaves
+for the subject is a period partly off the channel (a listener restart
+inside it), not a contradiction.
+
+So that the common path needs no correction, the payer holds each period's
+close until the payee's summary for it is in, or until it is overdue: the
+payee's lag (`-payee-lag`, at least 1 with a usage tee) and settle delay
+(`-payee-settle-delay`) past the period's end, plus the grace and 5 s, on a
+link up for at least 5 s (a payee resends its summaries on a new link). It
+holds at most 64 periods, the readings it takes ahead of its open period.
+A mark that still arrives after its period closed flags the periods the
+payer closed before it came (one, with the waits above) and is then taken
+back; three such periods in a row would raise a dispute.
+
+Known residuals: a payee away for more than 64 periods, or a mark more than
+63 periods late, is not applied; a period partly off the channel whose
+payee leaves also carry a late channel record of an earlier period is
+capped at those leaves.
+
+**Rollout.** The `off_channel` field is new in a signed message: a receiver
+that predates it refuses a summary carrying it. Upgrade payers first, then
+payees; the edge needs the listener's first release after v0.50.0 (channel
+totals and `channel_series`) before either reads a usage tee.
 
 A period closes at its end plus a grace (default 2 s), once the meter holds
 an accepted reading covering the period's end (starting before it and
