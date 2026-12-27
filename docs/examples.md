@@ -90,14 +90,14 @@ mkdir -p state
 bin/bflow-sim chain 2> state/chain.log &
 
 # The payee: lane on 127.0.0.1:9600, feed and tee on 127.0.0.1:9601.
-bin/bflow-payee -lab-key payee -state-dir state/payee -meter flow5:link-a-b:7 \
+bin/bflow-payee -lab-key payee -state-dir state/payee -meter flow5:link-a-b:7 -settle-delay 2s \
     -feed-file state/funded.json -escalations state/escalations.jsonl 2> state/payee.log &
 
 # A proposal with 5-second periods, effective in 15 seconds; start the payer
 # within that time.
 bin/bflow-sim contract -schema flow5-v1 -subject link-a-b -interval 5 -in 15s > state/proposal.json
 bin/bflow-payer -lab-key payer -contract state/proposal.json -state state/payer.json \
-    -meter flow5:link-a-b:7 -close-after 45s 2> state/payer.log &
+    -meter flow5:link-a-b:7 -payee-settle-delay 2s -close-after 45s 2> state/payer.log &
 
 # The verify-only agent: the channel id from the proposal, the payee's
 # identity key from its start line; its feed on 127.0.0.1:9602.
@@ -106,6 +106,12 @@ PAYEE_KEY=$(sed -n 's/.*identity \([0-9a-f]*\),.*/\1/p' state/payee.log)
 bin/bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" -chain 127.0.0.1:18332 \
     -meter flow5:link-a-b:7 -feed-file state/agent-funded.json 2> state/agent.log &
 ```
+
+`-settle-delay` and `-payee-settle-delay` are how long each side waits for
+a late meter record. Both must be under the contract's period, and their
+default (30 s) is not under the 5 seconds of this walkthrough: without
+them the payer stops with `peer settle delay 30s must be at least 0 and
+under the contract's period 5s`.
 
 `-channel` repeats: an edge with several channel consumers runs one agent
 with one `-channel` per channel, and its one feed lists them all. `-meter`
@@ -122,22 +128,26 @@ grep -E " settlement | close " state/payee.log
 ```
 
 ```text
-... payee 73a2b069 settlement           leg 1 settled by seq 1 (leg_roll): 7500 sat to the payee key, txid 51f9788e...
-... payee 73a2b069 settlement           leg 2 settled by seq 5 (leg_roll): 10325 sat to the payee key, txid 545df146...
-... payee 73a2b069 close                channel closed: seq 0xFFFFFFFF paid 2435 sat to the close key, txid b62776ff...
+... payee 51e92203 settlement           leg 1 settled by seq 1 (leg_roll): 10000 sat to the payee key, txid 0a331a90...
+... payee 51e92203 settlement           leg 2 settled by seq 5 (leg_roll): 10260 sat to the payee key, txid 79fc4c0c...
+... payee 51e92203 close                channel closed: seq 0xFFFFFFFF paid 21 sat to the close key, txid 5545d6c6...
 ```
 
 The close pays the payee's derived `"<channel_id> close"` key, never a
-reused output.
+reused output. It pays the settled floor. Here nothing was owed above what
+the last roll had already paid, so the close pays only the 21 satoshis of
+its token, and what the payer had prepaid beyond the settled floor comes
+back to it in a credit refund, which the payer verifies on chain before it
+takes the leg as settled.
 
 ```sh
 tail -4 state/payer.log
 ```
 
 ```text
-... payer 73a2b069 close                close commitment signed: cumulative 20260 over period 5 (payer_close)
-... payer 73a2b069 settlement_verified  leg 3 settled by seq 4294967295, txid b62776ff...: SPV verified to depth 1
-... payer 73a2b069 close                channel closed on-chain
+... payer 51e92203 credit_returned      leg 3: the payee returned 8285 sat of unused prepaid credit with seq 4294967295, txid 17868551..., to the payer's "51e92203... credit-refund 3" key: SPV verified to depth 1
+... payer 51e92203 settlement_verified  leg 3 settled by seq 4294967295, txid 5545d6c6...: SPV verified to depth 1
+... payer 51e92203 close                channel closed on-chain
 bflow-payer: channel closed
 ```
 
@@ -172,7 +182,7 @@ curl -s http://127.0.0.1:9601/v1/funded
 ```
 
 ```json
-{"credit_window_ms":5000,"generated_at":"2026-09-29T16:47:08Z","payers":{"02540319...":{"channels":["4e501267..."],"gate":"funded","since":"2026-09-29T16:46:36Z","state":"funded"}},"publishers":{},"subjects":{"link-a-b":{"since":"2026-09-29T16:46:36Z","state":"funded"}},"throttle":{"bytes_per_second":8333,"packets_per_second":10},"v":1}
+{"channels":{"51e92203...":{"gate":"funded","interval_sec":5,"payer":"02540319...","schema":"flow5-v1","since":"2026-12-27T19:44:52Z","stale_windows":1,"state":"funded","subjects":["link-a-b"]}},"credit_window_ms":5000,"generated_at":"2026-12-27T19:45:29Z","payers":{"02540319...":{"channels":["51e92203..."],"gate":"funded","since":"2026-12-27T19:44:52Z","state":"funded"}},"publishers":{},"subjects":{"link-a-b":{"since":"2026-12-27T19:44:52Z","state":"funded"}},"throttle":{"bytes_per_second":8333,"packets_per_second":10},"v":1}
 ```
 
 One payer, with the predicate's inputs per channel:
@@ -183,7 +193,7 @@ curl -s "http://127.0.0.1:9601/v1/funded?payer=$PAYER_KEY"
 ```
 
 ```json
-{"action":"funded","channels":[{"action":"funded","channel_id":"4e501267...","escalated":false,"inputs":{"best_sat":15543,"lookahead_sat":2722,"owed_sat":7304,"summaries":["a4df7b2a...","d621eeae..."]},"payer":"02540319...","reason":"funded","schema":"flow5-v1","since":"2026-09-29T16:46:36Z","stale":false,"state":"funded","subjects":["link-a-b"],"under_capped":false}],"credit_window_ms":5000,"gate":"funded","generated_at":"2026-09-29T16:47:08Z","payer":"02540319...","since":"2026-09-29T16:46:36Z","v":1}
+{"action":"funded","channels":[{"action":"funded","channel_id":"51e92203...","escalated":false,"inputs":{"best_sat":17825,"lookahead_sat":2722,"owed_sat":9564,"summaries":["916b0bc7...","f988b0fd..."]},"payer":"02540319...","reason":"funded","schema":"flow5-v1","since":"2026-12-27T19:44:52Z","stale":false,"state":"funded","subjects":["link-a-b"],"under_capped":false}],"credit_window_ms":5000,"gate":"funded","generated_at":"2026-12-27T19:45:29Z","payer":"02540319...","since":"2026-12-27T19:44:52Z","v":1}
 ```
 
 One subject, from the agent (which reached the same state from public keys
@@ -194,7 +204,7 @@ curl -s "http://127.0.0.1:9602/v1/funded?subject=link-a-b"
 ```
 
 ```json
-{"since":"2026-09-29T16:46:39Z","state":"funded","subject":"link-a-b"}
+{"since":"2026-12-27T19:44:53Z","state":"funded","subject":"link-a-b"}
 ```
 
 A key the strict gate refuses is `400`; an unknown payer or subject is
@@ -352,9 +362,9 @@ mkdir -p state/ctr
 RUN="docker run -d --network container:bflow-chain --user $(id -u):$(id -g) -v $PWD/state/ctr:/work -w /work"
 
 docker run -d --name bflow-chain bflow:dev bflow-sim chain
-$RUN --name bflow-payee bflow:dev bflow-payee -lab-key payee -state-dir payee -meter flow5:link-a-b:7 -feed-file funded.json
+$RUN --name bflow-payee bflow:dev bflow-payee -lab-key payee -state-dir payee -meter flow5:link-a-b:7 -settle-delay 2s -feed-file funded.json
 docker run --rm bflow:dev bflow-sim contract -schema flow5-v1 -subject link-a-b -interval 5 -in 15s > state/ctr/proposal.json
-$RUN --name bflow-payer bflow:dev bflow-payer -lab-key payer -contract proposal.json -state payer.json -meter flow5:link-a-b:7 -close-after 45s
+$RUN --name bflow-payer bflow:dev bflow-payer -lab-key payer -contract proposal.json -state payer.json -meter flow5:link-a-b:7 -payee-settle-delay 2s -close-after 45s
 
 CHANNEL=$(sed -n 's/.*"channel_id":"\([0-9a-f]*\)".*/\1/p' state/ctr/proposal.json)
 PAYEE_KEY=$(docker logs bflow-payee 2>&1 | sed -n 's/.*identity \([0-9a-f]*\),.*/\1/p')
@@ -369,8 +379,8 @@ docker rm bflow-agent bflow-payer bflow-payee bflow-chain
 ```
 
 ```text
-... payer b92da57b settlement_verified  leg 3 settled by seq 4294967295, txid c2c80472...: SPV verified to depth 1
-... payer b92da57b close                channel closed on-chain
+... payer c46858b5 settlement_verified  leg 3 settled by seq 4294967295, txid 688de297...: SPV verified to depth 1
+... payer c46858b5 close                channel closed on-chain
 bflow-payer: channel closed
 ```
 
@@ -403,7 +413,7 @@ REAL="-header-source http://127.0.0.1:8090 -regtest -settle arcade:http://192.0.
 
 # The payee. No -chain and no mining: it waits for the chain's own blocks.
 bin/bflow-payee -lab-key payee -state-dir state/real/payee -feed-file state/real/funded.json \
-    $REAL 2> state/real/payee.log &
+    -settle-delay 2s $REAL 2> state/real/payee.log &
 
 # A proposal with a 1,000 sat prepay cap, so that a 6,000 sat deposit is
 # enough (LABELED EXAMPLE values). The payer meters nothing: it only pays.
@@ -412,7 +422,7 @@ bin/bflow-sim contract -interval 5 -in 15s | sed 's/"prepay_cap_sat":10000/"prep
 # The payer: the wallet funds leg 1, within a budget of exactly one leg
 # (deposit 6,000 + funding fee 100 + 1,000).
 bin/bflow-payer -lab-key payer -contract state/real/proposal.json -state state/real/payer.json \
-    -deposit 6000 -close-after 100s $REAL \
+    -deposit 6000 -payee-settle-delay 2s -close-after 100s $REAL \
     -wallet json+http://127.0.0.1:3321 -wallet-budget 7100 2> state/real/payer.log &
 
 # The verify-only agent reads the chain tip from the same header source.
@@ -505,11 +515,11 @@ leg, and the channel is audited with no key.
 ```sh
 mkdir -p state/re
 bin/bflow-sim chain 2> state/re/chain.log &
-bin/bflow-payee -lab-key payee -state-dir state/re/payee -meter flow5:link-a-b:7 2> state/re/payee.log &
+bin/bflow-payee -lab-key payee -state-dir state/re/payee -meter flow5:link-a-b:7 -settle-delay 2s 2> state/re/payee.log &
 bin/bflow-sim contract -schema flow5-v1 -subject link-a-b -interval 5 -in 15s > state/re/proposal.json
 bin/bflow-payer -lab-key payer -contract state/re/proposal.json -state state/re/payer.json \
-    -meter flow5:link-a-b:7 -reanchor -reanchor-cap 100 2> state/re/payer.log &
-sleep 67
+    -meter flow5:link-a-b:7 -payee-settle-delay 2s -reanchor -reanchor-cap 100 2> state/re/payer.log &
+sleep 55
 ```
 
 `-reanchor-cap 100` lifts the cap on what a re-anchor may carry on, so that
@@ -528,11 +538,15 @@ grep " reanchor " state/re/payer.log | head -4
 ```
 
 ```text
-... payer d8f20c64 reanchor             leg 1: re-anchor proposed at seq 1 (cumulative 7500)
-... payer d8f20c64 reanchor             leg 1: payee's signature verified, settlement 8ac841f2... completed and held; refund of its output 1 (92200 sat, lock time 1146) sent for counter-signature
-... payer d8f20c64 reanchor             leg 1: the refund of output 1 is held; settlement 8ac841f2... is broadcast from this side before its signature is released
-... payer d8f20c64 reanchor             leg 1: settlement 8ac841f2... taken by the chain and released to the payee; commitments continue on leg 2 at once
+... payer 851426d6 reanchor             leg 1: re-anchor proposed at seq 1: it pays the settled floor (cumulative 21); the credit up to the best, 10000, rides on in the next leg
+... payer 851426d6 reanchor             leg 1: payee's signature verified, settlement ce01460b... completed and held; refund of its output 1 (99679 sat, lock time 1146) sent for counter-signature
+... payer 851426d6 reanchor             leg 1: the refund of output 1 is held; settlement ce01460b... is broadcast from this side before its signature is released
+... payer 851426d6 reanchor             leg 1: settlement ce01460b... taken by the chain and released to the payee; commitments continue on leg 2 at once
 ```
+
+A re-anchor pays the settled floor only. The first one comes before any
+period is reconciled, so it pays the 21 satoshis of its token and the
+prepaid credit rides on in the next leg.
 
 Now the payer vanishes, and the payee daemon is stopped so that the claim
 owns the state file (while the daemon runs, the claim is refused: the
@@ -546,13 +560,13 @@ bin/bflow-claim -lab-key payee -state state/re/payee/$CHANNEL.json -lab-mine 2> 
 ```
 
 ```text
-leg 4 settled by seq 10 (claim): 4875 sat to the payee key, cumulative 28982 sat, txid c89ac373..., block 1006, 1 confirmations
+leg 3 settled by seq 6 (claim): 9892 sat to the payee key, cumulative 21867 sat, txid 45f3098c..., block 1005, 2 confirmations
 ```
 
 Run it again and nothing new is broadcast:
 
 ```text
-no leg is open; the last settlement on file: leg 4 settled by seq 10 (claim): 4875 sat to the payee key, cumulative 28982 sat, txid c89ac373..., block 1006, 1 confirmations
+no leg is open; the last settlement on file: leg 3 settled by seq 6 (claim): 9892 sat to the payee key, cumulative 21867 sat, txid 45f3098c..., block 1005, 2 confirmations
 ```
 
 A payer killed just after a re-anchor has signed no commitment on the new
@@ -562,6 +576,9 @@ leg yet. The claim then says so, and the payer's refund recovers that leg:
 leg 4: no commitment held, nothing is owed on it; the payer's refund recovers its deposit
 ```
 
+(Seen with `sleep 67` in place of `sleep 55` above: the third re-anchor
+was four seconds old.)
+
 The audit reads the payee's state file and the chain, and holds no key:
 
 ```sh
@@ -569,18 +586,20 @@ bin/bflow-audit -state state/re/payee/$CHANNEL.json
 ```
 
 ```text
-channel d8f20c64... (payee state file), contract 1ce50886...
-10 periods rebuilt from the signed summaries (0 flagged), metered floor 23498 sat, prepay cap 10000 sat
-leg 1 seq 1 reanchor   8ac841f2... block 1003 (4 conf): input 100000, paid 7500, next leg 92200, fee 300; cumulative 7500 against 0 metered through period 0
-leg 2 seq 4 reanchor   26ae4ccd... block 1004 (3 conf): input 92200, paid 8043, next leg 83857, fee 300; cumulative 15543 against 7304 metered through period 3
-leg 3 seq 8 reanchor   44a24d71... block 1005 (2 conf): input 83857, paid 8564, next leg 74993, fee 300; cumulative 24107 against 16630 metered through period 7
-leg 4 seq 10 commitment c89ac373... block 1006 (1 conf): input 74993, paid 4875, next leg 0, fee 300; cumulative 28982 against 21323 metered through period 9
-ok: 4 settlements on chain to depth 1 pay 28982 sat, as metered
+channel 851426d6... (payee state file), contract 6809ab66...
+7 periods rebuilt from the signed summaries (0 flagged), metered floor 16630 sat, prepay cap 10000 sat
+leg 1 seq 1 reanchor   ce01460b... block 1003 (4 conf): input 100000, paid 21, next leg 99679, fee 300; cumulative 21 against 0 metered through period 0
+leg 2 seq 5 reanchor   b25f6035... block 1004 (3 conf): input 99679, paid 11954, next leg 87425, fee 300; cumulative 11975 against 11975 metered through period 5
+leg 3 seq 6 commitment 45f3098c... block 1005 (2 conf): input 87425, paid 9892, next leg 0, fee 300; cumulative 21867 against 14412 metered through period 6
+ok: 3 settlements on chain to depth 1 pay 16630 sat, as metered
 ```
 
 Each leg's input is the amount the settlement before it left in output 1.
-The cumulative runs ahead of the metered floor by the prepaid headroom,
-within the prepay cap. A state file with no settlement yet has nothing to
+A re-anchor's cumulative equals the metered floor: it pays the settled
+floor and nothing more. The claim settled the best commitment it held, so
+its cumulative runs ahead of the metered floor by the prepaid headroom,
+within the prepay cap; credit above the floor goes back to the payer
+([protocol.md](protocol.md#prepaid-credit)). A state file with no settlement yet has nothing to
 prove on chain: the command says that nothing was checked and exits `3`.
 It exits `1` when something does not match, for example a state file whose
 recorded amount was edited:
@@ -593,17 +612,19 @@ One usage leaf, proven from the state file and then verified with only the
 contract, the proof and the chain:
 
 ```sh
-bin/bflow-audit -state state/re/payee/$CHANNEL.json -prove 3:egress -out state/re/leaf.json
-bin/bflow-audit -contract state/re/proposal.json -txid 26ae4ccd... -proof state/re/leaf.json
+bin/bflow-audit -state state/re/payee/$CHANNEL.json -prove 5:egress -out state/re/leaf.json
+bin/bflow-audit -contract state/re/proposal.json -txid b25f6035... -proof state/re/leaf.json
 ```
 
 ```text
-leaf proven against the usage root of settlement 26ae4ccd... (seq 4, block 1004, 3 confirmations)
-  usage root 4294ad1f...
-  egress leaf {"bytes_ab":200742,"bytes_ab_cumulative":528454,...,"link":"link-a-b",...,"schema":"flow5-v1",...}
+leaf proven against the usage root of settlement b25f6035... (seq 5, block 1004, 3 confirmations)
+  usage root a17dbf17...
+  egress leaf {"bytes_ab":160698,"bytes_ab_cumulative":907422,...,"link":"link-a-b",...,"schema":"flow5-v1",...}
 ```
 
-Use the full txid of the settlement the audit printed for that period. A
+Prove the period a settlement's audit line names ("through period 5"
+here) and use that settlement's full txid; a leaf of another period does
+not verify against it (`usage root mismatch`). A
 proof whose leaf was altered is refused and the command exits `1`.
 
 ```sh
