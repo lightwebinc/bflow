@@ -781,9 +781,11 @@ func (s *Station) creditCheckLocked(m *channel.LegSettled, gross, base uint64, r
 	if err != nil {
 		return
 	}
-	expect := floor
-	if m.Seq == settle.SeqClose && channel.ZeroOwedClose(settle.SeqClose, gross, base, floor) {
-		expect = min(gross, floor+channel.CloseTokenSat)
+	// Late owed returns (R308) are settled on top of the floor: the payer
+	// has them back already.
+	expect := floor + s.snap.LateSat
+	if m.Seq == settle.SeqClose && channel.ZeroOwedClose(settle.SeqClose, gross, base, expect) {
+		expect = min(gross, expect+channel.CloseTokenSat)
 	}
 	inputs := 1
 	if len(refundBEEF) > 0 {
@@ -1049,14 +1051,16 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	if err != nil {
 		return err
 	}
-	cum, ok := channel.SettledCumulative(li.Base, floor)
+	// Late owed returns (R308) are paid on top of the floor: the payer has
+	// them back already, and the cumulative still counts them.
+	cum, ok := channel.SettledCumulative(li.Base, floor+s.snap.LateSat)
 	if !ok {
 		return fmt.Errorf("%w: leg %d's base %d", ErrNotYet, leg, li.Base)
 	}
 	// Nothing owed above the leg's base: the close still settles
 	// cooperatively, paying the payee the minimal commitment token and the
 	// payer the rest less the settle fee (R277).
-	zero := channel.ZeroOwedClose(settle.SeqClose, cum, li.Base, floor)
+	zero := channel.ZeroOwedClose(settle.SeqClose, cum, li.Base, floor+s.snap.LateSat)
 	if b, err := (&channel.Close{Reason: reason}).Encode(); err == nil {
 		_ = s.sendLocked(channel.TypeClose, b)
 	}

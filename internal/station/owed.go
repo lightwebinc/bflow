@@ -50,8 +50,8 @@ import (
 // past that the return has lapsed (OwedReturn.Lapsed), the next leg opens
 // on the old base, and an operator may write the credit off; the return is
 // still sent. One mined after the payee counter-signed the next leg is late
-// (OwedReturn.Late): the net is not moved, the payee bears it, and
-// CREDIT_RETURNED says so; no credit is kept. Credit owed below dust is
+// (OwedReturn.Late): the net is not moved, it is taken off the next
+// credit due back (Snap.LateSat), and CREDIT_RETURNED says so; no credit is kept. Credit owed below dust is
 // recorded, not returned (DustSat). Only an operator writes owed credit off
 // (WriteOffOwed: UnreturnedSat).
 
@@ -447,7 +447,7 @@ func (s *Station) progressOwedLocked(ctx context.Context, i int, h uint32) bool 
 	}
 	if since := max(o.SentHeight, o.BuiltHeight); !o.Lapsed && h != 0 && since != 0 && h >= since+maxReturnWaitBlocks {
 		o.Lapsed = true
-		s.logLocked("credit_return_lapsed", "leg %d: owed credit return %d (%d sat, txid %s) is not mined %d blocks after it went to the chain: leg %d's CHANNEL_OPEN is no longer deferred for it and the operator may write the credit off; it is still sent, and if mined after leg %d opens the payee bears it", o.Leg, o.N, o.RefundSat, o.Txid, maxReturnWaitBlocks, o.Leg+1, o.Leg+1)
+		s.logLocked("credit_return_lapsed", "leg %d: owed credit return %d (%d sat, txid %s) is not mined %d blocks after it went to the chain: leg %d's CHANNEL_OPEN is no longer deferred for it and the operator may write the credit off; it is still sent, and if mined after leg %d opens it is taken off the next credit due back", o.Leg, o.N, o.RefundSat, o.Txid, maxReturnWaitBlocks, o.Leg+1, o.Leg+1)
 		_ = s.durableLocked()
 	}
 	return false
@@ -589,7 +589,8 @@ func (s *Station) owedRefusedLocked(ctx context.Context, i int, refused *transac
 // tip h: the leg's net moves down by it (journaled), the credit owed is
 // that much less, and CREDIT_RETURNED goes to the payer. A late one (the
 // payee counter-signed the next leg meanwhile, on the old base: it lapsed
-// first) moves no net: the payee bears it, and says so.
+// first) moves no net: it is added to Snap.LateSat, taken off the next
+// credit due back, and CREDIT_RETURNED says so.
 func (s *Station) announceOwedLocked(ctx context.Context, i int, h uint32) {
 	o := &s.snap.Owed[i]
 	if o.Rec < 0 || o.Rec >= len(s.snap.Credits) || h == 0 {
@@ -599,7 +600,8 @@ func (s *Station) announceOwedLocked(ctx context.Context, i int, h uint32) {
 	late := r.Seq != settle.SeqClose && s.carriedLocked(r.Leg, h)
 	if late {
 		o.Late = true
-		s.logLocked("credit_returned_late", "leg %d: owed credit return %d (%d sat, txid %s) was mined after leg %d opened on the old base: the net is not moved, the payee bears it", o.Leg, o.N, o.RefundSat, o.Txid, o.Leg+1)
+		s.snap.LateSat += o.RefundSat
+		s.logLocked("credit_returned_late", "leg %d: owed credit return %d (%d sat, txid %s) was mined after leg %d opened on the old base: the net is not moved; it is taken off the next credit due back", o.Leg, o.N, o.RefundSat, o.Txid, o.Leg+1)
 	} else if !s.moveNetLocked(r, o.RefundSat) {
 		return
 	}
@@ -763,7 +765,8 @@ func (s *Station) creditReturnedLocked(m *channel.CreditReturned) {
 	li := s.snap.Legs[m.Leg]
 	old := li.BaseAfter
 	if m.Late {
-		s.logLocked("credit_returned_late", "leg %d: the payee returned %d sat after leg %d opened on the old base: the net stays (the payee bears it)", m.Leg, m.RefundSat, m.Leg+1)
+		s.snap.LateSat += m.RefundSat
+		s.logLocked("credit_returned_late", "leg %d: the payee returned %d sat after leg %d opened on the old base: the net stays; the payee takes it off the next credit due back", m.Leg, m.RefundSat, m.Leg+1)
 	} else {
 		li.BaseAfter -= min(m.RefundSat, li.BaseAfter)
 	}

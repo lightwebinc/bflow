@@ -235,8 +235,8 @@ func (p *Payer) checkReturnTx(ctx context.Context, txid chainhash.Hash, beef []b
 // next leg while a return of this one is not announced, and the payer signs
 // none on it while a CREDIT_RETURNED waits for the chain). A late return
 // (m.Late: mined only after the payee counter-signed the next leg on the
-// old base) is verified the same way and moves nothing: the payee bears
-// it. The caller keeps each txid once.
+// old base) is verified the same way and moves no net: the payee takes it
+// off the next credit due back (the payer expects that much less). The caller keeps each txid once.
 func (p *Payer) CreditReturned(ctx context.Context, m *CreditReturned, beef []byte, tracker chaintracker.ChainTracker) error {
 	if m == nil || m.N == 0 {
 		return fmt.Errorf("%w: no return", ErrSettlement)

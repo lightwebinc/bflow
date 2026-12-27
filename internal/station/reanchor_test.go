@@ -377,6 +377,24 @@ func TestReanchorOnlyWhenAsked(t *testing.T) {
 			t.Fatalf("settlements %v, wallet asked %d times", got, w.count())
 		}
 	})
+	t.Run("late owed returns", func(t *testing.T) {
+		// A re-anchor settles at the floor alone; with late owed returns
+		// outstanding (R308) the payee signs none: the leg rolls.
+		r, w := reRig(t)
+		r.start()
+		q := r.payee()
+		q.mu.Lock()
+		q.snap.LateSat = 500
+		q.mu.Unlock()
+		var n uint64
+		r.run(&n, func() bool { return r.payer.Info().Reanchor == reProposed })
+		r.wait(31 * time.Second)
+		r.run(&n, func() bool { return r.payer.Info().ActiveLeg == 2 })
+		qi := r.payee().Info()
+		if got := reasons(qi); len(got) != 1 || got[0] != "leg_roll" || w.count() != 2 || countEvents(r.payee(), "reanchor_refused", "late owed returns") == 0 {
+			t.Fatalf("settlements %v, wallet asked %d times", got, w.count())
+		}
+	})
 }
 
 // TestReanchorNotWorthIt: with too little left to carry on, the payer

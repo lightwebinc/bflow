@@ -59,6 +59,8 @@ func TestLegSettledRefundWire(t *testing.T) {
 		"zero refund txid":       {legSettledWire{Leg: 1, Seq: 3, Txid: tx, RefundTxid: zero, RefundSat: 500}, false},
 		"amount above money":     {legSettledWire{Leg: 1, Seq: 3, Txid: tx, RefundTxid: ref, RefundSat: 21_000_000*100_000_000 + 1}, false},
 		"malformed refund txid":  {legSettledWire{Leg: 1, Seq: 3, Txid: tx, RefundTxid: "zz", RefundSat: 500}, false},
+		"late returns taken off": {legSettledWire{Leg: 1, Seq: 3, Txid: tx, RefundTxid: ref, RefundSat: 500, LateSat: 700}, true},
+		"late above money":       {legSettledWire{Leg: 1, Seq: 3, Txid: tx, LateSat: 21_000_000*100_000_000 + 1}, false},
 	} {
 		b, err := canon.Marshal(c.w)
 		if err != nil {
@@ -66,7 +68,7 @@ func TestLegSettledRefundWire(t *testing.T) {
 		}
 		m, err := DecodeLegSettled(b)
 		if c.ok {
-			if err != nil || m.RefundSat != c.w.RefundSat || m.RefundTxid.String() != c.w.RefundTxid {
+			if err != nil || m.RefundSat != c.w.RefundSat || m.RefundTxid.String() != c.w.RefundTxid || m.LateSat != c.w.LateSat {
 				t.Errorf("%s: %+v %v", name, m, err)
 			}
 			if again, _ := m.Encode(); string(again) != string(b) {

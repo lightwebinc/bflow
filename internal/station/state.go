@@ -654,6 +654,9 @@ type pendingTx struct {
 	CreditWaits int `json:"credit_waits,omitempty"`
 	// Floor: the close's final settled floor, which its credit counts from.
 	Floor uint64 `json:"floor,omitempty"`
+	// LateSat: what the settlement took off its credit due for late owed
+	// returns (R308, Snap.LateSat); LEG_SETTLED names it.
+	LateSat uint64 `json:"late_sat,omitempty"`
 }
 
 // Event is one line of a station's report log.
@@ -754,11 +757,20 @@ type snapshot struct {
 	// not yet on chain to depth; no commitment is signed on the next leg
 	// while one of its leg waits.
 	PendingReturned []pendingReturn `json:"pending_returned,omitempty"`
-	DescCounter     uint64          `json:"desc_counter"`
-	KeysThrough     uint32          `json:"keys_through"`
-	Tee             []TeeRecord     `json:"tee,omitempty"`
-	TeeNext         uint64          `json:"tee_next"`
-	Events          []Event         `json:"events"`
+	// LateSat is the total of late owed returns (R308): mined after the
+	// payee counter-signed the next leg on the old base, so the cumulative
+	// the channel's commitments count still holds them, though the payer
+	// has them back. Every settlement but a roll (which settles the best
+	// and carries the credit on) therefore settles at the settled floor
+	// plus LateSat: the credit due back is that much less and the close
+	// pays that much more, so the payer pays the floor in all and nothing
+	// is returned twice. While it is not 0 the payee signs no re-anchor.
+	LateSat     uint64      `json:"late_sat,omitempty"`
+	DescCounter uint64      `json:"desc_counter"`
+	KeysThrough uint32      `json:"keys_through"`
+	Tee         []TeeRecord `json:"tee,omitempty"`
+	TeeNext     uint64      `json:"tee_next"`
+	Events      []Event     `json:"events"`
 	// Net: a net-settle payer half, the sovereign station's net ledger
 	// (periods not yet final) and its base (net.go). NetTips: each ended
 	// period's deadline base h_p, this station's header tip at the first

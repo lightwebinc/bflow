@@ -301,11 +301,12 @@ type legSettledWire struct {
 	Txid       string `json:"txid"`
 	RefundTxid string `json:"refund_txid,omitempty"`
 	RefundSat  uint64 `json:"refund_sat,omitempty"`
+	LateSat    uint64 `json:"late_sat,omitempty"`
 }
 
 // Encode writes LEG_SETTLED's canonical body.
 func (s *LegSettled) Encode() ([]byte, error) {
-	w := legSettledWire{Leg: s.Leg, Seq: s.Seq, Txid: s.Txid.String()}
+	w := legSettledWire{Leg: s.Leg, Seq: s.Seq, Txid: s.Txid.String(), LateSat: s.LateSat}
 	if s.RefundSat != 0 {
 		w.RefundTxid, w.RefundSat = s.RefundTxid.String(), s.RefundSat
 	}
@@ -325,7 +326,10 @@ func DecodeLegSettled(b []byte) (*LegSettled, error) {
 	if (w.Seq == 0) != (txid == chainhash.Hash{}) {
 		return nil, wireErr("seq 0 goes with a zero txid, and only it")
 	}
-	m := &LegSettled{Leg: w.Leg, Seq: w.Seq, Txid: txid}
+	if w.LateSat > contract.MaxMoneySat {
+		return nil, wireErr("leg settled: late_sat above the money supply")
+	}
+	m := &LegSettled{Leg: w.Leg, Seq: w.Seq, Txid: txid, LateSat: w.LateSat}
 	if w.RefundSat != 0 || w.RefundTxid != "" {
 		if m.RefundTxid, err = txidField("refund_txid", w.RefundTxid); err != nil {
 			return nil, err

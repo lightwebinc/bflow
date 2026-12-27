@@ -230,8 +230,10 @@ inter-domain peers is a seam.
    is announced by `CREDIT_RETURNED`, and the leg's net moved, only once
    mined to depth (bumped once by a child from its change if not mined in
    6 blocks). The next leg waits for it at most 144 blocks; one mined after
-   the next leg opened is late: no net moves, the payee bears it. No credit
-   is kept for good: only an operator writes it off.
+   the next leg opened is late: no net moves, and it is deducted from the
+   next credit due (every later settlement but a roll, and the close, pays
+   at least the floor plus the late returns; no re-anchor while any are
+   outstanding). No credit is kept for good: only an operator writes it off.
    A payee that settles on its own (refund safety, `bflow-claim`) takes the
    smallest commitment it holds that covers the settled floor and returns
    all the channel paid above the floor (a roll's carried credit included)

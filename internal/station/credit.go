@@ -54,6 +54,25 @@ type credit struct {
 	wait bool
 	// short: the tokens found hold less than due (wait, or the input limit).
 	short bool
+	// late: what was taken off due for late owed returns (Snap.LateSat):
+	// the cumulative still counts them and the payer has them back.
+	late uint64
+}
+
+// lessLateLocked splits gross, a settlement's credit above the floor, into
+// what is due back and what late owed returns already paid (Snap.LateSat:
+// the settlement is at the floor plus them).
+func (s *Station) lessLateLocked(gross uint64) (due, late uint64) {
+	late = min(gross, s.snap.LateSat)
+	return gross - late, late
+}
+
+// noteLateLocked says that a settlement took late off its credit due.
+func (s *Station) noteLateLocked(leg uint32, late uint64) {
+	if late == 0 {
+		return
+	}
+	s.logLocked("credit", "leg %d: %d sat of late owed returns taken off the credit due back (the payer has them back already)", leg, late)
 }
 
 // owed is the credit c leaves owed back: all it does not return, for want
@@ -81,10 +100,12 @@ func (s *Station) settledFloorLocked() uint64 {
 }
 
 // creditChoiceLocked is the commitment a payee-initiated settlement of leg
-// takes (the smallest at or above the settled floor) and the credit it
-// returns from its own token: what it pays above the floor.
+// takes (the smallest at or above the settled floor, plus the late owed
+// returns not yet taken off a credit due: the payer has them back already)
+// and the credit it returns from its own token: what it pays above the
+// floor, less those late returns.
 func (s *Station) creditChoiceLocked(ctx context.Context, leg uint32) (*channel.Accepted, credit) {
-	a := s.payee.SettleChoice(leg, s.settledFloorLocked())
+	a := s.payee.SettleChoice(leg, s.settledFloorLocked()+s.snap.LateSat)
 	if a == nil {
 		return nil, s.creditOfBaseLocked(ctx, leg, nil)
 	}
@@ -101,7 +122,13 @@ func (s *Station) creditOfBaseLocked(ctx context.Context, leg uint32, skip map[s
 	if li == nil || li.Base <= floor {
 		return credit{}
 	}
-	return s.creditFromLocked(ctx, floor, li.Base-floor, 0, 0, skip)
+	due, late := s.lessLateLocked(li.Base - floor)
+	if due == 0 {
+		return credit{late: late}
+	}
+	c := s.creditFromLocked(ctx, floor, due, 0, 0, skip)
+	c.late = late
+	return c
 }
 
 // creditForLocked is the credit a settlement at a returns: what the channel
@@ -113,7 +140,13 @@ func (s *Station) creditForLocked(ctx context.Context, a *channel.Accepted, skip
 	if a == nil || a.Commitment.CumulativeSat <= floor {
 		return credit{}
 	}
-	return s.creditFromLocked(ctx, floor, a.Commitment.CumulativeSat-floor, a.Out0Sat(), 1, skip)
+	due, late := s.lessLateLocked(a.Commitment.CumulativeSat - floor)
+	if due == 0 {
+		return credit{late: late}
+	}
+	c := s.creditFromLocked(ctx, floor, due, a.Out0Sat(), 1, skip)
+	c.late = late
+	return c
 }
 
 // creditFromLocked is the credit due back from the settlement's own token
@@ -262,12 +295,16 @@ func (s *Station) planOwnLocked(leg uint32, a *channel.Accepted, c credit, reaso
 	o := &ownSettle{a: a, c: c}
 	if a == nil {
 		o.p, o.unsent = s.pendingNothingLocked(leg, reason, &c)
+		if o.p != nil {
+			o.p.LateSat = c.late
+		}
 		return o, nil
 	}
 	p, unsent, err := s.pendingForLocked(leg, a, reason, &c)
 	if err != nil {
 		return nil, err
 	}
+	p.LateSat = c.late
 	o.p, o.unsent = &p, unsent
 	return o, nil
 }
@@ -275,6 +312,7 @@ func (s *Station) planOwnLocked(leg uint32, a *channel.Accepted, c credit, reaso
 // finishOwnLocked publishes the planned settlement of leg once the core has
 // settled it.
 func (s *Station) finishOwnLocked(ctx context.Context, leg uint32, o *ownSettle, reason string) {
+	s.noteLateLocked(leg, o.c.late)
 	s.snap.IntentLeg = 0
 	if li := s.snap.Legs[leg]; li != nil {
 		li.State = "settled"
@@ -283,7 +321,7 @@ func (s *Station) finishOwnLocked(ctx context.Context, leg uint32, o *ownSettle,
 	switch {
 	case o.a == nil && o.p == nil:
 		s.logLocked("settlement", "leg %d frozen with nothing to settle (%s)", leg, reason)
-		s.settledNothingLocked(pendingTx{Leg: leg, Reason: reason})
+		s.settledNothingLocked(pendingTx{Leg: leg, Reason: reason, LateSat: o.c.late})
 	case o.a == nil:
 		// The credit an earlier roll carried as the leg's base goes back
 		// (R308); LEG_SETTLED seq 0 names it once the chain has it.
@@ -566,22 +604,26 @@ func (s *Station) refusedTokensLocked(ctx context.Context, refused *transaction.
 // earlier settlement tokens that carried credit forward, as many as it
 // needs. wait: a token could not be read, and the refund is not built yet;
 // with force it is built all the same, what it cannot carry owed.
-func (s *Station) closeCreditLocked(ctx context.Context, leg uint32, floor, cum, out0 uint64, closeTx *transaction.Transaction, force bool) (r *CreditRec, wait bool) {
-	keep := floor
-	if channel.ZeroOwedClose(settle.SeqClose, cum, cum-out0, floor) {
-		keep = min(cum, floor+channel.CloseTokenSat)
+func (s *Station) closeCreditLocked(ctx context.Context, leg uint32, floor, cum, out0 uint64, closeTx *transaction.Transaction, force bool) (r *CreditRec, wait bool, late uint64) {
+	// Late owed returns (Snap.LateSat) are settled on top of the floor.
+	keep := floor + s.snap.LateSat
+	if channel.ZeroOwedClose(settle.SeqClose, cum, cum-out0, keep) {
+		keep = min(cum, keep+channel.CloseTokenSat)
 	}
+	late = min(s.snap.LateSat, cum-min(floor, cum))
 	if cum <= keep {
-		return nil, false
+		s.noteLateLocked(leg, late)
+		return nil, false, late
 	}
 	c := s.creditFromLocked(ctx, floor, cum-keep, out0, 1, nil)
 	if c.wait && !force {
-		return nil, true
+		return nil, true, 0
 	}
+	s.noteLateLocked(leg, late)
 	if c.ok && c.refund < c.due {
 		s.logLocked("credit", "leg %d: %d sat of credit is due back at the close; the tokens found hold %d sat, %d sat is returned", leg, c.due, c.in, c.refund)
 	}
-	return s.creditRecLocked(leg, settle.SeqClose, c, append([]settle.WalletInput{s.tokenIn(closeTx, settle.SeqClose)}, c.extra...)), false
+	return s.creditRecLocked(leg, settle.SeqClose, c, append([]settle.WalletInput{s.tokenIn(closeTx, settle.SeqClose)}, c.extra...)), false, late
 }
 
 // creditSpentLocked reports whether a credit refund built (and kept) spends

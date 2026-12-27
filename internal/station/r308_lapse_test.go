@@ -211,6 +211,7 @@ func TestOwedReturnLapsedThenMinedLate(t *testing.T) {
 		t.Fatalf("write-off after the lapse: %d, %v", sat, err)
 	}
 	r.lateAfterLeg3(n, before, o, hold)
+	r.closeLessLate(o)
 }
 
 // A return not mined while the payer's CHANNEL_OPEN of leg 3 waits: once
@@ -256,13 +257,15 @@ func TestOwedReturnOpenNotLeftToGoStale(t *testing.T) {
 	if pi.ActiveLeg < 4 || qi.Results[bad] != 0 || pi.Results[bad] != 0 {
 		t.Fatalf("payer %+v; payee results %v", pi, qi.Results)
 	}
+	r.closeLessLate(o)
 }
 
 // lateAfterLeg3 runs leg 3, opened on the old base with the owed return o
 // of leg 2 not mined, until it holds commitments; then lets the return be
 // mined. It is late: neither side moves its net, a write-off is taken
 // back, no commitment is refused, the journals replay, the agent moves
-// nothing, and the audit has no finding.
+// nothing, and the audit has no finding. The next credit due takes it off
+// (closeLessLate).
 func (r *rig) lateAfterLeg3(n, before uint64, o OwedReturn, hold func()) {
 	t := r.t
 	t.Helper()
@@ -455,4 +458,51 @@ func (r *rig) mineN(n int) {
 		}
 		n -= k
 	}
+}
+
+// closeLessLate closes the channel after the late owed return o: the
+// cumulative still counts o and the payer has it back, so the close settles
+// at the floor plus o (its credit due that much less, or its cumulative
+// that much more) and the payer pays exactly the floor in all: o is not
+// returned twice, and there is no credit_short. The audit has no finding;
+// the journals replay.
+func (r *rig) closeLessLate(o OwedReturn) {
+	t := r.t
+	t.Helper()
+	r.restart()
+	if err := r.payer.Close(r.ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 8 && (!r.payer.Info().Closed || !r.payee().Info().Closed); i++ {
+		r.step()
+		r.mine()
+	}
+	for i := 0; i < 3; i++ {
+		r.step()
+		r.mine()
+	}
+	pi, qi := r.payer.Info(), r.payee().Info()
+	if !pi.Closed || !qi.Closed {
+		t.Fatalf("not closed: payer %v, payee %v", pi.Closed, qi.Closed)
+	}
+	if qi.LateSat != o.RefundSat || pi.LateSat != o.RefundSat {
+		t.Fatalf("late %d: payee %d, payer %d", o.RefundSat, qi.LateSat, pi.LateSat)
+	}
+	if pi.Results["credit_short"] != 0 || !hasEvent(r.payee().Events(), "credit", "late owed returns taken off") {
+		t.Fatalf("payer results %v", pi.Results)
+	}
+	if st := qi.Settlements[len(qi.Settlements)-1]; st.Seq != settle.SeqClose || st.Cumulative < qi.Floor+o.RefundSat {
+		t.Fatalf("the close at %d does not pay the floor %d plus the late return %d", st.Cumulative, qi.Floor, o.RefundSat)
+	}
+	// The floor in all; a zero-owed close (nothing owed above its leg's
+	// base) adds its 21 sat token (R277).
+	want := qi.Floor
+	if st := qi.Settlements[len(qi.Settlements)-1]; st.Out0Sat == channel.CloseTokenSat {
+		want += channel.CloseTokenSat
+	}
+	rep := r.audit(r.payeeState())
+	if !rep.OK() || rep.FloorSat != qi.Floor || rep.PaidSat != want {
+		t.Fatalf("audit: paid %d, want %d (floor %d), returned %d; %+v", rep.PaidSat, want, rep.FloorSat, rep.ReturnedSat, rep)
+	}
+	r.replayAgree()
 }

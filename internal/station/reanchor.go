@@ -343,6 +343,12 @@ func (s *Station) onReanchorProposeLocked(ctx context.Context, body []byte) {
 	case s.cfg.Policy.RefuseReanchor:
 		s.logOnceLocked("reanchor policy", "reanchor_refused", "leg %d: this payee signs no re-anchor", m.Leg)
 		return
+	case s.snap.LateSat > 0:
+		// A re-anchor settles at the floor alone; late owed returns are
+		// settled on top of it (R308), by a roll's best or the payee's own
+		// settlement.
+		s.logOnceLocked("reanchor late", "reanchor_refused", "leg %d: late owed returns are outstanding; the leg is settled without a re-anchor", m.Leg)
+		return
 	case s.snap.IntentLeg != m.Leg:
 		s.logLocked("reanchor_refused", "leg %d: no settlement of it was asked for", m.Leg)
 		return

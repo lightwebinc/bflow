@@ -95,7 +95,9 @@ bumped once by a child from its change; the payer's next leg waits for it
 at most 144 blocks (`credit_return_lapsed`), and never so long that the
 open's refund lock time could no longer be taken (`open_undeferred`). A
 return mined after that leg opened is late (`credit_returned_late`): the
-payee keeps the leg's net and bears the return.
+payee keeps the leg's net and deducts the return from the next credit due
+(the close and every own settlement pay at least the floor plus the late
+returns).
 
 The payee accepts any valid contract that names it and pins a schedule it
 holds, within subject ownership and its admission bounds. It has no

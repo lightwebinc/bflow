@@ -284,7 +284,10 @@ as owed on a settled leg (under [Prepaid credit](#prepaid-credit)); the
 payee sends it only once that return is mined to `confirmation_depth`, and
 again whenever the payer reconnects; like `LEG_SETTLED` it carries no
 BEEF. `late: true` says the return was mined only after the payee
-counter-signed the next leg on the old base: neither side moves its net.
+counter-signed the next leg on the old base: neither side moves its net,
+and the amount is deducted from the next credit due (below).
+`LEG_SETTLED` names what a settlement took off its credit refund for late
+returns (`late_sat`, informational).
 
 ## Contract
 
@@ -675,7 +678,7 @@ in owed returns, as many as it takes:
 | Announced | only once mined to depth does the payee move the leg's net down by it (journaled), lower the owed amount and send `CREDIT_RETURNED`, again on every connection |
 | Next leg | while a return of a leg is built and not announced, the payee counter-signs no `CHANNEL_OPEN` of the next leg (its base would move); the payer sends it again. Deferred at most 144 blocks after the return went to the chain, and never until the open's refund lock time is within the payee's minimum refund window plus one block of the tip (the open could then never be taken) |
 | Lapsed | not mined 144 blocks after it went to the chain: the next leg's `CHANNEL_OPEN` is no longer deferred for it and the operator may write the credit off; it is still sent until mined, and its own inputs stay held from the sweep |
-| Late | mined only after the payee counter-signed the next leg (on the old base): the payee moves no net and bears the return; `CREDIT_RETURNED` says `late: true`, and the payer moves nothing either. A write-off it covered is taken back. No credit is kept |
+| Late | mined only after the payee counter-signed the next leg (on the old base): the payee moves no net; `CREDIT_RETURNED` says `late: true`, and the payer moves no net either. Both add it to the channel's late total (`late_sat`), deducted from the next credit due: every later settlement but a roll (own settlements and the close) settles at the floor plus that total, and the payee signs no re-anchor while it is not 0 (a re-anchor settles at the floor alone; the leg is settled without one). A write-off it covered is taken back. No credit is kept |
 | Refused | a return the chain refuses is dropped (no net moved) and built again, its own n, without the inputs the chain shows spent elsewhere (all of them, with no view of spends); a wallet coin among them is given up |
 | Bounds | at most one build per step; the wallet is asked for at most 4 coins per credit; with no input left and no wallet the credit stays owed, logged, an audit finding, its tokens and the payee's credit change held from the sweep |
 | Dust | owed below 20 sat is recorded (`dust_sat`), not returned |
@@ -686,7 +689,8 @@ leg settled, `refund_sat` at most what the leg ends at, and exactly
 `refund_sat` paid to that leg's credit-owed key of that n (any inputs). It
 takes each txid once, journals the return, lowers the leg's net, the next
 leg's base and its `credit_short` by it; a late one (`late: true`) lowers
-only `credit_short` (logged `credit_returned_late`). A return above the
+only `credit_short` and adds to its late total (logged `credit_returned_late`):
+its close then pays at least the floor plus that total. A return above the
 shortfall it recorded is taken and logged (`credit_return_above_short`,
 evidence only). While a return (not late) waits for its chain, the payer
 signs no commitment on a next leg that holds none yet, and keeps asking
@@ -706,7 +710,8 @@ the refund, as the payee's is. The early move on `LEG_SETTLED` is refused
 when it names a refund: the payer then waits for the settlement on chain.
 When the credit is not carried to a next leg (the close, seq 0, a leg
 settled with no successor) the payer compares what the payee kept with its
-own settled floor (the close token added at a zero-owed close); more than
+own settled floor plus its late returns (the close token added at a
+zero-owed close); more than
 dust and the refund's fee at 1000 sat/kB above it is logged as
 `credit_short`, counted in its results and recorded with `owed_sat`, the
 payer's evidence for a dispute.
@@ -717,7 +722,9 @@ close again over that period once it has reconciled it too, at most 16
 times (a payee that keeps refusing gets no more closes; the deposit comes
 back by the refund at its lock time). An observing agent applies the same
 check. A close below
-the floor of its summary is refused like any commitment. The close is
+the floor of its summary is refused like any commitment; one below that
+floor plus the late returns is refused as `close_not_final` (the payer closes
+again once it has verified them). The close is
 exempt from "at least the best" only.
 
 A credit carried by a roll sits in that roll's settlement token until the

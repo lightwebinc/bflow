@@ -100,13 +100,16 @@ type SettleIntent struct {
 // once both are on chain, at the settlement less the refund. With seq 0 the
 // refund returns credit an earlier roll carried as this leg's base (a payer
 // gone before it signed on the leg): the leg ends at its base less the
-// refund.
+// refund. LateSat, when not 0, is what the payee took off the credit due
+// back for late owed returns (CREDIT_RETURNED late: returned already while
+// this leg's base still counted them).
 type LegSettled struct {
 	Leg        uint32
 	Seq        uint32
 	Txid       chainhash.Hash
 	RefundTxid chainhash.Hash
 	RefundSat  uint64
+	LateSat    uint64
 }
 
 // CreditReturned is CREDIT_RETURNED {leg, n, refund_txid, refund_sat}: the
@@ -118,8 +121,8 @@ type LegSettled struct {
 // again on every new connection; the transaction on chain is what counts.
 // Late: the return was mined only after the payee counter-signed the next
 // leg on the old base (it waited past its bound, R308): the payee keeps
-// the leg's net where it is and bears the return itself, and the payer
-// does the same.
+// the leg's net where it is and takes the return off the next credit due
+// back (LegSettled.LateSat), and the payer does the same.
 type CreditReturned struct {
 	Leg        uint32
 	N          uint32

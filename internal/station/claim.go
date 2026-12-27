@@ -120,6 +120,7 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 // claimLocked records the claim of leg, settled by the core as o planned:
 // the settlement (and its credit refund) put on file to publish.
 func (s *Station) claimLocked(ctx context.Context, leg uint32, o *ownSettle) {
+	s.noteLateLocked(leg, o.c.late)
 	s.snap.IntentLeg = 0
 	if li := s.snap.Legs[leg]; li != nil {
 		li.State = "settled"
@@ -128,7 +129,7 @@ func (s *Station) claimLocked(ctx context.Context, leg uint32, o *ownSettle) {
 	switch {
 	case o.a == nil && o.p == nil:
 		s.logLocked("claim", "leg %d: no commitment held, nothing to claim", leg)
-		s.settledNothingLocked(pendingTx{Leg: leg, Reason: "claim"})
+		s.settledNothingLocked(pendingTx{Leg: leg, Reason: "claim", LateSat: o.c.late})
 	case o.a == nil:
 		s.logLocked("claim", "leg %d: no commitment held; the credit an earlier roll carried is returned", leg)
 		s.snap.Unbroadcast = append(s.snap.Unbroadcast, *o.p)

@@ -797,7 +797,8 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 		// the return lapses, and never until the open's refund lock time
 		// is too near the tip to be counter-signed: the payer could not
 		// open the leg at all. Counter-signed then, on the old base, a
-		// return mined later is late (the payee bears it).
+		// return mined later is late (taken off the next credit due back,
+		// Snap.LateSat).
 		if uint64(o.RefundLockTime) > uint64(h)+uint64(s.payee.MinRefundBlocks())+1 {
 			s.logOnceLocked(fmt.Sprintf("open owed %d", o.Leg), "open_deferred", "leg %d: an owed credit return of leg %d is not announced yet; the refund is counter-signed once it is", o.Leg, o.Leg-1)
 			return
@@ -1000,6 +1001,17 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 		if s.verifyLocked(e) {
 			s.snap.Results[channel.Reason(channel.ErrCloseNotFinal)]++
 			s.logLocked("commitment_refused", "close over period %d: period %d is reconciled, the close must cover it", period, s.rec.Last())
+			s.replyResultLocked(cm.Seq, channel.ErrCloseNotFinal)
+		}
+		return
+	}
+	if cm.Seq == settle.SeqClose && sum.Hash == cm.SummaryHash && s.snap.LateSat > 0 && cm.CumulativeSat < sum.FloorSat+s.snap.LateSat {
+		// R308: late owed returns are paid on top of the floor (the payer
+		// has them back already). Refused as not final: the payer closes
+		// again once it has verified them.
+		if s.verifyLocked(e) {
+			s.snap.Results[channel.Reason(channel.ErrCloseNotFinal)]++
+			s.logLocked("commitment_refused", "close at %d: below the floor %d plus %d sat of late owed returns the payer has back", cm.CumulativeSat, sum.FloorSat, s.snap.LateSat)
 			s.replyResultLocked(cm.Seq, channel.ErrCloseNotFinal)
 		}
 		return
@@ -1279,8 +1291,8 @@ func (s *Station) closeSettleLocked(ctx context.Context) {
 // what the tokens it read return, the rest recorded as owed (CreditRec.
 // OwedSat), which the owed return sends once the token reads.
 func (s *Station) closeRefundLocked(ctx context.Context, p *pendingTx, tx *transaction.Transaction) {
-	r, wait := s.closeCreditLocked(ctx, p.Leg, p.Floor, p.Cum, p.Out0, tx, p.CreditWaits >= maxCreditWaitSteps)
-	p.CreditWait = wait
+	r, wait, late := s.closeCreditLocked(ctx, p.Leg, p.Floor, p.Cum, p.Out0, tx, p.CreditWaits >= maxCreditWaitSteps)
+	p.CreditWait, p.LateSat = wait, late
 	if wait {
 		p.CreditWaits++
 		s.logOnceLocked("close credit wait", "credit", "the close's credit refund waits for a token holding prepaid credit to be read; LEG_SETTLED waits with it")
@@ -1408,7 +1420,7 @@ func (s *Station) publishNothingLocked(ctx context.Context, p pendingTx) {
 // it, less the credit refund p carries when sent, and announces LEG_SETTLED
 // seq 0.
 func (s *Station) settledNothingLocked(p pendingTx) {
-	m := &channel.LegSettled{Leg: p.Leg}
+	m := &channel.LegSettled{Leg: p.Leg, LateSat: p.LateSat}
 	li := s.snap.Legs[p.Leg]
 	net := uint64(0)
 	if li != nil {
@@ -1445,7 +1457,7 @@ func (s *Station) settledLocked(p pendingTx, id chainhash.Hash) {
 		Leg: p.Leg, Seq: p.Seq, Txid: txid.String(), Cumulative: p.Cum, Out0Sat: p.Out0, Period: p.Period,
 		SummaryHash: p.SummaryHash, Reason: p.Reason, At: fmtTime(s.now()),
 	})
-	m := &channel.LegSettled{Leg: p.Leg, Seq: p.Seq, Txid: *txid}
+	m := &channel.LegSettled{Leg: p.Leg, Seq: p.Seq, Txid: *txid, LateSat: p.LateSat}
 	net := p.Cum
 	if r := p.Refund; r != nil && r.Sent {
 		rec := *r

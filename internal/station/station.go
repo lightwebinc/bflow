@@ -2296,7 +2296,9 @@ type Info struct {
 	Reanchor string
 	Floor    uint64
 	Owed     uint64
-	LastErr  string
+	// LateSat: late owed returns, settled on top of the floor (R308).
+	LateSat uint64
+	LastErr string
 	// SaveFailing: the last save of the state file failed; the station
 	// answers no commitment accepted until a save succeeds.
 	SaveFailing bool
@@ -2328,6 +2330,7 @@ func (s *Station) infoLocked() Info {
 	in := Info{
 		Role: s.role, Channel: s.ch.String(), Status: s.snap.Status, Reconciled: s.rec.Last(), MeterClosed: s.m.Closed(),
 		Settlements: append([]Settlement(nil), s.snap.Settlements...), Credits: append([]CreditRec(nil), s.snap.Credits...), OwedReturns: append([]OwedReturn(nil), s.snap.Owed...), Closed: s.snap.Closed,
+		LateSat: s.snap.LateSat,
 		Flagged: s.snap.Flagged, FlaggedN: append([]uint64(nil), s.snap.FlaggedN...), Disputes: len(s.snap.Disputes), Results: map[string]uint64{}, Sent: s.sent, Handled: s.handled,
 		Withhold: s.snap.Withhold,
 	}
