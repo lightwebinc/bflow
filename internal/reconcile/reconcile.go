@@ -366,13 +366,20 @@ func (r *Reconciler) parseSide(party string, s Side, n uint64, ps, pe string) (*
 	}
 	// Its own trees, for dispute proofs against its own declared roots.
 	declared, err := m.DirectionRoots()
+	inconsistent := "declared roots do not match its valid leaves; no proofs from this party"
 	if err == nil && len(faults) == leafFaults && len(declared) == len(r.metered) {
 		p.trees = map[string]*leaf.Tree{}
 		p.consistent = true
+		pos := 0
 		for _, d := range r.metered {
 			t, err := leaf.Build(d, byDir(p.leaves, d))
 			if err != nil || t.Root() != declared[d] || uint64(t.Count()) != m.Directions[d].LeafCount {
 				p.consistent = false
+				break
+			}
+			if why := checkDeclared(t, m.Directions[d], index, &pos); why != "" {
+				p.consistent = false
+				inconsistent = why
 				break
 			}
 			p.trees[d] = t
@@ -384,10 +391,34 @@ func (r *Reconciler) parseSide(party string, s Side, n uint64, ps, pe string) (*
 	}
 	if !p.consistent {
 		p.trees = nil
-		faults = append(faults, Fault{Index: -1, Party: party, Reason: "declared roots do not match its valid leaves; no proofs from this party"})
+		faults = append(faults, Fault{Index: -1, Party: party, Reason: inconsistent})
 	}
 	sort.SliceStable(faults, func(i, j int) bool { return faults[i].Index < faults[j].Index })
 	return p, faults
+}
+
+// checkDeclared holds a direction's declared totals and the leaves' order
+// to the tree its valid leaves build: units_delta and units_cumulative
+// MUST be the sums of the leaves' primary unit, and the leaves MUST stand
+// in tree order, direction after direction (pos is where this direction's
+// first leaf belongs in the summary). It returns why not, or "".
+func checkDeclared(t *leaf.Tree, d summary.MeterDirection, index map[string]int, pos *int) string {
+	delta, cum, err := summary.PrimaryTotals(t.Leaves())
+	switch {
+	case err != nil:
+		return "declared units overflow; no proofs from this party"
+	case d.UnitsDelta != delta:
+		return "declared units_delta is not the sum of its leaves; no proofs from this party"
+	case d.UnitsCumulative != cum:
+		return "declared units_cumulative is not the sum of its leaves; no proofs from this party"
+	}
+	for _, l := range t.Leaves() {
+		if index[string(l.Key())] != *pos {
+			return "leaves are not in tree order; no proofs from this party"
+		}
+		*pos++
+	}
+	return ""
 }
 
 func contains(xs []string, x string) bool {

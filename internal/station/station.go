@@ -1943,10 +1943,76 @@ func (s *Station) reconcileSides(n uint64, seq uint32, payerEnv, payeeEnv json.R
 		return nil, err
 	}
 	res, err := s.rec.Reconcile(n, seq, ps, qs)
+	if err == nil {
+		s.notePeerFaultsLocked(res)
+	}
 	if err == nil && s.role == contract.RolePayer && s.cfg.Policy.AwaitPayeeOff {
 		s.notePeerCumsLocked(n, qs.Summary)
 	}
 	return res, err
+}
+
+// peerFaultClasses are the fixed classes a peer's faults are said under.
+// A fault's reason may quote what the peer sent, so it never keys anything.
+var peerFaultClasses = []string{
+	"declared roots", "declared units_delta", "declared units_cumulative",
+	"declared units overflow", "leaves are not in tree order",
+}
+
+// peerFaultClass maps a peer fault to one of a bounded set of classes.
+func peerFaultClass(f reconcile.Fault) string {
+	if f.Index >= 0 {
+		return "leaf"
+	}
+	for _, c := range peerFaultClasses {
+		if strings.HasPrefix(f.Reason, c) {
+			return c
+		}
+	}
+	return "summary"
+}
+
+// maxFaultDetail bounds the peer's text a peer_fault event quotes.
+const maxFaultDetail = 200
+
+// notePeerFaultsLocked says what was wrong with the peer's summary: each
+// fault class once while it repeats, with the first reason and period seen.
+// A class absent from a period is forgotten, so it is said again if it
+// returns. The classes are fixed, so a peer cannot grow what is kept.
+func (s *Station) notePeerFaultsLocked(res *reconcile.Result) {
+	peer := reconcile.Payee
+	if s.role == contract.RolePayee {
+		peer = reconcile.Payer
+	}
+	if s.said == nil {
+		s.said = map[string]string{}
+	}
+	seen := map[string]bool{}
+	for _, f := range res.Faults {
+		if f.Party != peer {
+			continue
+		}
+		class := peerFaultClass(f)
+		site := "peer fault " + class
+		if seen[class] {
+			continue
+		}
+		seen[class] = true
+		if _, said := s.said[site]; said {
+			continue
+		}
+		why := f.Reason
+		if len(why) > maxFaultDetail {
+			why = why[:maxFaultDetail] + "..."
+		}
+		s.said[site] = class
+		s.logLocked("peer_fault", "the peer's summary (from period %d): %s: %q", res.Period, class, why)
+	}
+	for _, c := range append([]string{"leaf", "summary"}, peerFaultClasses...) {
+		if !seen[c] {
+			delete(s.said, "peer fault "+c)
+		}
+	}
 }
 
 // reconcileLocked reconciles every period for which both summaries are
