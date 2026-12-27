@@ -232,8 +232,10 @@ A period closes at its end plus a grace (default 2 s), once the meter holds
 an accepted reading covering the period's end (starting before it and
 ending at or after it, aligned or not; a reading wholly in a later period
 does not count); without one it waits up to
-a settle delay (`bflow-payee -settle-delay`, 30 s) for the record to come
-through a delayed meter path. Each side then signs
+the meter's lag (`bflow-payee -meter-lag`: one period for the 1BSV edge's
+usage tee, whose listener ships each period's record at the next period's
+end, until the listener ships at the boundary plus a short grace) plus a settle delay (`bflow-payee -settle-delay`, 30 s) for the record
+to come through a delayed meter path. Each side then signs
 its own `METER_SUMMARY`, and both reconcile on cumulatives
 (`internal/reconcile`): the lower cumulative settles, a divergence beyond
 `reconciliation_tolerance_bp` flags the period, and three consecutive flagged

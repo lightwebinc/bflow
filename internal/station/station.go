@@ -142,6 +142,23 @@ type Policy struct {
 	// period's close and summary; the gate is decided on the live meter.
 	// 0: close at its end plus Grace (no wait).
 	SettleDelay time.Duration
+	// MeterLagPeriods is how many whole periods after its end the meter's
+	// source ships a period's record: the 1BSV listener in channel mode
+	// (aligned and stamped, "lagged") ships each period's record at the
+	// next period's end, so 1 (R307). A period waits this many periods plus
+	// SettleDelay for its own record; with the record in, it closes at its
+	// end plus Grace. Without the lag a lagged record always lands after
+	// its period closed, is booked into the next, and every period then
+	// differs from the peer's by one period's use. At most
+	// MaxMeterLagPeriods. 0: the source ships at the period's end.
+	MeterLagPeriods uint64
+	// PeerLagPeriods is the peer's MeterLagPeriods: its summary for a
+	// period is expected that many periods after the period's end (a payer
+	// facing a payee on the 1BSV edge's usage tee: 1). Until then an own
+	// summary waiting for the peer's is not "behind": the step commitment is
+	// not held for it and it is not sent again (resendAheadLocked). At most
+	// MaxMeterLagPeriods. 0: the peer's is expected at once.
+	PeerLagPeriods uint64
 	// CatchUpPeriods: at most this many periods are closed and signed in
 	// one step (default DefaultCatchUpPeriods), or StepInterval's periods
 	// plus one when that is more (so a backlog always shrinks), so a
@@ -481,6 +498,12 @@ func (s *Station) setContract(c *contract.Contract) error {
 	}
 	if d := s.cfg.Policy.SettleDelay; d < 0 || d >= c.Period() {
 		return fmt.Errorf("%w: settle delay %s must be at least 0 and under the contract's period %s", ErrConfig, d, c.Period())
+	}
+	if l := s.cfg.Policy.MeterLagPeriods; l > MaxMeterLagPeriods {
+		return fmt.Errorf("%w: meter lag of %d periods, at most %d", ErrConfig, l, MaxMeterLagPeriods)
+	}
+	if l := s.cfg.Policy.PeerLagPeriods; l > MaxMeterLagPeriods {
+		return fmt.Errorf("%w: peer lag of %d periods, at most %d", ErrConfig, l, MaxMeterLagPeriods)
 	}
 	cb, err := c.Encode()
 	if err != nil {
@@ -1206,16 +1229,22 @@ func (s *Station) flushOwnLocked() {
 	}
 }
 
+// MaxMeterLagPeriods bounds Policy.MeterLagPeriods: a period waiting for
+// its record holds the readings of the periods after it, and the meter
+// takes readings at most meter.DefaultMaxAhead periods past the open one.
+const MaxMeterLagPeriods = meter.DefaultMaxAhead - 1
+
 // closeDelayLocked is how long after its end period n closes: Grace once
 // the meter holds a reading of period n itself ending at n's end, else the
-// larger of Grace and SettleDelay. A reading of a later period does not end
-// the wait for n (R290).
+// larger of Grace and MeterLagPeriods periods plus SettleDelay. A reading
+// of a later period does not end the wait for n (R290).
 func (s *Station) closeDelayLocked(n uint64) time.Duration {
 	g := s.cfg.Policy.Grace
-	if s.cfg.Policy.SettleDelay <= g || s.m.Reached(n) {
+	wait := time.Duration(s.cfg.Policy.MeterLagPeriods)*s.c.Period() + s.cfg.Policy.SettleDelay
+	if wait <= g || s.m.Reached(n) {
 		return g
 	}
-	return s.cfg.Policy.SettleDelay
+	return wait
 }
 
 // closePeriodsLocked closes every period whose end plus grace has passed,
@@ -1305,7 +1334,10 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 func (s *Station) resendAheadLocked() {
 	last := s.rec.Last()
 	switch {
-	case s.m.Closed() <= last || s.conn == nil:
+	case s.m.Closed() <= last || s.conn == nil || !s.peerDueLocked(last+1):
+		// Nothing unreconciled, no link, or the peer's summary for the
+		// first unreconciled period is not due yet (PeerLagPeriods): no
+		// resend while it is expected late.
 		s.stalled = false
 	case s.resendAt != last:
 		s.stalled = false
@@ -1450,10 +1482,32 @@ func (s *Station) reconcileLocked(ctx context.Context) {
 	}
 }
 
-// behindLocked reports whether an own summary waits for the peer's.
+// behindLocked reports whether an own summary waits for the peer's past
+// the time the peer's is due (peerDueLocked).
 func (s *Station) behindLocked() bool {
-	_, ok := s.snap.Own[s.rec.Last()+1]
-	return ok
+	n := s.rec.Last() + 1
+	_, ok := s.snap.Own[n]
+	return ok && s.peerDueLocked(n)
+}
+
+// peerLagSlack is how long past the peer's lag (PeerLagPeriods periods
+// after a period's end, plus the grace) its summary may take to arrive: the
+// peer's own grace, its step and the lane.
+const peerLagSlack = 5 * time.Second
+
+// peerDueLocked reports whether the peer's summary for period n is due:
+// always with no PeerLagPeriods, else from n's end plus that many periods
+// plus Grace and peerLagSlack.
+func (s *Station) peerDueLocked(n uint64) bool {
+	lag := s.cfg.Policy.PeerLagPeriods
+	if lag == 0 {
+		return true
+	}
+	_, end, err := summary.PeriodBounds(s.c, n)
+	if err != nil {
+		return true
+	}
+	return !s.now().Before(end.Add(time.Duration(lag)*s.c.Period() + s.cfg.Policy.Grace + peerLagSlack))
 }
 
 // reconcileNextLocked reconciles the next period if both summaries are held.
