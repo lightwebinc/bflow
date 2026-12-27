@@ -224,11 +224,23 @@ func TestLostSummaryBelowReconciledHeals(t *testing.T) {
 func TestLaggedEdgeRecord(t *testing.T) {
 	t.Parallel()
 	const periods = 9
-	run := func(t *testing.T, lag uint64) (Info, Info) {
+	// run returns both sides' Info and how many own summaries the payer
+	// sent again (resendAheadLocked; the first send is not counted).
+	run := func(t *testing.T, lag, peerLag uint64) (Info, Info, int) {
 		r := newRig(t, nil)
 		r.qcfg.Policy.SettleDelay = 30 * time.Second
 		r.qcfg.Policy.MeterLagPeriods = lag
+		r.pcfg.Policy.PeerLagPeriods = peerLag
 		r.start()
+		var resends atomic.Int64
+		r.payer.mu.Lock()
+		r.payer.sendDrop = func(typ string) bool {
+			if typ == lane.TypeMeterSummary {
+				resends.Add(1)
+			}
+			return false
+		}
+		r.payer.mu.Unlock()
 		p := r.payer.Contract().Period()
 		for n := uint64(1); n <= periods; n++ {
 			_, pe, _ := summary.PeriodBounds(r.payer.Contract(), n)
@@ -250,12 +262,12 @@ func TestLaggedEdgeRecord(t *testing.T) {
 		r.clock.Set(pe.Add(p + 3*time.Second))
 		r.step()
 		r.step()
-		return r.payer.Info(), r.payee().Info()
+		return r.payer.Info(), r.payee().Info(), int(resends.Load())
 	}
 
 	t.Run("no lag: one period behind", func(t *testing.T) {
 		t.Parallel()
-		pi, qi := run(t, 0)
+		pi, qi, _ := run(t, 0, 0)
 		if qi.Flagged != periods || qi.Disputes != periods/3 {
 			t.Fatalf("expected the one-period lag to flag every period and dispute every third: payer %+v payee %+v", pi, qi)
 		}
@@ -263,7 +275,8 @@ func TestLaggedEdgeRecord(t *testing.T) {
 
 	t.Run("lag of one period", func(t *testing.T) {
 		t.Parallel()
-		pi, qi := run(t, 1)
+		pi, qi, resends := run(t, 1, 0)
+		t.Logf("payer resends without -payee-lag: %d", resends)
 		if qi.Reconciled != periods || pi.Reconciled != periods {
 			t.Fatalf("not reconciled through %d: payer %+v payee %+v", periods, pi, qi)
 		}
@@ -272,6 +285,25 @@ func TestLaggedEdgeRecord(t *testing.T) {
 		}
 		if pi.BestCum != qi.BestCum || qi.Gate.Action != enforce.ActionFunded {
 			t.Fatalf("after %d periods: payer %+v payee %+v", periods, pi, qi)
+		}
+	})
+
+	// The payer told the payee's lag sends each summary once: within the
+	// lag the waiting own summary is not "behind", so resendAheadLocked
+	// does not send it again every second step while the payee's is
+	// expected late.
+	t.Run("lag of one period, payer knows it", func(t *testing.T) {
+		t.Parallel()
+		_, _, without := run(t, 1, 0)
+		pi, qi, with := run(t, 1, 1)
+		if qi.Reconciled != periods || pi.Reconciled != periods || qi.Flagged != 0 || pi.Flagged != 0 || pi.BestCum != qi.BestCum {
+			t.Fatalf("payer with the payee's lag: payer %+v payee %+v", pi, qi)
+		}
+		if without == 0 {
+			t.Fatalf("expected resends while the payer does not know the lag")
+		}
+		if with != 0 {
+			t.Fatalf("%d own summaries sent again within the payee's lag (%d without the lag)", with, without)
 		}
 	})
 
@@ -308,5 +340,48 @@ func TestMeterLagBound(t *testing.T) {
 	r.pcfg.Policy.MeterLagPeriods = MaxMeterLagPeriods
 	if _, err := NewPayer(r.pcfg); err != nil {
 		t.Fatalf("a meter lag of %d periods: %v", MaxMeterLagPeriods, err)
+	}
+}
+
+// behindLocked with PeerLagPeriods: an own summary waiting for the payee's
+// is not behind until the payee's is due (the period's end plus the lag,
+// the grace and peerLagSlack), and is behind after that. Without the lag
+// it is behind at once (the hold before R307).
+func TestBehindAccountsForPeerLag(t *testing.T) {
+	t.Parallel()
+	for _, lag := range []uint64{0, 1} {
+		t.Run(fmt.Sprintf("peer lag %d", lag), func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, nil)
+			r.pcfg.Policy.PeerLagPeriods = lag
+			r.start()
+			c := r.payer.Contract()
+			_, pe, _ := summary.PeriodBounds(c, 1)
+			r.clock.Set(pe)
+			r.ingestSide("payer", 1, 2_000_000)
+			r.clock.Set(pe.Add(3 * time.Second))
+			r.payer.Step(r.ctx)
+			r.quiesce()
+			behind := func() bool {
+				r.payer.mu.Lock()
+				defer r.payer.mu.Unlock()
+				return r.payer.behindLocked()
+			}
+			if r.payer.Info().Reconciled != 0 {
+				t.Fatal("period 1 reconciled without the payee's summary")
+			}
+			if got, want := behind(), lag == 0; got != want {
+				t.Fatalf("3 s after period 1: behind %v, want %v", got, want)
+			}
+			due := time.Duration(lag)*c.Period() + 2*time.Second + peerLagSlack
+			r.clock.Set(pe.Add(due - time.Second))
+			if got, want := behind(), lag == 0; got != want {
+				t.Fatalf("just before the payee's summary is due: behind %v, want %v", got, want)
+			}
+			r.clock.Set(pe.Add(due))
+			if !behind() {
+				t.Fatal("not behind once the payee's summary is due")
+			}
+		})
 	}
 }

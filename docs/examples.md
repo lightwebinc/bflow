@@ -424,7 +424,7 @@ bin/bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" -header-source http:
 
 The payer asks the wallet for the leg's coin, sends the funding transaction
 once the payee has counter-signed the refund, and waits for a block. It
-signs one commitment of 1,000 satoshis of headroom (the whole prepay cap), closes after 100 seconds,
+signs one commitment of 750 satoshis of headroom, closes after 100 seconds,
 and exits `0` once it has verified the mined close by SPV. The run takes
 the 100 seconds plus the wait for two blocks.
 
@@ -433,7 +433,7 @@ funded leg. The budget covers one, so the payer logs the refusal once and
 the channel stays on its first leg until the close:
 
 ```text
-... payee 19a354bd settle_intent        leg 1: trigger elapsed fired (owed on leg 1000 sat), asking for leg 2
+... payee 19a354bd settle_intent        leg 1: trigger elapsed fired (owed on leg 750 sat), asking for leg 2
 ... payer 19a354bd error                wallet: realchain: wallet budget reached: 7100 sat asked, 7100 of 7100 already taken
 ```
 
@@ -447,7 +447,7 @@ grep -E "wallet paid| funding | funded | close | settlement_verified " state/rea
 bflow-payer: wallet paid 7100 sat in 25c11bec... output 0, key id "bflow wallet 8c8151a216f30fde" (change of the funding goes to "bflow wallet 8c8151a216f30fde change")
 ... payer 19a354bd funding              leg 1 funding broadcast, txid de59b2f0...
 ... payer 19a354bd funded               leg 1 funded to depth, SPV verified; CHANNEL_FUNDED sent
-... payer 19a354bd close                close commitment signed: cumulative 1000 over period 16 (payer_close)
+... payer 19a354bd close                close commitment signed: cumulative 750 over period 16 (payer_close)
 ... payer 19a354bd settlement_verified  leg 1 settled by seq 4294967295, txid 023430b9...: SPV verified to depth 1
 ... payer 19a354bd close                channel closed on-chain
 ```
