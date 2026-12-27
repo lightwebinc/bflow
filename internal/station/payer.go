@@ -926,7 +926,8 @@ func (s *Station) unpendSettledLocked(leg uint32) {
 }
 
 // commitLocked signs the next commitment when it would raise the best: the
-// rated reconciled floor plus headroom (the HeadroomPolicy seam, design 3.4:
+// rated reconciled floor plus the late owed returns it verified (R308,
+// Snap.LateSat) plus headroom (the HeadroomPolicy seam, design 3.4:
 // HeadroomPeriods periods of recent spend plus the tolerance on the floor,
 // within prepay_cap_sat), clamped to what the active leg holds. It opens the
 // next leg early when the active one is near its deposit (the DepositPolicy
@@ -972,7 +973,10 @@ func (s *Station) commitLocked(ctx context.Context, why string) {
 	head := satMul(s.cfg.Policy.HeadroomPeriods, spend)
 	head = satAdd(head, satMul(floor, s.c.Settlement.ReconciliationToleranceBp)/10_000)
 	head = min(head, s.c.Settlement.PrepayCapSat)
-	want := satAdd(floor, head)
+	// Late owed returns (R308) are settled on top of the floor: the
+	// commitments target floor + late total + headroom, so the payee's own
+	// settlement finds one at or above floor + late.
+	want := satAdd(satAdd(floor, s.snap.LateSat), head)
 	seq, best := s.payer.Best()
 	limit := li.Base + li.DepositSat - li.SettleFeeSat
 	if want > limit {
@@ -1035,7 +1039,7 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	if s.snap.Closed || s.snap.Status != StatusAccepted {
 		return fmt.Errorf("%w: channel is %s", ErrNotYet, s.snap.Status)
 	}
-	if s.snap.Closing != "" && s.rec.Last() <= s.snap.ClosePeriod && len(s.snap.Pending) > 0 {
+	if s.snap.Closing != "" && s.rec.Last() <= s.snap.ClosePeriod && s.snap.LateSat <= s.snap.CloseLateSat && len(s.snap.Pending) > 0 {
 		return s.sendLocked(channel.TypeCommitment, s.snap.Pending) // signed already over the latest period
 	}
 	if s.netSettleLocked() {
@@ -1074,7 +1078,7 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	}
 	s.journal(op{K: opCloseCommit, Cum: cum, S: refOf(sum)})
 	s.recordSignedLocked(cm.Seq, cum, period)
-	s.snap.Closing, s.snap.ClosePeriod = reason, period
+	s.snap.Closing, s.snap.ClosePeriod, s.snap.CloseLateSat = reason, period, s.snap.LateSat
 	b, err := cm.Encode()
 	if err != nil {
 		return err
@@ -1090,9 +1094,10 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 
 // closeAgainLocked signs the close again over the latest reconciled period
 // when the payee refused the one signed (close_not_final) and a later period
-// has reconciled since.
+// has reconciled since, or this side has verified a late owed return since
+// (R308: the close then pays the floor plus a larger late total).
 func (s *Station) closeAgainLocked(ctx context.Context) {
-	if s.snap.Closing == "" || s.snap.Closed || len(s.snap.Pending) > 0 || s.rec.Last() <= s.snap.ClosePeriod {
+	if s.snap.Closing == "" || s.snap.Closed || len(s.snap.Pending) > 0 || (s.rec.Last() <= s.snap.ClosePeriod && s.snap.LateSat <= s.snap.CloseLateSat) {
 		return
 	}
 	if s.snap.CloseAgain >= maxCloseAgain {

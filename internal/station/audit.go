@@ -469,8 +469,8 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 			switch {
 			case r.PaidSat < floor:
 				r.find("%s: %d sat paid through it, below the %d sat metered through period %d", name, r.PaidSat, floor, period)
-			case r.PaidSat-floor > a.c.Settlement.PrepayCapSat && !zeroOwedCloseLine(p.Seq, r.PaidSat, line.Out0Sat, floor):
-				r.find("%s: %d sat paid through it, more than the %d sat metered through period %d plus the prepay cap %d", name, r.PaidSat, floor, period, a.c.Settlement.PrepayCapSat)
+			case r.PaidSat-floor > a.c.Settlement.PrepayCapSat+a.lateBefore(st.Leg) && !zeroOwedCloseLine(p.Seq, r.PaidSat, line.Out0Sat, floor):
+				r.find("%s: %d sat paid through it, more than the %d sat metered through period %d plus the prepay cap %d and %d sat of late owed returns", name, r.PaidSat, floor, period, a.c.Settlement.PrepayCapSat, a.lateBefore(st.Leg))
 			}
 		}
 		line.ReturnedSat = returned
@@ -493,6 +493,20 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		r.ReturnedSat += back
 	}
 	return r, nil
+}
+
+// lateBefore is the total of late owed returns (R308) of legs before leg:
+// mined after the next leg opened, they are paid back while the cumulative
+// still counts them, so a settlement of a later leg carries them above the
+// floor. Each is checked on chain with the other owed returns.
+func (a *auditState) lateBefore(leg uint32) uint64 {
+	var sat uint64
+	for _, o := range a.sf.Snap.Owed {
+		if o.Late && o.Announced && o.Leg < leg {
+			sat += o.RefundSat
+		}
+	}
+	return sat
 }
 
 // creditOfNothing is the credit refund of a leg that ended with nothing

@@ -737,10 +737,14 @@ type snapshot struct {
 	// and ClosePeriod the reconciled period it was signed over. A payee
 	// that reconciled a later period refuses it (close_not_final), and the
 	// payer closes again over that one, at most maxCloseAgain times
-	// (CloseAgain counts them).
-	Closing     string `json:"closing,omitempty"`
-	ClosePeriod uint64 `json:"close_period,omitempty"`
-	CloseAgain  int    `json:"close_again,omitempty"`
+	// (CloseAgain counts them). CloseLateSat is the late owed returns total
+	// (LateSat) the close was signed with: a payee that has more refuses it
+	// (close_not_final), and the payer closes again once its own LateSat has
+	// grown past it.
+	Closing      string `json:"closing,omitempty"`
+	ClosePeriod  uint64 `json:"close_period,omitempty"`
+	CloseAgain   int    `json:"close_again,omitempty"`
+	CloseLateSat uint64 `json:"close_late_sat,omitempty"`
 	// FloorSat: payee, the settled floor, the rated latest reconciled
 	// summary (the lower count). Credit is what settlements paid above it;
 	// the tokens that hold it are kept from the sweeper (Tokens) until the

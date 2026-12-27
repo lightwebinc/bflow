@@ -89,6 +89,18 @@ type Payer struct {
 	// (each output 0 a commitment token of the payee's): the only outputs
 	// a credit refund may spend (R308).
 	tokens map[chainhash.Hash]bool
+	// late is the total of late owed returns this payer verified (R308):
+	// commitments may carry that much more above the floor (SetLate).
+	late uint64
+}
+
+// SetLate raises the total of late owed returns to sat (R308; never
+// lowered): commitments may then be up to the floor plus sat plus the
+// prepay cap.
+func (p *Payer) SetLate(sat uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.late = max(p.late, sat)
 }
 
 // NewPayer starts the payer's side of c with the payer's deriver.
@@ -405,8 +417,8 @@ func (p *Payer) signLocked(seq uint32, cum uint64, s Summary) (*Commitment, erro
 	if cum < s.FloorSat {
 		return nil, fmt.Errorf("%w: %d below floor %d", ErrBelowFloor, cum, s.FloorSat)
 	}
-	if cum-s.FloorSat > p.t.PrepayCapSat && !ZeroOwedClose(seq, cum, l.SettledBase, s.FloorSat) {
-		return nil, fmt.Errorf("%w: %d above floor %d plus cap %d", ErrAboveCap, cum, s.FloorSat, p.t.PrepayCapSat)
+	if cum-s.FloorSat > p.t.PrepayCapSat+p.late && !ZeroOwedClose(seq, cum, l.SettledBase, s.FloorSat) {
+		return nil, fmt.Errorf("%w: %d above floor %d plus cap %d (and %d late)", ErrAboveCap, cum, s.FloorSat, p.t.PrepayCapSat, p.late)
 	}
 	key, err := p.payeeKey(seq)
 	if err != nil {

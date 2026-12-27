@@ -197,6 +197,19 @@ type Payee struct {
 	// included: a second refund of the same output (another lock time, the
 	// same leg keys) is never counter-signed.
 	acked map[transaction.Outpoint]uint32
+	// late is the total of late owed returns (R308): the payer has them
+	// back while the cumulative still counts them, so every commitment may
+	// carry that much more above the floor (SetLate).
+	late uint64
+}
+
+// SetLate raises the total of late owed returns to sat (R308; never
+// lowered): commitments may then be up to the floor plus sat plus the
+// prepay cap.
+func (p *Payee) SetLate(sat uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.late = max(p.late, sat)
 }
 
 // NewPayee starts the payee's side of c. signer may be nil (verify-only);
@@ -654,8 +667,8 @@ func (p *Payee) checkLocked(cm *Commitment, s Summary) (*Accepted, error) {
 	if cm.CumulativeSat < s.FloorSat {
 		return nil, fmt.Errorf("%w: %d below %d", ErrBelowFloor, cm.CumulativeSat, s.FloorSat)
 	}
-	if cm.CumulativeSat-s.FloorSat > p.t.PrepayCapSat && !ZeroOwedClose(cm.Seq, cm.CumulativeSat, l.SettledBase, s.FloorSat) {
-		return nil, fmt.Errorf("%w: %d above %d plus %d", ErrAboveCap, cm.CumulativeSat, s.FloorSat, p.t.PrepayCapSat)
+	if cm.CumulativeSat-s.FloorSat > p.t.PrepayCapSat+p.late && !ZeroOwedClose(cm.Seq, cm.CumulativeSat, l.SettledBase, s.FloorSat) {
+		return nil, fmt.Errorf("%w: %d above %d plus %d (and %d late)", ErrAboveCap, cm.CumulativeSat, s.FloorSat, p.t.PrepayCapSat, p.late)
 	}
 	// 8. the signature, over the transaction paying the payee's key for the
 	// seq: "<channel_id> <seq>", or "<channel_id> close" for the close.

@@ -175,7 +175,10 @@ type Agent struct {
 	hold     string // the caller's hold reason (SetHold)
 	// returned: the owed credit returns (CREDIT_RETURNED txids) mirrored.
 	returned map[chainhash.Hash]bool
-	held     string // the hold last applied to the gate
+	// late: the late owed returns the payee named (R308); its core admits
+	// commitments that much higher above the floor.
+	late uint64
+	held string // the hold last applied to the gate
 }
 
 // Settled reports whether the agent's channel no longer needs to hold its
@@ -470,8 +473,11 @@ func (a *Agent) onEnvLocked(ctx context.Context, data []byte) {
 		}
 		if m.Late {
 			// Mined after the next leg opened on the old base: the payee
-			// moved nothing, and neither does the agent.
+			// moved nothing, and neither does the agent; commitments may
+			// carry it above the floor (R308).
 			a.returned[m.RefundTxid] = true
+			a.late += m.RefundSat
+			a.payee.SetLate(a.late)
 			return
 		}
 		if _, ok := a.payee.FundingTxid(m.Leg + 1); ok {

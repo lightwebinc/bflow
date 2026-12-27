@@ -506,3 +506,212 @@ func (r *rig) closeLessLate(o OwedReturn) {
 	}
 	r.replayAgree()
 }
+
+// lateOnLongLeg runs TestOwedReturnLapsedThenMinedLate's path in short: the
+// owed return of leg 2 lapses, leg 3 (a long refund window) opens on the
+// old base, and the return is mined late. The payer is back with one
+// period of headroom, less than the return, and holds the late total; the
+// channel may have rolled on meanwhile.
+func lateOnLongLeg(t *testing.T) (*rig, OwedReturn, uint64) {
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	n, before, _, hold := r.stuckReturn()
+	o := r.payee().Info().OwedReturns[0]
+	r.pcfg.Policy.RefundBlocks = 3 * maxReturnWaitBlocks
+	r.restart()
+	for i := 0; i < 2*maxReturnWaitBlocks && !r.payee().Info().OwedReturns[0].Lapsed; i++ {
+		hold()
+		r.mineN(10)
+		r.step()
+	}
+	r.step()
+	r.lateAfterLeg3(n, before, o, hold)
+	// One period of headroom: less than the late return.
+	r.pcfg.Policy.HeadroomPeriods = 1
+	r.restart()
+	r.step()
+	if pi := r.payer.Info(); pi.LateSat != o.RefundSat {
+		t.Fatalf("payer late %d, want %d", pi.LateSat, o.RefundSat)
+	}
+	return r, o, n + 7
+}
+
+// claimAll restores the payee alone and claims until the claim is done.
+func (r *rig) claimAll() (*Station, *Claimed) {
+	r.t.Helper()
+	r.link.Close()
+	r.sv.Close()
+	cfg := r.qcfg
+	cfg.StatePath = r.payeeState()
+	cfg.Policy.MineOnBroadcast = true
+	q, err := Restore(r.ctx, cfg)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var cl *Claimed
+	for i := 0; i < 8; i++ {
+		if cl, err = q.Claim(r.ctx); err != nil {
+			r.t.Fatal(err)
+		}
+		if !cl.Waiting {
+			break
+		}
+		r.mine()
+	}
+	for i := 0; i < 3; i++ {
+		r.mine()
+		q.Step(r.ctx)
+	}
+	return q, cl
+}
+
+// paysTheFloor: the payee nets the floor exactly (credit and late returns
+// given back), and the audit has no finding.
+func (r *rig) paysTheFloor(q *Station, o OwedReturn) {
+	r.t.Helper()
+	qi := q.Info()
+	if qi.LateSat != o.RefundSat || !hasEvent(q.Events(), "credit", "late owed returns taken off") {
+		r.t.Fatalf("late %d, want %d; events %v", qi.LateSat, o.RefundSat, q.Events())
+	}
+	if rep := r.audit(r.payeeState()); !rep.OK() || rep.FloorSat != qi.Floor || rep.PaidSat != qi.Floor {
+		r.t.Fatalf("audit: paid %d, floor %d (payee %d), returned %d; %+v", rep.PaidSat, rep.FloorSat, qi.Floor, rep.ReturnedSat, rep)
+	}
+}
+
+// A late return larger than the payer's headroom, then the payee's own
+// settlement (a claim): the payer's commitments target floor + late total +
+// headroom, so the claim finds one at or above floor + late, and the payee
+// nets the floor, not the floor less the late return.
+func TestLateReturnThenClaim(t *testing.T) {
+	t.Parallel()
+	r, o, k := lateOnLongLeg(t)
+	// Periods until the payee holds a commitment on its active leg, no next
+	// leg opened.
+	signed := func() bool {
+		qi := r.payee().Info()
+		l := int(qi.ActiveLeg)
+		return l > 0 && len(qi.Legs) == l && qi.Legs[l-1].State == "funded" && qi.BestCum > qi.Legs[l-1].Base
+	}
+	for end := k + 8; k < end && !signed(); k++ {
+		r.period(k, 2_000_000, 10_000)
+	}
+	qi := r.payee().Info()
+	if !signed() || qi.BestCum < qi.Floor+o.RefundSat {
+		t.Fatalf("payee best %d (floor %d, late %d); legs %+v", qi.BestCum, qi.Floor, o.RefundSat, qi.Legs)
+	}
+	q, cl := r.claimAll()
+	if cl.Leg != qi.ActiveLeg || cl.Settlement == nil || cl.Settlement.Cumulative < q.Info().Floor+o.RefundSat {
+		t.Fatalf("claim %+v, floor %d, late %d", cl, q.Info().Floor, o.RefundSat)
+	}
+	r.paysTheFloor(q, o)
+}
+
+// The same with a leg ended at seq 0: the payer signs nothing once it opens
+// its next leg, the roll carries the leg's credit to the next, which holds
+// no commitment; the claim returns the base above floor + late, and the
+// payee nets the floor.
+func TestLateReturnThenSeqZero(t *testing.T) {
+	t.Parallel()
+	r, o, k := lateOnLongLeg(t)
+	from := r.payee().Info().ActiveLeg
+	hook(r.payer, "CHANNEL_OPEN", func() {
+		if r.payer.snap.Legs[from+1] != nil { // the next leg's open, not a resend
+			r.payer.snap.Withhold = true
+		}
+	})
+	rolled := func() bool {
+		qi := r.payee().Info()
+		return qi.ActiveLeg > from && r.payer.Info().ActiveLeg == qi.ActiveLeg
+	}
+	// Periods until the next leg is opened, then no more: the payer pays
+	// nothing on the next leg, so no further period may be used.
+	for end := k + 12; k < end && r.payer.Info().ActiveLeg == from && len(r.payer.Info().Legs) == int(from); k++ {
+		r.period(k, 2_000_000, 10_000)
+	}
+	for i := 0; i < 12 && !rolled(); i++ {
+		r.mine()
+		r.step()
+	}
+	qi := r.payee().Info()
+	st := qi.Settlements[len(qi.Settlements)-1]
+	if !rolled() || st.Leg != qi.ActiveLeg-1 || st.Reason != "leg_roll" || st.Cumulative < qi.Floor+o.RefundSat || qi.BestCum > qi.Legs[qi.ActiveLeg-1].Base {
+		t.Fatalf("roll %+v, floor %d, late %d, best %d; legs %+v", st, qi.Floor, o.RefundSat, qi.BestCum, qi.Legs)
+	}
+	q, cl := r.claimAll()
+	if cl.Leg != qi.ActiveLeg || cl.Settlement != nil {
+		t.Fatalf("claim %+v", cl)
+	}
+	r.paysTheFloor(q, o)
+}
+
+// The payer closes before it has verified a late owed return (its chain
+// does not serve the return yet): the close pays the floor only, and the
+// payee refuses it as not final. Once the payer verifies the return its
+// late total has grown past the one the close was signed with, and it
+// closes again, no new period needed: at the floor plus the late return.
+// The payer pays the floor in all.
+func TestCloseBeforeLateVerified(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	n, _, _, hold := r.stuckReturn()
+	o := r.payee().Info().OwedReturns[0]
+	fl := &flakyBEEF{Chain: r.pcfg.Chain}
+	fl.txid.Store(o.Txid)
+	fl.on.Store(true)
+	r.pcfg.Chain = fl
+	r.pcfg.Policy.RefundBlocks = 3 * maxReturnWaitBlocks
+	r.restart()
+	for i := 0; i < 2*maxReturnWaitBlocks && !r.payee().Info().OwedReturns[0].Lapsed; i++ {
+		hold()
+		r.mineN(10)
+		r.step()
+	}
+	for i := 0; i < 3; i++ {
+		r.step()
+		hold()
+		r.mine()
+	}
+	for k := n + 1; k < n+4; k++ {
+		r.period(k, 2_000_000, 10_000)
+	}
+	for i := 0; i < 2; i++ { // mined at last: late
+		r.mine()
+		r.step()
+	}
+	if qi, pi := r.payee().Info(), r.payer.Info(); qi.LateSat != o.RefundSat || pi.LateSat != 0 || !r.payer.payer.SignedOn(3) {
+		t.Fatalf("late: payee %d, payer %d, want %d and 0; payee legs %+v", qi.LateSat, pi.LateSat, o.RefundSat, qi.Legs)
+	}
+	if err := r.payer.Close(r.ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	r.step()
+	if r.payee().Info().Closed || !hasEvent(r.payee().Events(), "commitment_refused", "late owed returns") || r.payer.Info().Results[channel.Reason(channel.ErrCloseNotFinal)] == 0 {
+		t.Fatalf("a close below the floor plus the late return was taken: payee %v", r.payee().Events())
+	}
+	fl.on.Store(false)
+	for i := 0; i < 8 && (!r.payer.Info().Closed || !r.payee().Info().Closed); i++ {
+		r.mine()
+		r.step()
+	}
+	for i := 0; i < 3; i++ {
+		r.mine()
+		r.step()
+	}
+	pi, qi := r.payer.Info(), r.payee().Info()
+	if !pi.Closed || !qi.Closed || pi.LateSat != o.RefundSat || pi.Results["credit_short"] != 0 {
+		t.Fatalf("payer closed %v late %d, payee closed %v; results %v", pi.Closed, pi.LateSat, qi.Closed, pi.Results)
+	}
+	st := qi.Settlements[len(qi.Settlements)-1]
+	if st.Seq != settle.SeqClose || st.Cumulative < qi.Floor+o.RefundSat {
+		t.Fatalf("the close at %d does not pay the floor %d plus the late return %d", st.Cumulative, qi.Floor, o.RefundSat)
+	}
+	want := qi.Floor
+	if st.Out0Sat == channel.CloseTokenSat {
+		want += channel.CloseTokenSat
+	}
+	if rep := r.audit(r.payeeState()); !rep.OK() || rep.PaidSat != want {
+		t.Fatalf("audit: paid %d, want %d; %+v", rep.PaidSat, want, rep)
+	}
+	r.replayAgree()
+}

@@ -611,6 +611,12 @@ Before any period is reconciled the spend estimate (`InitialSpendSat`)
 defaults to the cap divided by `HeadroomPeriods`, so the opening commitment
 carries the whole `prepay_cap_sat` as headroom.
 
+After a late owed return (below, `late_sat`) the floor counts that total
+on top: the payer's commitments target floor + late total + headroom, and
+both sides admit up to floor + late total + `prepay_cap_sat` (each its own
+total; the payee's is never below the payer's). The payee's gate counts it
+as owed too.
+
 ### Prepaid credit
 
 Commitments are the settled floor plus prepaid credit; settlement pays the
@@ -678,7 +684,7 @@ in owed returns, as many as it takes:
 | Announced | only once mined to depth does the payee move the leg's net down by it (journaled), lower the owed amount and send `CREDIT_RETURNED`, again on every connection |
 | Next leg | while a return of a leg is built and not announced, the payee counter-signs no `CHANNEL_OPEN` of the next leg (its base would move); the payer sends it again. Deferred at most 144 blocks after the return went to the chain, and never until the open's refund lock time is within the payee's minimum refund window plus one block of the tip (the open could then never be taken) |
 | Lapsed | not mined 144 blocks after it went to the chain: the next leg's `CHANNEL_OPEN` is no longer deferred for it and the operator may write the credit off; it is still sent until mined, and its own inputs stay held from the sweep |
-| Late | mined only after the payee counter-signed the next leg (on the old base): the payee moves no net; `CREDIT_RETURNED` says `late: true`, and the payer moves no net either. Both add it to the channel's late total (`late_sat`), deducted from the next credit due: every later settlement but a roll (own settlements and the close) settles at the floor plus that total, and the payee signs no re-anchor while it is not 0 (a re-anchor settles at the floor alone; the leg is settled without one). A write-off it covered is taken back. No credit is kept |
+| Late | mined only after the payee counter-signed the next leg (on the old base): the payee moves no net; `CREDIT_RETURNED` says `late: true`, and the payer moves no net either. Both add it to the channel's late total (`late_sat`), deducted from the next credit due: every later settlement but a roll (own settlements and the close) settles at the floor plus that total, and the payee signs no re-anchor while it is not 0 (a re-anchor settles at the floor alone; the leg is settled without one). The payer's commitments target floor + late total + headroom, so the payee's own settlement finds one; the gate counts the late total as owed. A payer that closed before it verified the return is refused (`close_not_final`) and closes again once it has. A write-off it covered is taken back. No credit is kept |
 | Refused | a return the chain refuses is dropped (no net moved) and built again, its own n, without the inputs the chain shows spent elsewhere (all of them, with no view of spends); a wallet coin among them is given up |
 | Bounds | at most one build per step; the wallet is asked for at most 4 coins per credit; with no input left and no wallet the credit stays owed, logged, an audit finding, its tokens and the payee's credit change held from the sweep |
 | Dust | owed below 20 sat is recorded (`dust_sat`), not returned |
@@ -1251,7 +1257,8 @@ settlements match what was metered:
 6. The summary hash in the payload must be a reconciled period's summary
    under that seq (or the empty opening summary), the usage root must be
    that summary's, and the cumulative paid must lie between that summary's
-   rating and the rating plus `prepay_cap_sat`.
+   rating and the rating plus `prepay_cap_sat` (plus the late owed returns
+   of earlier legs, R308).
 7. A credit refund on file must be proven to depth, spend the settlement's
    output 0, and pay its `refund_sat` in output 0. The report's paid amount
    is net of the credit returned (`returned_sat`), owed returns included

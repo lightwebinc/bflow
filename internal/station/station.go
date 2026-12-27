@@ -806,6 +806,14 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Late owed returns (R308) widen what a commitment may carry above the
+	// floor; the total only grows, so the last one admits every commitment
+	// the journal holds.
+	if s.payer != nil {
+		s.payer.SetLate(sf.Snap.LateSat)
+	} else if s.payee != nil {
+		s.payee.SetLate(sf.Snap.LateSat)
+	}
 	s.replaying = true
 	for i := range sf.Ops {
 		if err := s.replayOp(ctx, &sf.Ops[i]); err != nil {

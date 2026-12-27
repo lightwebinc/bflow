@@ -232,8 +232,8 @@ inter-domain peers is a seam.
    6 blocks). The next leg waits for it at most 144 blocks; one mined after
    the next leg opened is late: no net moves, and it is deducted from the
    next credit due (every later settlement but a roll, and the close, pays
-   at least the floor plus the late returns; no re-anchor while any are
-   outstanding). No credit is kept for good: only an operator writes it off.
+   at least the floor plus the late returns; the payer's commitments target
+   floor + late total + headroom; no re-anchor while any are outstanding). No credit is kept for good: only an operator writes it off.
    A payee that settles on its own (refund safety, `bflow-claim`) takes the
    smallest commitment it holds that covers the settled floor and returns
    all the channel paid above the floor (a roll's carried credit included)

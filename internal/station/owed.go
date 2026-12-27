@@ -601,6 +601,7 @@ func (s *Station) announceOwedLocked(ctx context.Context, i int, h uint32) {
 	if late {
 		o.Late = true
 		s.snap.LateSat += o.RefundSat
+		s.payee.SetLate(s.snap.LateSat)
 		s.logLocked("credit_returned_late", "leg %d: owed credit return %d (%d sat, txid %s) was mined after leg %d opened on the old base: the net is not moved; it is taken off the next credit due back", o.Leg, o.N, o.RefundSat, o.Txid, o.Leg+1)
 	} else if !s.moveNetLocked(r, o.RefundSat) {
 		return
@@ -766,6 +767,7 @@ func (s *Station) creditReturnedLocked(m *channel.CreditReturned) {
 	old := li.BaseAfter
 	if m.Late {
 		s.snap.LateSat += m.RefundSat
+		s.payer.SetLate(s.snap.LateSat)
 		s.logLocked("credit_returned_late", "leg %d: the payee returned %d sat after leg %d opened on the old base: the net stays; the payee takes it off the next credit due back", m.Leg, m.RefundSat, m.Leg+1)
 	} else {
 		li.BaseAfter -= min(m.RefundSat, li.BaseAfter)
