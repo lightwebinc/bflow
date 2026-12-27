@@ -614,8 +614,8 @@ carries the whole `prepay_cap_sat` as headroom.
 After a late owed return (below, `late_sat`) the floor counts that total
 on top: the payer's commitments target floor + late total + headroom, and
 both sides admit up to floor + late total + `prepay_cap_sat` (each its own
-total; the payee's is never below the payer's). The payee's gate counts it
-as owed too.
+total; the payee's is never below the payer's). The payee's gate, and a
+verify-only agent's, count it as owed too.
 
 ### Prepaid credit
 

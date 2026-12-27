@@ -176,7 +176,8 @@ type Agent struct {
 	// returned: the owed credit returns (CREDIT_RETURNED txids) mirrored.
 	returned map[chainhash.Hash]bool
 	// late: the late owed returns the payee named (R308); its core admits
-	// commitments that much higher above the floor.
+	// commitments that much higher above the floor, and its gate counts
+	// them as owed, as the payee's does.
 	late uint64
 	held string // the hold last applied to the gate
 }
@@ -887,7 +888,8 @@ func (a *Agent) evaluateLocked(now time.Time) {
 	if err != nil {
 		return
 	}
-	in := enforce.Inputs{OwedSat: owed, LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected()), BestSat: a.payee.Enforceable()}
+	// Late owed returns (R308) are owed on top, as at the payee's own gate.
+	in := enforce.Inputs{OwedSat: satAdd(owed, a.late), LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected()), BestSat: a.payee.Enforceable()}
 	before := a.gate.Status()
 	after := a.gate.Evaluate(now, in)
 	if before.State != after.State || before.Action != after.Action {

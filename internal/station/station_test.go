@@ -66,6 +66,8 @@ type rig struct {
 	payer  *Station
 	link   *Link
 	cum    map[string]uint64
+	// reads: the payee's meter readings, in order (for an agent's own meter).
+	reads []meter.Reading
 }
 
 func newRig(t *testing.T, mutate func(*contract.Contract)) *rig {
@@ -276,6 +278,9 @@ func (r *rig) period(n uint64, bytes, bp uint64) {
 		}
 		if _, err := side.st.Ingest(rd); err != nil {
 			r.t.Fatal(err)
+		}
+		if side.name == "payee" {
+			r.reads = append(r.reads, rd)
 		}
 	}
 	r.clock.Set(pe.Add(3 * time.Second))

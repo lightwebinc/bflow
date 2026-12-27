@@ -12,6 +12,7 @@ import (
 
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/settle"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -714,4 +715,69 @@ func TestCloseBeforeLateVerified(t *testing.T) {
 		t.Fatalf("audit: paid %d, want %d; %+v", rep.PaidSat, want, rep)
 	}
 	r.replayAgree()
+}
+
+// The verify-only agent gates as the payee does after a late owed return:
+// the payer signs nothing more, and once its best is above what the agent's
+// own meter says is owed plus lookahead but below that plus the late total,
+// the agent following the payee's tee is not funded.
+func TestAgentGateCountsLate(t *testing.T) {
+	t.Parallel()
+	r, o, k := lateOnLongLeg(t)
+	r.payer.SetWithhold(r.ctx, true)
+	late := o.RefundSat
+	for end := k + 12; k < end; k++ {
+		r.period(k, 2_000_000, 10_000)
+		in := r.payee().Gate().Status().Inputs
+		st := r.agentFollowing().Info().Gate
+		if st == nil {
+			t.Fatal("agent has no gate")
+		}
+		g := st.Inputs
+		if g.OwedSat != in.OwedSat {
+			t.Fatalf("agent owes %d, the payee %d (late %d)", g.OwedSat, in.OwedSat, late)
+		}
+		own := in.OwedSat - late + g.LookaheadSat // what the meter alone asks
+		if in.BestSat < own {
+			t.Fatalf("best %d already below the meter's own need %d: no period fell between", in.BestSat, own)
+		}
+		if in.BestSat < own+late {
+			if st.Action == enforce.ActionFunded {
+				t.Fatalf("agent funded at best %d, owed %d with %d late, lookahead %d", in.BestSat, g.OwedSat, late, g.LookaheadSat)
+			}
+			return
+		}
+	}
+	t.Fatal("the payer's best never fell below owed + late + lookahead")
+}
+
+// agentFollowing is a verify-only agent following the payee's tee, its own
+// meter reading what the payee's did.
+func (r *rig) agentFollowing() *Agent {
+	t := r.t
+	t.Helper()
+	q := r.payee()
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	ag, err := NewAgent(AgentConfig{Payee: keys.LabKey("payee").PubKey(), Channel: q.Channel(), Schedules: map[string]*summary.Schedule{ref: ex},
+		Tee: &fakeTee{recs: q.Tee(0, 0).Records}, Now: r.clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Readings this far back are refused as too far ahead until the agent
+	// follows the channel to its open period.
+	for i := 0; i < 8; i++ {
+		if err := ag.Follow(r.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rd := range r.reads {
+		if err := ag.Ingest(rd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ag.Follow(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	return ag
 }
