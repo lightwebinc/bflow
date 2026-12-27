@@ -12,12 +12,12 @@ func TestGateHold(t *testing.T) {
 	clock := func() time.Time { return now }
 	g := NewGate(GateConfig{Channel: "c", Terms: Terms{Period: time.Minute}, Now: clock})
 	paid := Inputs{BestSat: 1000, OwedSat: 10}
-	if st := g.SetHold(now, ReasonResync); st.Action != ActionThrottled || st.Reason != ReasonResync {
+	if st := g.SetHold(now, ReasonNoMeter); st.Action != ActionThrottled || st.Reason != ReasonNoMeter {
 		t.Fatalf("hold: %+v", st)
 	}
 	for i := 0; i < 3; i++ {
 		now = now.Add(time.Second)
-		if st := g.Evaluate(now, paid); st.Action != ActionThrottled || st.Reason != ReasonResync {
+		if st := g.Evaluate(now, paid); st.Action != ActionThrottled || st.Reason != ReasonNoMeter {
 			t.Fatalf("evaluate %d while held: %+v", i, st)
 		}
 		if st := g.Tick(now); st.Action != ActionThrottled {

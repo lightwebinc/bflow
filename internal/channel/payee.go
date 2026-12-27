@@ -524,6 +524,13 @@ func (p *Payee) heightLocked() uint32 {
 	return p.tip
 }
 
+// Tip is the highest chain tip the payee has been told or has read.
+func (p *Payee) Tip() uint32 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tip
+}
+
 // SetHeight tells the payee the chain tip (it only ever rises). A payee
 // without PayeePolicy.Height calls it as blocks arrive.
 func (p *Payee) SetHeight(h uint32) {

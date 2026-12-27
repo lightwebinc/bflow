@@ -328,7 +328,13 @@ func (sv *Server) Sweep(ctx context.Context) {
 			}
 		}
 		if path != "" {
+			st.mu.Lock()
+			if st.tee != nil {
+				st.tee.close()
+			}
+			st.mu.Unlock()
 			_ = os.Remove(path)
+			_ = os.Remove(teePath(path))
 		}
 	}
 }
@@ -585,14 +591,12 @@ func (sv *Server) onPropose(conn *lane.Conn, e *lane.Envelope, raw []byte) {
 	st.attachLocked(conn)
 	st.snap.Status = StatusAccepted
 	st.snap.AcceptedAt = fmtTime(st.now())
-	st.snap.ProposeEnv = append(json.RawMessage(nil), raw...)
 	st.teeLocked(teeEnv, raw)
 	ab, err := contract.Accept(c)
 	if err == nil {
 		var b []byte
 		if b, err = ab.Encode(); err == nil {
 			_ = st.sendLocked(contract.TypeAccept, b)
-			st.snap.AcceptEnv = st.lastSent
 		}
 	}
 	st.logLocked("contract", "accepted contract %x (%s, %s, subjects %v)", st.hash[:6], c.Arrangement.Mode, c.Arrangement.LeafSchema, c.Arrangement.Subjects)
@@ -896,12 +900,6 @@ func (s *Station) pushDescriptorsLocked(leg uint32) {
 	if sd, err := lane.SignDoc(s.cfg.Deriver, s.ch, lane.NewLegDescriptor(s.ch, s.snap.DescCounter, *l)); err == nil {
 		if b, err := json.Marshal(sd); err == nil {
 			s.teeLocked(teeDesc, b)
-			s.snap.LegDescs[leg] = b
-		}
-	}
-	for k := range s.snap.LegDescs {
-		if li := s.snap.Legs[k]; li == nil || li.State != "funded" {
-			delete(s.snap.LegDescs, k)
 		}
 	}
 	s.pushKeysLocked()

@@ -465,7 +465,7 @@ type fakeTee struct{ recs []TeeRecord }
 func (f *fakeTee) Tee(_ context.Context, ch string, since uint64) (*TeeResponse, error) {
 	out := &TeeResponse{Channel: ch, Next: since, Records: []TeeRecord{}}
 	if len(f.recs) > 0 {
-		out.First = f.recs[0].I
+		out.First, out.Last = f.recs[0].I, f.recs[len(f.recs)-1].I
 	}
 	for _, r := range f.recs {
 		if r.I > since {

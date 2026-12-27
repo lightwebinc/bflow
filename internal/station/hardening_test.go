@@ -159,73 +159,6 @@ func TestForgedResendCannotHijackLane(t *testing.T) {
 	}
 }
 
-// TestAgentAfterRingWrap: an agent that starts after the payee's tee ring
-// dropped the contract binds it from the pinned header, puts its gate on
-// the board, reports ErrTeeWrapped (never a silent nil), and holds it
-// throttled (never funded: it has no verified history, R305), never
-// dropped. It counts as settled, so it does not hold its process's feed.
-func TestAgentAfterRingWrap(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, nil)
-	r.start()
-	for n := uint64(1); n <= 3; n++ {
-		r.period(n, 2_000_000, 9_990)
-	}
-	q := r.payee()
-	recs := q.Tee(0, 0).Records
-	cut := recs[len(recs)/2].I
-	ex := summary.ExampleSchedule()
-	ref, _ := ex.Ref()
-	board := enforce.NewBoard(enforce.Throttle{}, r.clock.Now)
-	ag, err := NewAgent(AgentConfig{Payee: keys.LabKey("payee").PubKey(), Channel: q.Channel(), Schedules: map[string]*summary.Schedule{ref: ex},
-		Tee: &wrappedTee{st: q, cut: cut}, Board: board, Now: r.clock.Now})
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = ag.Follow(r.ctx)
-	if !errors.Is(err, ErrTeeWrapped) {
-		t.Fatalf("follow after the ring wrapped: %v", err)
-	}
-	ai := ag.Info()
-	if !ai.Following || board.Gate(q.Channel().String()) == nil {
-		t.Fatalf("the pinned header did not bind the contract or board the gate: %+v %v", ai, ag.Events())
-	}
-	if got := board.Feed().Subjects[subject].State; got != enforce.ActionThrottled {
-		t.Fatalf("a cold-wrapped subject reads %q, want throttled", got)
-	}
-	if st := board.Gate(q.Channel().String()).Status(); st.Reason != enforce.ReasonResync {
-		t.Fatalf("reason %q", st.Reason)
-	}
-	if !ag.Settled() || ag.CaughtUp() {
-		t.Fatalf("settled %v, caught up %v", ag.Settled(), ag.CaughtUp())
-	}
-	r.clock.Set(r.clock.Now().Add(10 * time.Minute))
-	if err := ag.Follow(r.ctx); !errors.Is(err, ErrTeeWrapped) {
-		t.Fatalf("second follow: %v", err)
-	}
-	if got := board.Feed().Subjects[subject].State; got != enforce.ActionThrottled {
-		t.Fatalf("a wrapped agent past its credit window reads %q, want throttled", got)
-	}
-}
-
-// wrappedTee serves a station's tee as if its ring had dropped every record
-// up to cut (the pinned header included, as Station.Tee serves it then).
-type wrappedTee struct {
-	st  *Station
-	cut uint64
-}
-
-func (w *wrappedTee) Tee(_ context.Context, ch string, since uint64) (*TeeResponse, error) {
-	resp := w.st.Tee(max(since, w.cut), 0)
-	resp.First = w.cut + 1
-	if resp.First > since+1 {
-		w.st.mu.Lock()
-		resp.Pinned = w.st.pinnedLocked()
-		w.st.mu.Unlock()
-	}
-	return &resp, nil
-}
-
 // TestRestoreDuringChainOutage: both stations restart while the chain is
 // unreachable (their SPV checks replay against the journalled answers). A
 // channel whose journal predates the recorded answers does not restore
@@ -680,6 +613,10 @@ func (f *firstWindowTee) Tee(_ context.Context, _ string, since uint64) (*TeeRes
 	for _, rec := range resp.Records {
 		if rec.Kind == teeDesc && strings.Contains(string(rec.Data), lane.TypeKeyWindow) {
 			if f.first != 0 && rec.I != f.first {
+				// Withheld: an unknown kind in its place keeps the
+				// numbering whole (the agent skips what it does not know).
+				rec = TeeRecord{I: rec.I, Kind: "withheld", Data: json.RawMessage(`{}`)}
+				recs = append(recs, rec)
 				continue
 			}
 			f.first = rec.I

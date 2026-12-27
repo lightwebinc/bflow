@@ -1,9 +1,14 @@
 package station
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
-	"sort"
+	"os"
+	"path/filepath"
 	"strconv"
 
 	"github.com/lightwebinc/bflow/core/keys"
@@ -17,10 +22,11 @@ const (
 
 // Tee bounds (PoC bounds).
 const (
-	maxTee        = 4096
 	defaultTeeMax = 256
 	// MaxTeeBytes bounds one tee response.
 	MaxTeeBytes = 16 << 20
+	// maxTeeLine bounds one record of a tee log read back from disk.
+	maxTeeLine = MaxTeeBytes / 2
 )
 
 // TeeRecord is one record of the payee's tee: what a verify-only agent needs
@@ -28,8 +34,14 @@ const (
 // exchange, both parties' signed METER_SUMMARY envelopes, the payer's
 // accepted COMMITMENT envelopes, the payee's LEG_SETTLED and CLOSE, and the
 // signed leg descriptors and key windows. Every record is signed by the
-// party it comes from, so the tee itself needs no trust; an agent that
-// cannot reach it holds its state (fail functional).
+// party it comes from, so the tee itself needs no trust for what it says;
+// an agent that cannot reach it holds its state (fail functional).
+//
+// H is the payee's chain tip when it appended the record (0 before it knew
+// one). An agent reading history judges a commitment's refund window at
+// that tip, as the payee did when it accepted it, not at today's tip, past
+// which every old leg's window has run out; once it has read the tee to
+// its end it judges new ones at its own tracker's tip.
 //
 // PoC reading: DESIGN puts the agent on the payment lane itself, signing the
 // payee's messages through claim's sign API (design 3.8). claim is a later
@@ -40,36 +52,271 @@ const (
 type TeeRecord struct {
 	I    uint64          `json:"i"`
 	Kind string          `json:"kind"`
+	H    uint32          `json:"h,omitempty"`
 	Data json.RawMessage `json:"data"`
 }
 
-// TeeResponse is GET /v1/tee.
-//
-// Pinned is served, outside the ring, whenever the reader has missed
-// records that rolled off it (first > since + 1): the payer's
-// CONTRACT_PROPOSE, the payee's CONTRACT_ACCEPT, and the signed descriptor
-// of each funded, unsettled leg. Each is signed like any tee record. It lets
-// an agent that starts after the ring wrapped bind the contract and hold its
-// gate on the board; it cannot rebuild reconciliation from mid-stream (the
-// periods before the ring are gone), so such an agent reports the wrap as an
-// error (ErrTeeWrapped) rather than follow silently.
+// TeeResponse is GET /v1/tee. The tee is complete (R306): it keeps every
+// record of the channel from the first, numbered from 1, so an agent that
+// starts late, restarts, or moves to another host reads the channel from its
+// start and verifies all of it. First is 1 once there is a record; an agent
+// that finds First past the record after its own has a tee with records
+// missing (a log lost or replaced under the payee) and reports ErrTeeGap,
+// as it does when Last, the tee's last record, is short of a record it has
+// read.
 type TeeResponse struct {
 	Channel string      `json:"channel_id"`
 	First   uint64      `json:"first"`
+	Last    uint64      `json:"last"`
 	Next    uint64      `json:"next"`
-	Pinned  []TeeRecord `json:"pinned,omitempty"`
 	Records []TeeRecord `json:"records"`
 }
 
-func (s *Station) teeLocked(kind string, data []byte) {
-	if s.replaying {
+// teeLog is a payee station's tee: every record, in order. With a state
+// path it lives in its own append-only file beside the state file (one JSON
+// record a line, path + ".tee"), so the state file, rewritten whole on every
+// save, does not carry it; without one it is kept in memory. A record is
+// numbered when it is made and written by flush, which saveLocked calls
+// before it writes the state file, so the state never names an envelope
+// the tee does not hold; a flush that fails fails the save (the gate
+// holds) and keeps its records for the next one. The state file records
+// the count it covers (snapshot.TeeCount): only records a saved state
+// covers are served (durable), and a restore cuts the log back to that
+// count, so a record is never served and then lost or renumbered.
+type teeLog struct {
+	path    string
+	fresh   bool     // a new channel: the file is created empty on first flush
+	f       *os.File // open once flushed to
+	off     []int64  // file offset of each flushed record (record i at off[i-1])
+	end     int64    // file end
+	durable uint64   // records a saved state covers: the ones served
+	mem     []TeeRecord
+	pending []TeeRecord // numbered, not yet flushed
+}
+
+func teePath(statePath string) string { return statePath + ".tee" }
+
+// newTeeLog is a new channel's tee: in memory without a path, else a file
+// created (emptied of anything left at the path) on its first flush.
+func newTeeLog(path string) *teeLog { return &teeLog{path: path, fresh: true} }
+
+// openTeeLog reads back a restored payee's tee: the keep records its state
+// covers, numbered from 1 with none missing. Anything after them (records
+// flushed before a crash stopped the state write, or a tail torn by it) is
+// cut off: no state named them and none was served. A log short of keep, or
+// out of form within it, refuses the restore.
+func openTeeLog(path string, keep uint64) (*teeLog, error) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: the tee log %s is missing (a payee state file of an earlier build kept its tee inside it, and it is not converted)", ErrState, filepath.Base(path))
+		}
+		return nil, err
+	}
+	t := &teeLog{path: path, f: f, durable: keep}
+	r := bufio.NewReaderSize(f, 1<<16)
+	for uint64(len(t.off)) < keep {
+		line, err := readTeeLine(r)
+		if errors.Is(err, io.EOF) {
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: the tee log holds %d records and the state covers %d", ErrState, len(t.off), keep)
+		}
+		if err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: tee log record %d: %v", ErrState, len(t.off)+1, err)
+		}
+		var head struct {
+			I uint64 `json:"i"`
+		}
+		if err := json.Unmarshal(line, &head); err != nil || head.I != uint64(len(t.off))+1 {
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: tee log record %d is out of form or out of order", ErrState, len(t.off)+1)
+		}
+		t.off = append(t.off, t.end)
+		t.end += int64(len(line)) + 1
+	}
+	if fi, err := f.Stat(); err != nil || fi.Size() != t.end {
+		if err == nil {
+			err = f.Truncate(t.end)
+		}
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+	return t, nil
+}
+
+// readTeeLine reads one newline-ended line of at most maxTeeLine bytes,
+// without the newline. A line with no newline before EOF comes back with
+// io.EOF.
+func readTeeLine(r *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		line = append(line, chunk...)
+		if len(line) > maxTeeLine+1 {
+			return nil, errors.New("record too large")
+		}
+		switch {
+		case err == nil:
+			return line[:len(line)-1], nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		default:
+			return line, err
+		}
+	}
+}
+
+func (t *teeLog) flushed() uint64 {
+	if t.path == "" {
+		return uint64(len(t.mem))
+	}
+	return uint64(len(t.off))
+}
+
+func (t *teeLog) count() uint64 { return t.flushed() + uint64(len(t.pending)) }
+
+// served is how many records are served: in memory all of them; from a
+// file those a saved state covers.
+func (t *teeLog) served() uint64 {
+	if t.path == "" {
+		return uint64(len(t.mem))
+	}
+	return t.durable
+}
+
+// add numbers a record and holds it for the next flush (kept at once
+// without a path).
+func (t *teeLog) add(kind string, h uint32, data []byte) {
+	r := TeeRecord{I: t.count() + 1, Kind: kind, H: h, Data: append(json.RawMessage(nil), data...)}
+	if t.path == "" {
+		t.mem = append(t.mem, r)
 		return
 	}
-	s.snap.TeeNext++
-	s.snap.Tee = append(s.snap.Tee, TeeRecord{I: s.snap.TeeNext, Kind: kind, Data: append(json.RawMessage(nil), data...)})
-	if len(s.snap.Tee) > maxTee {
-		s.snap.Tee = s.snap.Tee[len(s.snap.Tee)-maxTee:]
+	t.pending = append(t.pending, r)
+}
+
+// flush writes the pending records and syncs them. On a failure the file is
+// cut back to its last whole record and the records stay pending.
+// The file is made on the first flush even with nothing to write, so every
+// saved payee state has its log.
+func (t *teeLog) flush() error {
+	if t.path == "" {
+		return nil
 	}
+	if t.f == nil {
+		flag := os.O_RDWR | os.O_CREATE
+		if t.fresh {
+			flag |= os.O_TRUNC
+		}
+		f, err := os.OpenFile(t.path, flag, 0o600)
+		if err != nil {
+			return err
+		}
+		t.f, t.fresh = f, false
+	}
+	if len(t.pending) == 0 {
+		return nil
+	}
+	var buf []byte
+	offs := make([]int64, 0, len(t.pending))
+	at := t.end
+	for _, r := range t.pending {
+		b, err := json.Marshal(r)
+		if err != nil {
+			return err
+		}
+		offs = append(offs, at)
+		at += int64(len(b)) + 1
+		buf = append(append(buf, b...), '\n')
+	}
+	if _, err := t.f.WriteAt(buf, t.end); err != nil {
+		_ = t.f.Truncate(t.end)
+		return err
+	}
+	if err := t.f.Sync(); err != nil {
+		_ = t.f.Truncate(t.end)
+		return err
+	}
+	t.off, t.end, t.pending = append(t.off, offs...), at, nil
+	return nil
+}
+
+// read returns the served records after since, at most limit and about
+// MaxTeeBytes/2 of data (always at least one record when there is one).
+func (t *teeLog) read(since uint64, limit int) ([]TeeRecord, error) {
+	out := []TeeRecord{}
+	end := t.served()
+	if since >= end {
+		return out, nil
+	}
+	size := 0
+	take := func(r TeeRecord) bool {
+		if len(out) >= limit || (len(out) > 0 && size+len(r.Data) > MaxTeeBytes/2) {
+			return false
+		}
+		out = append(out, r)
+		size += len(r.Data)
+		return true
+	}
+	fl := min(t.flushed(), end)
+	if since < fl {
+		if t.path == "" {
+			for _, r := range t.mem[since:] {
+				if !take(r) {
+					return out, nil
+				}
+			}
+		} else {
+			// One read of the span the page can use, cut into records.
+			last := since
+			for last < fl && int(last-since) < limit && t.recEnd(last)-t.off[since] <= MaxTeeBytes/2+int64(maxTeeLine) {
+				last++
+			}
+			buf := make([]byte, t.recEnd(last-1)-t.off[since])
+			if _, err := t.f.ReadAt(buf, t.off[since]); err != nil {
+				return nil, err
+			}
+			for i := since; i < last; i++ {
+				var r TeeRecord
+				if err := json.Unmarshal(buf[t.off[i]-t.off[since]:t.recEnd(i)-t.off[since]-1], &r); err != nil {
+					return nil, err
+				}
+				if !take(r) {
+					return out, nil
+				}
+			}
+		}
+	}
+	return out, nil // nothing pending is served (durable <= flushed)
+}
+
+// recEnd is the file offset just past flushed record i+1 (index i).
+func (t *teeLog) recEnd(i uint64) int64 {
+	if i+1 < uint64(len(t.off)) {
+		return t.off[i+1]
+	}
+	return t.end
+}
+
+func (t *teeLog) close() {
+	if t.f != nil {
+		_ = t.f.Close()
+		t.f = nil
+	}
+}
+
+func (s *Station) teeLocked(kind string, data []byte) {
+	if s.replaying || s.tee == nil {
+		return
+	}
+	var h uint32
+	if s.payee != nil {
+		h = s.payee.Tip()
+	}
+	s.tee.add(kind, h, data)
 }
 
 // Tee returns the records after since, at most limit.
@@ -80,45 +327,18 @@ func (s *Station) Tee(since uint64, limit int) TeeResponse {
 		limit = defaultTeeMax
 	}
 	out := TeeResponse{Channel: s.ch.String(), Next: since, Records: []TeeRecord{}}
-	if len(s.snap.Tee) > 0 {
-		out.First = s.snap.Tee[0].I
+	if s.tee == nil || s.tee.served() == 0 {
+		return out
 	}
-	if out.First > since+1 {
-		out.Pinned = s.pinnedLocked()
+	out.First, out.Last = 1, s.tee.served()
+	recs, err := s.tee.read(since, limit)
+	if err != nil {
+		s.logLocked("error", "tee read after record %d: %v", since, err)
+		return out
 	}
-	size := 0
-	for _, r := range s.snap.Tee {
-		if r.I <= since {
-			continue
-		}
-		if len(out.Records) >= limit || size+len(r.Data) > MaxTeeBytes/2 {
-			break
-		}
-		out.Records = append(out.Records, r)
-		out.Next = r.I
-		size += len(r.Data)
-	}
-	return out
-}
-
-// pinnedLocked is the tee's pinned header (see TeeResponse).
-func (s *Station) pinnedLocked() []TeeRecord {
-	var out []TeeRecord
-	if len(s.snap.ProposeEnv) > 0 {
-		out = append(out, TeeRecord{Kind: teeEnv, Data: s.snap.ProposeEnv})
-	}
-	if len(s.snap.AcceptEnv) > 0 {
-		out = append(out, TeeRecord{Kind: teeEnv, Data: s.snap.AcceptEnv})
-	}
-	legs := make([]uint32, 0, len(s.snap.LegDescs))
-	for l := range s.snap.LegDescs {
-		if li := s.snap.Legs[l]; li != nil && li.State == "funded" {
-			legs = append(legs, l)
-		}
-	}
-	sort.Slice(legs, func(i, j int) bool { return legs[i] < legs[j] })
-	for _, l := range legs {
-		out = append(out, TeeRecord{Kind: teeDesc, Data: s.snap.LegDescs[l]})
+	out.Records = recs
+	if n := len(recs); n > 0 {
+		out.Next = recs[n-1].I
 	}
 	return out
 }

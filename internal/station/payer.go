@@ -241,7 +241,6 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		}
 		s.snap.Status = StatusAccepted
 		s.snap.AcceptedAt = fmtTime(s.now())
-		s.snap.AcceptEnv = append(json.RawMessage(nil), raw...)
 		s.logLocked("contract", "payee accepted contract %x", s.hash[:6])
 		if s.netSettleLocked() {
 			s.logLocked("contract", "net-settle: no leg is funded, the link settles by net transactions")

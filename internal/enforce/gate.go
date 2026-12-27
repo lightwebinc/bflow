@@ -48,10 +48,6 @@ const (
 	ReasonDelinquent   = "delinquent"
 	ReasonControlStale = "control_stale"
 	ReasonClosed       = "closed"
-	// ReasonResync: the agent bound the channel from the payee's pinned
-	// header after the tee ring wrapped past it, so it has no verified
-	// commitment history and cannot show the channel funded.
-	ReasonResync = "resync_needed"
 	// ReasonNoMeter: the agent has no meter for the channel (its meter
 	// adapter could not be built), so nothing owed can be verified.
 	ReasonNoMeter = "no_meter"
@@ -223,7 +219,7 @@ func (g *Gate) SetHold(now time.Time, reason string) Status {
 	g.hold = reason
 	if reason == "" {
 		// Re-decide on the next fresh evaluation.
-		if g.reason == ReasonResync || g.reason == ReasonNoMeter {
+		if g.reason == ReasonNoMeter {
 			g.reason = ReasonControlStale
 		}
 	}
