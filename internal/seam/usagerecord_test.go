@@ -5,14 +5,18 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,28 +39,35 @@ import (
 // journals. TestListenerShapeUnchanged checks this copy against the
 // listener's source when that checkout is present.
 type listenerUsageWire struct {
-	ConsumerID          string                         `json:"consumer_id"`
-	CustomerID          string                         `json:"customer_id,omitempty"`
-	EdgeID              string                         `json:"edge_id,omitempty"`
-	Bytes               uint64                         `json:"bytes"`
-	Packets             uint64                         `json:"packets"`
-	Txs                 uint64                         `json:"txs"`
-	BytesTotal          uint64                         `json:"bytes_total"`
-	PacketsTotal        uint64                         `json:"packets_total"`
-	TxsTotal            uint64                         `json:"txs_total"`
-	IngressBytes        uint64                         `json:"ingress_bytes,omitempty"`
-	IngressPackets      uint64                         `json:"ingress_packets,omitempty"`
-	IngressTxs          uint64                         `json:"ingress_txs,omitempty"`
-	IngressBytesTotal   uint64                         `json:"ingress_bytes_total,omitempty"`
-	IngressPacketsTotal uint64                         `json:"ingress_packets_total,omitempty"`
-	IngressTxsTotal     uint64                         `json:"ingress_txs_total,omitempty"`
-	Epoch               int64                          `json:"epoch,omitempty"`
-	RecordID            string                         `json:"record_id,omitempty"`
-	PeriodStart         string                         `json:"period_start,omitempty"`
-	PeriodEnd           string                         `json:"period_end,omitempty"`
-	Classes             map[string]listenerClassVolume `json:"classes,omitempty"`
-	ChannelID           string                         `json:"channel_id,omitempty"`
-	Fresh               bool                           `json:"fresh,omitempty"`
+	ConsumerID                 string                         `json:"consumer_id"`
+	CustomerID                 string                         `json:"customer_id,omitempty"`
+	EdgeID                     string                         `json:"edge_id,omitempty"`
+	Bytes                      uint64                         `json:"bytes"`
+	Packets                    uint64                         `json:"packets"`
+	Txs                        uint64                         `json:"txs"`
+	BytesTotal                 uint64                         `json:"bytes_total"`
+	PacketsTotal               uint64                         `json:"packets_total"`
+	TxsTotal                   uint64                         `json:"txs_total"`
+	IngressBytes               uint64                         `json:"ingress_bytes,omitempty"`
+	IngressPackets             uint64                         `json:"ingress_packets,omitempty"`
+	IngressTxs                 uint64                         `json:"ingress_txs,omitempty"`
+	IngressBytesTotal          uint64                         `json:"ingress_bytes_total,omitempty"`
+	IngressPacketsTotal        uint64                         `json:"ingress_packets_total,omitempty"`
+	IngressTxsTotal            uint64                         `json:"ingress_txs_total,omitempty"`
+	Epoch                      int64                          `json:"epoch,omitempty"`
+	RecordID                   string                         `json:"record_id,omitempty"`
+	PeriodStart                string                         `json:"period_start,omitempty"`
+	PeriodEnd                  string                         `json:"period_end,omitempty"`
+	Classes                    map[string]listenerClassVolume `json:"classes,omitempty"`
+	ChannelID                  string                         `json:"channel_id,omitempty"`
+	ChannelBytesTotal          *uint64                        `json:"channel_bytes_total,omitempty"`
+	ChannelPacketsTotal        *uint64                        `json:"channel_packets_total,omitempty"`
+	ChannelTxsTotal            *uint64                        `json:"channel_txs_total,omitempty"`
+	ChannelIngressBytesTotal   *uint64                        `json:"channel_ingress_bytes_total,omitempty"`
+	ChannelIngressPacketsTotal *uint64                        `json:"channel_ingress_packets_total,omitempty"`
+	ChannelIngressTxsTotal     *uint64                        `json:"channel_ingress_txs_total,omitempty"`
+	ChannelSeries              uint64                         `json:"channel_series,omitempty"`
+	Fresh                      bool                           `json:"fresh,omitempty"`
 }
 
 // listenerClassVolume mirrors ClassVolume in the listener's
@@ -328,4 +339,93 @@ func TestBoundModeListenerRecords(t *testing.T) {
 	}
 	t.Logf("settled commitment seq %d over period %d (listener records, %d egress bytes so far), txid %s, proven leaf %s class %s %d bytes",
 		settled.Seq, settled.Period, payeeTot.bytes, settled.Txid[:16], u.ConsumerID, u.Class, u.Bytes)
+}
+
+// TestListenerStampedRecordReadByTee: a record the listener's shipper sends
+// for a period on this channel, marshalled from the mirror with its
+// channel-local totals, is read by the usage tee adapter from those totals;
+// the same record without them (the shipper before they were on its wire) is
+// refused and the adapter says so and keeps saying so until a readable one
+// comes.
+func TestListenerStampedRecordReadByTee(t *testing.T) {
+	const consumer, edge = "cu_seam00000001", "lab-edge-1"
+	c := summary.ExampleContract("seam tee", contract.SchemaUsageV1, []string{consumer}, []string{contract.DirEgress, contract.DirIngress})
+	ch, err := keys.NewChannelID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ChannelID = ch.String()
+	u := func(v uint64) *uint64 { return &v }
+	rec := func(n uint64, totals bool) listenerUsageWire {
+		ps, pe, err := summary.PeriodBounds(c, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := listenerUsageWire{ConsumerID: consumer, EdgeID: edge, Epoch: 7,
+			Bytes: 1000, Packets: 10, Txs: 5, BytesTotal: 50_000 + 1000*n, PacketsTotal: 500 + 10*n, TxsTotal: 250 + 5*n,
+			IngressBytes: 200, IngressPackets: 2, IngressBytesTotal: 9_000 + 200*n, IngressPacketsTotal: 90 + 2*n,
+			RecordID: listenerRecordID(edge, consumer, pe), PeriodStart: listenerRFC3339(ps), PeriodEnd: listenerRFC3339(pe),
+			Classes:   map[string]listenerClassVolume{"tx": {Bytes: 1000, Packets: 10, Txs: 5}},
+			ChannelID: c.ChannelID}
+		if totals {
+			w.ChannelBytesTotal, w.ChannelPacketsTotal, w.ChannelTxsTotal = u(1000*n), u(10*n), u(5*n)
+			w.ChannelIngressBytesTotal, w.ChannelIngressPacketsTotal, w.ChannelIngressTxsTotal = u(200*n), u(2*n), u(0)
+			w.ChannelSeries = 1798400000000000001
+		}
+		return w
+	}
+	var mu sync.Mutex
+	var recs []listenerUsageWire
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var since int
+		_, _ = fmt.Sscan(r.URL.Query().Get("since"), &since)
+		mu.Lock()
+		defer mu.Unlock()
+		out := recs[min(since, len(recs)):]
+		_ = json.NewEncoder(w).Encode(map[string]any{"usage": out, "cursor": len(recs), "generation": 1}) // as the shipper marshals each
+	}))
+	defer srv.Close()
+	tee, err := meter.NewUsageTee(meter.UsageTeeConfig{UsageRecordConfig: meter.UsageRecordConfig{Contract: c}, URL: srv.URL + "/v1/usage/tee", Token: "tk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := func(w listenerUsageWire) {
+		mu.Lock()
+		recs = append(recs, w)
+		mu.Unlock()
+	}
+	ctx := context.Background()
+	add(rec(1, false))
+	if rs, err := tee.Poll(ctx); !errors.Is(err, meter.ErrTeeChannelTotals) || len(rs) != 0 {
+		t.Fatalf("no totals: %d readings, %v", len(rs), err)
+	}
+	// A quiet poll and another unreadable record: reported once, still held.
+	if rs, err := tee.Poll(ctx); err != nil || len(rs) != 0 || !errors.Is(tee.Held(), meter.ErrTeeChannelTotals) {
+		t.Fatalf("quiet poll: %d %v held %v", len(rs), err, tee.Held())
+	}
+	add(rec(2, false))
+	if _, err := tee.Poll(ctx); err != nil || !errors.Is(tee.Held(), meter.ErrTeeChannelTotals) {
+		t.Fatalf("second unreadable: %v held %v", err, tee.Held())
+	}
+	add(rec(3, true))
+	rs, err := tee.Poll(ctx)
+	if err != nil || len(rs) != 1 || tee.Held() != nil {
+		t.Fatalf("with totals: %d readings, %v, held %v", len(rs), err, tee.Held())
+	}
+	// The reading's cumulatives are the channel's, not the lifetime ones.
+	var egress, ingress uint64
+	for _, s := range rs[0].Leaves {
+		if u, ok := s.Leaf.(leaf.UsageV1); !ok || u.Class != "all" {
+			continue
+		}
+		switch s.Leaf.Direction() {
+		case leaf.DirEgress:
+			egress = s.Leaf.Units()[0].Cum
+		case leaf.DirIngress:
+			ingress = s.Leaf.Units()[0].Cum
+		}
+	}
+	if egress != 3000 || ingress != 600 {
+		t.Fatalf("cumulatives egress %d ingress %d, want the channel's 3000 and 600 (lifetime 53000 and 9600)", egress, ingress)
+	}
 }
