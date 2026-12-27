@@ -763,8 +763,9 @@ func (p *Payee) CompleteBest() (*transaction.Transaction, error) {
 // smallest at or above the settled floor), or 0 when the leg holds none,
 // and returns refundSat of it to the payer as credit it did not use (R308):
 // the successor starts from the commitment's cumulative less refundSat, the
-// net the payee keeps. refundSat is at most what the commitment pays on the
-// leg; the payee must then send it (CreditRefund) and name it in
+// net the payee keeps. refundSat is at most the commitment's cumulative
+// (credit an earlier roll carried is returned from that roll's token too);
+// the payee must then send it (CreditRefund) and name it in
 // LEG_SETTLED, which the payer verifies on chain before it moves on.
 func (p *Payee) SettleLeg(leg, seq uint32, refundSat uint64) (*Accepted, error) {
 	p.mu.Lock()
@@ -794,8 +795,8 @@ func (l *payeeLeg) settleAtLocked(seq uint32, refundSat uint64) (*Accepted, erro
 	switch {
 	case a == nil:
 		return nil, fmt.Errorf("%w: leg %d holds no commitment of seq %d", ErrState, l.Index, seq)
-	case refundSat > a.Out0Sat():
-		return nil, fmt.Errorf("%w: returning %d of the %d seq %d pays", ErrState, refundSat, a.Out0Sat(), seq)
+	case refundSat > a.Commitment.CumulativeSat:
+		return nil, fmt.Errorf("%w: returning %d of the %d seq %d has paid in all", ErrState, refundSat, a.Commitment.CumulativeSat, seq)
 	}
 	return a, nil
 }

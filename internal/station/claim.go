@@ -59,7 +59,7 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 	var c credit
 	switch re := s.snap.Reanchor; {
 	case re != nil:
-		c = s.creditForLocked(s.payee.BestOnLeg(re.Leg))
+		c = s.creditForLocked(ctx, s.payee.BestOnLeg(re.Leg))
 		b, err := s.payee.AbandonReanchor(re.Leg, false, c.refund)
 		if err != nil {
 			return nil, err
@@ -72,7 +72,7 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 		// The smallest commitment at or above the settled floor, the
 		// credit above it returned (R308).
 		var a *channel.Accepted
-		a, c = s.creditChoiceLocked(leg)
+		a, c = s.creditChoiceLocked(ctx, leg)
 		b, err := s.payee.SettleLeg(leg, seqOf(a), c.refund)
 		if err != nil {
 			return nil, err

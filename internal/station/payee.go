@@ -1152,7 +1152,7 @@ func (s *Station) triggerEvalLocked(ctx context.Context, h uint32) {
 // commitment at or above the settled floor, returning what it pays above
 // the floor to the payer (R308).
 func (s *Station) settleOwnLocked(ctx context.Context, leg uint32, reason string) {
-	a, c := s.creditChoiceLocked(leg)
+	a, c := s.creditChoiceLocked(ctx, leg)
 	best, err := s.payee.SettleLeg(leg, seqOf(a), c.refund)
 	if err != nil {
 		s.logLocked("error", "settle leg %d: %v", leg, err)

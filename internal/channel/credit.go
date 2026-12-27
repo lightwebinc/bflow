@@ -134,7 +134,7 @@ func (p *Payer) checkCreditRefund(ctx context.Context, l *payerLeg, m *LegSettle
 	if m.RefundSat == 0 {
 		return 0, nil
 	}
-	if m.RefundSat > l.SettledBase+out0 || (m.Seq != settle.SeqClose && m.RefundSat > out0) {
+	if m.RefundSat > l.SettledBase+out0 {
 		return 0, fmt.Errorf("%w: a credit refund of %d on leg %d, whose settlement paid %d", ErrSettlement, m.RefundSat, l.Index, out0)
 	}
 	proof, err := settle.VerifyAtomicBEEF(ctx, beef, &m.RefundTxid, tracker, p.t.Depth)

@@ -622,7 +622,7 @@ func (s *Station) stepPayeeReanchorLocked(ctx context.Context, h uint32) {
 	}
 	// The leg is settled with the commitment held, the payee's own move:
 	// what it pays above the settled floor goes back (R308).
-	c := s.creditForLocked(s.payee.BestOnLeg(re.Leg))
+	c := s.creditForLocked(ctx, s.payee.BestOnLeg(re.Leg))
 	best, err := s.payee.AbandonReanchor(re.Leg, false, c.refund)
 	if err != nil {
 		s.logLocked("error", "give up re-anchor of leg %d: %v", re.Leg, err)

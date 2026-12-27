@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -36,6 +37,9 @@ type credit struct {
 	due, refund, change uint64
 	ok                  bool // refund is at least dust after the fee
 	inputs              int
+	// extra are earlier settlement tokens the refund spends besides the
+	// settlement's own: the credit a roll carried (R308).
+	extra []settle.WalletInput
 }
 
 // settledFloorLocked is the payee's settled floor: the latest reconciled
@@ -53,24 +57,64 @@ func (s *Station) settledFloorLocked() uint64 {
 // creditChoiceLocked is the commitment a payee-initiated settlement of leg
 // takes (the smallest at or above the settled floor) and the credit it
 // returns from its own token: what it pays above the floor.
-func (s *Station) creditChoiceLocked(leg uint32) (*channel.Accepted, credit) {
+func (s *Station) creditChoiceLocked(ctx context.Context, leg uint32) (*channel.Accepted, credit) {
 	a := s.payee.SettleChoice(leg, s.settledFloorLocked())
-	return a, s.creditForLocked(a)
+	return a, s.creditForLocked(ctx, a)
 }
 
-// creditForLocked is the credit a settlement at a returns from its own
-// token: what it pays above the settled floor.
-func (s *Station) creditForLocked(a *channel.Accepted) credit {
+// creditForLocked is the credit a settlement at a returns: what the channel
+// has paid in all, a's cumulative, above the settled floor. Its own token
+// pays it, and earlier settlement tokens that carried credit forward when
+// its own falls short (a payer gone after a roll).
+func (s *Station) creditForLocked(ctx context.Context, a *channel.Accepted) credit {
 	floor := s.settledFloorLocked()
 	if a == nil || a.Commitment.CumulativeSat <= floor {
 		return credit{}
 	}
-	c := credit{due: a.Commitment.CumulativeSat - floor, inputs: 1}
-	c.refund, c.change, c.ok = channel.CreditSplit(a.Out0Sat(), c.due, 1, s.cfg.Policy.CreditFeePerKB)
+	c := credit{due: a.Commitment.CumulativeSat - floor}
+	var in uint64
+	c.extra, in = s.earlierTokensLocked(ctx, floor, a.Out0Sat(), c.due, 1)
+	c.inputs = 1 + len(c.extra)
+	c.refund, c.change, c.ok = channel.CreditSplit(in, c.due, c.inputs, s.cfg.Policy.CreditFeePerKB)
 	if !c.ok {
-		c.refund, c.change = 0, 0
+		c.refund, c.change, c.extra = 0, 0, nil
 	}
 	return c
+}
+
+// earlierTokensLocked adds to have inputs holding in sat, newest first, the
+// earlier settlement tokens that paid above floor and that no credit refund
+// spent yet, until they cover due plus the fee and dust (or the input
+// limit). It returns them and the total in.
+func (s *Station) earlierTokensLocked(ctx context.Context, floor, in, due uint64, have int) ([]settle.WalletInput, uint64) {
+	var out []settle.WalletInput
+	st := append([]Settlement(nil), s.snap.Settlements...)
+	sort.SliceStable(st, func(i, j int) bool { return st[i].Cumulative > st[j].Cumulative })
+	for _, e := range st {
+		n := have + len(out)
+		fee := channel.CreditFee(n, 2, s.cfg.Policy.CreditFeePerKB)
+		if in >= due+fee+channel.DustSat || n >= settle.MaxWalletInputs {
+			break
+		}
+		if e.Seq == settle.SeqClose || e.Out0Sat == 0 || e.Cumulative <= floor || s.creditSpentLocked(e.Txid) {
+			continue
+		}
+		id, err := chainhash.NewHashFromHex(e.Txid)
+		if err != nil {
+			continue
+		}
+		beef, err := s.cfg.Chain.AtomicBEEF(ctx, *id)
+		if err != nil {
+			continue
+		}
+		_, tx, _, err := transaction.ParseBeef(beef)
+		if err != nil || tx == nil || *tx.TxID() != *id || len(tx.Outputs) < 1 {
+			continue
+		}
+		out = append(out, s.tokenIn(tx, e.Seq))
+		in += tx.Outputs[0].Satoshis
+	}
+	return out, in
 }
 
 // pendingForLocked completes a, the commitment leg is settled with, as a
@@ -86,7 +130,7 @@ func (s *Station) pendingForLocked(leg uint32, a *channel.Accepted, reason strin
 		SummaryHash: hex.EncodeToString(a.Summary.Hash[:]),
 	}
 	if c != nil && c.due > 0 {
-		r := s.creditRecLocked(leg, a.Commitment.Seq, *c, []settle.WalletInput{s.tokenIn(tx, a.Commitment.Seq)})
+		r := s.creditRecLocked(leg, a.Commitment.Seq, *c, append([]settle.WalletInput{s.tokenIn(tx, a.Commitment.Seq)}, c.extra...))
 		if r.Raw != "" {
 			p.Refund = r
 		} else {
@@ -141,6 +185,9 @@ func (s *Station) creditRecLocked(leg, seq uint32, c credit, tokens []settle.Wal
 		return r
 	}
 	r.RefundSat, r.ChangeSat, r.Txid, r.Raw = c.refund, c.change, tx.TxID().String(), hex.EncodeToString(tx.Bytes())
+	for _, t := range tokens {
+		r.Inputs = append(r.Inputs, t.Tx.TxID().String())
+	}
 	return r
 }
 
@@ -239,35 +286,8 @@ func (s *Station) closeCreditLocked(ctx context.Context, best *channel.Accepted,
 		return nil
 	}
 	due := cum - keep
-	tokens := []settle.WalletInput{s.tokenIn(closeTx, settle.SeqClose)}
-	in := best.Out0Sat()
-	// Earlier settlements, newest first: the credit a roll carried sits in
-	// the tokens that paid above the floor.
-	st := append([]Settlement(nil), s.snap.Settlements...)
-	sort.SliceStable(st, func(i, j int) bool { return st[i].Cumulative > st[j].Cumulative })
-	for _, e := range st {
-		fee := channel.CreditFee(len(tokens), 2, s.cfg.Policy.CreditFeePerKB)
-		if in >= due+fee+channel.DustSat || len(tokens) >= settle.MaxWalletInputs {
-			break
-		}
-		if e.Seq == settle.SeqClose || e.Out0Sat == 0 || e.Cumulative <= floor || s.creditSpentLocked(e.Leg) {
-			continue
-		}
-		id, err := chainhash.NewHashFromHex(e.Txid)
-		if err != nil {
-			continue
-		}
-		beef, err := s.cfg.Chain.AtomicBEEF(ctx, *id)
-		if err != nil {
-			continue
-		}
-		_, tx, _, err := transaction.ParseBeef(beef)
-		if err != nil || tx == nil || *tx.TxID() != *id || len(tx.Outputs) < 1 {
-			continue
-		}
-		tokens = append(tokens, s.tokenIn(tx, e.Seq))
-		in += tx.Outputs[0].Satoshis
-	}
+	extra, in := s.earlierTokensLocked(ctx, floor, best.Out0Sat(), due, 1)
+	tokens := append([]settle.WalletInput{s.tokenIn(closeTx, settle.SeqClose)}, extra...)
 	c := credit{due: due, inputs: len(tokens)}
 	c.refund, c.change, c.ok = channel.CreditSplit(in, due, len(tokens), s.cfg.Policy.CreditFeePerKB)
 	if c.ok && c.refund < due {
@@ -276,11 +296,16 @@ func (s *Station) closeCreditLocked(ctx context.Context, best *channel.Accepted,
 	return s.creditRecLocked(best.Commitment.Leg, settle.SeqClose, c, tokens)
 }
 
-// creditSpentLocked reports whether a credit refund of leg's settlement was
-// built: it spends that settlement's token.
-func (s *Station) creditSpentLocked(leg uint32) bool {
+// creditSpentLocked reports whether a credit refund built (and kept) spends
+// the token of the settlement txid.
+func (s *Station) creditSpentLocked(txid string) bool {
 	for _, r := range s.snap.Credits {
-		if r.Leg == leg && r.Txid != "" {
+		if r.Txid != "" && slices.Contains(r.Inputs, txid) {
+			return true
+		}
+	}
+	for _, p := range s.snap.Unbroadcast {
+		if p.Refund != nil && p.Refund.Txid != "" && slices.Contains(p.Refund.Inputs, txid) {
 			return true
 		}
 	}

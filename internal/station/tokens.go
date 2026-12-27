@@ -74,10 +74,12 @@ func Tokens(path string) ([]TokenRef, error) {
 	var out []TokenRef
 	switch contract.Role(sf.Role) {
 	case contract.RolePayee:
-		refunded := map[uint32]bool{} // legs whose settlement token a credit refund spent
+		refunded := map[string]bool{} // settlements whose token a credit refund spent
 		for _, cr := range sf.Snap.Credits {
 			if cr.Txid != "" {
-				refunded[cr.Leg] = true
+				for _, in := range cr.Inputs {
+					refunded[in] = true
+				}
 			}
 		}
 		// A credit refund not yet on chain spends tokens: hold them all
@@ -100,7 +102,7 @@ func Tokens(path string) ([]TokenRef, error) {
 			switch {
 			case refunding:
 				r.Held = "a credit refund that may spend it is not on chain yet"
-			case !sf.Snap.Closed && st.Seq != settle.SeqClose && st.Cumulative > sf.Snap.FloorSat && !refunded[st.Leg]:
+			case !sf.Snap.Closed && st.Seq != settle.SeqClose && st.Cumulative > sf.Snap.FloorSat && !refunded[st.Txid]:
 				// A roll settled above the settled floor: the credit it
 				// carries is returned from this token at the close.
 				r.Held = fmt.Sprintf("it carries prepaid credit above the settled floor (%d > %d) that the close returns", st.Cumulative, sf.Snap.FloorSat)

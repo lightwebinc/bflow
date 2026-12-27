@@ -485,10 +485,13 @@ type CreditRec struct {
 	RefundSat uint64 `json:"refund_sat"` // what the payer gets (0: not sent)
 	ChangeSat uint64 `json:"change_sat,omitempty"`
 	Txid      string `json:"txid,omitempty"`
-	Raw       string `json:"raw,omitempty"` // payee: the signed refund, until the chain has it
-	Sent      bool   `json:"sent,omitempty"`
-	Why       string `json:"why,omitempty"` // why it was not sent
-	At        string `json:"at"`
+	// Inputs: payee, the settlements whose tokens the refund spends (its
+	// own first, then earlier ones that carried credit).
+	Inputs []string `json:"inputs,omitempty"`
+	Raw    string   `json:"raw,omitempty"` // payee: the signed refund, until the chain has it
+	Sent   bool     `json:"sent,omitempty"`
+	Why    string   `json:"why,omitempty"` // why it was not sent
+	At     string   `json:"at"`
 }
 
 // pendingTx is a completed settlement waiting for a successful broadcast.

@@ -612,8 +612,8 @@ never payment.
 | Settlement | Cumulative it pays | Credit above the floor |
 | --- | --- | --- |
 | Cooperative close | the final settled floor, or the leg's base plus the 21 sat close token when nothing is owed above the base (below) | credit an earlier roll carried is returned from the earlier settlement tokens, newest first, in the close's credit refund |
-| Payee on its own (refund safety, `bflow-claim`) | the smallest commitment it holds on the leg whose cumulative covers the settled floor | returned from that settlement's token in a credit refund |
-| Re-anchor given up | the best commitment held (the payer may broadcast it) | returned from its token in a credit refund |
+| Payee on its own (refund safety, `bflow-claim`) | the smallest commitment it holds on the leg whose cumulative covers the settled floor | all of it, the credit an earlier roll carried included, returned in a credit refund from that settlement's token and, when it falls short, the roll's |
+| Re-anchor given up | the best commitment held (the payer may broadcast it) | as above |
 | Cooperative re-anchor | the settled floor of its commitment's summary | stays in output 1, leg k+1's 2-of-2 |
 | Roll (`SETTLE_INTENT`, leg k+1 funded) | the best commitment | carries on as leg k+1's base; the close returns it |
 
@@ -641,7 +641,10 @@ the floor of its summary is refused like any commitment. The close is
 exempt from "at least the best" only.
 
 A credit carried by a roll sits in that roll's settlement token until the
-close. `bflow-sweep` holds such a token while the channel is open, and every
+close or the payee's own settlement of a later leg returns it. A leg the
+payee freezes with no commitment on it (a payer gone right after a roll)
+returns nothing: `LEG_SETTLED` with seq 0 carries no refund, and that credit
+stays in the roll's token. `bflow-sweep` holds such a token while the channel is open, and every
 token of the channel while a credit refund is not yet on chain, and sweeps
 the payee's credit change (output 1) with the tokens.
 

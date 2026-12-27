@@ -1,6 +1,7 @@
 package station
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 
@@ -35,7 +36,7 @@ func (r *rig) replayed() (payer, payee Info) {
 // settlements, credit refunds, best and floor.
 func sameMoney(t *testing.T, who string, before, after Info) {
 	t.Helper()
-	if !slices.Equal(before.Credits, after.Credits) || !slices.Equal(before.Settlements, after.Settlements) ||
+	if !reflect.DeepEqual(before.Credits, after.Credits) || !slices.Equal(before.Settlements, after.Settlements) ||
 		len(before.Legs) != len(after.Legs) || before.BestCum != after.BestCum || before.Floor != after.Floor || before.Closed != after.Closed {
 		t.Fatalf("%s replayed:\n before %+v\n after  %+v", who, before, after)
 	}
@@ -188,4 +189,60 @@ func TestCloseNotFinalRefused(t *testing.T) {
 	if st.Cumulative != qi.Floor || st.Cumulative <= cum {
 		t.Fatalf("close %d, final floor %d, stale close %d", st.Cumulative, qi.Floor, cum)
 	}
+}
+
+// A payer gone after a roll: the refund-safety settlement of the new leg
+// returns all the credit above the settled floor, the credit the roll
+// carried included (from the roll's token), so the channel pays the floor.
+func TestRefundSafetyAfterRollReturnsAllCredit(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	r.start()
+	var n uint64
+	r.run(&n, func() bool {
+		pi := r.payer.Info()
+		if pi.ActiveLeg != 2 || len(pi.Legs) < 2 {
+			return false
+		}
+		return pi.Legs[1].State == "funded" && pi.BestCum > pi.Legs[1].Base && r.payee().Info().ActiveLeg == 2
+	})
+	qi := r.payee().Info()
+	roll := qi.Settlements[0]
+	if roll.Cumulative <= qi.Floor {
+		t.Fatalf("the roll carried no credit: %+v, floor %d", roll, qi.Floor)
+	}
+	lock := r.payer.Info().Legs[1].RefundLockTime
+	for {
+		h, err := r.client.CurrentHeight(r.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h+2 >= lock {
+			break
+		}
+		if _, err := r.client.Mine(r.ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.step()
+	qi = r.payee().Info()
+	st := qi.Settlements[len(qi.Settlements)-1]
+	if st.Leg != 2 || st.Reason != "refund_safety" || len(qi.Credits) != 1 {
+		t.Fatalf("settlements %+v, credits %+v", qi.Settlements, qi.Credits)
+	}
+	cr := qi.Credits[0]
+	if !cr.Sent || cr.RefundSat != st.Cumulative-qi.Floor || len(cr.Inputs) != 2 || cr.Inputs[1] != roll.Txid {
+		t.Fatalf("credit %+v, settled %+v, floor %d", cr, st, qi.Floor)
+	}
+	pi := r.payer.Info()
+	if len(pi.Credits) != 1 || pi.Credits[0].Txid != cr.Txid {
+		t.Fatalf("payer credits %+v", pi.Credits)
+	}
+	if rep := r.audit(r.payeeState()); !rep.OK() || rep.PaidSat != qi.Floor || rep.ReturnedSat != cr.RefundSat {
+		t.Fatalf("audit %+v", rep)
+	}
+	p2, q2 := r.replayed()
+	sameMoney(t, "payer", pi, p2)
+	sameMoney(t, "payee", qi, q2)
 }

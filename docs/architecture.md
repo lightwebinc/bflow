@@ -225,7 +225,8 @@ inter-domain peers is a seam.
    tokens.
    A payee that settles on its own (refund safety, `bflow-claim`) takes the
    smallest commitment it holds that covers the settled floor and returns
-   what it pays above the floor in a credit refund; `LEG_SETTLED` names it,
+   all the channel paid above the floor (a roll's carried credit included)
+   in a credit refund; `LEG_SETTLED` names it,
    and the payer SPV-verifies it before it takes the next leg's base (the
    settlement less the refund). A credit below 20 sat after its fee is
    recorded and logged, not sent. A re-anchor pays the settled floor of its
