@@ -838,9 +838,11 @@ off mark that came too late to be applied, a payee meter that books its
 records a period late) is flagged in the period it opens and not after: the
 payee is paid its own count there, so neither side is short. Without the
 rule every later payer delta would carry the gap and raise a dispute every
-third period. The choice is made key by key, so an excess on one key never
-hides a shortfall on another, and a payer whose excess grows beyond the
-tolerance each period is still flagged every period.
+third period. The choice is made key by key, and a period is also flagged
+when what the payee counted above the payer, key by key and with no credit
+for an excess on another key, passes the tolerance of the payee's delta:
+padding one key cannot hide a shortfall on another. A payer whose excess
+grows beyond the tolerance each period is still flagged every period.
 
 ## Settlement engine
 

@@ -251,12 +251,13 @@ func TestOneTimeGapFlagsOnce(t *testing.T) {
 // cumulative on another key (one the payee never reports, or a real one
 // that settles at the payee's count) and then shaves a real key by under
 // the tolerance each period is still flagged once the shaved gap passes
-// it, and disputes follow: an excess on one key never offsets a shortfall
-// on another.
+// it, and disputes follow. Padding the other key by the growing gap every
+// period, to keep the totals level, is caught by the per-key shortfall.
 func TestShaveBehindOneTimeExcess(t *testing.T) {
 	c := usageContract()
-	for _, payeeReportsDecoy := range []bool{false, true} {
-		t.Run(fmt.Sprintf("payee reports the decoy %v", payeeReportsDecoy), func(t *testing.T) {
+	for _, tc := range []struct{ payeeReportsDecoy, pace bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		payeeReportsDecoy := tc.payeeReportsDecoy
+		t.Run(fmt.Sprintf("decoy reported %v, padding keeps pace %v", tc.payeeReportsDecoy, tc.pace), func(t *testing.T) {
 			r := newRec(t, c)
 			flags, disputes := 0, 0
 			const periods = 30
@@ -264,7 +265,10 @@ func TestShaveBehindOneTimeExcess(t *testing.T) {
 				truth := n * 100_000
 				shaved := truth - n*500 // 0.5 percent a period, under the 1 percent tolerance
 				decoyPayer, decoyPayee := n*1000, n*1000
-				if n >= 2 {
+				switch {
+				case tc.pace:
+					decoyPayer += 250 * n * (n + 1) // grows each period by the gap, so the totals stay level
+				case n >= 2:
 					decoyPayer += 1_000_000_000
 				}
 				payer := []leaf.Leaf{u(c, n, cu1, leaf.ClassAll, leaf.DirEgress, shaved), u(c, n, cu2, leaf.ClassAll, leaf.DirEgress, decoyPayer)}
