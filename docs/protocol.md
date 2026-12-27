@@ -800,7 +800,7 @@ inconsistent: its leaves still reconcile (amounts come from leaves, never
 from declared totals), but no dispute proof is drawn from its tree. The
 rule is per period, so the first period, a restart, a re-anchor, a credit
 refund, net settlement and a capped meter need nothing special. The
-station logs each peer fault once while it repeats (event `peer_fault`).
+station logs each peer fault class once while it repeats (event `peer_fault`): a fixed set of classes (each summary check, any bad leaf, a summary set aside), never keyed on the peer's text, and a class absent for a period is said again when it returns.
 
 A meter tracks at most 1,024 leaf keys over a channel's life, the most one
 `METER_SUMMARY` carries: that many of the largest leaves of the three
