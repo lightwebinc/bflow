@@ -830,8 +830,8 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.tee != nil {
-		t, err := openTeeLog(teePath(cfg.StatePath), sf.Snap.TeeCount)
-		if err != nil {
+		var t *teeLog
+		if t, err = openTeeLog(teePath(cfg.StatePath), sf.Snap.TeeCount); err != nil {
 			return nil, err
 		}
 		s.tee = t

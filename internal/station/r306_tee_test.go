@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"testing"
 
 	"github.com/lightwebinc/bflow/core/keys"
@@ -289,5 +290,57 @@ func TestAgentTeeGap(t *testing.T) {
 	ag.SetTee(&fakeTee{recs: recs})
 	if err := ag.Follow(r.ctx); !errors.Is(err, ErrTeeGap) {
 		t.Fatalf("a gap is not forgotten: %v", err)
+	}
+}
+
+// TestRestoreFailureClosesTeeLog: a restore that fails after the tee log
+// opened (here a journal entry that does not replay) closes the log, so a
+// channel retried by Sweep does not leak a file per try. Not parallel: it
+// counts the process's open files.
+func TestRestoreFailureClosesTeeLog(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	r.link.Close()
+	r.sv.Close()
+	path := r.payeeState()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sf map[string]json.RawMessage
+	if err := json.Unmarshal(b, &sf); err != nil {
+		t.Fatal(err)
+	}
+	var ops []json.RawMessage
+	if err := json.Unmarshal(sf["ops"], &ops); err != nil {
+		t.Fatal(err)
+	}
+	sf["ops"], _ = json.Marshal(append(ops, json.RawMessage(`{"k":"bogus"}`)))
+	if b, err = json.Marshal(sf); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fds := func() int {
+		ents, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Skip("no /proc/self/fd")
+		}
+		return len(ents)
+	}
+	c := r.qcfg
+	c.StatePath = path
+	// No collection meanwhile: a file's finalizer would close a leaked one.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	before := fds()
+	for i := 0; i < 20; i++ {
+		if _, err := Restore(r.ctx, c); !errors.Is(err, ErrState) {
+			t.Fatalf("restore with a bad journal entry: %v", err)
+		}
+	}
+	if after := fds(); after > before+2 {
+		t.Fatalf("%d files open after 20 failed restores, %d before", after, before)
 	}
 }
