@@ -764,10 +764,13 @@ type snapshot struct {
 	// plus LateSat: the credit due back is that much less and the close
 	// pays that much more, so the payer pays the floor in all and nothing
 	// is returned twice. While it is not 0 the payee signs no re-anchor.
-	LateSat     uint64  `json:"late_sat,omitempty"`
-	DescCounter uint64  `json:"desc_counter"`
-	KeysThrough uint32  `json:"keys_through"`
-	Events      []Event `json:"events"`
+	LateSat     uint64 `json:"late_sat,omitempty"`
+	DescCounter uint64 `json:"desc_counter"`
+	KeysThrough uint32 `json:"keys_through"`
+	// TeeCount: a payee, the records of its tee log this state covers
+	// (R306); the log is cut back to it at restore.
+	TeeCount uint64  `json:"tee_count"`
+	Events   []Event `json:"events"`
 	// Net: a net-settle payer half, the sovereign station's net ledger
 	// (periods not yet final) and its base (net.go). NetTips: each ended
 	// period's deadline base h_p, this station's header tip at the first

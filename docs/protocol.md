@@ -1422,7 +1422,12 @@ agent keeps no state file: it rebuilds from the tee, which keeps every
 record of the channel (R306) in an append-only file beside the payee's
 state file (`<channel>.json.tee`, one record a line, synced before the
 state file is written, so the state never names an envelope the tee
-lacks). A payee state without its tee log is refused at restore. Each
+lacks). The state records how many records it covers: only those are
+served, and a restore cuts the log back to that count (records flushed
+before a crash stopped the state write, or a torn tail, are dropped and
+numbered again), so no served record is ever lost or renumbered. A payee
+state without its tee log, or whose log is short of that count, is
+refused at restore. Each
 record carries the payee's chain tip when it was appended, so an agent
 reading history judges a commitment's refund window as the payee did. An
 agent that finds the tee missing records reports `ErrTeeGap` and holds its

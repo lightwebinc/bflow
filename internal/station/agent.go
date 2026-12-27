@@ -169,9 +169,12 @@ type Agent struct {
 	events    []Event
 	keyGap    bool
 	gap       bool // the tee is missing records (ErrTeeGap)
-	caughtUp  bool // a Follow has read the tee to its end
-	unknown   bool // the last Follow found the channel unknown to the tee
-	hold      string // the caller's hold reason (SetHold)
+	// liveTip: the tracker's tip read at the start of a Follow that reads
+	// history; a record's tip above it is taken as this.
+	liveTip  uint32
+	caughtUp bool   // a Follow has read the tee to its end
+	unknown  bool   // the last Follow found the channel unknown to the tee
+	hold     string // the caller's hold reason (SetHold)
 	// returned: the owed credit returns (CREDIT_RETURNED txids) mirrored.
 	returned map[chainhash.Hash]bool
 	// late: the late owed returns the payee named (R308); its core admits
@@ -286,8 +289,15 @@ func (a *Agent) Ingest(r meter.Reading) error {
 // holds, and throttles a funded payer only after its stale hold.
 func (a *Agent) Follow(ctx context.Context) error {
 	a.mu.Lock()
-	src, since := a.cfg.Tee, a.since
+	src, since, history := a.cfg.Tee, a.since, !a.caughtUp
 	a.mu.Unlock()
+	if history && a.cfg.Tracker != nil {
+		if h, err := a.cfg.Tracker.CurrentHeight(ctx); err == nil {
+			a.mu.Lock()
+			a.liveTip = h
+			a.mu.Unlock()
+		}
+	}
 	var err error
 	for page := 0; page < 64; page++ {
 		var resp *TeeResponse
@@ -304,7 +314,7 @@ func (a *Agent) Follow(ctx context.Context) error {
 		err = a.applyLocked(ctx, resp)
 		since = a.since
 		a.mu.Unlock()
-		if err != nil || len(resp.Records) < defaultTeeMax {
+		if err != nil || len(resp.Records) == 0 || resp.Next >= resp.Last {
 			if err == nil {
 				a.mu.Lock()
 				a.caughtUp = true
@@ -720,12 +730,20 @@ func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope, h uint
 		return
 	}
 	switch {
-	case !a.caughtUp && h > 0:
+	case !a.caughtUp:
 		// Reading history (a start or restart reads the channel from its
 		// first record, R306): the refund window is judged at the tip the
 		// payee judged it at when it took the commitment, not at today's,
-		// past which every old leg's window has run out.
-		a.payee.SetHeight(h)
+		// past which every old leg's window has run out. The tip is the
+		// payee's word, so it is never taken above the tracker's (the core's
+		// tip only rises: one too high would refuse all that follows), and a
+		// record without one moves nothing.
+		if a.liveTip > 0 && h > a.liveTip {
+			h = a.liveTip
+		}
+		if h > 0 {
+			a.payee.SetHeight(h)
+		}
 	case a.cfg.Tracker != nil:
 		if h, err := a.cfg.Tracker.CurrentHeight(ctx); err == nil {
 			a.payee.SetHeight(h)

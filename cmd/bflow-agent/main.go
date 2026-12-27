@@ -169,8 +169,8 @@ func run(args []string) int {
 			all = all && f.ag.Settled()
 		}
 		// Ready once every channel has settled: read the tee to its end, or
-		// found unknown to it (listed nowhere: refused), or found past the
-		// ring (held throttled). A partial feed would refuse the channels
+		// found unknown to it (listed nowhere: refused), or found missing
+		// records (ErrTeeGap: its gate, if any, held). A partial feed would refuse the channels
 		// still loading; a tee that is down keeps the feed held.
 		if all && !ready {
 			ready = true

@@ -31,14 +31,14 @@ func (r *rig) newTestAgent(src TeeSource) *Agent {
 // stationTee reads a station's tee directly, paged as the HTTP tee is.
 type stationTee struct {
 	st    *Station
-	strip bool // drop each record's tip (the negative control)
+	force uint32 // stamp each record with this tip (the negative control)
 }
 
 func (s stationTee) Tee(_ context.Context, _ string, since uint64) (*TeeResponse, error) {
 	resp := s.st.Tee(since, 0)
-	if s.strip {
+	if s.force != 0 {
 		for i := range resp.Records {
-			resp.Records[i].H = 0
+			resp.Records[i].H = s.force
 		}
 	}
 	return &resp, nil
@@ -49,8 +49,8 @@ func (s stationTee) Tee(_ context.Context, _ string, since uint64) (*TeeResponse
 // past both legs' refund lock times) reads it from record 1, judges each
 // commitment's refund window at the tip the payee judged it at, and ends
 // where the payee is: the same reconciled period, the same best, nothing
-// refused. Without the records' tips (the control) it refuses the history
-// as past the refund window.
+// refused. Judged at today's tip (the control) it refuses the history as
+// past the refund window.
 func TestAgentReadsWholeHistory(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
@@ -86,16 +86,22 @@ func TestAgentReadsWholeHistory(t *testing.T) {
 		t.Fatalf("leg 1 not settled in the agent: %d %v", got, ok)
 	}
 
-	ctl := r.newTestAgent(stationTee{st: q, strip: true})
+	now, err := r.client.CurrentHeight(r.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl := r.newTestAgent(stationTee{st: q, force: now})
 	_ = ctl.Follow(r.ctx)
 	if ctl.Info().Refused[channel.Reason(channel.ErrLegRefundWindow)] == 0 {
-		t.Fatalf("the control (no tips) refused nothing: %v", ctl.Info().Refused)
+		t.Fatalf("the control (today's tip) refused nothing: %v", ctl.Info().Refused)
 	}
 }
 
 // TestTeeLogRestore (R306): a payee's tee is its own file beside its state
 // and comes back whole across a restart, numbered on; a last line a crash
-// cut short is trimmed; a missing log refuses the restore.
+// cut short, and a record flushed before a crash stopped the state write,
+// are cut back to the count the state names; a missing log refuses the
+// restore.
 func TestTeeLogRestore(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
@@ -109,7 +115,8 @@ func TestTeeLogRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteString(`{"i":999,"kind":"env","da`); err != nil {
+	extra, _ := json.Marshal(TeeRecord{I: uint64(len(before)) + 1, Kind: teeEnv, Data: []byte(`{"never":"named"}`)})
+	if _, err := f.WriteString(string(extra) + "\n" + `{"i":999,"kind":"env","da`); err != nil {
 		t.Fatal(err)
 	}
 	_ = f.Close()
@@ -126,6 +133,9 @@ func TestTeeLogRestore(t *testing.T) {
 	}
 	r.period(3, 2_000_000, 10_000)
 	all := q.Tee(0, 0).Records
+	if len(all) > len(before) && bytes.Contains(all[len(before)].Data, []byte("never")) {
+		t.Fatal("a record no state named survived the restore")
+	}
 	for i, rec := range all {
 		if rec.I != uint64(i)+1 {
 			t.Fatalf("record %d numbered %d", i+1, rec.I)
@@ -151,15 +161,19 @@ func TestTeeLogRestore(t *testing.T) {
 	}
 }
 
-// TestTeeLogPages: the log reads back in pages from any point, from the file
-// and from records not yet flushed, and reopens to the same records; a
-// record out of order refuses the open.
+// TestTeeLogPages: the log reads back in pages from any point, serves only
+// the records a saved state covers (durable), and reopens cut back to the
+// count a state names: records after it (flushed before a crash stopped
+// the state write) and a torn tail are dropped; a log short of the count,
+// or out of order within it, refuses the open.
 func TestTeeLogPages(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "c.json.tee")
 	tl := newTeeLog(path)
 	mem := newTeeLog("")
-	data := func(i int) []byte { return []byte(fmt.Sprintf(`{"n":%d,"pad":"%s"}`, i, bytes.Repeat([]byte("x"), i%300))) }
+	data := func(i int) []byte {
+		return []byte(fmt.Sprintf(`{"n":%d,"pad":"%s"}`, i, bytes.Repeat([]byte("x"), i%300)))
+	}
 	for i := 1; i <= 700; i++ {
 		tl.add(teeEnv, uint32(i), data(i))
 		mem.add(teeEnv, uint32(i), data(i))
@@ -168,15 +182,18 @@ func TestTeeLogPages(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		if i == 650 {
+			tl.durable = 650 // a state saved here
+		}
 	}
-	check := func(name string, tl *teeLog) {
+	check := func(name string, tl *teeLog, n int) {
 		t.Helper()
 		for _, since := range []uint64{0, 1, 255, 256, 600, 649, 650, 651, 699, 700, 701, 5000} {
 			got, err := tl.read(since, defaultTeeMax)
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := min(defaultTeeMax, int(max(0, 700-int(min(since, 700)))))
+			want := min(defaultTeeMax, max(0, n-int(min(since, uint64(n)))))
 			if len(got) != want {
 				t.Fatalf("%s since %d: %d records, want %d", name, since, len(got), want)
 			}
@@ -188,22 +205,49 @@ func TestTeeLogPages(t *testing.T) {
 			}
 		}
 	}
-	check("file", tl)
-	check("memory", mem)
+	check("file before its state covers the tail", tl, 650)
+	check("memory", mem, 700)
 	if err := tl.flush(); err != nil {
 		t.Fatal(err)
 	}
+	tl.durable = 700
+	check("file", tl, 700)
 	tl.close()
-	re, err := openTeeLog(path)
+
+	re, err := openTeeLog(path, 700)
 	if err != nil {
 		t.Fatal(err)
 	}
-	check("reopened", re)
+	check("reopened", re, 700)
 	re.add(teeDesc, 0, []byte(`{}`))
 	if err := re.flush(); err != nil || re.count() != 701 {
 		t.Fatalf("append after reopen: %v %d", err, re.count())
 	}
 	re.close()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(append(make([]byte, 64), '\n')); err != nil { // a torn tail
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	cut, err := openTeeLog(path, 650) // the state covers 650: the rest is cut
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("cut back", cut, 650)
+	if fi, err := os.Stat(path); err != nil || fi.Size() != cut.end {
+		t.Fatalf("file not cut back: %v %d, want %d", err, fi.Size(), cut.end)
+	}
+	cut.add(teeEnv, 1, []byte(`{"new":1}`))
+	if err := cut.flush(); err != nil || cut.count() != 651 {
+		t.Fatalf("numbering after the cut: %v %d", err, cut.count())
+	}
+	cut.close()
+	if _, err := openTeeLog(path, 800); !errors.Is(err, ErrState) {
+		t.Fatalf("a log short of its state opened: %v", err)
+	}
 
 	bad := filepath.Join(t.TempDir(), "bad.tee")
 	b1, _ := json.Marshal(TeeRecord{I: 1, Kind: teeEnv, Data: []byte(`{}`)})
@@ -211,7 +255,7 @@ func TestTeeLogPages(t *testing.T) {
 	if err := os.WriteFile(bad, append(append(append(b1, '\n'), b3...), '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openTeeLog(bad); !errors.Is(err, ErrState) {
+	if _, err := openTeeLog(bad, 2); !errors.Is(err, ErrState) {
 		t.Fatalf("a log out of order opened: %v", err)
 	}
 }

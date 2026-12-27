@@ -79,13 +79,17 @@ type TeeResponse struct {
 // numbered when it is made and written by flush, which saveLocked calls
 // before it writes the state file, so the state never names an envelope
 // the tee does not hold; a flush that fails fails the save (the gate
-// holds) and keeps its records for the next one.
+// holds) and keeps its records for the next one. The state file records
+// the count it covers (snapshot.TeeCount): only records a saved state
+// covers are served (durable), and a restore cuts the log back to that
+// count, so a record is never served and then lost or renumbered.
 type teeLog struct {
 	path    string
 	fresh   bool     // a new channel: the file is created empty on first flush
 	f       *os.File // open once flushed to
 	off     []int64  // file offset of each flushed record (record i at off[i-1])
 	end     int64    // file end
+	durable uint64   // records a saved state covers: the ones served
 	mem     []TeeRecord
 	pending []TeeRecord // numbered, not yet flushed
 }
@@ -96,10 +100,12 @@ func teePath(statePath string) string { return statePath + ".tee" }
 // created (emptied of anything left at the path) on its first flush.
 func newTeeLog(path string) *teeLog { return &teeLog{path: path, fresh: true} }
 
-// openTeeLog reads back a restored payee's tee: every record, numbered from
-// 1 with none missing. A last line cut short (a write the crash stopped) is
-// trimmed off; anything else out of form refuses the restore.
-func openTeeLog(path string) (*teeLog, error) {
+// openTeeLog reads back a restored payee's tee: the keep records its state
+// covers, numbered from 1 with none missing. Anything after them (records
+// flushed before a crash stopped the state write, or a tail torn by it) is
+// cut off: no state named them and none was served. A log short of keep, or
+// out of form within it, refuses the restore.
+func openTeeLog(path string, keep uint64) (*teeLog, error) {
 	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -107,32 +113,36 @@ func openTeeLog(path string) (*teeLog, error) {
 		}
 		return nil, err
 	}
-	t := &teeLog{path: path, f: f}
+	t := &teeLog{path: path, f: f, durable: keep}
 	r := bufio.NewReaderSize(f, 1<<16)
-	for {
+	for uint64(len(t.off)) < keep {
 		line, err := readTeeLine(r)
 		if errors.Is(err, io.EOF) {
-			if len(line) > 0 { // cut short: trim it
-				if err := f.Truncate(t.end); err != nil {
-					f.Close()
-					return nil, err
-				}
-			}
-			break
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: the tee log holds %d records and the state covers %d", ErrState, len(t.off), keep)
 		}
 		if err != nil {
-			f.Close()
+			_ = f.Close()
 			return nil, fmt.Errorf("%w: tee log record %d: %v", ErrState, len(t.off)+1, err)
 		}
 		var head struct {
 			I uint64 `json:"i"`
 		}
 		if err := json.Unmarshal(line, &head); err != nil || head.I != uint64(len(t.off))+1 {
-			f.Close()
+			_ = f.Close()
 			return nil, fmt.Errorf("%w: tee log record %d is out of form or out of order", ErrState, len(t.off)+1)
 		}
 		t.off = append(t.off, t.end)
 		t.end += int64(len(line)) + 1
+	}
+	if fi, err := f.Stat(); err != nil || fi.Size() != t.end {
+		if err == nil {
+			err = f.Truncate(t.end)
+		}
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	return t, nil
 }
@@ -167,6 +177,15 @@ func (t *teeLog) flushed() uint64 {
 }
 
 func (t *teeLog) count() uint64 { return t.flushed() + uint64(len(t.pending)) }
+
+// served is how many records are served: in memory all of them; from a
+// file those a saved state covers.
+func (t *teeLog) served() uint64 {
+	if t.path == "" {
+		return uint64(len(t.mem))
+	}
+	return t.durable
+}
 
 // add numbers a record and holds it for the next flush (kept at once
 // without a path).
@@ -225,11 +244,12 @@ func (t *teeLog) flush() error {
 	return nil
 }
 
-// read returns the records after since, at most limit and about MaxTeeBytes/2
-// of data (always at least one record when there is one).
+// read returns the served records after since, at most limit and about
+// MaxTeeBytes/2 of data (always at least one record when there is one).
 func (t *teeLog) read(since uint64, limit int) ([]TeeRecord, error) {
 	out := []TeeRecord{}
-	if since >= t.count() {
+	end := t.served()
+	if since >= end {
 		return out, nil
 	}
 	size := 0
@@ -241,7 +261,7 @@ func (t *teeLog) read(since uint64, limit int) ([]TeeRecord, error) {
 		size += len(r.Data)
 		return true
 	}
-	fl := t.flushed()
+	fl := min(t.flushed(), end)
 	if since < fl {
 		if t.path == "" {
 			for _, r := range t.mem[since:] {
@@ -269,14 +289,8 @@ func (t *teeLog) read(since uint64, limit int) ([]TeeRecord, error) {
 				}
 			}
 		}
-		since = fl
 	}
-	for _, r := range t.pending[since-fl:] {
-		if !take(r) {
-			break
-		}
-	}
-	return out, nil
+	return out, nil // nothing pending is served (durable <= flushed)
 }
 
 // recEnd is the file offset just past flushed record i+1 (index i).
@@ -313,10 +327,10 @@ func (s *Station) Tee(since uint64, limit int) TeeResponse {
 		limit = defaultTeeMax
 	}
 	out := TeeResponse{Channel: s.ch.String(), Next: since, Records: []TeeRecord{}}
-	if s.tee == nil || s.tee.count() == 0 {
+	if s.tee == nil || s.tee.served() == 0 {
 		return out
 	}
-	out.First, out.Last = 1, s.tee.count()
+	out.First, out.Last = 1, s.tee.served()
 	recs, err := s.tee.read(since, limit)
 	if err != nil {
 		s.logLocked("error", "tee read after record %d: %v", since, err)

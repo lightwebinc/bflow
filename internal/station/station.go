@@ -753,10 +753,14 @@ func (s *Station) saveLocked() error {
 		return fmt.Errorf("%w: save failed (injected)", ErrState)
 	}
 	if s.tee != nil {
-		// The tee first: the state never names an envelope it lacks.
+		// The tee first: the state never names an envelope it lacks, and
+		// it records how many records it covers (TeeCount): a restore cuts
+		// the log back to that, and only records a saved state covers are
+		// served, so none is ever served and then renumbered.
 		if err := s.tee.flush(); err != nil {
 			return fmt.Errorf("%w: tee log: %v", ErrState, err)
 		}
+		s.snap.TeeCount = s.tee.flushed()
 	}
 	s.snap.Replay = s.replay.State()
 	if s.gate != nil {
@@ -771,7 +775,13 @@ func (s *Station) saveLocked() error {
 	if len(b) > MaxStateBytes {
 		return fmt.Errorf("%w: state grew to %d bytes (compaction is the operations seam)", ErrState, len(b))
 	}
-	return enforce.AtomicWrite(s.cfg.StatePath, b, 0o600)
+	if err := enforce.AtomicWrite(s.cfg.StatePath, b, 0o600); err != nil {
+		return err
+	}
+	if s.tee != nil {
+		s.tee.durable = s.snap.TeeCount
+	}
+	return nil
 }
 
 // finishLocked ends every locked operation: persist, then wake waiters.
@@ -798,7 +808,7 @@ func (s *Station) durableLocked() error {
 // Restore rebuilds a station from its state file: the contract, then the
 // journal replayed into fresh cores, then the snapshot. cfg must carry the
 // same deriver, schedules and chain.
-func Restore(ctx context.Context, cfg Config) (*Station, error) {
+func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 	if cfg.StatePath == "" {
 		return nil, fmt.Errorf("%w: no state path", ErrConfig)
 	}
@@ -820,11 +830,16 @@ func Restore(ctx context.Context, cfg Config) (*Station, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.tee != nil {
-		t, err := openTeeLog(teePath(cfg.StatePath))
+		t, err := openTeeLog(teePath(cfg.StatePath), sf.Snap.TeeCount)
 		if err != nil {
 			return nil, err
 		}
 		s.tee = t
+		defer func() {
+			if err != nil {
+				t.close()
+			}
+		}()
 	}
 	// Late owed returns (R308) widen what a commitment may carry above the
 	// floor; the total only grows, so the last one admits every commitment
