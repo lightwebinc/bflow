@@ -694,6 +694,12 @@ func TestRefundSafetySettlesAndChannelContinues(t *testing.T) {
 	if _, err := r.payer.Refund(r.ctx, 1); err == nil {
 		t.Fatal("refund of a settled leg accepted")
 	}
+	// Journal replay: both sides restore the settlement net of the credit
+	// refund, and the credit record with it.
+	pi, qi = r.payer.Info(), r.payee().Info()
+	p2, q2 := r.replayed()
+	sameMoney(t, "payer", pi, p2)
+	sameMoney(t, "payee", qi, q2)
 }
 
 type downTee struct{}

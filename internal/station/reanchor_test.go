@@ -105,6 +105,12 @@ func TestReanchorChannel(t *testing.T) {
 	if want := pi.Legs[0].DepositSat - 300 - qi.Settlements[0].Out0Sat; l2.DepositSat != want {
 		t.Fatalf("leg 2 holds %d, want %d", l2.DepositSat, want)
 	}
+	// R308: the re-anchor pays the settled floor, not the best; the unused
+	// credit stays in leg 2's 2-of-2 and the payer's commitments go on
+	// above it.
+	if st := qi.Settlements[0]; st.Cumulative > qi.Floor || st.Cumulative >= pi.BestCum || pi.BestCum <= l2.Base || len(qi.Credits) != 0 {
+		t.Fatalf("re-anchor settled %+v, floor %d, best %d, leg 2 base %d, credits %+v", st, qi.Floor, pi.BestCum, l2.Base, qi.Credits)
+	}
 	if w.count() != 1 {
 		t.Fatalf("the wallet was asked %d times", w.count())
 	}

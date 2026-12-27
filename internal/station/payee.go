@@ -960,6 +960,16 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 		return
 	}
 	sum, period := s.summaryForLocked(cm.Seq, cm.SummaryHash)
+	if cm.Seq == settle.SeqClose && sum.Hash == cm.SummaryHash && period < s.rec.Last() {
+		// R308: the close pays the final settled floor, so its summary must
+		// be the latest reconciled period. The payer closes again over it.
+		if s.verifyLocked(e) {
+			s.snap.Results[channel.Reason(channel.ErrCloseNotFinal)]++
+			s.logLocked("commitment_refused", "close over period %d: period %d is reconciled, the close must cover it", period, s.rec.Last())
+			s.replyResultLocked(cm.Seq, channel.ErrCloseNotFinal)
+		}
+		return
+	}
 	checked, envOK := false, false
 	envCheck := func() bool {
 		checked = true

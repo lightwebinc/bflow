@@ -169,12 +169,56 @@ func (s *Station) sendCreditLocked(ctx context.Context, p *pendingTx) bool {
 	if err != nil {
 		return false
 	}
-	if err := s.broadcastLocked(ctx, tx); err != nil && !strings.Contains(err.Error(), labchain.ErrKnown.Error()) {
+	err = s.broadcastLocked(ctx, tx)
+	if err != nil && !chainHolds(err) && !strings.Contains(err.Error(), labchain.ErrKnown.Error()) {
+		if chainRefuses(err) {
+			return s.creditRefusedLocked(ctx, p, tx, err)
+		}
 		s.logOnceLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq), "error", "credit refund of leg %d seq %d (%d sat) failed, kept for retry: %v", p.Leg, p.Seq, r.RefundSat, err)
 		return false
 	}
 	s.forgetLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq))
 	r.Sent = true
+	return true
+}
+
+// creditRefusedLocked answers the chain's definite refusal of p's credit
+// refund tx (an input spent elsewhere: an earlier token swept by hand, say),
+// so a refund never holds a settlement back for good. A refund that also
+// spends earlier tokens is built again from the settlement's own token
+// alone and sent; otherwise the credit is recorded as not returned, the
+// settlement stands at its whole cumulative, and the next leg's base with
+// it.
+func (s *Station) creditRefusedLocked(ctx context.Context, p *pendingTx, refused *transaction.Transaction, why error) bool {
+	r := p.Refund
+	s.forgetLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq))
+	settled, err := hex.DecodeString(p.Raw)
+	var stx *transaction.Transaction
+	if err == nil {
+		stx, err = transaction.NewTransactionFromBytes(settled)
+	}
+	if len(refused.Inputs) > 1 && err == nil && len(stx.Outputs) > 0 {
+		own := s.tokenIn(stx, p.Seq)
+		c := credit{due: r.DueSat, inputs: 1}
+		c.refund, c.change, c.ok = channel.CreditSplit(own.Tx.Outputs[0].Satoshis, c.due, 1, s.cfg.Policy.CreditFeePerKB)
+		if again := s.creditRecLocked(r.Leg, r.Seq, c, []settle.WalletInput{own}); again.Raw != "" {
+			s.logLocked("credit", "leg %d: the credit refund %s was refused (%v); built again from the settlement's own token: %d sat", p.Leg, r.Txid, why, again.RefundSat)
+			p.Refund = again
+			return s.sendCreditLocked(ctx, p)
+		}
+	}
+	rec := *r
+	rec.Raw, rec.Txid, rec.RefundSat, rec.ChangeSat, rec.Sent = "", "", 0, 0, false
+	rec.Why = "refused by the chain: " + why.Error()
+	p.Refund = nil
+	if !p.Close {
+		if err := s.payee.Rebase(p.Leg, p.Cum); err != nil {
+			s.logLocked("error", "leg %d: credit refund refused, base kept at the net: %v", p.Leg, err)
+		} else {
+			s.journal(op{K: opRebase, Leg: p.Leg, Cum: p.Cum})
+		}
+	}
+	s.noteCreditLocked(&rec)
 	return true
 }
 

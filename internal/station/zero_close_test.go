@@ -157,6 +157,9 @@ func TestZeroOwedCloseCooperative(t *testing.T) {
 	if rep := r.audit(r.payeeState()); rep.PaidSat != qi.Floor+channel.CloseTokenSat || rep.ReturnedSat != due {
 		t.Fatalf("audit %+v", rep)
 	}
+	p2, q2 := r.replayed()
+	sameMoney(t, "payer", pi, p2)
+	sameMoney(t, "payee", qi, q2)
 }
 
 // An ordinary close (something owed) pays what is owed, unchanged by R277:
