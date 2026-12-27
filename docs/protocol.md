@@ -331,6 +331,20 @@ payer release and broadcast the funding. The payer then sends
 simulation asserts the refund signature verified before the funding
 broadcast.
 
+**A stale open is replaced (R318).** An open whose refund lock time comes
+within the payee's minimum refund window of the tip before the payer holds
+the payee's signature (the payer away, or the payee unreachable, that long)
+can never be funded, and no other leg opens beside it. The payer replaces
+it: the same leg number, the same wallet inputs (so at most one of the two
+fundings can ever be mined), a funding `nLockTime` of the current tip (so
+the funding output differs: the payee never counter-signs two refunds of
+one output) and a fresh refund lock time. Nothing of the old leg is on
+chain: its funding is held until the payee's refund signature verifies. A
+payee that counter-signed the old open, its answer lost, takes the
+replacement only once it would refuse the old open itself, and never while
+funding evidence for the leg waits for depth; the old output stays on its
+list of outputs it has counter-signed a refund of.
+
 **PoC simplification S6.** Deposits are a fixed example per leg
 (`Policy.DepositSat`); DESIGN sizes them through the treasury's value
 shaping sampler. Miner fees come out of the deposit (`settle_fee_sat`, design
