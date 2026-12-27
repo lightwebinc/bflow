@@ -218,6 +218,7 @@ func (t *playTracker) CurrentHeight(context.Context) (uint32, error) { return t.
 // Journal kinds.
 const (
 	opOpen        = "open"      // payer OpenLeg
+	opReopen      = "reopen"    // payer ReopenLeg (R318)
 	opOpenAck     = "open_ack"  // payer HandleOpenAck
 	opMarkFunded  = "funded"    // payer MarkFunded
 	opCommit      = "commit"    // payer Commit
@@ -333,10 +334,12 @@ type openRec struct {
 	LockTime   uint32     `json:"lock_time"`
 	Inputs     []inputRec `json:"inputs"`
 	Change     string     `json:"change,omitempty"`
+	// FundingLock is a replacement's funding nLockTime (R318).
+	FundingLock uint32 `json:"funding_lock,omitempty"`
 }
 
 func openRecOf(o channel.OpenParams) *openRec {
-	r := &openRec{Deposit: o.DepositSat, SettleFee: o.SettleFeeSat, RefundFee: o.RefundFeeSat, FundingFee: o.FundingFeeSat, LockTime: o.RefundLockTime}
+	r := &openRec{Deposit: o.DepositSat, SettleFee: o.SettleFeeSat, RefundFee: o.RefundFeeSat, FundingFee: o.FundingFeeSat, LockTime: o.RefundLockTime, FundingLock: o.FundingLockTime}
 	for _, in := range o.Inputs {
 		r.Inputs = append(r.Inputs, inputRec{Tx: hex.EncodeToString(in.Tx.Bytes()), Vout: in.Vout, KeyID: in.KeyID})
 	}
@@ -347,7 +350,7 @@ func openRecOf(o channel.OpenParams) *openRec {
 }
 
 func (r *openRec) params() (channel.OpenParams, error) {
-	o := channel.OpenParams{DepositSat: r.Deposit, SettleFeeSat: r.SettleFee, RefundFeeSat: r.RefundFee, FundingFeeSat: r.FundingFee, RefundLockTime: r.LockTime}
+	o := channel.OpenParams{DepositSat: r.Deposit, SettleFeeSat: r.SettleFee, RefundFeeSat: r.RefundFee, FundingFeeSat: r.FundingFee, RefundLockTime: r.LockTime, FundingLockTime: r.FundingLock}
 	if len(r.Inputs) > settle.MaxWalletInputs {
 		return o, fmt.Errorf("%w: %d inputs", ErrState, len(r.Inputs))
 	}

@@ -280,7 +280,9 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 			return
 		}
 		if err := s.payer.HandleOpenAck(a); err != nil {
-			s.logLocked("error", "open ack leg %d: %v", a.Leg, err)
+			// Once per leg: an ack of an open since replaced (R318), delayed
+			// on the way, no longer verifies.
+			s.logOnceLocked(fmt.Sprintf("open ack %d", a.Leg), "error", "open ack leg %d: %v", a.Leg, err)
 			return
 		}
 		s.journal(op{K: opOpenAck, A: e.Body})
@@ -465,6 +467,88 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 	_ = s.sendLocked(channel.TypeOpen, b)
 }
 
+// reopenSlack is the blocks a replacement's refund lock time keeps above the
+// payee's bound for a payee whose tip is ahead of this side's.
+const reopenSlack = 3
+
+// reopenStaleLocked replaces the open leg whose CHANNEL_OPEN is still
+// unacknowledged once the payee would refuse it (R318): its refund lock
+// time is less than the payee's MinRefundBlocks above the tip (this
+// policy's, or the payee core's default for the channel), after the payer
+// was away, or the payee unreachable, that long. The leg could never be
+// funded and no other leg opens beside it. Not sooner: a payee holds an
+// open back on purpose (an owed credit return not yet announced, R308)
+// until just that point, then counter-signs it; replacing it earlier would
+// start that wait again. Nothing of the
+// leg is on chain (its funding is held until the payee's refund signature
+// verifies), so the replacement spends the same wallet inputs, at a funding
+// nLockTime of the tip (another funding output) and a fresh refund lock
+// time. A payee that counter-signed the old open and whose answer was lost
+// takes the replacement once it would refuse the old one itself.
+func (s *Station) reopenStaleLocked(ctx context.Context, h uint32) {
+	if s.snap.Closed || s.snap.Status != StatusAccepted || h == 0 || s.saveErr != nil {
+		return
+	}
+	var li *legInfo
+	for _, l := range s.snap.Legs {
+		if l.State == "opened" && l.ReanchorOf == 0 && len(l.OpenBody) > 0 {
+			li = l
+		}
+	}
+	p := s.cfg.Policy
+	minRefund := p.MinRefundBlocks
+	if minRefund == 0 {
+		minRefund = channel.DefaultMinRefundBlocks(uint32(s.c.Settlement.ConfirmationDepth), p.SafetyBlocks)
+	}
+	if li == nil || uint64(li.RefundLockTime) >= uint64(h)+uint64(minRefund) || h+p.RefundBlocks < h {
+		return
+	}
+	if uint64(p.RefundBlocks) < 2*uint64(minRefund)+reopenSlack {
+		// The payee takes a replacement only with twice its minimum refund
+		// window of room, at its own tip, which may be ahead (R318).
+		s.logOnceLocked("reopen", "error", "leg %d: the open is stale, and a replacement needs RefundBlocks of at least %d (twice the payee's minimum refund window plus %d); it is %d", li.Index, 2*uint64(minRefund)+reopenSlack, reopenSlack, p.RefundBlocks)
+		return
+	}
+	if !s.connLiveLocked() {
+		// Replaced only toward a payee that can answer: a replacement made
+		// while away would be stale again by the time it is heard.
+		return
+	}
+	var rec *openRec
+	for i := len(s.ops) - 1; i >= 0 && rec == nil; i-- {
+		if s.ops[i].K == opOpen || s.ops[i].K == opReopen {
+			rec = s.ops[i].Open
+		}
+	}
+	if rec == nil {
+		return
+	}
+	params, err := rec.params()
+	if err != nil {
+		s.logOnceLocked("reopen", "error", "reopen leg %d: %v", li.Index, err)
+		return
+	}
+	params.RefundLockTime, params.FundingLockTime = h+p.RefundBlocks, h
+	o, err := s.payer.ReopenLeg(params)
+	if err != nil {
+		s.logOnceLocked("reopen", "error", "reopen leg %d: %v", li.Index, err)
+		return
+	}
+	s.journal(op{K: opReopen, Open: openRecOf(params)})
+	b, err := o.Encode()
+	if err != nil {
+		return
+	}
+	old := li.RefundLockTime
+	li.RefundLockTime, li.FundingTxid, li.OpenBody = o.RefundLockTime, o.FundingOutpoint.Txid.String(), b
+	delete(s.openSeen, li.Index)
+	s.logLocked("open_replaced", "leg %d: the open was never acknowledged and its refund lock time %d is near the tip %d: replaced from the same coin, refund lock time %d", li.Index, old, h, o.RefundLockTime)
+	if err := s.durableLocked(); err != nil {
+		return // the step's resend sends it once a save succeeds
+	}
+	_ = s.sendLocked(channel.TypeOpen, b)
+}
+
 // firstLegLateLocked reports whether the contract's first leg can no longer
 // be started, and marks the contract dead when so. A payee drops an
 // accepted contract with no funded leg after its unfunded TTL; a coin paid,
@@ -493,7 +577,7 @@ func (s *Station) firstLegLateLocked() bool {
 	s.logLocked("contract_dead", "no first leg under way within %s of acceptance: the payee drops such a contract, so nothing more is paid into it; propose a new channel", s.cfg.Policy.FirstLegWindow)
 	s.strandedLocked(s.snap.WalletCoin, "contract dead")
 	for i := len(s.ops) - 1; i >= 0; i-- {
-		if s.ops[i].K == opOpen {
+		if s.ops[i].K == opOpen || s.ops[i].K == opReopen {
 			// Its funding was built and never given to the chain (a leg
 			// with a send attempted keeps the contract alive).
 			s.strandedLocked(s.ops[i].Open, "contract dead, funding never sent")
@@ -1226,6 +1310,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 		}
 	}
 	s.resendFundedLocked()
+	s.reopenStaleLocked(ctx, h)
 	// A CHANNEL_OPEN still unacked a step after it was sent is sent again:
 	// the payee answers a resend with its stored ack, or counter-signs now
 	// if it could not read the chain tip before (it never counter-signs

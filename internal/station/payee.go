@@ -782,10 +782,22 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 		return
 	}
 	if b, ok := s.snap.Acks[o.Leg]; ok {
-		if s.onFileLocked() {
-			_ = s.sendLocked(channel.TypeOpenAck, b) // a resend
+		li := s.snap.Legs[o.Leg]
+		same := li == nil || (li.FundingTxid == o.FundingOutpoint.Txid.String() && li.FundingVout == o.FundingOutpoint.Index && li.RefundLockTime == o.RefundLockTime)
+		if same {
+			if s.onFileLocked() {
+				_ = s.sendLocked(channel.TypeOpenAck, b) // a resend
+			}
+			return
 		}
-		return
+		// Another open of a counter-signed leg: the payer replaces an open
+		// whose acknowledgement it never had (R318). The core takes it only
+		// for an unfunded leg whose refund lock time is now too near the
+		// tip; never while funding evidence for the leg waits for depth.
+		if _, waiting := s.snap.PendingFunded[o.Leg]; waiting || (li.State != "acked") {
+			s.logOnceLocked(fmt.Sprintf("reopen %d", o.Leg), "open_refused", "leg %d: a replacement open, and the leg is %s (funding evidence waiting: %v)", o.Leg, li.State, waiting)
+			return
+		}
 	}
 	h, ok := s.heightOKLocked(ctx)
 	if !ok {
@@ -794,7 +806,10 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 		s.logLocked("open_deferred", "leg %d: chain tip unknown, refund not counter-signed yet", o.Leg)
 		return
 	}
-	if o.Leg > 1 && s.owedInFlightLocked(o.Leg-1) {
+	// A replacement (R318) is not deferred for an owed return: the open it
+	// replaces was counter-signed already, on the old base.
+	_, replacing := s.snap.Acks[o.Leg]
+	if o.Leg > 1 && !replacing && s.owedInFlightLocked(o.Leg-1) {
 		// A return of credit owed on the leg before is built and not yet
 		// announced: once mined it moves that leg's net, this leg's base
 		// (R308). The payer resends CHANNEL_OPEN. Deferred at most until
@@ -811,8 +826,11 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 	}
 	ack, err := s.payee.AckOpen(o, h)
 	if err != nil {
-		s.logLocked("open_refused", "leg %d: %v", o.Leg, err)
+		s.logOnceLocked(fmt.Sprintf("open %d", o.Leg), "open_refused", "leg %d: %v", o.Leg, err)
 		return
+	}
+	if replacing {
+		s.logLocked("open_replaced", "leg %d: the payer replaced an open whose refund lock time %d is now too near the tip %d; the new one locks at %d", o.Leg, s.snap.Legs[o.Leg].RefundLockTime, h, o.RefundLockTime)
 	}
 	s.journal(op{K: opAckOpen, H: h, A: e.Body})
 	b, err := ack.Encode()
