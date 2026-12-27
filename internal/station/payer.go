@@ -280,8 +280,8 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 			return
 		}
 		if err := s.payer.HandleOpenAck(a); err != nil {
-			// Once per leg: a payee answers a replaced open with its stored
-			// ack of the old one until it takes the replacement (R318).
+			// Once per leg: an ack of an open since replaced (R318), delayed
+			// on the way, no longer verifies.
 			s.logOnceLocked(fmt.Sprintf("open ack %d", a.Leg), "error", "open ack leg %d: %v", a.Leg, err)
 			return
 		}
@@ -497,6 +497,11 @@ func (s *Station) reopenStaleLocked(ctx context.Context, h uint32) {
 		minRefund = channel.DefaultMinRefundBlocks(uint32(s.c.Settlement.ConfirmationDepth), p.SafetyBlocks)
 	}
 	if li == nil || uint64(li.RefundLockTime) >= uint64(h)+uint64(minRefund) || h+p.RefundBlocks < h {
+		return
+	}
+	if uint64(p.RefundBlocks) < 2*uint64(minRefund) {
+		// The payee takes a replacement only with this much room (R318).
+		s.logOnceLocked("reopen", "error", "leg %d: the open is stale, and a replacement needs RefundBlocks of at least %d (twice the payee's minimum refund window); it is %d", li.Index, 2*uint64(minRefund), p.RefundBlocks)
 		return
 	}
 	if !s.connLiveLocked() {

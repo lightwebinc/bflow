@@ -370,7 +370,10 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 // near the tip for this side to counter-sign it (so it can never be
 // funded safely), and o is a plain open of the same index on another
 // funding output. The old output stays in acked: no second refund of it is
-// ever counter-signed. Whatever happens to the old leg is the payer's own:
+// ever counter-signed. The replacement's own refund lock time must be at
+// least twice MinRefundBlocks above the tip, so a payer cannot make the leg
+// replaceable again a block later and have a refund signed every block.
+// Whatever happens to the old leg is the payer's own:
 // this side counts only the output it holds, and the old refund returns
 // the old deposit, if it is ever funded, to the payer alone.
 func (p *Payee) replaceableLocked(o *Open, height uint32) bool {
@@ -379,7 +382,8 @@ func (p *Payee) replaceableLocked(o *Open, height uint32) bool {
 	}
 	l := p.legs[o.Leg]
 	return l != nil && !l.funded && l.reanchorOf == 0 && l.Outpoint != o.FundingOutpoint &&
-		uint64(l.RefundLockTime) < uint64(height)+uint64(p.pol.MinRefundBlocks)
+		uint64(l.RefundLockTime) < uint64(height)+uint64(p.pol.MinRefundBlocks) &&
+		uint64(o.RefundLockTime) >= uint64(height)+2*uint64(p.pol.MinRefundBlocks)
 }
 
 // Funded checks CHANNEL_FUNDED (design 3.3 step 4): the funding transaction

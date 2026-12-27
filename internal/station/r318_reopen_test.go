@@ -56,3 +56,70 @@ func TestStaleOpenReplaced(t *testing.T) {
 	}
 	r.replayAgree()
 }
+
+// TestLostAckReplacedAtLeg2 (R318): the payee counter-signs leg 2's open
+// and its answer is lost, again on every resend, until the open's refund
+// lock time is within the payee's minimum refund window of the tip. The
+// payer then replaces the open (same coin, another funding output); the
+// payee takes the replacement (open_replaced) because it would refuse the
+// old open itself; the ack gets through, leg 2 funds and the channel runs
+// on it. Both journals replay.
+func TestLostAckReplacedAtLeg2(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 400 // leg 1 stays far from its window
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	r.pcfg.Policy.RefundBlocks = 30 // leg 2's window is short
+	r.restart()
+	drop := true
+	setDrop := func() {
+		r.payee().mu.Lock()
+		r.payee().sendDrop = func(typ string) bool { return drop && typ == channel.TypeOpenAck }
+		r.payee().mu.Unlock()
+	}
+	setDrop()
+	var old LegView
+	next := uint64(2)
+	for n := uint64(2); ; n++ {
+		next = n + 1
+		if n > 16 {
+			t.Fatalf("leg 2 not opened and counter-signed: payer %+v payee %v", r.payer.Info().Legs, r.payee().Events())
+		}
+		r.period(n, 2_000_000, 10_000)
+		pi := r.payer.Info()
+		if len(pi.Legs) >= 2 && pi.Legs[1].State == "opened" && hasEvent(r.payee().Events(), "refund_countersigned", "leg 2") {
+			old = pi.Legs[1]
+			break
+		}
+	}
+	h, err := r.client.CurrentHeight(r.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	minRefund := channel.DefaultMinRefundBlocks(uint32(r.c.Settlement.ConfirmationDepth), r.payer.cfg.Policy.SafetyBlocks)
+	r.mineN(int(old.RefundLockTime-h) - int(minRefund))
+	r.step()
+	if hasEvent(r.payer.Events(), "open_replaced", "") {
+		t.Fatal("replaced while the payee could still take the open")
+	}
+	drop = false
+	r.mineN(1)
+	r.step()
+	r.step()
+	q := r.payee()
+	pi := r.payer.Info()
+	if !hasEvent(r.payer.Events(), "open_replaced", "leg 2") || !hasEvent(q.Events(), "open_replaced", "leg 2") {
+		t.Fatalf("not replaced: payer %v payee %v", r.payer.Events(), q.Events())
+	}
+	if pi.Legs[1].FundingTxid == old.FundingTxid || pi.Legs[1].RefundLockTime <= old.RefundLockTime || pi.Legs[1].State == "opened" {
+		t.Fatalf("leg 2 after the replacement: %+v (was %+v)", pi.Legs[1], old)
+	}
+	for end := next + 8; next < end && r.payee().Info().ActiveLeg != 2; next++ {
+		r.period(next, 2_000_000, 10_000)
+	}
+	if qi := r.payee().Info(); qi.ActiveLeg != 2 || qi.Legs[1].FundingTxid != pi.Legs[1].FundingTxid {
+		t.Fatalf("payee after the replacement: %+v", qi.Legs)
+	}
+	r.replayAgree()
+}
