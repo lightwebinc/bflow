@@ -622,7 +622,10 @@ func TestStationEscalates(t *testing.T) {
 	cc.Parties.Payer.IdentityKey = keys.PubKeyHex(cd.IdentityKey())
 	cc.Parties.Payee.IdentityKey = keys.PubKeyHex(keys.LabDeriver("bflow-station x").IdentityKey())
 	cc.Settlement.IntervalSec, cc.Settlement.IntervalJitterPct, cc.Settlement.MaxUnsettledPeriods = 1, 0, 1
-	from := time.Now().UTC().Truncate(time.Minute)
+	// The window opens at this second, not at the top of the minute: with
+	// one-second periods every second before now is a period both sides
+	// must close, exchange and reconcile before the leg is funded.
+	from := time.Now().UTC().Truncate(time.Second)
 	cc.EffectiveFrom, cc.ExpiresAt = from.Format(time.RFC3339), from.Add(24*time.Hour).Format(time.RFC3339)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -658,7 +661,12 @@ func TestStationEscalates(t *testing.T) {
 		py.Step(ctx)
 		time.Sleep(50 * time.Millisecond)
 	}
-	// The customer stops paying; its meter keeps growing.
+	// The customer stops paying; its meter keeps growing. The lapse and the
+	// escalation have their own time, and plenty of it: on a busy host under
+	// the race detector the station's first key window alone holds its step
+	// for many seconds after funding, and the credit of the customer's last
+	// commitment has to be used up before the gate lapses for good.
+	deadline = time.Now().Add(5 * time.Minute)
 	for state() != "dropped" {
 		if time.Now().After(deadline) {
 			t.Fatalf("not escalated, state %q: %s", state(), d.log.String())
