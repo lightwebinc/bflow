@@ -437,7 +437,10 @@ address: the payer's and payee's signed envelopes the channel needs, and the
 payee-signed leg descriptors and settlement key windows (domain
 `"bflow-desc-v1"`, monotonic push counter). Every key window also carries
 the payee's close key, one per channel, so the agent verifies a close with
-public keys only. It checks every record from the payer's identity key (from
+public keys only. The payee derives each window (1024 keys by default)
+off the channel's lock, as soon as it acknowledges a leg and again after
+each push, so deriving it never holds up the gate (R369); the window pushed
+is the same one an in-line derivation gives. It checks every record from the payer's identity key (from
 the contract) and the pinned payee identity key, so the tee needs no trust.
 The tee is complete (R306): it keeps every record of the channel from the
 first, in its own append-only file beside the payee's state file
