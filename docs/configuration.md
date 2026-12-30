@@ -56,6 +56,9 @@ Two rules apply to every command:
   on other hosts:
   - a `usage-tee` URL over `https` ([Meter specs](#meter-specs)); plain
     `http` stays loopback only;
+  - the payee's tee read by `bflow-agent -tee` over `https`
+    ([The payee's tee over https](#the-payees-tee-over-https)); plain
+    `http` stays loopback only;
   - a real chain's broadcaster, chain view, and a header source whose
     headers are checked ([A real chain](#a-real-chain)).
 - **Exit codes.** `2`: a flag or input refused before the command runs.
@@ -118,9 +121,11 @@ key, which also stands in for the claim and treasury keys.
 | `-throttle-bps` | `8333` | the feed's throttle, bytes per second |
 | `-closed-grace` | `1h` | how long a closed channel stays listed in the feed |
 | `-lab-mine` | `true` | mine blocks after each broadcast (local test chain) |
-| `-settle-delay` | `30s` | how long a period waits for its meter record |
+| `-settle-delay` | `30s`, at most half the period | how long a period waits for its meter record |
 | `-meter-lag` | `-1` (auto) | whole periods the meter's records arrive late |
 | `-no-reanchor` | off | sign no cooperative re-anchor |
+| `-subject-owners` | none | the subject owners document, a file or an `https` URL ([Subject owners](#subject-owners)) |
+| `-subject-owners-refresh` | `1m` | with a URL: how often it is fetched again |
 | `-settle`, `-chain-view` | none | real chain only ([A real chain](#a-real-chain)) |
 | `-wallet`, `-wallet-budget`, `-wallet-clear-hold` | none | real chain only, optional: a wallet for owed credit returns |
 
@@ -157,9 +162,12 @@ close and the summary wait. The feed follows the live meter.
   arrives, that use moves into the next period. The station logs
   `late_record` once per late period. Reconciliation flags the period where
   the gap opens.
-- `-settle-delay` must be at least 0 and under the contract's period
-  (`settlement.interval_sec`). A negative value stops the command. A
-  channel whose period is not longer is refused.
+- Left unset, `-settle-delay` is 30 s or half the contract's period
+  (`settlement.interval_sec`), whichever is shorter. A channel with
+  5-second periods waits 2.5 s. A period of 60 s or more keeps 30 s.
+- Set by hand, `-settle-delay` must be at least 0 and under the contract's
+  period. A negative value stops the command. A channel whose period is not
+  longer is refused.
 - `-meter-lag` is how many whole periods after a period's end the meter's
   source ships that period's record. `-1` means `1` for `usage-tee` and `0`
   otherwise. The most is `3`.
@@ -214,6 +222,62 @@ The admission limits (`station.Limits`) are fixed in code:
 - 4 accepted contracts per connection;
 - a contract never funded expires after one hour.
 
+### Subject owners
+
+A subject is a consumer id, a publisher key or a link id. By default a
+payee holds a subject for the first payer whose open channel names it
+(`subject_held`). A `gateway-v1` subject must be the payer's own key
+(`subject_not_payer`).
+
+With `-subject-owners`, the operator's records decide. A broker or portal
+writes a document that lists, for each payer identity key, the subjects it
+may name. A proposal that names any subject not listed for its payer is
+rejected with `subject_not_owned`. A payer the document does not list owns
+nothing. The `subject_held` rule still applies on top.
+
+```json
+{"v":1,"owners":{
+  "02<64 hex>":["consumer-7","consumer-9"],
+  "03<64 hex>":["link-12"]
+}}
+```
+
+| Member | Rule |
+| --- | --- |
+| `v` | `1` |
+| `owners` | payer identity key to its subjects |
+| key | 33-byte compressed key, 66 lowercase hex characters, through the strict key gate |
+| subjects | a list; each 1 to 128 bytes of printable ASCII without spaces; no duplicates |
+
+- Canonical or plain JSON. Duplicate keys, unknown members and other
+  versions are refused. At most 16 MiB.
+- With this flag set, a `gateway-v1` publisher that pays for itself must
+  list its own key.
+- A bad document at start exits 2.
+
+**Reload.** SIGHUP reloads the document. A file is also reloaded on a
+proposal after its modification time or size changes; proposals check it
+at most once a second. A URL is
+fetched again every `-subject-owners-refresh`. A reload swaps the whole
+table at once. A reload that fails is logged and keeps the last good
+table. Write the file to a temporary name and rename it into place.
+
+**From a service.** `-subject-owners https://...` fetches the same
+document with `GET`. Plain `http` is allowed on a loopback address only. A
+URL may not carry credentials or a query.
+
+| Variable | Meaning |
+| --- | --- |
+| `BFLOW_OWNERS_TOKEN` | sent as a bearer token on every fetch |
+| `BFLOW_OWNERS_CA` | the CA that signs the owners server's certificate; unset: the system roots |
+| `BFLOW_OWNERS_CERT`, `BFLOW_OWNERS_KEY` | a client certificate and its key, for mutual TLS; set both or neither |
+
+The fetch uses TLS 1.3, ignores proxy settings and does not follow
+redirects. It must answer `200` within 10 seconds.
+
+`bflow-station` does not take this flag. It admits only its configured
+neighbors, each pinned by key (`not_a_neighbor`).
+
 ## bflow-payer
 
 The payer daemon. It proposes the contract and funds each leg: from the
@@ -235,11 +299,15 @@ refunds, and closes.
 | `-accept-counter-schedule` | none | accept a counter-proposal that only switches to this rate-schedule ref; repeatable |
 | `-lab-mine` | `true` | as on the payee |
 | `-payee-lag` | `-1` (auto) | whole periods the payee's summaries lag (its `-meter-lag`) |
-| `-payee-settle-delay` | `30s` | the payee's `-settle-delay`; must be under the contract's period |
+| `-payee-settle-delay` | `30s`, at most half the period | the payee's `-settle-delay`; set by hand, it must be under the contract's period |
 | `-settle`, `-chain-view`, `-wallet`, `-wallet-budget`, `-wallet-clear-hold` | none | real chain only ([A real chain](#a-real-chain)) |
 
 - A `-contract` with a `channel_id` of 64 zeros draws a fresh one. The flag
   is ignored once the state file exists.
+- A state file whose channel is closed takes no new contract. Given
+  `-contract`, the payer stops with `channel closed` and names the file.
+  Give a new `-state` path to open a channel on the new contract. Without
+  `-contract`, the payer resumes, sees the channel closed and exits `0`.
 - The state file is written atomically after every step and message. If it
   exists, the payer resumes.
 - For `-deposit` and `-refund-blocks`, `0` means the default. Value shaping
@@ -318,7 +386,8 @@ off the channel ([architecture.md](architecture.md)).
 
 `-payee-settle-delay` matters because a payee's summary of a period with a
 late record comes that much later. The payer waits that much longer before
-it treats the summary as overdue.
+it treats the summary as overdue. Left unset on both sides, it follows the
+payee's own default: 30 s or half the period, whichever is shorter.
 
 ### Fixed in code
 
@@ -352,7 +421,7 @@ The verify-only edge agent. No flag loads a private key.
 | `-channel` | none, **required** | a channel id, 64 hex; repeat once per channel, at most 256 |
 | `-meter` | none, **required** | the agent's own meter ([Meter specs](#meter-specs)) |
 | `-follow-timeout` | `5s` | time limit on one channel's tee read and meter poll per tick |
-| `-tee` | `127.0.0.1:9601` | the payee's `-http` address |
+| `-tee` | `127.0.0.1:9601` | the payee's tee: its `-http` address on loopback, or an `https` URL ([The payee's tee over https](#the-payees-tee-over-https)) |
 | `-http` | `127.0.0.1:9602` | the agent's own feed, `GET /v1/funded` |
 | `-feed-file` | none | also write the feed to this file every tick |
 | `-stale-after` | one contract period | tee silence before the gate holds |
@@ -386,6 +455,69 @@ feed answers 503 until every channel has done one of these:
 - been found unknown to the tee (404). It is asked again every tick.
 - been found missing records (`ErrTeeGap`). This is a fault on the payee's
   host, and the channel's gate holds.
+
+### The payee's tee over https
+
+In channel mode the payee often runs off the edge host. The agent then
+reads its tee over `https`. The payer or the payee signs every tee record,
+and the agent checks each one, so the transport adds no integrity. `https`
+adds access control and confidentiality.
+
+| `-tee` | Transport |
+| --- | --- |
+| `127.0.0.1:9601` or `http://127.0.0.1:9601` | plain `http`, loopback IP literal only (the default) |
+| `https://tee.example.com:8443` | TLS 1.3 to any host; an optional path prefix is kept (`https://host/edge` reads `/edge/v1/tee`) |
+
+| Variable | Use |
+| --- | --- |
+| `BFLOW_PAYEE_TEE_CA` | CA file that verifies the tee's server certificate; required for `https` |
+| `BFLOW_PAYEE_TEE_CERT`, `BFLOW_PAYEE_TEE_KEY` | the agent's client certificate and its key (mutual TLS); set both or neither |
+| `BFLOW_PAYEE_TEE_TOKEN` | sent as a bearer token on every read |
+
+- An `https` tee needs the client certificate, the token, or both.
+- The agent refuses at start: plain `http` to a host off loopback, `https`
+  with no CA, a certificate without its key, TLS variables with a plain
+  `http` tee, and a URL with credentials or a query.
+- A server below TLS 1.3, or one the CA does not verify, fails every read.
+  The gate then holds as for any tee it cannot read.
+- Keys and tokens come only from the environment, never from flags.
+- Reads keep the loopback limits: 10 s per read, a bounded response, no
+  redirects.
+
+The payee's `-http` listener stays on loopback. Put a TLS reverse proxy in
+front of it on the payee's host, and expose only `GET /v1/tee`. An NGINX
+example with mutual TLS and an optional token:
+
+```nginx
+server {
+    listen 8443 ssl;
+    server_name tee.example.com;
+    ssl_protocols TLSv1.3;
+    ssl_certificate        /etc/nginx/tee/server.pem;
+    ssl_certificate_key    /etc/nginx/tee/server.key;
+    ssl_client_certificate /etc/nginx/tee/agents-ca.pem;
+    ssl_verify_client      on;
+
+    location = /v1/tee {
+        limit_except GET { deny all; }
+        # Optional: also require the agent's BFLOW_PAYEE_TEE_TOKEN.
+        if ($http_authorization != "Bearer example-token") { return 401; }
+        proxy_pass http://127.0.0.1:9601;
+    }
+    location / { return 404; }
+}
+```
+
+The agent on the edge host:
+
+```sh
+export BFLOW_PAYEE_TEE_CA=/etc/bflow/tee-ca.pem
+export BFLOW_PAYEE_TEE_CERT=/etc/bflow/agent.pem
+export BFLOW_PAYEE_TEE_KEY=/etc/bflow/agent.key
+export BFLOW_PAYEE_TEE_TOKEN=example-token
+bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" \
+    -tee https://tee.example.com:8443 -meter usagerecord:records.jsonl
+```
 
 ## bflow-claim
 
@@ -456,6 +588,13 @@ submits a transaction ([protocol.md](protocol.md#audit)).
 | `-prove` | none | with `-state`: write the proof of one leaf, `<period>:<egress\|ingress>`, and stop; no chain is asked |
 | `-out` | standard output | with `-prove`: the file to write |
 | `-contract`, `-txid`, `-proof` | none | verify a leaf proof against the usage root of the mined settlement `-txid`, with the contract and no state file |
+
+A settlement can carry prepaid credit above the settled floor, for example
+a claim of the newest commitment. The payee returns that credit to the
+payer in a credit refund. The audit line of that settlement names the
+credit returned. The pass line shows the settlements' total, the credit
+returned and the net. The net is what was metered, so it can be below the
+claim's cumulative.
 
 Exit status:
 
@@ -1244,6 +1383,7 @@ sha256sum rates.json
 | payer `-state`, payee `-state-dir/<channel id>.json` | the stations | JSON state, rewritten atomically after every step and message; at most 256 MiB |
 | `-feed-file` | payee, agent | the funded-state feed, canonical JSON `v: 1`, rewritten atomically every tick ([seams.md](seams.md#the-funded-state-feed-for-bgateway-routers-and-a-1bsv-listener)) |
 | `-escalations` | payee, agent | one canonical JSON line per escalation: channel, payer, subjects, predicate inputs, last summary hashes, lapse and delinquency actions |
+| `-subject-owners` | the operator (a broker or portal) | JSON `v: 1`, payer key to its subjects ([Subject owners](#subject-owners)); read by the payee |
 
 A state file is the journal and snapshot a station replays on restart.
 Never delete a payee's state file: it holds the best commitment, which

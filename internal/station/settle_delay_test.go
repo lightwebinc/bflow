@@ -3,12 +3,14 @@ package station
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/lane"
 	"github.com/lightwebinc/bflow/internal/meter"
@@ -401,4 +403,84 @@ func TestBehindAccountsForPeerLag(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCappedDelay: a default settle delay is capped at half the period; a
+// chosen one is kept as it is (and refused if not under the period).
+func TestCappedDelay(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		d, period, want time.Duration
+		capped          bool
+	}{
+		{30 * time.Second, 5 * time.Second, 2500 * time.Millisecond, true},
+		{30 * time.Second, 60 * time.Second, 30 * time.Second, true},
+		{30 * time.Second, 300 * time.Second, 30 * time.Second, true},
+		{30 * time.Second, time.Second, 500 * time.Millisecond, true},
+		{30 * time.Second, 5 * time.Second, 30 * time.Second, false},
+		{0, 5 * time.Second, 0, true},
+	} {
+		if got := CappedDelay(tc.d, tc.capped, tc.period); got != tc.want {
+			t.Errorf("CappedDelay(%s, %v, %s) = %s, want %s", tc.d, tc.capped, tc.period, got, tc.want)
+		}
+	}
+}
+
+// TestDefaultSettleDelayFollowsShortPeriod: with a 5 s period the 30 s
+// default delays (the payee's settle delay, the payer's view of it) are
+// capped at 2.5 s and the channel opens and reconciles; the same 30 s set
+// by hand is refused on both sides as before.
+func TestDefaultSettleDelayFollowsShortPeriod(t *testing.T) {
+	t.Parallel()
+	short := func(c *contract.Contract) { c.Settlement.IntervalSec = 5 }
+
+	t.Run("chosen delays refused", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t, short)
+		r.pcfg.Policy.PeerSettleDelay = 30 * time.Second
+		if _, err := NewPayer(r.pcfg); !errors.Is(err, ErrConfig) {
+			t.Fatalf("payer with a chosen 30 s peer settle delay and a 5 s period: %v", err)
+		}
+		r.pcfg.Policy.PeerSettleDelay = 0
+		r.qcfg.Policy.SettleDelay = 30 * time.Second
+		sv, err := NewServer(r.ctx, r.qcfg, filepath.Join(r.dir, "payee"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sv.Close)
+		if err := sv.Listen("127.0.0.1:0"); err != nil {
+			t.Fatal(err)
+		}
+		p, err := NewPayer(r.pcfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l, err := p.Connect(r.ctx, sv.Addr()); err == nil {
+			t.Cleanup(l.Close)
+			quiesceLanes(t, lanePair{l, sv})
+		}
+		if n := len(sv.Stations()); n != 0 {
+			t.Fatalf("payee took a 5 s channel with a chosen 30 s settle delay: %d stations", n)
+		}
+	})
+
+	t.Run("defaults capped", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t, short)
+		r.pcfg.Policy.PeerSettleDelay, r.pcfg.Policy.PeerSettleDelayCapped = 30*time.Second, true
+		r.qcfg.Policy.SettleDelay, r.qcfg.Policy.SettleDelayCapped = 30*time.Second, true
+		r.start()
+		if d := r.payer.peerSettleDelay(); d != 2500*time.Millisecond {
+			t.Fatalf("payer's peer settle delay %s", d)
+		}
+		if d := r.payee().settleDelay(); d != 2500*time.Millisecond {
+			t.Fatalf("payee's settle delay %s", d)
+		}
+		for n := uint64(1); n <= 3; n++ {
+			r.period(n, 2_000_000, 10_000)
+		}
+		if pi := r.payer.Info(); pi.Reconciled < 2 {
+			t.Fatalf("payer reconciled through %d", pi.Reconciled)
+		}
+	})
 }

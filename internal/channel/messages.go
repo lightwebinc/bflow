@@ -96,7 +96,7 @@ type SettleIntent struct {
 // says the leg was frozen with nothing to settle (the payer's refund covers
 // its deposit). RefundSat, when not 0, is the unused prepaid credit the
 // payee returned with the settlement, paid to the payer's "<channel_id>
-// refund <leg>" key by RefundTxid: the payer counts the leg settled
+// credit-refund <leg>" key by RefundTxid: the payer counts the leg settled
 // once both are on chain, at the settlement less the refund. With seq 0 the
 // refund returns credit an earlier roll carried as this leg's base (a payer
 // gone before it signed on the leg): the leg ends at its base less the

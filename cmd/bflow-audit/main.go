@@ -164,8 +164,7 @@ func run(args []string) int {
 		fmt.Printf("channel %s (%s state file), contract %s\n", rep.Channel, rep.Role, rep.ContractHash)
 		fmt.Printf("%d periods rebuilt from the signed summaries (%d flagged), metered floor %d sat, prepay cap %d sat\n", rep.Periods, rep.Flagged, rep.FloorSat, rep.PrepayCapSat)
 		for _, l := range rep.Settlements {
-			fmt.Printf("leg %d seq %d %-10s %s block %d (%d conf): input %d, paid %d, next leg %d, fee %d; cumulative %d against %d metered through period %d\n",
-				l.Leg, l.Seq, l.Kind, l.Txid, l.BlockHeight, l.Confirmations, l.InputSat, l.Out0Sat, l.NextLegSat, l.FeeSat, l.PaidSat, l.FloorSat, l.Period)
+			fmt.Println(settlementLine(l))
 		}
 		for _, k := range rep.UnsettledLegs {
 			fmt.Printf("leg %d: on file as ended with nothing settled; no transaction of it is followed\n", k)
@@ -177,7 +176,7 @@ func run(args []string) int {
 		case rep.Empty():
 			fmt.Println("nothing checked: the state file records no settlement, so nothing was proven on chain")
 		case rep.OK():
-			fmt.Printf("ok: %d settlements on chain to depth %d pay %d sat, as metered\n", len(rep.Settlements), rep.Depth, rep.PaidSat)
+			fmt.Println(okLine(rep))
 		}
 	}
 	switch {
@@ -190,6 +189,30 @@ func run(args []string) int {
 		return 3
 	}
 	return 0
+}
+
+// settlementLine is one settlement as the audit prints it. A settlement
+// that returned unused prepaid credit says so: its cumulative counts the
+// credit, which went back to the payer in a credit refund.
+func settlementLine(l station.AuditLine) string {
+	s := fmt.Sprintf("leg %d seq %d %-10s %s block %d (%d conf): input %d, paid %d, next leg %d, fee %d; cumulative %d against %d metered through period %d",
+		l.Leg, l.Seq, l.Kind, l.Txid, l.BlockHeight, l.Confirmations, l.InputSat, l.Out0Sat, l.NextLegSat, l.FeeSat, l.PaidSat, l.FloorSat, l.Period)
+	if l.ReturnedSat > 0 {
+		s += fmt.Sprintf("; %d sat of unused prepaid credit returned to the payer", l.ReturnedSat)
+	}
+	return s
+}
+
+// okLine is the audit's pass line. The settlements pay their cumulative;
+// when prepaid credit above the floor was returned, the net (what the
+// channel paid) is the cumulative less that credit, and the line shows
+// both.
+func okLine(rep *station.AuditReport) string {
+	if rep.ReturnedSat == 0 {
+		return fmt.Sprintf("ok: %d settlements on chain to depth %d pay %d sat, as metered", len(rep.Settlements), rep.Depth, rep.PaidSat)
+	}
+	return fmt.Sprintf("ok: %d settlements on chain to depth %d pay %d sat, less %d sat of unused prepaid credit returned to the payer: %d sat net, as metered",
+		len(rep.Settlements), rep.Depth, rep.PaidSat+rep.ReturnedSat, rep.ReturnedSat, rep.PaidSat)
 }
 
 func printJSON(v any) int {

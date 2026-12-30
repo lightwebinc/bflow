@@ -23,10 +23,14 @@
 // Fail functional: a tee it cannot read changes nothing at once; the gate
 // holds its last state for the contract's stale_windows credit windows (one
 // for contract v3), then throttles a funded payer,
-// and never drops on an outage alone. Its listener and the tee are loopback
-// only. With -header-source the header source for the refund window is a
-// real chain's (a header daemon, or a service whose headers are checked for
-// their work) in place of the lab chain's.
+// and never drops on an outage alone. Its listener is loopback only. The
+// tee is loopback over plain http, or any host over https (TLS 1.3, the
+// server verified against BFLOW_PAYEE_TEE_CA, the agent authenticated by a
+// client certificate, BFLOW_PAYEE_TEE_CERT and BFLOW_PAYEE_TEE_KEY, and/or a
+// bearer token, BFLOW_PAYEE_TEE_TOKEN). With -header-source the header
+// source for the refund window is a real chain's (a header daemon, or a
+// service whose headers are checked for their work) in place of the lab
+// chain's.
 package main
 
 import (
@@ -57,7 +61,7 @@ func run(args []string) int {
 	payeeKey := fs.String("payee-key", "", "the operator's payee identity key, 33-byte compressed hex (pinned; strict gate)")
 	var channelIDs station.Strings
 	fs.Var(&channelIDs, "channel", "channel id, 64 hex (repeatable: one per channel consumer on this edge)")
-	teeAddr := fs.String("tee", "127.0.0.1:9601", "the payee's tee (loopback)")
+	teeAddr := fs.String("tee", "127.0.0.1:9601", "the payee's tee: a loopback host:port (plain http), or an https://host[:port][/prefix] URL to any host (TLS 1.3; client certificate or token from BFLOW_PAYEE_TEE_CERT, BFLOW_PAYEE_TEE_KEY, BFLOW_PAYEE_TEE_CA, BFLOW_PAYEE_TEE_TOKEN)")
 	chainAddr := fs.String("chain", "", "header source for the refund window (a local test chain, loopback; optional). Not with -header-source")
 	httpAddr := fs.String("http", "127.0.0.1:9602", "funded-state feed (loopback)")
 	feedFile := fs.String("feed-file", "", "also write the funded-state feed atomically to this file every tick")
@@ -102,7 +106,7 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-agent:", err)
 		return 2
 	}
-	tee, err := station.NewTeeClient(*teeAddr)
+	tee, err := station.PayeeTeeClient(*teeAddr, os.Getenv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-agent:", err)
 		return 2

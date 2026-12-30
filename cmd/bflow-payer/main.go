@@ -11,7 +11,9 @@
 //
 // The state file is written atomically after every step and message; with
 // an existing state file the payer resumes (the -contract flag is then
-// ignored). By default the chain is the local test chain and the wallet
+// ignored). A state file whose channel is closed is refused with
+// -contract: a new contract needs a new state file. Without -contract it
+// resumes, sees the channel closed and exits. By default the chain is the local test chain and the wallet
 // is its faucet, which mints each deposit in a lab faucet transaction.
 // Faucet: only on the local test chain (development and tests).
 //
@@ -70,7 +72,7 @@ func run(args []string) int {
 	reanchor := fs.Bool("reanchor", false, "settle by cooperative re-anchor: when the payee asks to settle, the rest of the leg's deposit becomes the next leg in the settlement itself, with no new coin; a re-anchor the payee does not take falls back to a newly funded leg")
 	reanchorCap := fs.Uint64("reanchor-cap", station.DefaultReanchorCapPct, "with -reanchor: the most a re-anchor may carry into the next leg, as a percentage of -deposit (1 to 100). What is carried can be held up by a payee that signs the settlement twice; above the cap the leg is settled and a new leg is funded. A version 5 contract's settlement.reanchor_cap_bp replaces it")
 	payeeLag := fs.Int("payee-lag", -1, "whole periods after its end the payee's summary for a period is expected (its -meter-lag): until then an own summary waiting for it holds no commitment and is not sent again. -1: 1 with a usage-tee meter (a 1BSV channel, whose payee reads the edge's lagged records), else 0")
-	payeeSettle := fs.Duration("payee-settle-delay", 30*time.Second, "the payee's -settle-delay: its summary of a period whose record is late comes that much later, so this side waits that much longer for it")
+	payeeSettle := fs.Duration("payee-settle-delay", 30*time.Second, "the payee's -settle-delay: its summary of a period whose record is late comes that much later, so this side waits that much longer for it. Unset, a contract whose period is under 60 s gets half its period, as the payee's default does. Set, it must be under the contract's period. If the payee sets -settle-delay, set the same value here")
 	closeAfter := fs.Duration("close-after", 0, "close the channel after this long (0: run until interrupted)")
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
 	mine := fs.Bool("lab-mine", true, "test chain only: mine confirmation_depth blocks after each broadcast")
@@ -79,6 +81,7 @@ func run(args []string) int {
 	var real realchain.Flags
 	real.Register(fs, true, true)
 	_ = fs.Parse(args)
+	payeeSettleSet := flagSet(fs, "payee-settle-delay")
 
 	if err := install(*backend); err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
@@ -106,6 +109,12 @@ func run(args []string) int {
 		return 2
 	}
 	defer unlock()
+	if *contractFile != "" {
+		if err := station.RefuseClosedState(*statePath); errors.Is(err, station.ErrChannelClosed) {
+			fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+			return 2
+		}
+	}
 	d, err := station.LoadDeriver(*keyFile, *labKey)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
@@ -169,7 +178,7 @@ func run(args []string) int {
 	cfg := station.Config{
 		Role: contract.RolePayer, Deriver: d, Schedules: sch, Chain: chain, Terms: terms,
 		Wallet: wallet, StatePath: *statePath, Session: *session,
-		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine, Reanchor: *reanchor, ReanchorCapPct: *reanchorCap, PeerLagPeriods: peerLag, PeerSettleDelay: *payeeSettle, AwaitPayeeOff: awaitOff},
+		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine, Reanchor: *reanchor, ReanchorCapPct: *reanchorCap, PeerLagPeriods: peerLag, PeerSettleDelay: *payeeSettle, PeerSettleDelayCapped: !payeeSettleSet, AwaitPayeeOff: awaitOff},
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
 		},
@@ -321,4 +330,11 @@ func install(name string) error {
 		return err
 	}
 	return sigbackend.Install(b)
+}
+
+// flagSet reports whether name was given on the command line.
+func flagSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }

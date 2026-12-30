@@ -3,6 +3,7 @@ package station
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -50,10 +52,34 @@ type TeeSource interface {
 	Tee(ctx context.Context, channel string, since uint64) (*TeeResponse, error)
 }
 
-// TeeClient reads a payee's tee over loopback HTTP.
+// TeeClient reads a payee's tee: over plain HTTP on loopback, or over
+// HTTPS to any host. Every tee record is signed by the payer or the payee,
+// so the transport carries no integrity; HTTPS carries access control and
+// confidentiality.
 type TeeClient struct {
-	base string
-	hc   *http.Client
+	base  string // the endpoint, ending /v1/tee
+	token string // bearer token, "" for none
+	hc    *http.Client
+}
+
+// ErrTeeAddr marks a tee address or tee TLS setting the agent refuses.
+var ErrTeeAddr = errors.New("station: tee address")
+
+// teeTimeout bounds one tee request, TLS handshake included.
+const teeTimeout = 10 * time.Second
+
+// TeeClientConfig says where a payee's tee is and how to reach it.
+type TeeClientConfig struct {
+	// Addr is a loopback host:port or http URL (plain http), or an https
+	// URL to any host, optionally with a path prefix (a reverse proxy's).
+	Addr string
+	// Token, when set, is sent as a bearer token.
+	Token string
+	// TLS is the client's TLS for an https Addr: RootCAs (required) verify
+	// the server; Certificates, when set, authenticate the client (mutual
+	// TLS). TLS 1.3 is required whatever MinVersion says. Refused on plain
+	// http.
+	TLS *tls.Config
 }
 
 // NewTeeClient refuses anything but a loopback IP literal.
@@ -61,10 +87,67 @@ func NewTeeClient(hostport string) (*TeeClient, error) {
 	if err := labchain.CheckLoopback(hostport); err != nil {
 		return nil, err
 	}
-	return &TeeClient{base: "http://" + hostport, hc: &http.Client{
-		Timeout:       10 * time.Second,
+	return NewTeeClientConfig(TeeClientConfig{Addr: hostport})
+}
+
+// NewTeeClientConfig refuses plain http to anything but a loopback IP
+// literal, and https without a CA to verify the server or without a client
+// certificate or token to authenticate the agent.
+func NewTeeClientConfig(cfg TeeClientConfig) (*TeeClient, error) {
+	t := &TeeClient{token: cfg.Token}
+	hc := &http.Client{
+		Timeout:       teeTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}, nil
+	}
+	t.hc = hc
+	if !strings.Contains(cfg.Addr, "://") {
+		if err := labchain.CheckLoopback(cfg.Addr); err != nil {
+			return nil, err
+		}
+		if cfg.TLS != nil {
+			return nil, fmt.Errorf("%w: TLS settings need an https tee", ErrTeeAddr)
+		}
+		t.base = "http://" + cfg.Addr + "/v1/tee"
+		return t, nil
+	}
+	u, err := url.Parse(cfg.Addr)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrTeeAddr, err)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Host == "" {
+		return nil, fmt.Errorf("%w: %q carries credentials, a query or a fragment, or has no host", ErrTeeAddr, cfg.Addr)
+	}
+	base := strings.TrimSuffix(u.EscapedPath(), "/") + "/v1/tee"
+	switch u.Scheme {
+	case "http":
+		if err := labchain.CheckLoopback(u.Host); err != nil {
+			return nil, fmt.Errorf("%w (plain http is loopback only; use https)", err)
+		}
+		if cfg.TLS != nil {
+			return nil, fmt.Errorf("%w: TLS settings need an https tee", ErrTeeAddr)
+		}
+		t.base = "http://" + u.Host + base
+		return t, nil
+	case "https":
+		if cfg.TLS == nil || cfg.TLS.RootCAs == nil {
+			return nil, fmt.Errorf("%w: an https tee needs a CA to verify it", ErrTeeAddr)
+		}
+		if len(cfg.TLS.Certificates) == 0 && cfg.TLS.GetClientCertificate == nil && cfg.Token == "" {
+			return nil, fmt.Errorf("%w: an https tee needs a client certificate or a token", ErrTeeAddr)
+		}
+		tc := cfg.TLS.Clone()
+		tc.MinVersion, tc.MaxVersion, tc.InsecureSkipVerify = tls.VersionTLS13, 0, false
+		hc.Transport = &http.Transport{
+			TLSClientConfig:     tc,
+			ForceAttemptHTTP2:   true,
+			TLSHandshakeTimeout: teeTimeout,
+			IdleConnTimeout:     90 * time.Second,
+			MaxIdleConns:        4,
+		}
+		t.base = "https://" + u.Host + base
+		return t, nil
+	}
+	return nil, fmt.Errorf("%w: %q is not http or https", ErrTeeAddr, cfg.Addr)
 }
 
 var teeLimits = canon.Limits{MaxBytes: MaxTeeBytes, MaxDepth: 16, MaxMembers: 1 << 20}
@@ -73,9 +156,12 @@ var teeLimits = canon.Limits{MaxBytes: MaxTeeBytes, MaxDepth: 16, MaxMembers: 1 
 // parsed under bounds before it is decoded.
 func (t *TeeClient) Tee(ctx context.Context, channel string, since uint64) (*TeeResponse, error) {
 	q := url.Values{"channel": {channel}, "since": {strconv.FormatUint(since, 10)}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.base+"/v1/tee?"+q.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.base+"?"+q.Encode(), nil)
 	if err != nil {
 		return nil, err
+	}
+	if t.token != "" {
+		req.Header.Set("Authorization", "Bearer "+t.token)
 	}
 	resp, err := t.hc.Do(req)
 	if err != nil {

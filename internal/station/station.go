@@ -136,9 +136,12 @@ type Policy struct {
 	AcceptCounter func(proposal, counter *contract.Contract) bool
 	// SubjectAllowed decides, on a payee server, whether a proposal may name
 	// subject (the subject ownership seam: the broker's record of which
-	// identity may pay for which consumer, publisher or link). Nil: a gateway-v1
-	// subject must be the payer's identity key; other subjects are refused
-	// only while another payer's open channel holds them.
+	// identity may pay for which consumer, publisher or link; Owners.Allowed
+	// reads it from a file or service). False refuses the proposal as
+	// subject_not_owned. Nil: a gateway-v1 subject must be the payer's
+	// identity key; other subjects are refused only while another payer's
+	// open channel holds them. Either way a subject another payer's open
+	// channel holds is refused (subject_held).
 	SubjectAllowed func(c *contract.Contract, subject string) bool
 
 	// Both.
@@ -153,6 +156,11 @@ type Policy struct {
 	// period's close and summary; the gate is decided on the live meter.
 	// 0: close at its end plus Grace (no wait).
 	SettleDelay time.Duration
+	// SettleDelayCapped marks SettleDelay as a default, not a choice: a
+	// contract whose period is not more than twice it gets half its period
+	// instead (CappedDelay), so a short period works without the flag.
+	// Without it a SettleDelay not under the period is refused.
+	SettleDelayCapped bool
 	// MeterLagPeriods is how many whole periods after its end the meter's
 	// source ships a period's record: the 1BSV listener in channel mode
 	// (aligned and stamped, "lagged") shipped each period's record at the
@@ -176,6 +184,9 @@ type Policy struct {
 	// late waits that long past its lag before the peer closes it, so its
 	// summary is due that much later too (peerDueLocked).
 	PeerSettleDelay time.Duration
+	// PeerSettleDelayCapped marks PeerSettleDelay as a default, capped
+	// at half the contract's period as SettleDelayCapped is.
+	PeerSettleDelayCapped bool
 	// AwaitPayeeOff (payer only) applies the payee's off marks (its
 	// summaries' off_channel): this side's own counter cannot tell a
 	// period the edge served off the channel. Each period's close waits for
@@ -202,6 +213,27 @@ type Policy struct {
 // DefaultCreditFeePerKB is Policy.CreditFeePerKB's default (bflow-sweep's
 // default rate).
 const DefaultCreditFeePerKB = 100
+
+// CappedDelay is a settle delay for a contract of the given period: d,
+// or, when d is a default (capped) and not under half the period, half the
+// period. A default of 30 s and a period of 5 s give 2.5 s; a period of
+// 60 s or more keeps 30 s.
+func CappedDelay(d time.Duration, capped bool, period time.Duration) time.Duration {
+	if capped && d > period/2 {
+		return period / 2
+	}
+	return d
+}
+
+// settleDelay is SettleDelay for the station's contract.
+func (s *Station) settleDelay() time.Duration {
+	return CappedDelay(s.cfg.Policy.SettleDelay, s.cfg.Policy.SettleDelayCapped, s.c.Period())
+}
+
+// peerSettleDelay is PeerSettleDelay for the station's contract.
+func (s *Station) peerSettleDelay() time.Duration {
+	return CappedDelay(s.cfg.Policy.PeerSettleDelay, s.cfg.Policy.PeerSettleDelayCapped, s.c.Period())
+}
 
 // DefaultReanchorCapPct is Policy.ReanchorCapPct's default.
 const DefaultReanchorCapPct = 10
@@ -603,7 +635,7 @@ func (s *Station) setContract(c *contract.Contract) error {
 	// The party limits are computed here and put in force only once every
 	// check below has passed: a refused contract changes nothing.
 	lim := s.limitsFor(c)
-	if d := s.cfg.Policy.SettleDelay; d < 0 || d >= c.Period() {
+	if d := CappedDelay(s.cfg.Policy.SettleDelay, s.cfg.Policy.SettleDelayCapped, c.Period()); d < 0 || d >= c.Period() {
 		return fmt.Errorf("%w: settle delay %s must be at least 0 and under the contract's period %s", ErrConfig, d, c.Period())
 	}
 	if l := s.cfg.Policy.MeterLagPeriods; l > MaxMeterLagPeriods {
@@ -617,7 +649,7 @@ func (s *Station) setContract(c *contract.Contract) error {
 		// end; with no lag the payer would close every period without it.
 		return fmt.Errorf("%w: awaiting the payee's off marks needs a peer lag of at least 1 period", ErrConfig)
 	}
-	if d := s.cfg.Policy.PeerSettleDelay; d < 0 || d >= c.Period() {
+	if d := CappedDelay(s.cfg.Policy.PeerSettleDelay, s.cfg.Policy.PeerSettleDelayCapped, c.Period()); d < 0 || d >= c.Period() {
 		return fmt.Errorf("%w: peer settle delay %s must be at least 0 and under the contract's period %s", ErrConfig, d, c.Period())
 	}
 	cb, err := c.Encode()
@@ -1477,7 +1509,7 @@ const MaxMeterLagPeriods = meter.DefaultMaxAhead - 1
 // of a later period does not end the wait for n.
 func (s *Station) closeDelayLocked(n uint64) time.Duration {
 	g := s.cfg.Policy.Grace
-	wait := time.Duration(s.cfg.Policy.MeterLagPeriods)*s.c.Period() + s.cfg.Policy.SettleDelay
+	wait := time.Duration(s.cfg.Policy.MeterLagPeriods)*s.c.Period() + s.settleDelay()
 	if wait <= g || s.m.Reached(n) {
 		return g
 	}
@@ -2103,7 +2135,7 @@ func (s *Station) peerDueLocked(n uint64) bool {
 	if err != nil {
 		return true
 	}
-	return !s.now().Before(end.Add(time.Duration(lag)*s.c.Period() + s.cfg.Policy.PeerSettleDelay + s.cfg.Policy.Grace + peerLagSlack))
+	return !s.now().Before(end.Add(time.Duration(lag)*s.c.Period() + s.peerSettleDelay() + s.cfg.Policy.Grace + peerLagSlack))
 }
 
 // reconcileNextLocked reconciles the next period if both summaries are held.
