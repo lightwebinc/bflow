@@ -854,6 +854,7 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 	if err := s.durableLocked(); err != nil {
 		return
 	}
+	s.prederiveKeysLocked()
 	_ = s.sendLocked(channel.TypeOpenAck, b)
 }
 
@@ -935,11 +936,16 @@ func (s *Station) pushKeysLocked() {
 		return
 	}
 	first := s.snap.KeysThrough + 1
-	s.snap.DescCounter++
-	kw, err := lane.NewKeyWindow(s.cfg.Deriver, s.peer, s.ch, s.snap.DescCounter, first, int(w))
-	if err != nil {
-		return
+	kw := s.kwPre
+	s.kwPre = nil
+	if kw == nil || kw.FirstSeq != first || len(kw.Keys) != int(w) {
+		var err error
+		if kw, err = lane.NewKeyWindow(s.cfg.Deriver, s.peer, s.ch, 0, first, int(w)); err != nil {
+			return
+		}
 	}
+	s.snap.DescCounter++
+	kw.Counter = s.snap.DescCounter
 	sd, err := lane.SignDoc(s.cfg.Deriver, s.ch, kw)
 	if err != nil {
 		return
@@ -948,6 +954,37 @@ func (s *Station) pushKeysLocked() {
 		s.teeLocked(teeDesc, b)
 		s.snap.KeysThrough = first + w - 1
 	}
+	s.prederiveKeysLocked()
+}
+
+// prederiveKeysLocked derives the next settlement key window off the station
+// lock: 1024 key derivations held the lock for every caller, delaying
+// gate evaluation. The window is a pure function of the channel and its
+// first seq; pushKeysLocked takes it when it matches and derives in line
+// otherwise, so what is pushed and signed does not change.
+func (s *Station) prederiveKeysLocked() {
+	w := s.cfg.Policy.KeyWindow
+	first := s.snap.KeysThrough + 1
+	if s.kwBusy || w < 1 || (s.kwPre != nil && s.kwPre.FirstSeq == first) {
+		return
+	}
+	s.kwBusy = true
+	d, peer, ch := s.cfg.Deriver, s.peer, s.ch
+	go func() {
+		kw, err := lane.NewKeyWindow(d, peer, ch, 0, first, w)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.kwBusy = false
+		if err != nil {
+			return
+		}
+		if first == s.snap.KeysThrough+1 {
+			s.kwPre = kw
+			return
+		}
+		// A push in line moved the window on meanwhile: derive the next.
+		s.prederiveKeysLocked()
+	}()
 }
 
 // payeeLegLocked rebuilds a funded leg's public description from the

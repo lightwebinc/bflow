@@ -433,6 +433,10 @@ carries the payee's close key, so the agent verifies a close with public
 keys only. It checks every record against the two identity keys, so the tee
 needs no trust.
 
+The payee derives each key window (1024 keys by default) outside the
+channel's lock: when it acknowledges a leg, and again after each push. So
+deriving keys never holds up the gate.
+
 The tee keeps every record from the first, in an append-only file beside the
 payee's state file (`<channel>.json.tee`). An agent that starts late or
 moves host reads from record 1. Each record carries the payee's chain tip,

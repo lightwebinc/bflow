@@ -169,7 +169,9 @@ func Anyone() wallet.Counterparty { return pushdrop.Anyone() }
 // Deriver is the extension point where private keys live: a lab key in
 // tests, a treasury signer or a BRC-100 wallet in production (its
 // createSignature with hashToDirectlySign fits SignDigest). Every derivation
-// is under Protocol.
+// is under Protocol. Implementations must be safe for concurrent use: the
+// stations of a host share one, and a station derives key windows off its
+// own lock.
 type Deriver interface {
 	// IdentityKey is the party's long-lived identity key; never on-chain.
 	IdentityKey() *ec.PublicKey
