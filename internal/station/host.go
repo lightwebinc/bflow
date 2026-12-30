@@ -655,7 +655,7 @@ func RefuseClosedState(path string) error {
 		return err
 	}
 	if ns.Closed {
-		return fmt.Errorf("%w: state file %s holds channel %s, which is closed, and a closed channel takes no new contract; give a new -state path to open a channel on the contract", ErrChannelClosed, path, ns.Channel)
+		return fmt.Errorf("%w: state file %s holds channel %s, which is closed, and a closed channel takes no new contract; give a new -state path to open a channel on the contract, or drop -contract to resume the closed one", ErrChannelClosed, path, ns.Channel)
 	}
 	return nil
 }
