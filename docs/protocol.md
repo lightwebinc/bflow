@@ -1066,11 +1066,10 @@ payee's log):
 
 A payer that stops sending the transaction that pays a period still in
 its ledger pays the period again at once with its next try (re-pay),
-while tries are left. The protocol makes `proof_failed` final; bflow
-sends the proof again instead, because a proof fails while the payee's
-headers follow another branch, and the transaction may be mined in the
-branch that wins: stopping would drop an honest payer, or pay the period
-twice without credit.
+while tries are left. `proof_failed` is not final: a proof fails while
+the payee's headers follow another branch, and the transaction may be
+mined in the branch that wins, so the payer sends it again with the
+backoff.
 
 A proof for a final period with the same transaction is acked again (the
 first ack was lost). One for a paid, not-final period is checked again; if
