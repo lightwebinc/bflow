@@ -975,9 +975,15 @@ func (s *Station) prederiveKeysLocked() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.kwBusy = false
-		if err == nil && first == s.snap.KeysThrough+1 {
-			s.kwPre = kw
+		if err != nil {
+			return
 		}
+		if first == s.snap.KeysThrough+1 {
+			s.kwPre = kw
+			return
+		}
+		// A push in line moved the window on meanwhile: derive the next.
+		s.prederiveKeysLocked()
 	}()
 }
 
