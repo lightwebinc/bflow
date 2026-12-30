@@ -52,8 +52,9 @@ func v5Rig(t *testing.T, payerHolds, payeeHolds bool) *rig {
 	if payeeHolds {
 		r.qcfg.Terms = have
 	}
-	// Local settings a version 5 contract overrides.
-	r.qcfg.Policy.BanBudget, r.qcfg.Policy.SafetyBlocks = 9, 1
+	// Local settings a version 5 contract overrides: each is looser than
+	// the contract's or equal to it, so the payee accepts it.
+	r.qcfg.Policy.BanBudget, r.qcfg.Policy.SafetyBlocks, r.qcfg.Policy.ReanchorCapPct = 9, 1, 25
 	return r
 }
 
@@ -290,8 +291,9 @@ func TestLinkHalvesOneVersion(t *testing.T) {
 }
 
 // TestDisputeWindow: a period's dispute window opens when the first
-// settlement that pays for it or a later period is on file at depth (else at
-// expires_at); a dispute is recorded only until dispute_window_sec after
+// settlement that pays for it or a later period is on file at depth
+// (DepthAt; a payer's record from before it, Verified, at At), else at
+// expires_at; a settlement not at depth opens none; a dispute is recorded only until dispute_window_sec after
 // that, and records are kept until every period's window has passed.
 func TestDisputeWindow(t *testing.T) {
 	t.Parallel()
@@ -305,8 +307,9 @@ func TestDisputeWindow(t *testing.T) {
 		t.Fatalf("no settlement: window at %s, opened %v", at, opened)
 	}
 	q.snap.Settlements = append(q.snap.Settlements,
-		Settlement{Period: 2, At: fmtTime(now.Add(-time.Hour))},
-		Settlement{Period: 5, At: fmtTime(now.Add(-5 * time.Minute))})
+		Settlement{Period: 2, At: fmtTime(now.Add(-2 * time.Hour)), DepthAt: fmtTime(now.Add(-time.Hour)), Verified: true},
+		Settlement{Period: 3, At: fmtTime(now.Add(-time.Hour))}, // broadcast, not at depth: no window
+		Settlement{Period: 5, At: fmtTime(now.Add(-5 * time.Minute)), Verified: true})
 	if q.disputeOpenLocked(2, now) || q.disputeOpenLocked(1, now) {
 		t.Fatal("periods 1 and 2: their window opened an hour ago and has passed")
 	}

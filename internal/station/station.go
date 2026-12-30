@@ -354,7 +354,7 @@ type Station struct {
 	kwBusy bool
 
 	// own is the policy as configured, before defaults: a version 3 or 4
-	// contract's party limits (partyLimitsLocked). Under version 5, capBp,
+	// contract's party limits (limitsFor). Under version 5, capBp,
 	// fresh, disputeAfter and headerStale are the contract's
 	// reanchor_cap_bp, freshness_sec, dispute_after_flags and
 	// header_stale_sec (nil and 0 otherwise), and the policy's SafetyBlocks,
@@ -600,12 +600,9 @@ func (s *Station) setContract(c *contract.Contract) error {
 		// session is what binds each lane to the peer's identity.
 		return fmt.Errorf("%w: a sovereign link needs session %s, not %s (plain is for bound mode only)", ErrConfig, lane.SessionBRC103, lane.SessionPlain)
 	}
-	if err := s.cfg.checkTerms(c); err != nil {
-		return err
-	}
-	if err := s.partyLimitsLocked(c); err != nil {
-		return err
-	}
+	// The party limits are computed here and put in force only once every
+	// check below has passed: a refused contract changes nothing.
+	lim := s.limitsFor(c)
 	if d := s.cfg.Policy.SettleDelay; d < 0 || d >= c.Period() {
 		return fmt.Errorf("%w: settle delay %s must be at least 0 and under the contract's period %s", ErrConfig, d, c.Period())
 	}
@@ -666,29 +663,40 @@ func (s *Station) setContract(c *contract.Contract) error {
 	if err != nil {
 		return err
 	}
-	rec, err := reconcile.New(reconcile.Config{Contract: c, Schedules: sched, DisputeThreshold: s.disputeAfter})
+	rec, err := reconcile.New(reconcile.Config{Contract: c, Schedules: sched, DisputeThreshold: lim.disputeAfter})
 	if err != nil {
 		return err
 	}
+	var (
+		payer *channel.Payer
+		payee *channel.Payee
+		gate  *enforce.Gate
+	)
+	if s.role == contract.RolePayer {
+		if payer, err = channel.NewPayer(c, s.cfg.Deriver); err != nil {
+			return err
+		}
+	} else {
+		pol := channel.PayeePolicy{
+			MinRefundBlocks: lim.minRefund, SafetyBlocks: lim.safety,
+			BanBudget: lim.ban, ReanchorCapBp: lim.capBp, Now: s.now,
+		}
+		if payee, err = channel.NewPayee(c, nil, s.cfg.Deriver, pol); err != nil {
+			return err
+		}
+		if gate, err = newGateFor(c, s.cfg.Escalator, s.now); err != nil {
+			return err
+		}
+	}
+	s.applyLimitsLocked(lim)
 	s.c, s.cb, s.hash, s.ch, s.sched, s.m, s.rec = c, cb, hash, ch, sched, m, rec
 	s.peerDeltas, s.peerCum = nil, nil
 	if s.role == contract.RolePayer {
-		s.self, s.peer = payerKey, payeeKey
-		if s.payer, err = channel.NewPayer(c, s.cfg.Deriver); err != nil {
-			return err
-		}
+		s.self, s.peer, s.payer = payerKey, payeeKey, payer
 		return nil
 	}
-	s.self, s.peer = payeeKey, payerKey
-	pol := channel.PayeePolicy{
-		MinRefundBlocks: s.cfg.Policy.MinRefundBlocks, SafetyBlocks: s.cfg.Policy.SafetyBlocks,
-		BanBudget: s.cfg.Policy.BanBudget, ReanchorCapBp: s.capBp, Now: s.now,
-	}
-	if s.payee, err = channel.NewPayee(c, nil, s.cfg.Deriver, pol); err != nil {
-		return err
-	}
-	s.gate, err = newGateFor(c, s.cfg.Escalator, s.now)
-	return err
+	s.self, s.peer, s.payee, s.gate = payeeKey, payerKey, payee, gate
+	return nil
 }
 
 // newGateFor is a payee's gate for contract c.
@@ -974,6 +982,8 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 	if s.snap.AcceptedAt == "" && s.role == contract.RolePayee {
 		s.snap.AcceptedAt = fmtTime(s.now())
 	}
+	s.restoreAssentLocked()
+	s.restoreHeaderWatchLocked()
 	s.boardLocked()
 	s.logLocked("restore", "resumed from %d journal entries, reconciled through period %d", len(s.ops), s.rec.Last())
 	return s, nil
@@ -2397,7 +2407,7 @@ func (s *Station) heightOKLocked(ctx context.Context) (uint32, bool) {
 		s.logLocked("error", "chain height: %v", err)
 		return 0, false
 	}
-	s.hdr.observe(h, s.now())
+	s.observeTipLocked(ctx, h, s.now())
 	return h, true
 }
 

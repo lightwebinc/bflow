@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 
 	"github.com/lightwebinc/bcommon/headers"
 
 	"github.com/lightwebinc/bflow/internal/settle"
+	"github.com/lightwebinc/bflow/internal/station"
 )
 
 // ErrChainBroken is a header source whose headers above a block do not link
@@ -77,4 +79,25 @@ func (h *Headers) ProveDepth(ctx context.Context, height, depth uint32, root cha
 		below = hd.Hash
 	}
 	return nil
+}
+
+// HeaderTime implements station.HeaderTimer: the time the header at height
+// carries, read and held to its work as ProveDepth reads it. A native
+// source serves no header fields: station.ErrNoHeaderTime, and the
+// station measures how long its tip has gone without moving instead.
+func (h *Headers) HeaderTime(ctx context.Context, height uint32) (time.Time, error) {
+	if h == nil || h.Client == nil {
+		return time.Time{}, fmt.Errorf("%w: no header source", ErrConfig)
+	}
+	if h.Kind == headers.Native {
+		return time.Time{}, station.ErrNoHeaderTime
+	}
+	hd, err := h.HeaderAt(ctx, height)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if hd == nil {
+		return time.Time{}, fmt.Errorf("header %d: %w", height, headers.ErrUnknownHeight)
+	}
+	return time.Unix(int64(hd.Time), 0).UTC(), nil
 }

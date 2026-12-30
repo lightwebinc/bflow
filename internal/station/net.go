@@ -1553,7 +1553,7 @@ func (sv Sovereign) control(ctx context.Context) {
 	tip, tipErr := q.cfg.Chain.CurrentHeight(ctx)
 	q.mu.Lock()
 	if tipErr == nil {
-		q.hdr.observe(tip, now) // header_stale_sec (headerStaleLocked)
+		q.observeTipLocked(ctx, tip, now) // header_stale_sec (headerStaleLocked)
 	}
 	closedQ := q.netClosedLocked()
 	nm := q.snap.NetMeter

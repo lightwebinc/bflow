@@ -556,12 +556,21 @@ func (sv *Server) onPropose(conn *lane.Conn, e *lane.Envelope, raw []byte) {
 	if sv.stateDir != "" {
 		scfg.StatePath = filepath.Join(sv.stateDir, c.ChannelID+".json")
 	}
-	st, err := newStation(scfg, c)
+	// The payee accepts by its own settings: every agreement document held,
+	// and party limits no looser than its own.
+	err = scfg.assent(c, contract.RolePayee, true)
+	var st *Station
+	if err == nil {
+		st, err = newStation(scfg, c)
+	}
 	if err != nil {
 		reason := "invalid"
 		switch {
 		case errors.Is(err, ErrTermsNotHeld):
 			reason = "terms_not_held"
+		case errors.Is(err, ErrPartyLimits):
+			reason = RefusePartyLimits
+			sv.logf(c.ChannelID, "contract", "refused the proposal: %v", err)
 		case errors.Is(err, ErrPolicy):
 			reason = "rate_schedule_not_held"
 		}
@@ -1597,6 +1606,7 @@ func (s *Station) resendLocked() {
 // stepPayeeLocked is the payee's periodic work.
 func (s *Station) stepPayeeLocked(ctx context.Context) {
 	s.republishLocked(ctx)
+	s.stepSettledDepthLocked(ctx)
 	s.stepOwedLocked(ctx)
 	h := s.heightLocked(ctx)
 	s.stepReanchorWatchLocked(ctx, h)

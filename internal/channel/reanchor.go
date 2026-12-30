@@ -451,17 +451,18 @@ func (p *Payee) SignReanchor(m *ReanchorPropose, height uint32) (*ReanchorSigned
 	if err != nil {
 		return nil, err
 	}
+	// Above the contract's cap nothing is signed.
+	if bp := p.pol.ReanchorCapBp; bp != nil {
+		if out1, limit := tx.Outputs[ReanchorVout].Satoshis, ReanchorCapSat(l.DepositSat, *bp); out1 > limit {
+			return nil, fmt.Errorf("%w: leg %d: the re-anchor carries %d sat, above the cap of %d sat (%d bp of the deposit)", ErrReanchorAboveCap, m.Leg, out1, limit, *bp)
+		}
+	}
 	sig, err := signFund(p.signer, p.t.Payer, p.t.Channel, m.Leg, tx)
 	if err != nil {
 		return nil, err
 	}
 	// Frozen at the re-anchor: the settled floor of the commitment's
 	// summary is what it pays, and the next leg starts from it.
-	if bp := p.pol.ReanchorCapBp; bp != nil {
-		if out1, limit := tx.Outputs[ReanchorVout].Satoshis, ReanchorCapSat(l.DepositSat, *bp); out1 > limit {
-			return nil, fmt.Errorf("%w: leg %d: the re-anchor carries %d sat, above the cap of %d sat (%d bp of the deposit)", ErrReanchorAboveCap, m.Leg, out1, limit, *bp)
-		}
-	}
 	l.frozen, l.baseAfter = true, cum
 	l.re = &payeeReanchor{seq: m.Seq, tx: tx, sig: sig, out1: tx.Outputs[ReanchorVout].Satoshis}
 	return &ReanchorSigned{Leg: m.Leg, Seq: m.Seq, PayeeSig: append([]byte(nil), sig...)}, nil

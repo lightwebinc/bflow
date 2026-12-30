@@ -1,6 +1,7 @@
 package station
 
 import (
+	"context"
 	"time"
 
 	"github.com/lightwebinc/bflow/core/canon"
@@ -13,10 +14,14 @@ import (
 // the period's end reaches the confirmation depth; when none ever is, at
 // expires_at. Like a flag, a dispute moves no payment and no gate.
 //
-// bflow takes the first settlement on file (snapshot.Settlements, recorded
-// once it is at depth) that pays for the period or a later one: it was
-// built after the period ended, so it opens the window no earlier than the
-// protocol does, and evidence is never dropped too soon. The signed
+// bflow takes the first settlement on file (snapshot.Settlements) that pays
+// for the period or a later one and that this station has seen at the
+// confirmation depth (Settlement.DepthAt): it was built after the period
+// ended, and depth is reached no later than this station sees it, so it
+// opens the window no earlier than the protocol does, and evidence is never
+// dropped too soon. The payer records a settlement only once it is at
+// depth; the payee records one at broadcast, and a settlement broadcast and
+// not yet at depth opens no window (stepSettledDepthLocked). The signed
 // METER_SUMMARY envelopes of every period stay in the station's journal;
 // the dispute records (snapshot.Disputes) are kept until every period's
 // window has passed.
@@ -37,7 +42,14 @@ func (s *Station) disputeWindowLocked(n uint64, now time.Time) (time.Time, bool)
 		if st.Period < n {
 			continue
 		}
-		at, err := canon.ParseTime(st.At)
+		when := st.DepthAt
+		if when == "" && st.Verified {
+			when = st.At // a payer's record from before DepthAt: recorded at depth
+		}
+		if when == "" {
+			continue // broadcast, not at depth yet
+		}
+		at, err := canon.ParseTime(when)
 		if err != nil {
 			continue
 		}
@@ -97,5 +109,20 @@ func (s *Station) pruneDisputesLocked(now time.Time) {
 	}
 	if over := len(s.snap.Disputes) - limit; over > 0 {
 		s.snap.Disputes = s.snap.Disputes[over:]
+	}
+}
+
+// stepSettledDepthLocked marks each settlement the payee recorded at
+// broadcast once the chain has it at the contract's confirmation depth,
+// SPV-verified (DepthAt, by this station's clock): only then does it open
+// a dispute window.
+func (s *Station) stepSettledDepthLocked(ctx context.Context) {
+	for i := range s.snap.Settlements {
+		st := &s.snap.Settlements[i]
+		if st.DepthAt != "" || st.Verified || !s.atDepthLocked(ctx, st.Txid) {
+			continue
+		}
+		st.DepthAt, st.Verified = fmtTime(s.now()), true
+		s.logLocked("settlement_verified", "leg %d seq %d, txid %s: at depth %d, SPV verified; the dispute windows of the periods it pays for open", st.Leg, st.Seq, st.Txid, s.c.Settlement.ConfirmationDepth)
 	}
 }
