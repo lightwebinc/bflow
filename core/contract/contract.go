@@ -47,7 +47,7 @@ const (
 
 	// DisciplinePrepay is the prepay discipline (every version).
 	// DisciplineNetSettle is the protocol's net-settle:
-	// contract version 4, sovereign mode only.
+	// contract version 4 or 5, sovereign mode only.
 	DisciplinePrepay    = "prepay"
 	DisciplineNetSettle = "net-settle"
 

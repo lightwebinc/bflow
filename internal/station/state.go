@@ -671,9 +671,13 @@ type Event struct {
 
 // snapshot is the station's own state.
 type snapshot struct {
-	Status         string                      `json:"status"` // proposed, accepted, rejected, closed
-	RejectReason   string                      `json:"reject_reason,omitempty"`
-	AcceptedAt     string                      `json:"accepted_at,omitempty"` // when the contract was accepted (payee: unfunded expiry; payer: the first leg's window)
+	Status       string `json:"status"` // proposed, accepted, rejected, closed
+	RejectReason string `json:"reject_reason,omitempty"`
+	AcceptedAt   string `json:"accepted_at,omitempty"` // when the contract was accepted (payee: unfunded expiry; payer: the first leg's window)
+	// AcceptSigned is the signed CONTRACT_ACCEPT envelope (payer: as
+	// received; payee: as sent): evidence of the agreement, kept with the
+	// contract until every period's dispute window has passed.
+	AcceptSigned   json.RawMessage             `json:"accept_signed,omitempty"`
 	OutSeq         uint64                      `json:"out_seq"`
 	Replay         map[string]lane.ReplayState `json:"replay"`
 	Own            map[uint64]json.RawMessage  `json:"own"`  // own signed METER_SUMMARY envelopes by period

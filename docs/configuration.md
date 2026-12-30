@@ -113,6 +113,7 @@ key, which also stands in for the claim and treasury keys.
 | `-http` | `127.0.0.1:9601` | serves `GET /v1/funded` (the feed) and `GET /v1/tee` (for agents); empty disables both |
 | `-feed-file` | none | also write the feed to this file every tick |
 | `-state-dir` | none (memory only) | one state file per channel, resumed on restart |
+| `-terms-dir` | none | the agreement documents this payee holds ([Version 5](#version-5-agreement-documents-and-party-limits)) |
 | `-escalations` | none | append escalation records to this file |
 | `-throttle-bps` | `8333` | the feed's throttle, bytes per second |
 | `-closed-grace` | `1h` | how long a closed channel stays listed in the feed |
@@ -133,7 +134,8 @@ key, which also stands in for the claim and treasury keys.
 - `-lab-mine` mines `confirmation_depth` blocks. It is off on a real chain,
   and setting it there is refused.
 - `-no-reanchor`: every leg settles once the payer funds the next leg with
-  new coin.
+  new coin. Under a version 5 contract the payee also refuses a re-anchor
+  above the contract's `reanchor_cap_bp` with `REANCHOR_REFUSED`.
 - `-wallet` funds an owed credit return that the channel's tokens and the
   payee's credit change do not cover. `-wallet-budget` caps that per
   channel. `-wallet-clear-hold` releases a wallet hold. On the local test
@@ -200,7 +202,8 @@ channel's tokens and its credit change, then from the wallet.
 The payee accepts any valid contract that names it and pins a schedule it
 holds, within subject ownership and its admission limits. It makes no
 counter-proposals. A proposal that pins a schedule it does not hold is
-rejected with `rate_schedule_not_held`.
+rejected with `rate_schedule_not_held`. A version 5 proposal that names an
+agreement document not in `-terms-dir` is rejected with `terms_not_held`.
 
 The admission limits (`station.Limits`) are fixed in code:
 
@@ -219,12 +222,13 @@ refunds, and closes.
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `-payee` | `127.0.0.1:9600` | the payee's payment lane; redialed every tick while down |
-| `-contract` | none | the proposal: a canonical contract file, version 3 or 4 ([Contract file](#contract-file)) |
+| `-contract` | none | the proposal: a canonical contract file, version 3, 4 or 5 ([Contract file](#contract-file)) |
 | `-state` | none, **required** | the payer's state file |
+| `-terms-dir` | none | the agreement documents this payer holds ([Version 5](#version-5-agreement-documents-and-party-limits)) |
 | `-deposit` | `100000` | satoshis per leg |
 | `-refund-blocks` | `144` | refund lock time above the tip, in blocks |
 | `-reanchor` | off | settle by cooperative re-anchor |
-| `-reanchor-cap` | `10` | with `-reanchor`: the most a re-anchor may carry on, in percent of `-deposit` |
+| `-reanchor-cap` | `10` | with `-reanchor`: the most a re-anchor may carry on, in percent of `-deposit`; a version 5 contract's `reanchor_cap_bp` replaces it |
 | `-close-after` | `0` (never) | close the channel this long after start |
 | `-accept-counter-schedule` | none | accept a counter-proposal that only switches to this rate-schedule ref; repeatable |
 | `-lab-mine` | `true` | as on the payee |
@@ -238,10 +242,14 @@ refunds, and closes.
   exists, the payer resumes.
 - For `-deposit` and `-refund-blocks`, `0` means the default. Value shaping
   is left to the operator. The payee refuses a refund lock below the larger of
-  6 and `confirmation_depth` + 3 blocks.
+  6 and `confirmation_depth` + 3 blocks. Under a version 5 contract the
+  bound is its `min_refund_blocks`, and a `-refund-blocks` below it stops
+  the payer at start.
 - Without `-accept-counter-schedule`, the payer refuses any counter that
-  changes pricing, segments or enforcement. It never accepts a counter that
-  changes the channel, the parties or the arrangement.
+  changes pricing, segments, enforcement, the party limits or the agreement
+  documents. It never accepts a counter that changes the channel, the
+  parties, the arrangement or the contract version, or one that names a
+  document it does not hold.
 
 ### Re-anchor
 
@@ -250,10 +258,14 @@ deposit becomes the next leg inside the settlement itself. No new coin is
 needed and there is no wait for a block. The payer funds a new leg instead
 when:
 
-- the payee does not take the re-anchor within 30 seconds;
+- the payee does not take the re-anchor within 30 seconds (under a version
+  5 contract, within at most one credit window);
+- the payee refuses it with `REANCHOR_REFUSED`;
 - the re-anchor would leave less than a settlement fee plus the roll margin
   (twice `prepay_cap_sat`);
-- it would carry on more than `-reanchor-cap` (1 to 100).
+- it would carry on more than `-reanchor-cap` (1 to 100). Under a version 5
+  contract the cap is its `reanchor_cap_bp`, in basis points of the leg's
+  deposit, and `0` forbids re-anchors.
 
 With a deposit below about 20 times `prepay_cap_sat`, nothing passes both
 limits at the default cap, so every settlement funds a new leg.
@@ -482,6 +494,11 @@ only. It runs:
 - `schedule_ref` pins the rate a neighbor's contracts must carry.
 - `key_file`, `session` and `schedules` work as for the other daemons. A
   key file must be mode 0600 or tighter.
+- `terms_dir` is the directory of agreement documents the station holds,
+  as `-terms-dir` on the other daemons.
+- The two halves of a link carry the same contract version, and under
+  version 5 the same party limits. A proposal whose version or limits differ
+  from the attached payer half is rejected (`terms_not_mirror_of_payer_half`).
 
 **Catching up.** A channel whose contract window opened long before the
 station started catches up over several steps. Each step closes at most 64
@@ -911,6 +928,8 @@ by label, pins the example schedule, draws a fresh channel id, and sets a
 | `-in` | the next whole minute | effective this long from now, in whole seconds |
 | `-payer-lab-key` | `payer` | the payer's test key label |
 | `-payee-lab-key` | `payee` | the payee's test key label |
+| `-version` | `3` | `3`, `4` or `5`; version 5 carries the recommended party limits |
+| `-term` | none | with `-version 5`: an agreement document as `kind=file`, repeatable; named by the SHA-256 of the file |
 
 - `usage-v1` is bound mode with egress and ingress metered. `flow5-v1` and
   `gateway-v1` are sovereign mode in the example, with egress metered.
@@ -966,9 +985,11 @@ carry `off_channel`, which an older payer refuses.
 
 ## Contract file
 
-The contract is canonical JSON, version 3 or 4. Version 4 adds
+The contract is canonical JSON, version 3, 4 or 5. Version 4 adds
 `enforcement.stale_windows`, the optional `enforcement.settle_blocks` and
-the `net-settle` discipline. Canonical means:
+the `net-settle` discipline. Version 5 adds `terms` and the seven party
+limits ([Version 5](#version-5-agreement-documents-and-party-limits)).
+Canonical means:
 
 - keys sorted by byte order at every level;
 - no insignificant whitespace;
@@ -1030,7 +1051,7 @@ canonical form, with test keys.
 
 | Field | Rule |
 | --- | --- |
-| `version` | `3` or `4`; a version 3 document with a version 4 key is refused |
+| `version` | `3`, `4` or `5`; a document with a key of a later version is refused |
 | `channel_id` | 64 lowercase hex; new for each (payer, payee). 64 zeros in a `-contract` file draws a fresh one |
 | `arrangement.mode` | `bound` or `sovereign` |
 | `arrangement.discipline` | `prepay`, or `net-settle` (see below) |
@@ -1052,17 +1073,73 @@ canonical form, with test keys.
 | `settlement.reconciliation_tolerance_bp` | 0 to 10,000 |
 | `settlement.prepay_cap_sat` | 1 to the money supply |
 | `settlement.amount_threshold_sat`, `settlement.units_threshold` | trigger thresholds; `0` disables |
+| `settlement.safety_blocks` | version 5 only, required: 1 to 144 |
+| `settlement.min_refund_blocks` | version 5 only, required: `confirmation_depth` + `safety_blocks` + 2 to 52,560 |
+| `settlement.reanchor_cap_bp` | version 5 only, required: 0 to 10,000 of the leg's deposit; `0` forbids re-anchors |
 | `enforcement.lapse_action` | `throttle` or `drop` |
 | `enforcement.delinquency_action` | `notify`, `suspend` or `close` |
-| `enforcement.dispute_window_sec` | 0 to 31,622,400 |
-| `enforcement.stale_windows` | version 4 only, required: 1 to 4 credit windows a gate holds a stale control input before it throttles a funded payer (version 3 holds one) |
-| `enforcement.settle_blocks` | version 4 only: 1 to 144, default 6 when absent |
+| `enforcement.dispute_window_sec` | 0 to 31,622,400 ([protocol.md](protocol.md#disputes)) |
+| `enforcement.stale_windows` | versions 4 and 5, required: 1 to 4 credit windows a gate holds a stale control input before it throttles a funded payer (version 3 holds one) |
+| `enforcement.settle_blocks` | versions 4 and 5: 1 to 144, default 6 when absent |
+| `enforcement.refusal_budget` | version 5 only, required: 1 to 1,000 |
+| `enforcement.freshness_sec` | version 5 only, required: 1 to 3,600 |
+| `enforcement.dispute_after_flags` | version 5 only, required: 1 to 1,000 |
+| `enforcement.header_stale_sec` | version 5 only, required: 7,200 to 604,800 |
+| `terms` | version 5 only, required: 0 to 16 `{kind, ref}`, sorted by `kind` then `ref`, no entry twice; `kind` a token of 1 to 32 bytes, `ref` the SHA-256 of the document |
 | `segments` | an array, at most 64: `{effective_from, rate_schedule_ref}`, each starting after the previous one and before `expires_at`, on a period boundary |
 | `effective_from`, `expires_at` | canonical timestamps; `expires_at` after `effective_from` |
 
+### Version 5: agreement documents and party limits
+
+**Agreement documents.** `terms` names the documents of the parties'
+agreement (a master agreement, service levels, an order) by the SHA-256 of
+their bytes. Every settlement carries the contract hash, so it commits to
+each document too. No step of the channel reads a document. Where a
+document and a key of the contract differ, the key decides.
+
+- Put each document in the `-terms-dir` directory (`terms_dir` for
+  `bflow-station`). File names do not matter: each file is named by the
+  SHA-256 of its bytes. Subdirectories are not read. A file is at most
+  64 MiB.
+- A payer that does not hold every document the contract names refuses to
+  start. A payee that does not hold them rejects the proposal
+  (`terms_not_held`).
+- A document not meant to be public should carry at least 16 random bytes
+  of its own, so its `ref` does not say what it is.
+- `kind` says what a document is for. `agreement`, `service-levels`,
+  `order` and `other` are recommended; any token is taken.
+- An empty `terms` names no document.
+
+**Party limits.** Under version 5 these seven are contract terms, the same
+for both parties. Under versions 3 and 4 each is the station's own setting.
+
+| Contract key | What it bounds in bflow | Versions 3 and 4 |
+| --- | --- | --- |
+| `settlement.safety_blocks` | the refund-safety trigger, and the blocks before a leg's refund lock time at which the payee stops counting commitments (`leg_refund_window`) | `station.Policy.SafetyBlocks`, default 1 |
+| `settlement.min_refund_blocks` | how far above its tip a refund lock time must be for the payee to counter-sign it | `station.Policy.MinRefundBlocks`, default the larger of 6 and `confirmation_depth` + 3 |
+| `settlement.reanchor_cap_bp` | the most a re-anchor carries into the next leg, of the leg's deposit | `bflow-payer -reanchor-cap`, default 10% |
+| `enforcement.refusal_budget` | refusals counted against a channel per period before its commitments are refused (`ban_budget_exhausted`) | `station.Policy.BanBudget`, default 3 |
+| `enforcement.freshness_sec` | how far an envelope's `ts` may lie from the receiver's clock, from `CHANNEL_OPEN` on | the lane's window, 5 minutes |
+| `enforcement.dispute_after_flags` | flagged periods in a row that raise a dispute | 3 |
+| `enforcement.header_stale_sec` | how long the header tip may stand still before every control input of the channel is stale ([protocol.md](protocol.md#enforcement)) | none |
+
+- A local setting that differs from the contract's is ignored and logged
+  once (`party_limits`).
+- A payer's `-refund-blocks` below `min_refund_blocks` stops it at start:
+  the payee would refuse every leg.
+- `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT` and `CONTRACT_REJECT` travel before
+  any contract is agreed, so they are checked under the receiver's own
+  freshness window.
+- Both halves of a sovereign link carry the same version, and under version
+  5 the same limits.
+
+`bflow-sim contract -version 5` writes a version 5 contract with the
+recommended values: 1, the larger of 6 and `confirmation_depth` + 3, 1,000
+bp, 3, 300 s, 3 and 10,800 s.
+
 ### Net-settle
 
-`net-settle` needs version 4 and sovereign mode. Each period settles in one
+`net-settle` needs version 4 or 5 and sovereign mode. Each period settles in one
 net transaction, with no deposit. `bflow-payer` and `bflow-payee` refuse a
 `net-settle` contract at start, because they do not run the sovereign net
 step. [`bflow-station`](#bflow-station) runs it, as do `bflow-sim` and the

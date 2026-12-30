@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -182,7 +183,18 @@ func (s *Station) counterRefusal(c *contract.Contract) string {
 			return "rate schedule " + r + " not held"
 		}
 	}
-	same := reflect.DeepEqual(c.Pricing, p.Pricing) && reflect.DeepEqual(c.Segments, p.Segments) && reflect.DeepEqual(c.Enforcement, p.Enforcement)
+	if c.Version != p.Version {
+		return "contract version changed"
+	}
+	if miss := s.cfg.Terms.Missing(c); len(miss) > 0 {
+		return "agreement document not held: " + strings.Join(miss, ", ")
+	}
+	// Under version 5 the party limits and the agreement documents are
+	// terms too: a counter that changes them needs the counter policy.
+	pl, _ := contract.PartyLimitsOf(p)
+	cl, _ := contract.PartyLimitsOf(c)
+	same := reflect.DeepEqual(c.Pricing, p.Pricing) && reflect.DeepEqual(c.Segments, p.Segments) && reflect.DeepEqual(c.Enforcement, p.Enforcement) &&
+		pl == cl && reflect.DeepEqual(contract.TermsOf(c), contract.TermsOf(p))
 	if s.cfg.Policy.AcceptCounter != nil {
 		if !s.cfg.Policy.AcceptCounter(p, c) {
 			return "refused by the payer's counter policy"
@@ -190,7 +202,7 @@ func (s *Station) counterRefusal(c *contract.Contract) string {
 		return ""
 	}
 	if !same {
-		return "pricing, segments or enforcement changed (needs an explicit counter policy)"
+		return "pricing, segments, enforcement, party limits or agreement documents changed (needs an explicit counter policy)"
 	}
 	return ""
 }
@@ -198,8 +210,8 @@ func (s *Station) counterRefusal(c *contract.Contract) string {
 // AcceptScheduleCounter is a counter policy (Policy.AcceptCounter) that
 // takes a counter-proposal whose only change is its rate_schedule_ref, to
 // one of refs: the payer's operator lists the schedules it agrees to pay
-// under. Segments, enforcement and every other pricing member must be the
-// proposal's.
+// under. Segments, enforcement, the party limits, the agreement documents
+// and every other pricing member must be the proposal's.
 func AcceptScheduleCounter(refs ...string) func(proposal, counter *contract.Contract) bool {
 	return func(p, c *contract.Contract) bool {
 		if !slices.Contains(refs, c.Pricing.RateScheduleRef) {
@@ -207,7 +219,10 @@ func AcceptScheduleCounter(refs ...string) func(proposal, counter *contract.Cont
 		}
 		pr := c.Pricing
 		pr.RateScheduleRef = p.Pricing.RateScheduleRef
-		return reflect.DeepEqual(pr, p.Pricing) && reflect.DeepEqual(c.Segments, p.Segments) && reflect.DeepEqual(c.Enforcement, p.Enforcement)
+		pl, _ := contract.PartyLimitsOf(p)
+		cl, _ := contract.PartyLimitsOf(c)
+		return reflect.DeepEqual(pr, p.Pricing) && reflect.DeepEqual(c.Segments, p.Segments) && reflect.DeepEqual(c.Enforcement, p.Enforcement) &&
+			pl == cl && reflect.DeepEqual(contract.TermsOf(c), contract.TermsOf(p))
 	}
 }
 
@@ -241,6 +256,7 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		}
 		s.snap.Status = StatusAccepted
 		s.snap.AcceptedAt = fmtTime(s.now())
+		s.snap.AcceptSigned = append(json.RawMessage(nil), raw...)
 		s.logLocked("contract", "payee accepted contract %x", s.hash[:6])
 		if s.netSettleLocked() {
 			s.logLocked("contract", "net-settle: no leg is funded, the link settles by net transactions")

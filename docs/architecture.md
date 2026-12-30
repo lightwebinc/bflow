@@ -160,13 +160,19 @@ channel id and refuses a channel id a payer already used.
 
 ### 1. Contract
 
-The payer sends `CONTRACT_PROPOSE`, a canonical version 3 or 4 contract
+The payer sends `CONTRACT_PROPOSE`, a canonical version 3, 4 or 5 contract
 ([configuration.md](configuration.md#contract-file)). The payee checks that
 it names this payee, that the channel id is new for this payer, that it
-holds the pinned rate schedule, and its own policy. It answers
-`CONTRACT_ACCEPT` or `CONTRACT_REJECT {reason, counter?}`. A payer takes a
-counter only within what its operator agreed to
-(`-accept-counter-schedule`).
+holds the pinned rate schedule, and its own policy. Under version 5 each
+side must also hold every agreement document the contract names (`terms`)
+before it proposes or accepts. It answers `CONTRACT_ACCEPT` or
+`CONTRACT_REJECT {reason, counter?}`. A payer takes a counter only within
+what its operator agreed to (`-accept-counter-schedule`).
+
+Under version 5 the contract also fixes seven party limits for both sides:
+`safety_blocks`, `min_refund_blocks`, `reanchor_cap_bp`, `refusal_budget`,
+`freshness_sec`, `dispute_after_flags` and `header_stale_sec`. Under
+versions 3 and 4 each station sets its own.
 
 ### 2. Leg open
 
@@ -545,7 +551,7 @@ the operator. [seams.md](seams.md) lists each one.
 | --- | --- |
 | `core/canon` | canonical JSON: strict parser, encoder, hashes |
 | `core/keys` | strict public-key gate, BRC-42/43 key ids, lane and descriptor signatures, test keys |
-| `core/contract` | contract versions 3 and 4, validation, hash, segments, propose/accept/reject |
+| `core/contract` | contract versions 3, 4 and 5, validation, hash, segments, propose/accept/reject |
 | `internal/leaf`, `internal/summary` | usage leaves, Merkle trees and proofs, summaries, rating |
 | `internal/meter` | meter adapters |
 | `internal/reconcile` | two-sided reconciliation, tolerance flags, disputes |

@@ -600,6 +600,7 @@ func (sv *Server) onPropose(conn *lane.Conn, e *lane.Envelope, raw []byte) {
 		var b []byte
 		if b, err = ab.Encode(); err == nil {
 			_ = st.sendLocked(contract.TypeAccept, b)
+			st.snap.AcceptSigned = st.lastSent
 		}
 	}
 	st.logLocked("contract", "accepted contract %x (%s, %s, subjects %v)", st.hash[:6], c.Arrangement.Mode, c.Arrangement.LeafSchema, c.Arrangement.Subjects)

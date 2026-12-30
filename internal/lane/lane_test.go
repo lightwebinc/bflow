@@ -445,3 +445,20 @@ func TestDescriptors(t *testing.T) {
 		t.Fatalf("next window: %v", err)
 	}
 }
+
+// TestReplayCheckWithin: a window of its own (a version 5 contract's
+// freshness_sec) replaces the Replay's for one check.
+func TestReplayCheckWithin(t *testing.T) {
+	now := t0
+	r := NewReplay(ReplayConfig{Freshness: 5 * time.Minute, Now: func() time.Time { return now }})
+	e := seal(t, 1, now.Add(-3*time.Minute), `{}`)
+	if err := r.Check(e); err != nil {
+		t.Fatalf("own window: %v", err)
+	}
+	if err := r.CheckWithin(e, 2*time.Minute); !errors.Is(err, ErrStale) {
+		t.Fatalf("a 2-minute window: %v", err)
+	}
+	if err := r.CheckWithin(e, 0); err != nil {
+		t.Fatalf("0 is the own window: %v", err)
+	}
+}

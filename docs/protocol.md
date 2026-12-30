@@ -55,7 +55,7 @@ The daemons run the same code as separate processes: `bflow-sim chain`
 | --- | --- | --- |
 | `core/canon` | canonical JSON, strict guarded parser, hashes | [Contract](#contract) |
 | `core/keys` | strict key gate, BRC-42/43 key ids, lane and descriptor signatures | [Identity and session](#identity-and-session), [Payment addresses](#payment-addresses) |
-| `core/contract` | contract v3 and v4, propose/accept/reject, segments | [Contract](#contract) |
+| `core/contract` | contract v3, v4 and v5, propose/accept/reject, segments | [Contract](#contract) |
 | `internal/leaf`, `internal/summary` | leaves, Merkle trees, proofs, summaries, rating | [Usage summary](#usage-summary-and-merkle-tree), [Metering](#metering) |
 | `internal/meter` | meter adapters: usage records and the usage tee, bgateway taps, synthetic flow5 | [Metering](#metering) |
 | `internal/reconcile` | two-sided reconciliation on cumulatives | [Metering](#metering) |
@@ -149,8 +149,8 @@ deposits.
 
 | Discipline | Contract | How it settles |
 | --- | --- | --- |
-| `prepay` | v3 or v4 | Each half-channel funds and settles its own legs, as in bound mode. |
-| `net-settle` | v4, sovereign only | The net payer pays one transaction per period ([Net settlement](#net-settlement-sovereign)). The contract check and the verify-only agent refuse it in a bound contract. |
+| `prepay` | v3, v4 or v5 | Each half-channel funds and settles its own legs, as in bound mode. |
+| `net-settle` | v4 or v5, sovereign only | The net payer pays one transaction per period ([Net settlement](#net-settlement-sovereign)). The contract check and the verify-only agent refuse it in a bound contract. |
 
 **Net-settle half-channels hold no deposit** and carry no commitments. A
 payee keeps every commitment it accepted, spendable while the funding
@@ -202,7 +202,7 @@ a signed message is evidence on its own. On top of that, the lane
 | Envelope | Canonical JSON `{body, channel_id, lane_seq, nonce, sender, sig, ts, type, v}`. Signed by the sender's identity under `[2, "metered channel"]`, key id `"<channel_id> lane"`, counterparty anyone, over SHA-256(`"channel-lane-v1"` \|\| canonical envelope without sig). The identity key alone verifies it, so signed summaries and contracts are dispute evidence. |
 | Session | `brc103` (default) or the bare lane, `plain`. Both ends choose the same mode ([configuration.md](configuration.md), `-session`). |
 | Sequence | `lane_seq` runs from 1 to 2^53-1, so every JSON implementation signs the same bytes. It rises strictly per (channel, sender), by at most 2^20 per envelope. It moves only after the envelope signature verifies (for a `COMMITMENT`, after `payer_sig` verifies on that message). It also refuses an envelope replayed on a later session. |
-| Freshness and nonces | `ts` must fall in a window (default 5 minutes). On BRC-103 the session's message nonces stop replays. On `plain`, a window of 1,024 envelope nonces per (channel, sender) does. The window is saved with the station. |
+| Freshness and nonces | `ts` must fall in a window (default 5 minutes; under a version 5 contract its `freshness_sec`, from `CHANNEL_OPEN` on). On BRC-103 the session's message nonces stop replays. On `plain`, a window of 1,024 envelope nonces per (channel, sender) does. The window is saved with the station. |
 | Connections | Loopback only. Each has a frame limit, a 10-minute idle deadline, a 256-frame outbox with its own writer, and a budget of 16 bad messages before it closes. At most 64 per listener. |
 | Active connection | A station sends on a connection only after a message on it authenticated (a peer envelope signature or a fresh `payer_sig`). A refusal counts against the connection it came on. |
 
@@ -265,7 +265,7 @@ All bodies are canonical JSON inside the signed envelope.
 | Legs | `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `CHANNEL_FUNDED` |
 | Metering and payment | `METER_SUMMARY`, `COMMITMENT`, `COMMITMENT_RESULT` |
 | Settlement | `SETTLE_INTENT`, `LEG_SETTLED`, `CREDIT_RETURNED`, `CLOSE` |
-| Cooperative re-anchor | `REANCHOR_PROPOSE`, `REANCHOR_SIGNED`, `REANCHOR_COMPLETE` (fields under [Cooperative re-anchor](#cooperative-re-anchor)) |
+| Cooperative re-anchor | `REANCHOR_PROPOSE`, `REANCHOR_SIGNED`, `REANCHOR_REFUSED`, `REANCHOR_COMPLETE` (fields under [Cooperative re-anchor](#cooperative-re-anchor)) |
 | Net settlement | `NET_SETTLEMENT` (Atomic BEEF of at most 64 KiB), `NET_ACK`, `NET_REFUSED` (a reason of at most 256 bytes) (under [Net settlement](#net-settlement-sovereign)) |
 
 The tee also serves two payee-signed documents that are not lane messages:
@@ -294,16 +294,47 @@ directions, subjects), `channel_id`, `effective_from`, `expires_at`,
 `rate_schedule_ref`, rounding, `minimum_settlement_sat`), `segments`
 (forward-only price changes), `settlement` (period, jitter, lookahead,
 tolerance, thresholds, `prepay_cap_sat`, `confirmation_depth`),
-`enforcement` (lapse and delinquency actions) and `version`. Example:
+`enforcement` (lapse and delinquency actions, `dispute_window_sec`),
+`terms` (version 5) and `version`. Example:
 [testdata/contract/contract-v3.json](../testdata/contract/contract-v3.json).
 
 | Version | Adds |
 | --- | --- |
 | 3 | the base document bflow accepts |
 | 4 | `enforcement.stale_windows` (required, 1 to 4), `enforcement.settle_blocks` (optional, 1 to 144, default 6), and `arrangement.discipline: net-settle` (sovereign only) |
+| 5 | version 4, plus `terms` (0 to 16 agreement documents by SHA-256) and seven party limits, all required ([configuration.md](configuration.md#version-5-agreement-documents-and-party-limits)) |
 
-Unknown keys are refused, so a version 3 document with a version 4 key is
-refused.
+Unknown keys are refused, so a document with a key of a later version is
+refused. bflow reads the BRC-287 contract vectors for versions 4 and 5
+(`testdata/vectors`): every accepted contract hashes as given, and every
+refused one is refused.
+
+**Agreement documents (version 5).** `terms` lists `{kind, ref}` entries,
+sorted by `kind` then `ref`, where `ref` is the SHA-256 of the document's
+bytes. A party must hold every document the contract names before it sends
+`CONTRACT_PROPOSE` or `CONTRACT_ACCEPT`: proposing or accepting is assent
+to each one. The payer refuses to start without them; the payee rejects
+the proposal (`terms_not_held`). No step of the channel reads a document,
+and where a document and a key differ, the key decides.
+
+**Party limits (version 5).** The contract fixes, for both parties:
+
+| Key | Governs |
+| --- | --- |
+| `settlement.safety_blocks` | the refund-safety trigger and the payee's `leg_refund_window` check |
+| `settlement.min_refund_blocks` | the least a refund lock time may lie above the payee's tip when it counter-signs |
+| `settlement.reanchor_cap_bp` | the most a re-anchor carries on, of the leg's deposit ([Cooperative re-anchor](#cooperative-re-anchor)) |
+| `enforcement.refusal_budget` | the ban budget per period ([Commitments](#commitments)) |
+| `enforcement.freshness_sec` | the envelope freshness window, from `CHANNEL_OPEN` on |
+| `enforcement.dispute_after_flags` | flagged periods in a row that raise a dispute |
+| `enforcement.header_stale_sec` | the header rule of [Enforcement](#enforcement) |
+
+Under versions 3 and 4 each is the station's own setting. Under version 5 a
+station's own setting that differs is ignored and logged. The contract
+messages travel before any contract is agreed, so their envelopes are
+checked under the receiver's own freshness window. The two halves of a
+sovereign link carry the same version, and under version 5 the same
+limits.
 
 1. The payer sends a signed `CONTRACT_PROPOSE {contract}`.
 2. The payee checks that it names this payee, that the channel id is new
@@ -311,11 +342,12 @@ refused.
    schedule, and its own policy.
 3. It answers `CONTRACT_ACCEPT {contract_hash}` or
    `CONTRACT_REJECT {contract_hash, reason, counter?}`.
-4. The payer takes a counter only if it keeps the channel, parties and
-   arrangement, and the payer holds every schedule it pins. Pricing,
-   segments and enforcement must equal the proposal's, unless the operator
-   lists schedules it accepts (`-accept-counter-schedule`). The payer then
-   proposes the counter.
+4. The payer takes a counter only if it keeps the channel, parties,
+   arrangement and version, and the payer holds every schedule and
+   agreement document it names. Pricing, segments, enforcement, the party
+   limits and the agreement documents must equal the proposal's, unless
+   the operator lists schedules it accepts (`-accept-counter-schedule`).
+   The payer then proposes the counter.
 
 **No `operator_output`.** The close pays the payee's derived
 `"<channel_id> close"` key, so the contract names no payee output. A
@@ -438,6 +470,8 @@ and the next re-anchor waits for that.
 | | `seq` | The payer's latest commitment on that leg. Never 0 and never the close. |
 | `REANCHOR_SIGNED` | `leg`, `seq` | As proposed. |
 | | `payee_sig` | The payee's signature on input 0, by its funding key of the leg: bare strict DER with low S, in hex, without the sighash byte (as `payer_sig` in a `COMMITMENT`). |
+| `REANCHOR_REFUSED` | `leg`, `seq` | As proposed. |
+| | `reason` | `reanchor_above_cap`: the re-anchor would carry more than the contract's `reanchor_cap_bp` of the leg's deposit. |
 | `REANCHOR_COMPLETE` | `leg` | The leg settled. |
 | | `payer_sig` | The payer's signature on the same input, same encoding. |
 | `CHANNEL_OPEN` | `reanchor_of` | Always written. 0: a funded leg. k: the leg is output 1 of leg k's re-anchor; then `leg` must be k+1 and `funding_vout` 1, or decoding refuses it. |
@@ -458,8 +492,16 @@ the outpoint from the leg descriptor.
 | counter-signing | a refund that does not spend output 1 of the re-anchor it signed, for exactly its amount, with a lock time within any leg's limits; a refund of an output it counter-signed a refund of before |
 | broadcasting | a payer signature that does not verify; a txid other than the one the refund was signed for |
 
-**Abandoned re-anchors.** Silence is the refusal; there is no refusal
-message. Nobody is stuck and no coin is lost.
+**The cap.** Under a version 5 contract a payer must not propose a
+re-anchor whose output 1 is above `reanchor_cap_bp` of the leg's deposit,
+and the payee answers one with `REANCHOR_REFUSED {leg, seq, reason:
+reanchor_above_cap}` and does not sign it. A payer that is refused, or has
+no answer within one credit window, gives the re-anchor up: the payee
+settles the leg and the payer funds the next with new coin. Under versions
+3 and 4 the cap is the payer's own and the payee signs any re-anchor.
+
+**Abandoned re-anchors.** Apart from `REANCHOR_REFUSED` for the cap,
+silence is the refusal. Nobody is stuck and no coin is lost.
 
 - **The payee** waits `ReanchorWait` (30 seconds by default), or until the
   leg's refund window, then asks its chain view what spent leg k. If it is
@@ -468,7 +510,8 @@ message. Nobody is stuck and no coin is lost.
   since the payer may broadcast it) with a credit refund. It drops the
   re-anchor only once the chain takes that; if the chain refuses, it looks
   again next step. The chain, not the clock, decides.
-- **The payer** waits the same time, drops the re-anchor and signs nothing
+- **The payer** waits the same time (under version 5, at most one credit
+  window), or until `REANCHOR_REFUSED`, drops the re-anchor and signs nothing
   more on leg k. On `LEG_SETTLED` it verifies and funds leg k+1 with new
   coin. It does not retry the re-anchor on that leg.
 - **After step 5** the payer cannot give up. It holds the leg as
@@ -492,8 +535,9 @@ on an output whose refund it never signed.
 
 **When the payer re-anchors.** Only when the remainder covers another
 settlement fee plus the roll margin (`Policy.RollMarginSat`, default twice
-`prepay_cap_sat`), and is not above the re-anchor cap (default 10% of the
-deposit, `bflow-payer -reanchor-cap <percent>`). Otherwise it funds a new
+`prepay_cap_sat`), and is not above the re-anchor cap: the contract's
+`reanchor_cap_bp` of the leg's deposit under version 5, else the payer's own
+(default 10% of the deposit, `bflow-payer -reanchor-cap <percent>`). Otherwise it funds a new
 leg. A settle request that arrives while the previous re-anchor is short of
 depth waits until that one is verified.
 
@@ -519,7 +563,8 @@ What bflow does:
   chain took its copy. The second copy is then a double spend. This narrows
   the hole but does not close it: a miner can still pick the second copy,
   and a reorg can swap them.
-- The amount at risk is capped (10% of the deposit by default).
+- The amount at risk is capped (10% of the deposit by default; under
+  version 5, the contract's `reanchor_cap_bp`).
 - The payer journals the payee's signed `REANCHOR_SIGNED`. With a mined
   settlement under another txid, it proves the payee signed twice.
 - A payer told of a leg k settlement that is neither its re-anchor nor a
@@ -685,7 +730,8 @@ A period closes 2 s after its end once its meter record is in, or at most
 `-settle-delay` (plus `-meter-lag` periods) after its end without it. Each
 side signs its `METER_SUMMARY`, and both reconcile on cumulatives
 (`internal/reconcile`): the lower settles, a difference beyond tolerance is
-flagged, and 3 flagged periods in a row raise a dispute. Both compute
+flagged, and `dispute_after_flags` flagged periods in a row (3 under
+versions 3 and 4) raise a dispute. Both compute
 byte-identical summaries; the simulation compares hashes every period.
 
 **Checking a peer's summary.** Each leaf is judged alone, and a bad leaf is
@@ -1196,6 +1242,28 @@ A payee that cannot save its state accepts no commitment and holds its gate
 (stale: held, then throttled) until a save succeeds (`Info.SaveFailing`).
 It never counter-signs a refund while it cannot read the chain tip; the
 payer resends `CHANNEL_OPEN` until acked.
+
+**Headers that stop (version 5).** While the payee's header tip (or the
+agent's) has not moved for the contract's `header_stale_sec`, every control
+input of the channel is stale, and the `stale_windows` hold counts from the
+moment that began. So headers that stop cannot keep a gate funded without
+end: the gate holds, then throttles, and never drops for it. A tip that
+moves again lifts it. bflow measures from when its tip last moved by its
+own clock, since a native header source serves no header times. Versions 3
+and 4 set no such limit.
+
+### Disputes
+
+A dispute is evidence only: like a flag, it moves no payment and no gate.
+`enforcement.dispute_window_sec` bounds how long a period stays open to
+dispute and how long its evidence is kept, under every contract version.
+
+| Rule | In bflow |
+| --- | --- |
+| A period's window opens | when the first channel transaction mined after the period's end reaches `confirmation_depth`; when none is ever mined, at `expires_at`. bflow takes the first settlement on file at depth that pays for the period or a later one, which was built after the period ended, so it never opens a window early |
+| Disputing a period | a dispute is recorded until `dispute_window_sec` after its window opens; after that the period stands as settled and none is recorded |
+| What is kept | the contract, every agreement document it names, the signed `CONTRACT_ACCEPT`, both parties' signed `METER_SUMMARY` envelopes of every period, its own leaves and every settlement transaction. The state file holds the contract, the signed `CONTRACT_ACCEPT` and a journal that is never pruned: both signed summaries of every reconciled period, the station's own meter readings, and the settlements (the payer's with their Atomic BEEF). The agreement documents stay in `-terms-dir`, which the operator keeps |
+| For how long | until every period's window has passed. Dispute records stay on file until then (at most 1,024 while a window is open, then the last 16) |
 
 ## Custody and treasury
 
