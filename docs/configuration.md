@@ -1447,7 +1447,7 @@ together, 65,536 flows a period: 178 MB after period 1, 816 MB at period
 5 when collection begins, 859 MB at period 10, 886 MB at period 20. The
 small rise after period 5 (about 2.5 MB a period) is the meter's late
 off-mark record in the checkpoint, which stops at 64 periods. Without
-collection the same channel grows by about 110 MB a period.
+collection the same channel grows by about 180 MB a period (periods 1 to 4).
 
 ## Container image
 
