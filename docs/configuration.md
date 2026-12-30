@@ -244,8 +244,9 @@ nothing. The `subject_held` rule still applies on top.
   list its own key.
 - A bad document at start exits 2.
 
-**Reload.** SIGHUP reloads the document. A file is also reloaded on the
-next proposal after its modification time or size changes. A URL is
+**Reload.** SIGHUP reloads the document. A file is also reloaded on a
+proposal after its modification time or size changes; proposals check it
+at most once a second. A URL is
 fetched again every `-subject-owners-refresh`. A reload swaps the whole
 table at once. A reload that fails is logged and keeps the last good
 table. Write the file to a temporary name and rename it into place.
@@ -257,9 +258,11 @@ URL may not carry credentials or a query.
 | Variable | Meaning |
 | --- | --- |
 | `BFLOW_OWNERS_TOKEN` | sent as a bearer token on every fetch |
-| `BFLOW_OWNERS_CERT`, `BFLOW_OWNERS_KEY`, `BFLOW_OWNERS_CA` | client certificate, its key and the CA file (TLS 1.3, mutual); set all three or none |
+| `BFLOW_OWNERS_CA` | the CA that signs the owners server's certificate; unset: the system roots |
+| `BFLOW_OWNERS_CERT`, `BFLOW_OWNERS_KEY` | a client certificate and its key, for mutual TLS; set both or neither |
 
-A fetch must answer `200` within 10 seconds.
+The fetch uses TLS 1.3, ignores proxy settings and does not follow
+redirects. It must answer `200` within 10 seconds.
 
 `bflow-station` does not take this flag. It admits only its configured
 neighbors, each pinned by key (`not_a_neighbor`).

@@ -2,6 +2,7 @@ package station
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -108,6 +109,7 @@ func TestOwnersFileReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	o.every = 0 // check the file on every lookup
 	var notes atomic.Int32
 	o.Note = func(string, ...any) { notes.Add(1) }
 	if !o.Owns(a, "consumer-7") || o.Owns(a, "consumer-9") || o.Owns(b, "consumer-7") {
@@ -152,10 +154,73 @@ func TestOwnersFileReload(t *testing.T) {
 	if !o.Owns(a, "y") || o.Owns(b, "link-1") {
 		t.Fatal("Reload did not swap the table")
 	}
-	// A removed file keeps the table too.
+	// A removed file keeps the table too, logged once.
 	_ = os.Remove(path)
-	if !o.Owns(a, "y") {
+	before = notes.Load()
+	if !o.Owns(a, "y") || !o.Owns(a, "y") || !o.Owns(a, "y") {
 		t.Fatal("removed file dropped the table")
+	}
+	if got := notes.Load() - before; got != 1 {
+		t.Fatalf("removed file noted %d times", got)
+	}
+	// Back again: the next lookup loads it.
+	writeOwners(t, path, ownersJSON(map[string][]string{b: {"z"}}))
+	if !o.Owns(b, "z") {
+		t.Fatal("restored file not reloaded")
+	}
+}
+
+// TestOwnersHTTPS: an https source pinned by BFLOW_OWNERS_CA alone; a
+// redirect is not followed, so the token never goes to another URL.
+func TestOwnersHTTPS(t *testing.T) {
+	a := labHex("owner-a")
+	var elsewhere atomic.Bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			elsewhere.Store(true)
+		}
+		_, _ = w.Write([]byte(ownersJSON(map[string][]string{a: {"forged"}})))
+	}))
+	t.Cleanup(other.Close)
+	var redirect atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer s3cret" {
+			http.Error(w, "no", http.StatusUnauthorized)
+			return
+		}
+		if redirect.Load() {
+			http.Redirect(w, r, other.URL+"/owners", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte(ownersJSON(map[string][]string{a: {"consumer-7"}})))
+	}))
+	t.Cleanup(srv.Close)
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BFLOW_OWNERS_TOKEN", "s3cret")
+	if _, err := OpenOwners(context.Background(), srv.URL+"/owners"); err == nil {
+		t.Fatal("an unknown server certificate was trusted")
+	}
+	t.Setenv("BFLOW_OWNERS_CA", ca)
+	o, err := OpenOwners(context.Background(), srv.URL+"/owners")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !o.Owns(a, "consumer-7") {
+		t.Fatal("first table")
+	}
+	redirect.Store(true)
+	if err := o.Reload(context.Background()); err == nil {
+		t.Fatal("a redirect was followed")
+	}
+	if elsewhere.Load() || o.Owns(a, "forged") || !o.Owns(a, "consumer-7") {
+		t.Fatal("the redirect target was reached or its table used")
+	}
+	t.Setenv("BFLOW_OWNERS_KEY", "/nonexistent")
+	if _, err := OpenOwners(context.Background(), srv.URL+"/owners"); err == nil {
+		t.Fatal("a key without a certificate opened")
 	}
 }
 
@@ -230,6 +295,7 @@ func TestProposalSubjectOwners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	o.every = 0 // check the file on every lookup
 	r := newRig(t, nil)
 	r.qcfg.Policy.SubjectAllowed = o.Allowed
 	r.start()

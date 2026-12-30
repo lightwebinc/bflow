@@ -2,6 +2,8 @@ package station
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -117,31 +119,32 @@ type Owners struct {
 
 	table atomic.Pointer[map[string]map[string]struct{}]
 
-	mu    sync.Mutex // serializes reloads
-	mtime time.Time
-	size  int64
+	mu      sync.Mutex // serializes reloads
+	mtime   time.Time
+	size    int64
+	lastErr string    // last reload error noted, so a lasting fault logs once
+	checked time.Time // last file check made by a lookup
+	every   time.Duration
 	// Note, when set, is told of every reload and every failed one.
 	Note func(format string, a ...any)
 }
 
 // OpenOwners reads the owners document at src once: a file path, or an
 // https URL (plain http on a loopback address only). An https source takes
-// a bearer token from BFLOW_OWNERS_TOKEN and a client certificate from
-// BFLOW_OWNERS_CERT, BFLOW_OWNERS_KEY and BFLOW_OWNERS_CA. The first read
-// must succeed.
+// a bearer token from BFLOW_OWNERS_TOKEN, a CA from BFLOW_OWNERS_CA (else
+// the system roots) and a client certificate from BFLOW_OWNERS_CERT and
+// BFLOW_OWNERS_KEY. The fetch uses TLS 1.3, no proxy and no redirects. The
+// first read must succeed.
 func OpenOwners(ctx context.Context, src string) (*Owners, error) {
-	o := &Owners{src: src}
+	o := &Owners{src: src, every: ownersCheckEvery}
 	if strings.HasPrefix(src, "https://") || strings.HasPrefix(src, "http://") {
 		u, err := checkOwnersURL(src)
 		if err != nil {
 			return nil, err
 		}
-		cl, err := tlsClient("BFLOW_OWNERS", ownersFetchTimeout)
+		cl, err := ownersClient()
 		if err != nil {
 			return nil, err
-		}
-		if cl == nil {
-			cl = &http.Client{Timeout: ownersFetchTimeout}
 		}
 		o.url, o.client, o.token = u, cl, os.Getenv("BFLOW_OWNERS_TOKEN")
 	}
@@ -150,6 +153,43 @@ func OpenOwners(ctx context.Context, src string) (*Owners, error) {
 	}
 	return o, nil
 }
+
+// ownersClient builds the fetch client: TLS 1.3, no proxy, and no
+// redirects, so the bearer token never leaves the named URL. A CA alone pins
+// the server; a client certificate and key go together.
+func ownersClient() (*http.Client, error) {
+	cert, key, ca := os.Getenv("BFLOW_OWNERS_CERT"), os.Getenv("BFLOW_OWNERS_KEY"), os.Getenv("BFLOW_OWNERS_CA")
+	if (cert == "") != (key == "") {
+		return nil, fmt.Errorf("%w: BFLOW_OWNERS_CERT and BFLOW_OWNERS_KEY go together", ErrOwners)
+	}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13}
+	if ca != "" {
+		pem, err := readSmall(ca, 1<<20)
+		if err != nil {
+			return nil, fmt.Errorf("%w: BFLOW_OWNERS_CA: %v", ErrOwners, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("%w: no certificate in BFLOW_OWNERS_CA", ErrOwners)
+		}
+		cfg.RootCAs = pool
+	}
+	if cert != "" {
+		pair, err := tls.LoadX509KeyPair(cert, key)
+		if err != nil {
+			return nil, fmt.Errorf("%w: client certificate: %v", ErrOwners, err)
+		}
+		cfg.Certificates = []tls.Certificate{pair}
+	}
+	return &http.Client{
+		Timeout:       ownersFetchTimeout,
+		Transport:     &http.Transport{TLSClientConfig: cfg, Proxy: nil},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, nil
+}
+
+// ownersCheckEvery bounds how often a lookup checks a file source.
+const ownersCheckEvery = time.Second
 
 // Remote reports whether the source is a URL (fetched on Reload only).
 func (o *Owners) Remote() bool { return o.url != nil }
@@ -182,8 +222,7 @@ func (o *Owners) Reload(ctx context.Context) error {
 
 func (o *Owners) reloadLocked(ctx context.Context, force bool) error {
 	var b []byte
-	var mtime time.Time
-	var size int64
+	mtime, size := o.mtime, o.size
 	var err error
 	if o.url != nil {
 		b, err = o.fetch(ctx)
@@ -196,6 +235,8 @@ func (o *Owners) reloadLocked(ctx context.Context, force bool) error {
 			}
 			b, err = readSmall(o.src, MaxOwnersBytes)
 		}
+		// A missing file keeps the last seen mtime and size, so it is
+		// looked for again but logged once.
 	}
 	var t map[string]map[string]struct{}
 	if err == nil {
@@ -210,10 +251,13 @@ func (o *Owners) reloadLocked(ctx context.Context, force bool) error {
 			err = fmt.Errorf("%w: %v", ErrOwners, err)
 		}
 		err = fmt.Errorf("%s: %w", o.src, err)
-		o.note("subject owners: reload failed, keeping the last good table: %v", err)
+		if force || err.Error() != o.lastErr {
+			o.note("subject owners: reload failed, keeping the last good table: %v", err)
+		}
+		o.lastErr = err.Error()
 		return err
 	}
-	o.mtime, o.size = mtime, size
+	o.mtime, o.size, o.lastErr = mtime, size, ""
 	o.table.Store(&t)
 	o.note("subject owners: loaded %s (%d payer keys)", o.src, len(t))
 	return nil
@@ -257,9 +301,13 @@ func (o *Owners) fetch(ctx context.Context) ([]byte, error) {
 // Owns reports whether payer (key hex) may name subject. A file source
 // whose modification time or size changed is reloaded first.
 func (o *Owners) Owns(payer, subject string) bool {
-	if o.url == nil {
-		o.mu.Lock()
-		_ = o.reloadLocked(context.Background(), false)
+	// A file source is checked at most once a second, and never waits
+	// behind a reload already running: the last good table answers.
+	if o.url == nil && o.mu.TryLock() {
+		if now := time.Now(); now.Sub(o.checked) >= o.every {
+			o.checked = now
+			_ = o.reloadLocked(context.Background(), false)
+		}
 		o.mu.Unlock()
 	}
 	t := o.table.Load()
