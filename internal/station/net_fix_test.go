@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
+	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
@@ -303,6 +304,26 @@ func TestPeerPagesSetAside(t *testing.T) {
 			q.mu.Lock()
 			defer q.mu.Unlock()
 			return string(q.snap.Peer[1])
+		}
+		// A page of a period that has not ended (past the freshness
+		// window) is dropped, not held.
+		if v5 {
+			n := uint64(2)
+			for ; n < 60; n++ {
+				if _, e, _ := summary.PeriodBounds(r.payer.Contract(), n); e.After(r.clock.Now().Add(q.freshnessFor(lane.TypeMeterSummary) + time.Second)) {
+					break
+				}
+			}
+			ps, pe, _ := summary.PeriodBounds(r.payer.Contract(), n)
+			early := *pages[0]
+			early.Seq, early.PeriodStart, early.PeriodEnd = n, canon.FormatTime(ps), canon.FormatTime(pe)
+			send(&early)
+			q.mu.Lock()
+			_, held2 := q.snap.Peer[n]
+			q.mu.Unlock()
+			if held2 || countEvents(q, "lane_refused", "which has not ended") != 1 {
+				t.Fatalf("a page of period %d, not ended, is held", n)
+			}
 		}
 		send(pages[0])
 		if !v5 {

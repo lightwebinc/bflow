@@ -459,6 +459,10 @@ func (a *Agent) onEnvLocked(ctx context.Context, data []byte, h uint32) {
 		if _, ok := dst[ms.Seq]; ok {
 			return
 		}
+		if ms.Pages != 0 && !pagedContract(a.c) {
+			a.refused["summary"]++ // pages are version 5
+			return
+		}
 		whole, _, err := pages.add(data, e.Body, ms)
 		if err != nil {
 			a.refused["summary"]++
