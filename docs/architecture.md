@@ -172,7 +172,9 @@ what its operator agreed to (`-accept-counter-schedule`).
 Under version 5 the contract also fixes seven party limits for both sides:
 `safety_blocks`, `min_refund_blocks`, `reanchor_cap_bp`, `refusal_budget`,
 `freshness_sec`, `dispute_after_flags` and `header_stale_sec`. Under
-versions 3 and 4 each station sets its own.
+versions 3 and 4 each station sets its own. A payee refuses a version 5
+contract whose limits are looser than its own
+(`party_limits_not_acceptable`); stricter ones govern.
 
 ### 2. Leg open
 

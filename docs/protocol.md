@@ -329,22 +329,41 @@ and where a document and a key differ, the key decides.
 | `enforcement.dispute_after_flags` | flagged periods in a row that raise a dispute |
 | `enforcement.header_stale_sec` | the header rule of [Enforcement](#enforcement) |
 
-Under versions 3 and 4 each is the station's own setting. Under version 5 a
-station's own setting that differs is ignored and logged. The contract
-messages travel before any contract is agreed, so their envelopes are
-checked under the receiver's own freshness window. The two halves of a
-sovereign link carry the same version, and under version 5 the same
-limits.
+Under versions 3 and 4 each is the station's own setting. Under version 5:
+
+- A payee refuses a contract whose limits are looser than its own
+  settings, with `party_limits_not_acceptable`. Looser is a lower
+  `safety_blocks` or `min_refund_blocks`, or a higher `refusal_budget`,
+  `freshness_sec`, `header_stale_sec`, `dispute_after_flags` or
+  `reanchor_cap_bp`. A limit the station does not set is held to the value
+  BRC-287 recommends for versions 3 and 4.
+- Stricter limits are accepted, and the contract's govern: a station's own
+  setting that differs is ignored and logged.
+- A payer takes no counter that loosens a limit past both its own setting
+  and its own proposal.
+- These checks, and the agreement documents, are checked when a contract is
+  proposed, accepted or taken as a counter. A restart only warns: a live
+  channel resumes on the contract on file.
+
+The contract messages travel before any contract is agreed, so their
+envelopes are checked under the receiver's own freshness window. The two
+halves of a sovereign link carry the same version, and under version 5 the
+same limits. bflow checks this for `net-settle` links, where a host's payee
+compares a proposal with the payer half it attached for that neighbor. A
+`prepay` sovereign link has no payer half on the host to compare: each half
+is a separate prepaid channel.
 
 1. The payer sends a signed `CONTRACT_PROPOSE {contract}`.
 2. The payee checks that it names this payee, that the channel id is new
    with this payer (`channel.Registry`), that it holds the pinned rate
-   schedule, and its own policy.
+   schedule and every agreement document, that the party limits are no
+   looser than its own (version 5), and its own policy.
 3. It answers `CONTRACT_ACCEPT {contract_hash}` or
    `CONTRACT_REJECT {contract_hash, reason, counter?}`.
 4. The payer takes a counter only if it keeps the channel, parties,
-   arrangement and version, and the payer holds every schedule and
-   agreement document it names. Pricing, segments, enforcement, the party
+   arrangement and version, the payer holds every schedule and agreement
+   document it names, and it loosens no party limit past both the payer's
+   own setting and its proposal. Pricing, segments, enforcement, the party
    limits and the agreement documents must equal the proposal's, unless
    the operator lists schedules it accepts (`-accept-counter-schedule`).
    The payer then proposes the counter.
@@ -1243,14 +1262,21 @@ A payee that cannot save its state accepts no commitment and holds its gate
 It never counter-signs a refund while it cannot read the chain tip; the
 payer resends `CHANNEL_OPEN` until acked.
 
-**Headers that stop (version 5).** While the payee's header tip (or the
-agent's) has not moved for the contract's `header_stale_sec`, every control
-input of the channel is stale, and the `stale_windows` hold counts from the
-moment that began. So headers that stop cannot keep a gate funded without
-end: the gate holds, then throttles, and never drops for it. A tip that
-moves again lifts it. bflow measures from when its tip last moved by its
-own clock, since a native header source serves no header times. Versions 3
-and 4 set no such limit.
+**Headers that stop (version 5).** While the newest header of the payee's
+header source (or the agent's) carries a time more than the contract's
+`header_stale_sec` before the station's clock, every control input of the
+channel is stale, and the `stale_windows` hold counts from the moment that
+began. So headers that stop cannot keep a gate funded without end: the gate
+holds, then throttles, and never drops for it. A newer header lifts it.
+
+| Header source | What bflow measures |
+| --- | --- |
+| One that serves header fields (`chaintracks:`, `bhs:`, `arcade:`, WhatsOnChain) | the time the tip header carries, read and held to its work, as BRC-287 does. A source that keeps feeding old headers is stale although its tip moves |
+| A native source (header fields not served), or the local test chain | how long the tip has gone without moving, by the station's own clock. The tip and when it last moved are kept in the state file, so a restart does not reset the measure |
+
+The payee reads its tip at every step, and an agent at every `Follow`, so an
+idle channel does not look stale while the chain moves. Versions 3 and 4
+set no such limit.
 
 ### Disputes
 
@@ -1260,7 +1286,7 @@ dispute and how long its evidence is kept, under every contract version.
 
 | Rule | In bflow |
 | --- | --- |
-| A period's window opens | when the first channel transaction mined after the period's end reaches `confirmation_depth`; when none is ever mined, at `expires_at`. bflow takes the first settlement on file at depth that pays for the period or a later one, which was built after the period ended, so it never opens a window early |
+| A period's window opens | when the first channel transaction mined after the period's end reaches `confirmation_depth`; when none is ever mined, at `expires_at`. bflow takes the first settlement on file that pays for the period or a later one, which was built after the period ended, from when the station saw it at depth by SPV: the payer records a settlement only then, and the payee, which records one at broadcast, marks it once it is at depth. A settlement broadcast and not yet at depth opens no window, so bflow never opens a window early |
 | Disputing a period | a dispute is recorded until `dispute_window_sec` after its window opens; after that the period stands as settled and none is recorded |
 | What is kept | the contract, every agreement document it names, the signed `CONTRACT_ACCEPT`, both parties' signed `METER_SUMMARY` envelopes of every period, its own leaves and every settlement transaction. The state file holds the contract, the signed `CONTRACT_ACCEPT` and a journal that is never pruned: both signed summaries of every reconciled period, the station's own meter readings, and the settlements (the payer's with their Atomic BEEF). The agreement documents stay in `-terms-dir`, which the operator keeps |
 | For how long | until every period's window has passed. Dispute records stay on file until then (at most 1,024 while a window is open, then the last 16) |

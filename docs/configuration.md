@@ -203,7 +203,9 @@ The payee accepts any valid contract that names it and pins a schedule it
 holds, within subject ownership and its admission limits. It makes no
 counter-proposals. A proposal that pins a schedule it does not hold is
 rejected with `rate_schedule_not_held`. A version 5 proposal that names an
-agreement document not in `-terms-dir` is rejected with `terms_not_held`.
+agreement document not in `-terms-dir` is rejected with `terms_not_held`,
+and one whose party limits are looser than the payee's own with
+`party_limits_not_acceptable` ([Version 5](#version-5-agreement-documents-and-party-limits)).
 
 The admission limits (`station.Limits`) are fixed in code:
 
@@ -248,8 +250,9 @@ refunds, and closes.
 - Without `-accept-counter-schedule`, the payer refuses any counter that
   changes pricing, segments, enforcement, the party limits or the agreement
   documents. It never accepts a counter that changes the channel, the
-  parties, the arrangement or the contract version, or one that names a
-  document it does not hold.
+  parties, the arrangement or the contract version, one that names a
+  document it does not hold, or one that loosens a party limit past both
+  its own setting and its own proposal (`party_limits_not_acceptable`).
 
 ### Re-anchor
 
@@ -1121,12 +1124,28 @@ for both parties. Under versions 3 and 4 each is the station's own setting.
 | `enforcement.refusal_budget` | refusals counted against a channel per period before its commitments are refused (`ban_budget_exhausted`) | `station.Policy.BanBudget`, default 3 |
 | `enforcement.freshness_sec` | how far an envelope's `ts` may lie from the receiver's clock, from `CHANNEL_OPEN` on | the lane's window, 5 minutes |
 | `enforcement.dispute_after_flags` | flagged periods in a row that raise a dispute | 3 |
-| `enforcement.header_stale_sec` | how long the header tip may stand still before every control input of the channel is stale ([protocol.md](protocol.md#enforcement)) | none |
+| `enforcement.header_stale_sec` | how far the newest header's time may lie behind the station's clock before every control input of the channel is stale; where the header source gives no header times, how long the header tip may stand still ([protocol.md](protocol.md#enforcement)) | none |
 
-- A local setting that differs from the contract's is ignored and logged
-  once (`party_limits`).
+- A payee refuses a version 5 contract whose party limits are looser than
+  its own settings (`party_limits_not_acceptable`), and so does a host's
+  payee for a net-settle link. Looser means a lower `safety_blocks` or
+  `min_refund_blocks`, or a higher `refusal_budget`, `freshness_sec`,
+  `header_stale_sec`, `dispute_after_flags` or `reanchor_cap_bp`. A limit
+  the station does not set is held to the recommended value (below), so
+  `bflow-payee` and `bflow-station`, which have no setting for any of
+  them, take the recommended values or stricter ones.
+- A stricter limit in the contract is accepted and governs: a local setting
+  that differs from the contract's is ignored and logged once
+  (`party_limits`).
+- A payer takes no counter-proposal that loosens a limit past both its own
+  setting and what it proposed, whatever `-accept-counter-schedule` says.
 - A payer's `-refund-blocks` below `min_refund_blocks` stops it at start:
   the payee would refuse every leg.
+- These checks are made when a contract is proposed, accepted or taken as a
+  counter, never on a restart. A station that restarts without a document
+  in `-terms-dir`, or with `-refund-blocks` lowered under
+  `min_refund_blocks`, logs a warning (`terms_not_held`, `party_limits`)
+  and resumes the channel on the contract on file.
 - `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT` and `CONTRACT_REJECT` travel before
   any contract is agreed, so they are checked under the receiver's own
   freshness window.
