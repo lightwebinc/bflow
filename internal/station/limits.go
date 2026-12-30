@@ -228,8 +228,8 @@ func (cfg *Config) checkLimits(own Policy, c *contract.Contract) error {
 }
 
 // assent is what a station checks before it proposes, accepts or takes a
-// counter-proposal of c, and never on Restore (a live channel must load
-// whatever changed since): it holds every agreement document c names; a
+// counter-proposal of c, and on Restore only while a payer's proposal is
+// still unanswered (a live channel must load whatever changed since): it holds every agreement document c names; a
 // payer's refund window reaches c's min_refund_blocks; and, with limits,
 // c's party limits are no looser than the station's own settings
 // (cfg.Policy as configured). A payer's own proposal is not held to its
@@ -421,10 +421,12 @@ type headerWatch struct {
 	asked   bool      // the source was asked for tipTime (once per tip)
 }
 
-// observe records tip read at now.
+// observe records tip read at now. The last header time known stays until
+// the new tip's is read (setTime): a read that fails must not make a stale
+// source look fresh.
 func (w *headerWatch) observe(tip uint32, now time.Time) {
 	if tip != w.tip || w.movedAt.IsZero() {
-		w.tip, w.movedAt, w.tipTime, w.asked = tip, now, time.Time{}, false
+		w.tip, w.movedAt, w.asked = tip, now, false
 	}
 }
 
@@ -438,8 +440,12 @@ func (w *headerWatch) setTime(tip uint32, t time.Time, ok, asked bool) {
 		return
 	}
 	w.asked = asked
-	if ok {
+	switch {
+	case ok:
 		w.tipTime = t
+	case asked:
+		// The source gives no header times: measure by tip movement.
+		w.tipTime = time.Time{}
 	}
 }
 
@@ -449,7 +455,9 @@ func (w *headerWatch) setTime(tip uint32, t time.Time, ok, asked bool) {
 // tip is known).
 func (w *headerWatch) staleSince(limit time.Duration, now time.Time) time.Time {
 	base := w.movedAt
-	if !w.tipTime.IsZero() {
+	// A header dated ahead of when this station saw its tip move does not
+	// push the measure into the future.
+	if !w.tipTime.IsZero() && (base.IsZero() || w.tipTime.Before(base)) {
 		base = w.tipTime
 	}
 	if limit <= 0 || base.IsZero() {
@@ -489,6 +497,11 @@ func (s *Station) restoreHeaderWatchLocked() {
 		return
 	}
 	if at, err := canon.ParseTime(s.snap.HeaderMovedAt); err == nil {
+		// A time on file later than the clock (the clock was set back)
+		// counts from now.
+		if now := s.now(); at.After(now) {
+			at = now
+		}
 		s.hdr = headerWatch{tip: s.snap.HeaderTip, movedAt: at}
 	}
 }

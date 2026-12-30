@@ -1275,8 +1275,11 @@ holds, then throttles, and never drops for it. A newer header lifts it.
 | A native source (header fields not served), or the local test chain | how long the tip has gone without moving, by the station's own clock. The tip and when it last moved are kept in the state file, so a restart does not reset the measure |
 
 The payee reads its tip at every step, and an agent at every `Follow`, so an
-idle channel does not look stale while the chain moves. Versions 3 and 4
-set no such limit.
+idle channel does not look stale while the chain moves. When a new tip's
+header time cannot be read, the last time read stays the measure, so a
+failed read never makes a stale source look fresh. A header dated ahead of
+the station's clock counts from when the station saw the tip move. Versions
+3 and 4 set no such limit.
 
 ### Disputes
 
@@ -1286,7 +1289,7 @@ dispute and how long its evidence is kept, under every contract version.
 
 | Rule | In bflow |
 | --- | --- |
-| A period's window opens | when the first channel transaction mined after the period's end reaches `confirmation_depth`; when none is ever mined, at `expires_at`. bflow takes the first settlement on file that pays for the period or a later one, which was built after the period ended, from when the station saw it at depth by SPV: the payer records a settlement only then, and the payee, which records one at broadcast, marks it once it is at depth. A settlement broadcast and not yet at depth opens no window, so bflow never opens a window early |
+| A period's window opens | when the first channel transaction mined after the period's end reaches `confirmation_depth`; when none is ever mined, at `expires_at`. bflow takes the first settlement on file that pays for the period or a later one, which was built after the period ended, from when the station saw it at depth by SPV: the payer records a settlement only then, and the payee, which records one at broadcast, marks it once it is at depth. A settlement broadcast and not yet at depth opens no window, so bflow never opens a window early. A payee state file written before this rule has no depth times: each settlement is checked again at the first step, and its window opens from then |
 | Disputing a period | a dispute is recorded until `dispute_window_sec` after its window opens; after that the period stands as settled and none is recorded |
 | What is kept | the contract, every agreement document it names, the signed `CONTRACT_ACCEPT`, both parties' signed `METER_SUMMARY` envelopes of every period, its own leaves and every settlement transaction. The state file holds the contract, the signed `CONTRACT_ACCEPT` and a journal that is never pruned: both signed summaries of every reconciled period, the station's own meter readings, and the settlements (the payer's with their Atomic BEEF). The agreement documents stay in `-terms-dir`, which the operator keeps |
 | For how long | until every period's window has passed. Dispute records stay on file until then (at most 1,024 while a window is open, then the last 16) |

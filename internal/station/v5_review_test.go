@@ -343,3 +343,102 @@ func TestReanchorRefusedOnlyVersion5(t *testing.T) {
 		}
 	}
 }
+
+// TestVersion5PayerRefusesCounterPastRefundWindow: a counter that raises
+// min_refund_blocks above the payer's refund window is refused, whatever
+// the payer's counter policy says.
+func TestVersion5PayerRefusesCounterPastRefundWindow(t *testing.T) {
+	t.Parallel()
+	r := v5Rig(t, true, true)
+	r.pcfg.Policy.AcceptCounter = func(_, _ *contract.Contract) bool { return true }
+	const raised = 50_000
+	r.qcfg.Policy.AcceptContract = func(c *contract.Contract) (string, *contract.Contract) {
+		l, _ := contract.PartyLimitsOf(c)
+		if l.MinRefundBlocks == raised {
+			return "", nil
+		}
+		counter := *c
+		l.MinRefundBlocks = raised
+		contract.SetPartyLimits(&counter, l)
+		return "want_other_limits", &counter
+	}
+	r.start()
+	if got := r.payer.Info().Status; got != StatusRejected {
+		t.Fatalf("status %s, want %s: %v", got, StatusRejected, r.payer.Events())
+	}
+	if !sawEvent(r.payer, "contract", "min_refund_blocks") {
+		t.Fatalf("no refusal naming the refund window: %v", r.payer.Events())
+	}
+}
+
+// TestVersion5RestoreUnansweredProposal: a payer whose proposal is not yet
+// accepted sends it again after a restart, so it must still hold the
+// agreement documents: the restore is refused without them.
+func TestVersion5RestoreUnansweredProposal(t *testing.T) {
+	t.Parallel()
+	r := v5Rig(t, true, true)
+	p, err := NewPayer(r.pcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	err = p.saveLocked()
+	p.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(r.ctx, r.pcfg); err != nil {
+		t.Fatalf("restore with the documents held: %v", err)
+	}
+	cfg := r.pcfg
+	cfg.Terms = nil
+	if _, err := Restore(r.ctx, cfg); !errors.Is(err, ErrTermsNotHeld) {
+		t.Fatalf("restore of an unanswered proposal without its documents: %v", err)
+	}
+}
+
+// TestHeaderWatch: the last header time known stays the measure until the
+// new tip's is read; a source with no header times falls back to tip
+// movement; a header dated ahead of the clock does not delay the measure.
+func TestHeaderWatch(t *testing.T) {
+	t.Parallel()
+	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	limit := 2 * time.Hour
+	var w headerWatch
+	w.observe(10, t0)
+	w.setTime(10, t0.Add(-3*time.Hour), true, true)
+	if w.staleSince(limit, t0).IsZero() {
+		t.Fatal("an old header is not stale")
+	}
+	// The tip moves and its header time cannot be read: still stale.
+	w.observe(11, t0)
+	if !w.wantTime(11) {
+		t.Fatal("the new tip's time is not wanted")
+	}
+	w.setTime(11, time.Time{}, false, false)
+	if w.staleSince(limit, t0).IsZero() {
+		t.Fatal("a failed header time read made a stale source fresh")
+	}
+	// A commitment-path observe with no time read changes nothing either.
+	w.observe(12, t0)
+	if w.staleSince(limit, t0).IsZero() {
+		t.Fatal("a bare observe made a stale source fresh")
+	}
+	// The new tip's time is read and recent: fresh.
+	w.setTime(12, t0, true, true)
+	if got := w.staleSince(limit, t0); !got.IsZero() {
+		t.Fatalf("a recent header: stale since %s", got)
+	}
+	// The source says it gives no header times: tip movement measures.
+	w.observe(13, t0)
+	w.setTime(13, time.Time{}, false, true)
+	if got := w.staleSince(limit, t0.Add(limit)); !got.Equal(t0.Add(limit)) {
+		t.Fatalf("no header times: stale since %s", got)
+	}
+	// A header dated ahead of the clock counts from when the tip moved.
+	w.observe(14, t0)
+	w.setTime(14, t0.Add(5*time.Hour), true, true)
+	if got := w.staleSince(limit, t0.Add(limit)); !got.Equal(t0.Add(limit)) {
+		t.Fatalf("a header ahead of the clock: stale since %s", got)
+	}
+}

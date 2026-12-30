@@ -982,7 +982,15 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 	if s.snap.AcceptedAt == "" && s.role == contract.RolePayee {
 		s.snap.AcceptedAt = fmtTime(s.now())
 	}
-	s.restoreAssentLocked()
+	if s.role == contract.RolePayer && (s.snap.Status == "" || s.snap.Status == StatusProposed) {
+		// Not a live channel yet: the proposal goes out again, so the
+		// payer must still hold what it needed to propose.
+		if err := s.cfg.assent(s.c, contract.RolePayer, false); err != nil {
+			return nil, err
+		}
+	} else {
+		s.restoreAssentLocked()
+	}
 	s.restoreHeaderWatchLocked()
 	s.boardLocked()
 	s.logLocked("restore", "resumed from %d journal entries, reconciled through period %d", len(s.ops), s.rec.Last())
