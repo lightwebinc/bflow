@@ -612,7 +612,7 @@ closed channel:
 | Announcing | Mined to depth: the payee lowers the leg's net (journaled) and the owed amount, and sends `CREDIT_RETURNED` on each connection. |
 | Next leg | Until announced, the payee holds back the next leg's `CHANNEL_OPEN` (its base would move): at most 144 blocks, and never past the open's refund window plus one block. |
 | Lapsed | Unmined after 144 blocks: the open is no longer held and the operator may write the credit off. The return is still sent. |
-| Late | Mined after the payee signed the next leg on the old base (`late: true`). No net moves. Both add it to the late total (`late_sat`): later settlements except rolls pay floor plus that total, and the payee signs no re-anchor while it is not 0. A payer that closed first is refused (`close_not_final`) and closes again. A covered write-off is reversed. |
+| Late | Mined after the payee signed the next leg on the old base (`late: true`). No net moves. Both add it to the late total (`late_sat`): later settlements except rolls pay floor plus that total, and the payee signs no re-anchor while it is not 0. A payer that closes below the floor plus the late total, before it has verified the return, is refused (`close_not_final`) and closes again once it has. A covered write-off is reversed. |
 | Refused | Dropped and rebuilt, same n, without inputs shown spent (all, with no spend view); a wallet coin among them is given up. |
 | Limits | One build per step; at most 4 wallet coins per credit. With no inputs and no wallet, the credit stays owed and is an audit finding. |
 | Dust | Owed credit under 20 sat is recorded (`dust_sat`), not returned. |

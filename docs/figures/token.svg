@@ -29,7 +29,7 @@
   <rect width="960" height="330" fill="#000000"/>
   <text class="h" x="24" y="36">Output 0 of every settlement: its value is the payment, the payee key spends it alone</text>
   <rect class="box" x="24" y="60" width="196" height="56" rx="8"/>
-  <text class="mono" x="122.0" y="86" text-anchor="middle">payee key</text>
+  <text class="mono" x="122.0" y="86" text-anchor="middle">push + payee key</text>
   <text class="num" x="122.0" y="104" text-anchor="middle">34 bytes</text>
   <rect class="box" x="224" y="60" width="116" height="56" rx="8"/>
   <text class="mono" x="282.0" y="86" text-anchor="middle">OP_CHECKSIG</text>

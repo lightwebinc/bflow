@@ -33,7 +33,7 @@ pays for, so any period can be proven later.
 | What you get | How |
 | --- | --- |
 | No trust in the other side's meter | Both sides meter. The lower count settles. A gap beyond the agreed tolerance is flagged, and repeated flags raise a dispute record |
-| Payment keeps pace with delivery | The payer commits every period. A payee that stops delivering stops being paid. A payer that falls behind is throttled, then dropped |
+| Payment keeps pace with delivery | The payer commits every period. A payee that stops delivering stops being paid within one credit window. A payer that falls behind is throttled or dropped, as the contract says |
 | The payee is always covered | The deposit is locked before service starts, and the payee can settle the latest commitment at any time |
 | The payer can always get its money back | The payee signs a timelocked refund before the deposit is sent. Unused credit comes back when the channel settles |
 | Settlements that prove the usage | Each payment commits to a Merkle root of the usage, so one period can be checked against a mined transaction |
@@ -82,7 +82,7 @@ How the pieces fit: [docs/architecture.md](docs/architecture.md).
 | `bflow-agent` | the edge agent: checks every signed record with public keys only and serves its own feed |
 | `bflow-claim` | settles a channel for the payee from its state file |
 | `bflow-sweep` | collects the settlement tokens paid to a station into its wallet |
-| `bflow-audit` | checks a channel's settlements, and single-period proofs, against the chain; holds no key |
+| `bflow-audit` | checks a channel's settlements against the chain, and single-leaf usage proofs against a mined settlement; holds no key |
 | `bflow-rxmeter` | a consumer's own receive counter, run in front of its receiver ([rxmeter/README.md](rxmeter/README.md)) |
 | `bflow-sim` | runs whole channels end to end in one process and checks 39 invariants; `bflow-sim chain` runs a local test chain; `bflow-sim contract` writes an example contract |
 

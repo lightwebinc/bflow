@@ -526,7 +526,7 @@ Current limits:
 - **bgateway.** The router's usage tap feeds a payee and an agent
   (`-meter bgw-tap:<url>`). The agent's funded-state feed drives the
   router's `funded` policy rule (`bgw-router -funded-feed`). A publisher
-  that stops committing is throttled, then dropped, and forwarded again
+  that stops committing is throttled or dropped, as its contract says, and forwarded again
   once it commits. A site gateway's link meter serves `flow5-v1` leaves
   (`-meter flow5-tap:<url>`). Neither repository imports the other's Go
   code. `internal/seam` tests it against bgateway's binaries
