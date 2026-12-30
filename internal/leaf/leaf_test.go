@@ -74,9 +74,8 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
-// TestGoldens pins the canonical bytes of one leaf of each schema (design
-// section 10 item 8: frozen at first publish). Regenerate with -update and
-// review the diff.
+// TestGoldens pins the canonical bytes of one leaf of each schema (frozen at
+// first publish). Regenerate with -update and review the diff.
 func TestGoldens(t *testing.T) {
 	for name, l := range samples() {
 		path := filepath.Join("testdata", name+".json")

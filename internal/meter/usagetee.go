@@ -18,9 +18,9 @@ import (
 )
 
 // UsageTeeConfig is the live twin of the usagerecord adapter: it reads the
-// 1BSV site aggregator's read-only usage tee (GET /v1/usage/tee, 1bsv-ops
-// docs/design/service/edge-channel-mode.md section 1), which serves the
-// journal past a cursor without moving the ops puller's served mark.
+// 1BSV site aggregator's read-only usage tee (GET /v1/usage/tee), which
+// serves the journal past a cursor without moving the ops puller's served
+// mark.
 type UsageTeeConfig struct {
 	UsageRecordConfig
 	// URL is the tee endpoint: plain http on a loopback address (the edge

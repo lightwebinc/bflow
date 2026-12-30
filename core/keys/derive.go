@@ -13,8 +13,8 @@ import (
 	"github.com/lightwebinc/bflow/core/canon"
 )
 
-// ProtocolName is the BRC-43 protocol name (DESIGN "Payment addresses";
-// frozen at first publish, design section 10 item 1).
+// ProtocolName is the BRC-43 protocol name (docs/protocol.md "Payment
+// addresses"; frozen at first publish).
 const ProtocolName = "metered channel"
 
 // Protocol is the BRC-43 protocol id [2, "metered channel"].
@@ -23,7 +23,7 @@ var Protocol = wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCou
 // Invoice is the BRC-43 invoice number for keyID: "2-metered channel-<keyID>".
 func Invoice(keyID string) string { return "2-" + ProtocolName + "-" + keyID }
 
-// ChannelID is 32 random bytes chosen by the proposer (design 3.2). Every key
+// ChannelID is 32 random bytes chosen by the proposer. Every key
 // id and lane replay counter is scoped by it, so it must be unique per
 // counterparty; the registry that enforces that belongs to internal/channel.
 type ChannelID [32]byte
@@ -51,22 +51,20 @@ func ParseChannelID(s string) (ChannelID, error) {
 // String is the channel id's lowercase hex.
 func (c ChannelID) String() string { return fmt.Sprintf("%x", c[:]) }
 
-// Key ids (design 3.8; frozen, section 10 item 2). Integers are decimal
-// without leading zeros.
+// Key ids (frozen). Integers are decimal without leading zeros.
 
 // SettlementKeyID is "<channel_id> <seq>": the payee's key for settlement
-// output 0 (DESIGN). seq is 1 to 0xFFFFFFFE; close (0xFFFFFFFF) pays
+// output 0. seq is 1 to 0xFFFFFFFE; close (0xFFFFFFFF) pays
 // CloseKeyID's key.
 func SettlementKeyID(c ChannelID, seq uint32) string {
 	return c.String() + " " + strconv.FormatUint(uint64(seq), 10)
 }
 
 // CloseKeyID is "<channel_id> close": the payee's key for the close
-// commitment's output 0 (seq 0xFFFFFFFF). Design decision F9:
-// close pays a freshly derived key, never a fixed output (DESIGN's
-// operator_output, design 3.12 R10, which contract v3 no longer carries), so
-// no address is reused. It is never a settlement key id, whose last word is
-// a decimal seq.
+// commitment's output 0 (seq 0xFFFFFFFF). The close pays a freshly derived
+// key, never a fixed output (the operator_output contract v3 no longer
+// carries), so no address is reused. It is never a settlement key id, whose
+// last word is a decimal seq.
 func CloseKeyID(c ChannelID) string { return c.String() + " close" }
 
 // FundKeyID is "<channel_id> fund <leg>": each party's 2-of-2 key, on its own
@@ -95,7 +93,7 @@ func CreditKeyID(c ChannelID, leg uint32) string {
 }
 
 // CreditRefundKeyID is "<channel_id> credit-refund <leg>": the payer's key
-// for the unused prepaid credit a payee returns when it settles leg (R308).
+// for the unused prepaid credit a payee returns when it settles leg.
 // It is not the leg's deposit refund key (RefundKeyID): a leg ended with
 // nothing settled on it has both its deposit refund and a credit refund on
 // chain, and no transaction but a credit refund ever pays this key.
@@ -105,7 +103,7 @@ func CreditRefundKeyID(c ChannelID, leg uint32) string {
 
 // CreditOwedKeyID is "<channel_id> credit-owed <leg> <n>": the payer's key
 // for the n-th return (n from 1) of prepaid credit of leg that the payee
-// could not return when it settled the leg (R308: no credit is kept for
+// could not return when it settled the leg (no credit is kept for
 // good). Only an owed credit return pays it, and each n pays one return:
 // neither the deposit refund key nor the credit refund key is ever one.
 func CreditOwedKeyID(c ChannelID, leg, n uint32) string {
@@ -143,11 +141,12 @@ func PayerOwedKeyByPayee(payee Deriver, payer *ec.PublicKey, c ChannelID, leg, n
 }
 
 // NetKeyID is "<channel_id> net <period>": the net payee's key for a net
-// settlement's output 0 (sovereign net-settle, DESIGN "Net settlement"), the
-// channel id being the net payer's own half-channel. Its own word "net"
-// keeps it apart from every settlement key id (whose last word is a decimal
-// seq) and from the close, fund, change and refund key ids, and the period
-// makes it new every period: no address is reused.
+// settlement's output 0 (sovereign net-settle, docs/protocol.md "Net
+// settlement (sovereign)"), the channel id being the net payer's own
+// half-channel. Its own word "net" keeps it apart from every settlement key
+// id (whose last word is a decimal seq) and from the close, fund, change and
+// refund key ids, and the period makes it new every period: no address is
+// reused.
 func NetKeyID(c ChannelID, period uint64) string {
 	return c.String() + " net " + strconv.FormatUint(period, 10)
 }
@@ -167,8 +166,8 @@ func Other(pub *ec.PublicKey) wallet.Counterparty {
 // defaulted differently by go-sdk).
 func Anyone() wallet.Counterparty { return pushdrop.Anyone() }
 
-// Deriver is the seam where private keys live: a lab key in the PoC, a
-// treasury signer or a BRC-100 wallet in a commercial implementation (its
+// Deriver is the extension point where private keys live: a lab key in
+// tests, a treasury signer or a BRC-100 wallet in production (its
 // createSignature with hashToDirectlySign fits SignDigest). Every derivation
 // is under Protocol. Implementations must be safe for concurrent use: the
 // stations of a host share one, and a station derives key windows off its
@@ -185,7 +184,7 @@ type Deriver interface {
 	SignDigest(keyID string, counterparty wallet.Counterparty, digest []byte) (*ec.Signature, error)
 }
 
-// LocalDeriver holds a root private key in process: the PoC's lab key
+// LocalDeriver holds a root private key in process: the test lab key
 // holder and the station's own key in sovereign mode.
 type LocalDeriver struct {
 	root *ec.PrivateKey
@@ -251,7 +250,7 @@ func AnyonePublicKey(owner *ec.PublicKey, keyID string) (*ec.PublicKey, error) {
 	return pushdrop.Derivation{Protocol: Protocol, KeyID: keyID}.ExpectedLockingKey(owner)
 }
 
-// LegKeys are one funding leg's four public keys (design 3.3 step 1).
+// LegKeys are one funding leg's four public keys.
 type LegKeys struct {
 	PayerFund   *ec.PublicKey // first key of the 2-of-2
 	PayeeFund   *ec.PublicKey // second key of the 2-of-2
@@ -301,7 +300,7 @@ func legKeys(self Deriver, other *ec.PublicKey, c ChannelID, leg uint32, selfIsP
 }
 
 // PayeeSettlementKeyByPayer is the payee's settlement key for seq as the
-// payer computes it (DESIGN: the sender derives the recipient's key).
+// payer computes it (the sender derives the recipient's key).
 func PayeeSettlementKeyByPayer(payer Deriver, payee *ec.PublicKey, c ChannelID, seq uint32) (*ec.PublicKey, error) {
 	if payee == nil {
 		return nil, errors.New("keys: nil payee key")

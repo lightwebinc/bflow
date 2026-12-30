@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif">
-  <title id="t">bflow: pay-per-flow channels that settle what two meters agreed</title>
-  <desc id="d">A payer and a payee each meter the same service. The payer funds a channel and signs cumulative commitments over a payment lane; the payee reconciles to the lower count, gates the service and settles on chain. Each settlement is an MCH token that commits to the usage, a funded-state feed tells the service which flows are paid for, and a verify-only agent checks every signed record.</desc>
+  <title id="t">bflow: Pay-Per-Flow channels that settle what two meters agreed</title>
+  <desc id="d">Pay-Per-Flow. A payer and a payee each meter the same service. The payer funds a channel and signs cumulative commitments over a payment lane; the payee reconciles to the lower count, gates the service and settles on chain. Each settlement is an MCH token that commits to the usage, a funded-state feed tells the service which flows are paid for, and a verify-only agent checks every signed record.</desc>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0L10 5L0 10z" fill="#9aa3b5"/>
@@ -23,12 +23,16 @@
   </defs>
   <rect width="960" height="400" fill="#000000"/>
 
+  <!-- name -->
+  <text class="h" x="24" y="62">Pay-Per-Flow</text>
+  <text class="s" x="24" y="84">paid as it flows</text>
+
   <!-- service -->
-  <rect class="box" x="150" y="34" width="290" height="72" rx="12"/>
-  <text class="h" x="166" y="62">Metered service</text>
-  <text class="s" x="166" y="84">each side counts the use with its own meter</text>
-  <path class="line" d="M180 106V146" marker-end="url(#a)"/>
-  <path class="line" d="M410 106V146" marker-end="url(#a)"/>
+  <rect class="box" x="170" y="34" width="290" height="72" rx="12"/>
+  <text class="h" x="186" y="62">Metered service</text>
+  <text class="s" x="186" y="84">each side counts the use with its own meter</text>
+  <path class="line" d="M200 106V146" marker-end="url(#a)"/>
+  <path class="line" d="M430 106V146" marker-end="url(#a)"/>
 
   <!-- payer -->
   <rect class="key" x="24" y="150" width="190" height="100" rx="12"/>
@@ -78,5 +82,5 @@
   <text class="s" x="716" y="332">checks every signed record,</text>
   <text class="s" x="716" y="348">holds no private key</text>
 
-  <text class="lab" x="24" y="390">Bound mode shown. In sovereign mode two identical stations each pay for the carriage they receive.</text>
+  <text class="lab" x="24" y="390">Pay-Per-Flow in bound mode. In sovereign mode two identical stations each pay for the carriage they receive.</text>
 </svg>

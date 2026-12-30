@@ -19,8 +19,8 @@ const (
 	StateClosed     State = "closed"
 )
 
-// Action is what the gate asks the datapath to do: the feed vocabulary of
-// design 5.1 (frozen with the feed, design section 10 item 12).
+// Action is what the gate asks the datapath to do: the feed vocabulary
+// (frozen with the feed).
 type Action string
 
 // Actions.
@@ -95,7 +95,7 @@ type Status struct {
 	Escalated  bool     `json:"escalated"`
 	Inputs     Inputs   `json:"inputs"`
 	// UnderCapped: the predicate needs more headroom than the contract lets
-	// a commitment carry (design 3.14: exported so it is visible before the
+	// a commitment carry (exported so it is visible before the
 	// channel lapses under its own terms).
 	UnderCapped bool `json:"under_capped"`
 }
@@ -298,7 +298,7 @@ func (g *Gate) applyLocked(now time.Time, fresh bool) (Status, bool, func(Status
 		g.evaluateLocked(now)
 	}
 	// Delinquency: a lapse that lasts DelinquentAfter goes to the durable
-	// path once (the Escalator decides the action, design 3.12 R12).
+	// path once (the Escalator decides the action).
 	// Never while the control input is stale: the payer may have paid in
 	// the silence.
 	if g.state == StateLapsed && !g.stale && !g.escalated && !g.lapseSince.IsZero() && now.Sub(g.lapseSince) >= g.cfg.Terms.DelinquentAfter() {

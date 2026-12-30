@@ -44,7 +44,7 @@ import (
 
 // Config is the host config file.
 type Config struct {
-	LabKey    string   `json:"lab_key"`  // LAB ONLY: a deterministic lab identity by label
+	LabKey    string   `json:"lab_key"`  // tests only: a deterministic lab identity by label
 	KeyFile   string   `json:"key_file"` // or a 32-byte private key as hex
 	Chain     string   `json:"chain"`    // lab chain API and faucet (loopback)
 	Listen    string   `json:"listen"`   // the station's payment lane
@@ -419,7 +419,7 @@ func load(path string) (*Config, error) {
 	}
 	switch {
 	case cfg.Chain == "":
-		return nil, errors.New("config: chain (the lab chain) is required")
+		return nil, errors.New("config: chain (a local test chain) is required")
 	case cfg.Listen == "":
 		return nil, errors.New("config: listen is required")
 	case cfg.StateDir == "":

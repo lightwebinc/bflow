@@ -416,7 +416,7 @@ func TestLatestEndInChannelClamped(t *testing.T) {
 	}
 }
 
-// TestReached (R290): a period is reached by an accepted reading that
+// TestReached: a period is reached by an accepted reading that
 // covers its end (starts before it, ends at or after it), aligned or not,
 // and over a multi-period span; a reading wholly in the next period does
 // not reach it, nor does a stale reading; Close prunes.
@@ -437,7 +437,7 @@ func TestReached(t *testing.T) {
 		}
 		return m
 	}
-	// R290: wholly in period 2 (starts at period 1's end): period 1 not reached.
+	// wholly in period 2 (starts at period 1's end): period 1 not reached.
 	m := fresh(epochReading(c0, p, 2*p, 1, 10, 10, "next"))
 	if m.Reached(1) || !m.Reached(2) {
 		t.Fatalf("a period 2 reading: reached(1)=%v reached(2)=%v", m.Reached(1), m.Reached(2))

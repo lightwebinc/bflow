@@ -13,7 +13,7 @@ import (
 // this station: output Vout (0) of Txid, locked to the station's key derived
 // under KeyID with Payer (the paying party's identity key) as counterparty.
 // It names the token only; the sweeper checks the lock before it spends. A
-// "credit" ref is the payee's change of a credit refund (R308), output 1, a
+// "credit" ref is the payee's change of a credit refund, output 1, a
 // plain P2PKH to its "<channel_id> credit <leg>" key, or of an owed return,
 // to its "<channel_id> credit-owed-change <leg> <n>" key (output 1), or
 // output 0 of the child that bumped it, to its "<channel_id>
@@ -28,7 +28,7 @@ type TokenRef struct {
 	Kind    string // "settlement", "close", "credit" or "net"
 	Period  uint64 // a net token's period
 	// Held, when set, says why the token must not be swept yet: it holds
-	// prepaid credit the payee still owes back (R308).
+	// prepaid credit the payee still owes back.
 	Held string
 }
 

@@ -690,7 +690,7 @@ func TestReanchorBroadcastEarly(t *testing.T) {
 	if len(qi.Settlements) != 1 || qi.Settlements[0].Txid != tx.TxID().String() || qi.Settlements[0].Reason != "reanchor_by_payer" || qi.Pending {
 		t.Fatalf("payee %+v events %v", qi, q.Events())
 	}
-	// The re-anchor pays the settled floor (R308), not the commitment held.
+	// The re-anchor pays the settled floor, not the commitment held.
 	if s := qi.Settlements[0]; s.Cumulative != tx.Outputs[0].Satoshis || s.Cumulative >= held.BestCum || s.Seq != held.BestSeq || s.Out0Sat != tx.Outputs[0].Satoshis || len(qi.Credits) != 0 {
 		t.Fatalf("settlement %+v, held seq %d cum %d", s, held.BestSeq, held.BestCum)
 	}

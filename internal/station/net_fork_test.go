@@ -28,12 +28,12 @@ func (v forkView) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash
 	return v.Chain.IsValidRootForHeight(ctx, root, h)
 }
 
-// TestRev5LostRefusedRecovers: the payee's headers leave the paying block
+// TestNetLostRefusedRecovers: the payee's headers leave the paying block
 // for one step (only the payee's view; the payer's never moves) and the
 // first NET_REFUSED is lost. The payee repeats NET_REFUSED for the period
 // it held as paid; the payer, holding it acknowledged and final, sends its
 // proof again; the payee holds it paid and its gate is funded.
-func TestRev5LostRefusedRecovers(t *testing.T) {
+func TestNetLostRefusedRecovers(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) {
 		c.Enforcement.LapseAction = contract.LapseDrop
@@ -89,9 +89,9 @@ func TestRev5LostRefusedRecovers(t *testing.T) {
 	}
 }
 
-// TestRev5PayerResendsOnRefusal: NET_REFUSED for a period the payer holds
+// TestNetPayerResendsOnRefusal: NET_REFUSED for a period the payer holds
 // mined and acknowledged makes it send the proof again.
-func TestRev5PayerResendsOnRefusal(t *testing.T) {
+func TestNetPayerResendsOnRefusal(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
@@ -136,11 +136,11 @@ func TestRev5PayerResendsOnRefusal(t *testing.T) {
 	}
 }
 
-// TestRev5WithheldSummaryLapses: a peer whose paying half never sends its
+// TestNetWithheldSummaryLapses: a peer whose paying half never sends its
 // METER_SUMMARY is never recorded as owing, and the period is late like an
 // unpaid one: throttled at h_p+settle_blocks, and lapse_action (drop) at
 // h_p+settle_blocks*(1+stale_windows).
-func TestRev5WithheldSummaryLapses(t *testing.T) {
+func TestNetWithheldSummaryLapses(t *testing.T) {
 	t.Parallel()
 	const sb, sw = 2, 1
 	l := newNetLink(t, func(c *contract.Contract) {
@@ -195,7 +195,7 @@ func TestRev5WithheldSummaryLapses(t *testing.T) {
 	}
 }
 
-// TestRev5ShortSummaryLapses: a peer whose paying half reports no usage
+// TestNetShortSummaryLapses: a peer whose paying half reports no usage
 // owes nothing on the net ledger (the lower meter settles), but what the
 // reconciled summaries bill falls short of the payee's own meter beyond
 // reconciliation_tolerance_bp: the payee's gate takes lapse_action (drop),
@@ -203,7 +203,7 @@ func TestRev5WithheldSummaryLapses(t *testing.T) {
 // unpaid period (settle_blocks*(1+stale_windows) blocks from the tip it
 // was first seen at), never at once. A report short within tolerance stays
 // funded.
-func TestRev5ShortSummaryLapses(t *testing.T) {
+func TestNetShortSummaryLapses(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name   string
@@ -271,10 +271,10 @@ func TestRev5ShortSummaryLapses(t *testing.T) {
 	}
 }
 
-// TestRev5OwnCloseAfterPeerNotice: a peer's close notice naming the
+// TestNetOwnCloseAfterPeerNotice: a peer's close notice naming the
 // contract's last period is adopted; the station's own Close still names
 // its own final period (the one holding the close time).
-func TestRev5OwnCloseAfterPeerNotice(t *testing.T) {
+func TestNetOwnCloseAfterPeerNotice(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	l.next(900_000, 300_000)
@@ -295,9 +295,9 @@ func TestRev5OwnCloseAfterPeerNotice(t *testing.T) {
 	}
 }
 
-// TestRev5FarProofRefused: a proof for a block more than MaxRootAhead
+// TestNetFarProofRefused: a proof for a block more than MaxRootAhead
 // above the payee's header tip is refused (NET_REFUSED), not kept.
-func TestRev5FarProofRefused(t *testing.T) {
+func TestNetFarProofRefused(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
@@ -318,9 +318,9 @@ func TestRev5FarProofRefused(t *testing.T) {
 	}
 }
 
-// TestRev5RemineSendsAtOnce: a period mined again (after a reorg) sends its
+// TestNetRemineSendsAtOnce: a period mined again (after a reorg) sends its
 // proof at once, not after the backoff of the first one.
-func TestRev5RemineSendsAtOnce(t *testing.T) {
+func TestNetRemineSendsAtOnce(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
@@ -350,10 +350,10 @@ func TestRev5RemineSendsAtOnce(t *testing.T) {
 	}
 }
 
-// TestRev5ProofAfterFinal: a payer that pays only after the final period
+// TestNetProofAfterFinal: a payer that pays only after the final period
 // has ended (its tip short of giving the period up) still sends the proof;
 // the payee holds the period paid, its gate closed for good.
-func TestRev5ProofAfterFinal(t *testing.T) {
+func TestNetProofAfterFinal(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.ExpiresAt = "2026-09-28T00:02:00Z" })
 	if !l.stA.SideA() {

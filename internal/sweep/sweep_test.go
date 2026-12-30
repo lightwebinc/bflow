@@ -215,7 +215,7 @@ func TestFeeForOverflow(t *testing.T) {
 	}
 }
 
-// TestSweepCloseToken (R289): a lone 21 sat zero-owed close token does not
+// TestSweepCloseToken: a lone 21 sat zero-owed close token does not
 // cover fee plus dust at 100 sat/kB, and the error names the rate at which
 // it does; it sweeps alone at that rate, and with a paying token at 100.
 // Above its input fee it is held, never spent at a loss.
@@ -247,7 +247,7 @@ func TestSweepCloseToken(t *testing.T) {
 	}
 }
 
-// TestSweepCreditChange: the payee's change of a credit refund (R308),
+// TestSweepCreditChange: the payee's change of a credit refund,
 // output 1, a P2PKH to its "<channel_id> credit <leg>" key, sweeps with a
 // token in one transaction; a token marked held is left out with its reason.
 func TestSweepCreditChange(t *testing.T) {
@@ -296,7 +296,7 @@ func TestSweepCreditChange(t *testing.T) {
 }
 
 // TestSweepBumpedChange: the payee's change of an owed credit return that a
-// child bumped (R308) is output 0 of that child, a P2PKH to its
+// child bumped is output 0 of that child, a P2PKH to its
 // "<channel_id> credit-owed-bump <leg> <n>" key: it sweeps as a credit
 // change, not as a token, though it is output 0.
 func TestSweepBumpedChange(t *testing.T) {

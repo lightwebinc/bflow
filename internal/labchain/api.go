@@ -19,7 +19,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 )
 
-// The loopback API, for daemons in separate processes (design 1.6). Every
+// The loopback API, for daemons in separate processes. Every
 // listener and every client refuses a non-loopback address.
 //
 //	POST /v1/tx                 body: raw transaction bytes -> {"txid"}
@@ -260,7 +260,7 @@ func (cl *Client) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error
 }
 
 // Mine mines n blocks and returns the new height. Coinbase: only on the
-// synthetic lab chain (development and tests).
+// local test chain (development and tests).
 func (cl *Client) Mine(ctx context.Context, n int) (uint32, error) {
 	var r struct {
 		Height uint32 `json:"height"`

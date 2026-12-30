@@ -13,13 +13,12 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 )
 
-// FeedVersion is the feed's v (shared with bgateway, design 5.1; frozen at
-// first publish, design section 10 item 12).
+// FeedVersion is the feed's v (shared with bgateway; frozen at first
+// publish).
 const FeedVersion = 1
 
-// Throttle is the token bucket a throttled subject gets (design 5.1). Its
-// numbers are an operator or tier choice (design section 7); the PoC passes
-// labeled example values.
+// Throttle is the token bucket a throttled subject gets. Its numbers are an
+// operator or tier choice; bflow passes example values.
 type Throttle struct {
 	BytesPerSecond   uint64 `json:"bytes_per_second"`
 	PacketsPerSecond uint64 `json:"packets_per_second"`
@@ -32,11 +31,11 @@ type Entry struct {
 }
 
 // PayerEntry is one payer's state across its channels: the most restrictive
-// action of its open channels (one channel per payer and operator is
-// DESIGN's cardinality; with several, a payer is funded only when every open
-// channel is). A closed channel counts only when every channel of the payer
-// is closed, so a payer that rolled to a replacement channel reads as that
-// channel, not as the closed one.
+// action of its open channels (one channel per payer and operator is the
+// protocol's cardinality; with several, a payer is funded only when every
+// open channel is). A closed channel counts only when every channel of the
+// payer is closed, so a payer that rolled to a replacement channel reads as
+// that channel, not as the closed one.
 type PayerEntry struct {
 	Channels []string `json:"channels"`
 	Gate     State    `json:"gate"`
@@ -101,18 +100,17 @@ func validAction(a Action) bool {
 // feed does not list as not funded.
 const DefaultClosedGrace = time.Hour
 
-// Feed is the funded-state feed document (design 5.1), canonical JSON:
+// Feed is the funded-state feed document, canonical JSON:
 //
 //	{"channels":{<channel id>:{"gate":"...","payer":<key>,"since":"...","state":"..."}},
 //	 "credit_window_ms":n,"generated_at":"...","payers":{<key>:{...}},
 //	 "publishers":{<33-byte hex>:{"since":"...","state":"funded|throttled|dropped"}},
 //	 "subjects":{<id>:{...}},"throttle":{...},"v":1}
 //
-// "publishers" carries gateway-v1 subjects (the bgateway router's input, keyed
-// by publisher key exactly as design 5.1 says); "subjects" carries every
-// other schema's subjects (usage-v1 consumer ids for a listener admission
-// input, flow5-v1 link ids for a station's interface); "payers" answers the
-// per-payer question.
+// "publishers" carries gateway-v1 subjects (the bgateway router's input,
+// keyed by publisher key); "subjects" carries every other schema's subjects
+// (usage-v1 consumer ids for a listener admission input, flow5-v1 link ids
+// for a station's interface); "payers" answers the per-payer question.
 //
 // A subject in several channels: within one payer, the most permissive of
 // that payer's open channels (any of its funded channels pays for it; its

@@ -16,7 +16,7 @@ import (
 )
 
 // RefundSequence is the refund input's nSequence: not final, so nLockTime
-// applies (frozen, design section 10 item 10).
+// applies (frozen).
 const RefundSequence uint32 = 0xFFFFFFFE
 
 // Terms are the contract terms the channel core reads, with every key
@@ -51,7 +51,7 @@ func TermsOf(c *contract.Contract) (Terms, error) {
 	if err != nil {
 		return Terms{}, err
 	}
-	// Close pays the payee's derived "<channel_id> close" key (design decision F9);
+	// Close pays the payee's derived "<channel_id> close" key;
 	// the contract carries no close output.
 	return Terms{
 		Channel: id, ContractHash: h, Payer: payer, Payee: payee,
@@ -59,9 +59,9 @@ func TermsOf(c *contract.Contract) (Terms, error) {
 	}, nil
 }
 
-// Registry enforces channel id uniqueness per counterparty (design 3.2):
+// Registry enforces channel id uniqueness per counterparty:
 // every key id and lane counter is scoped by the channel id, so a reused id
-// with the same counterparty would reuse keys. PoC: in memory.
+// with the same counterparty would reuse keys. Held in memory.
 type Registry struct {
 	mu   sync.Mutex
 	seen map[[keys.PubKeyLen]byte]map[keys.ChannelID]struct{}
@@ -95,8 +95,7 @@ func (r *Registry) Claim(counterparty *ec.PublicKey, id keys.ChannelID) error {
 }
 
 // FundingLock is the bare 2-of-2, OP_2 <payer_fund> <payee_fund> OP_2
-// OP_CHECKMULTISIG (DESIGN order, payer first; frozen, design section 10
-// item 10).
+// OP_CHECKMULTISIG (the protocol's order, payer first; frozen).
 func FundingLock(k keys.LegKeys) (*script.Script, error) {
 	if k.PayerFund == nil || k.PayeeFund == nil {
 		return nil, errors.New("channel: nil funding key")
@@ -117,9 +116,9 @@ func FundingLock(k keys.LegKeys) (*script.Script, error) {
 	return s, nil
 }
 
-// Leg is one funding leg (design 3.3): a 2-of-2 output, its deposit and
+// Leg is one funding leg: a 2-of-2 output, its deposit and
 // per-leg fee, its refund lock time, and the settled base carried from the
-// previous leg (design 3.9 step 5).
+// previous leg.
 type Leg struct {
 	Index          uint32
 	Keys           keys.LegKeys
@@ -158,15 +157,15 @@ func (l *Leg) spendInput(seq uint32) (*transaction.TransactionInput, error) {
 
 // Summary is what a commitment commits to, as the caller computed it from
 // the reconciled usage summary (internal/summary builds and rates it;
-// both are computed once per summary and cached, design 3.4 steps 6 and 7).
+// both are computed once per summary and cached).
 type Summary struct {
 	Hash      [32]byte // SHA-256 of the canonical usage summary
-	UsageRoot [32]byte // the usage root (design 3.5)
+	UsageRoot [32]byte // the usage root
 	FloorSat  uint64   // rate(summary): the settled floor
 }
 
-// BuildCommitmentTx reconstructs a commitment deterministically (design
-// 3.4), on either side:
+// BuildCommitmentTx reconstructs a commitment deterministically, on either
+// side:
 //
 //	input 0 : leg funding outpoint, nSequence 0xFFFFFFFF, nLockTime 0
 //	out 0   : cumulative - settled_base -> the commitment token: payeeKey
@@ -174,7 +173,7 @@ type Summary struct {
 //	out 1   : deposit - out0 - settle_fee -> P2PKH(payer change), omitted when 0
 //
 // payeeKey is the payee's "<channel_id> <seq>" key, or its "<channel_id>
-// close" key when seq is settle.SeqClose (design decision F9: close pays a
+// close" key when seq is settle.SeqClose (close pays a
 // freshly derived key, never a reused output).
 func BuildCommitmentTx(t *Terms, l *Leg, seq uint32, cumulative uint64, s Summary, payeeKey *ec.PublicKey) (*transaction.Transaction, error) {
 	tx, rest, err := settlementHead(t, l, seq, cumulative, s, payeeKey)
@@ -218,12 +217,13 @@ func settlementHead(t *Terms, l *Leg, seq uint32, cumulative uint64, s Summary, 
 }
 
 // ReanchorVout is the output of a re-anchor settlement that carries the
-// channel's next 2-of-2 (DESIGN "Settlement and re-anchor").
+// channel's next 2-of-2 (docs/protocol.md "Cooperative re-anchor").
 const ReanchorVout = 1
 
 // BuildReanchorTx reconstructs a re-anchor settlement deterministically, on
-// either side (DESIGN "Settlement and re-anchor"): the commitment of seq,
-// with output 1 paying the next leg's 2-of-2 in place of the payer's change:
+// either side (docs/protocol.md "Cooperative re-anchor"): the commitment of
+// seq, with output 1 paying the next leg's 2-of-2 in place of the payer's
+// change:
 //
 //	input 0 : leg funding outpoint, nSequence 0xFFFFFFFF, nLockTime 0
 //	out 0   : cumulative - settled_base -> the commitment token of seq
@@ -327,7 +327,7 @@ func multisigUnlock(payerDER, payeeDER []byte) (*script.Script, error) {
 // above its settled base still closes cooperatively, paying the payee this
 // minimal commitment token, one satoshi above the 20 sat dust floor
 // (DustSat), and the rest of the deposit less the settle fee to the payer's
-// change (R277). It is signed and verified as any close.
+// change. It is signed and verified as any close.
 const CloseTokenSat = 21
 
 // DustSat is the least an output the channel builds on its own carries: a
@@ -340,7 +340,7 @@ const DustSat = 20
 // the floor is not above the base by more than the token, the base plus
 // CloseTokenSat (output 0 must carry something). The close and the
 // re-anchor settle at it: commitments are the settled floor plus prepaid
-// credit, and settlement pays the floor (design decision F9). It returns
+// credit, and settlement pays the floor. It returns
 // false when the base is so large the token overflows.
 func SettledCumulative(base, floor uint64) (uint64, bool) {
 	if base > math.MaxUint64-CloseTokenSat {
@@ -353,8 +353,7 @@ func SettledCumulative(base, floor uint64) (uint64, bool) {
 // cumulative, over a summary whose floor is floor, carries on a leg whose
 // settled base is base: SettledCumulative, never more than the commitment
 // itself. A re-anchor settles the leg at the settled floor; the credit the
-// commitment prepaid above it stays in the 2-of-2 that output 1 carries on
-// (R308).
+// commitment prepaid above it stays in the 2-of-2 that output 1 carries on.
 func ReanchorCumulative(base, floor, cumulative uint64) (uint64, bool) {
 	c, ok := SettledCumulative(base, floor)
 	if !ok || cumulative <= base {
@@ -368,7 +367,7 @@ func ReanchorCumulative(base, floor, cumulative uint64) (uint64, bool) {
 // beyond the token (the floor at most the base plus the token), paying
 // exactly CloseTokenSat. Only this case may exceed the prepay cap above the
 // floor, and only by the token. What the payer signed before (its best) does
-// not count: the close pays the settled floor, never unused credit (R308).
+// not count: the close pays the settled floor, never unused credit.
 func ZeroOwedClose(seq uint32, cumulative, base, floor uint64) bool {
 	return seq == settle.SeqClose && base <= math.MaxUint64-CloseTokenSat &&
 		cumulative == base+CloseTokenSat && floor <= cumulative

@@ -254,7 +254,7 @@ func TestUsageRootOrder(t *testing.T) {
 	}
 }
 
-// TestProofGolden pins a disclosure proof (design section 9 F1.2 goldens).
+// TestProofGolden pins a disclosure proof.
 func TestProofGolden(t *testing.T) {
 	tr, _ := Build(DirEgress, egressLeaves(5))
 	in, _ := Build(DirIngress, nil)

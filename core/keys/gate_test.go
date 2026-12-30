@@ -61,7 +61,7 @@ func TestGateRefusals(t *testing.T) {
 	xPlusP := new(big.Int).Add(x, fieldP)
 	nonCanonical := append([]byte{0x02}, be32(xPlusP)...)
 
-	// The trap the gate exists for (design 1.8 fact 3): go-sdk through
+	// The trap the gate exists for: go-sdk through
 	// v1.7.6 accepted x >= p; from v1.7.7 ec.ParsePubKey refuses it. The
 	// gate stays, so a key's acceptance never rests on the SDK pin. If a
 	// go-sdk change accepts x >= p again this pin fails.

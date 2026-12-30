@@ -1,6 +1,6 @@
 // Package station runs the two sides of a pay-per-flow channel over the
-// payment lane (pay-per-flow DESIGN "Modes & architecture"; bflow design 3.3
-// to 3.15), and the verify-only edge agent of bound mode.
+// payment lane (docs/protocol.md "Modes and architecture"), and the
+// verify-only edge agent of bound mode.
 //
 //   - A payer Station (NewPayer, Connect) proposes a contract, opens funding
 //     legs (refund counter-signed before the funding is broadcast), meters
@@ -27,8 +27,7 @@
 // packages and snapshots its own state in one JSON file, rewritten atomically
 // after every step and message; Restore replays it (state.go).
 //
-// Proof of concept: policy numbers are labeled lab values; custody, value
-// shaping, pricing, rating, HA and BRC-103 sessions are named seams
-// (docs/seams.md). Everything binds to loopback; the only chain is the lab
-// chain.
+// Policy numbers are example values; custody, value shaping, pricing,
+// rating, HA and BRC-103 sessions are extension points (docs/seams.md).
+// Everything binds to loopback; the only chain is the local test chain.
 package station

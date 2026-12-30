@@ -12,7 +12,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
-// TestZeroOwedCloseOverRealChain (R277): the payer withholds once leg 2 is
+// TestZeroOwedCloseOverRealChain: the payer withholds once leg 2 is
 // opened, so after the payee settles leg 1 nothing is owed on leg 2 above
 // its base. The close still settles cooperatively through the real-chain
 // seam: output 0 the minimal close token to the payee, output 1 the deposit

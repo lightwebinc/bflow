@@ -147,7 +147,7 @@ func parse(args []string) (*relay, error) {
 	edge := fs.String("edge", "", "edge id")
 	fs.DurationVar(&r.interval, "interval", 0, "contract interval_sec as a duration (e.g. 5s)")
 	fs.DurationVar(&r.grace, "grace", 0, "how long the tee keeps serving after the shutdown flush, so the payer reads the final partial (default 2x -interval)")
-	scaleBP := fs.Uint64("scale-bp", 10000, "LAB ONLY: scale counted bytes in basis points (10000 = exact), to reproduce a meter disagreement")
+	scaleBP := fs.Uint64("scale-bp", 10000, "testing only: scale counted bytes in basis points (10000 = exact), to reproduce a meter disagreement")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}

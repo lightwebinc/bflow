@@ -15,7 +15,7 @@ import (
 )
 
 // MaxBEEFBytes bounds settlement or funding evidence, checked before it is
-// parsed (PoC bound; a lane frame is at most 1 MiB, design 3.15).
+// parsed (not frozen; a lane frame is at most 1 MiB).
 const MaxBEEFBytes = 512 << 10
 
 // atomicBEEFMagic is BRC-95's version word, little-endian 0x01010101.
@@ -103,7 +103,7 @@ func VerifyAtomicBEEF(ctx context.Context, beef []byte, want *chainhash.Hash, tr
 // VerifyTx runs go-sdk's spv.Verify (Merkle roots against the tracker,
 // scripts of every unproven ancestor, and a node's rules for a payment:
 // finality, coinbase maturity, no unmined transaction without inputs), then
-// checks depth, which go-sdk does not (design 1.8 fact 5): with depth >= 1
+// checks depth, which go-sdk does not: with depth >= 1
 // the transaction itself must carry a BUMP and tracker.CurrentHeight() -
 // height + 1 must reach depth. A tracker that is a DepthProver is then
 // asked to show those blocks. Evidence whose block is above the tracker's

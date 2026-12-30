@@ -1,7 +1,7 @@
 // Package canon is bflow's canonical JSON: the encoding every hashed or
 // signed document uses (contract, rate schedule, usage summary, leaves, lane
-// envelopes, descriptors). pay-per-flow DESIGN "Contract" gives the rules;
-// bflow design 3.1 makes them exact:
+// envelopes, descriptors). The rules (docs/protocol.md "Contract"), made
+// exact:
 //
 //   - UTF-8, no BOM;
 //   - object keys sorted by byte order at every level, no duplicate keys;
@@ -47,7 +47,7 @@ type Limits struct {
 	MaxMembers int
 }
 
-// DefaultDepth is design 3.1's depth bound.
+// DefaultDepth is the canonical form's depth bound.
 const DefaultDepth = 8
 
 // DefaultLimits suits small documents (a contract, a rate schedule, a

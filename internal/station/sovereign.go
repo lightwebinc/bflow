@@ -8,24 +8,24 @@ import (
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
-// Sovereign is one station of a sovereign link (DESIGN "Sovereign mode"):
-// identical software on both ends, both directions metered by both parties,
-// each station self-custodial. The station is the payer of one prepay
+// Sovereign is one station of a sovereign link (docs/protocol.md "Sovereign
+// mode"): identical software on both ends, both directions metered by both
+// parties, each station self-custodial. The station is the payer of one prepay
 // half-channel (Pays: for the carriage it receives from the peer) and the
 // payee of the other (Paid: the peer pays it), so both directions are
 // metered by both parties and each station's own wallet funds its own
 // deposits.
 //
-// Net settlement (DESIGN "Net settlement (sovereign)"): each period both
-// stations compute DESIGN's SettlementSummary from the two half-channels'
-// reconciled summaries (Net): amounts owed each way, the net payer and the
-// net amount. Both stations hold identical reconciled summaries of both
-// half-channels, so they reach identical values. Under a version 3
+// Net settlement (docs/protocol.md "Net settlement (sovereign)"): each period
+// both stations compute the protocol's SettlementSummary from the two
+// half-channels' reconciled summaries (Net): amounts owed each way, the net
+// payer and the net amount. Both stations hold identical reconciled summaries
+// of both half-channels, so they reach identical values. Under a version 3
 // contract (discipline prepay) the on-chain settlement stays on the two
-// prepay half-channels, each settling its own leg. Under a version 4
-// contract with discipline net-settle the halves are not funded and the net
-// payer pays the change in the net position every period in one net
-// transaction from its own wallet (Step, net.go).
+// prepay half-channels, each settling its own leg. Under a version 4 contract
+// with discipline net-settle the halves are not funded and the net payer pays
+// the change in the net position every period in one net transaction from its
+// own wallet (Step, net.go).
 type Sovereign struct {
 	Pays *Station // this station is the payer
 	Paid *Station // this station is the payee
@@ -95,7 +95,7 @@ func (s *Station) FloorAt(n uint64) (uint64, bool) {
 	return f, err == nil
 }
 
-// Net is DESIGN's SettlementSummary over periods 1..n: the reconciled
+// Net is the protocol's SettlementSummary over periods 1..n: the reconciled
 // cumulative owed each way, the net payer and the net amount. Side A is the
 // station whose identity key sorts first (settle.Side).
 func (sv Sovereign) Net(n uint64) (settle.NetSummary, error) {

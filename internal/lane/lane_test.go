@@ -403,7 +403,7 @@ func TestDescriptors(t *testing.T) {
 	if !ks[7].IsEqual(want) || len(ks) != 16 {
 		t.Fatal("window key 7 is not the key the payer derives")
 	}
-	// Every window carries the close key (design decision F9): the key the
+	// Every window carries the close key: the key the
 	// payer pays at close, and none of the window's settlement keys.
 	wantClose, _ := keys.PayeeCloseKeyByPayer(payer, payee.IdentityKey(), ch)
 	if ck == nil || !ck.IsEqual(wantClose) {

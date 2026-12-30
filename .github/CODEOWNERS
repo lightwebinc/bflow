@@ -1,0 +1,10 @@
+# Code that moves money (builds or signs a spend, or decides who is paid)
+# is reviewed by the second owner; the last matching line decides.
+# Every change is reviewed by the maintainer.
+* @jefflightweb
+
+/internal/channel/ @lightweb-inc
+/internal/settle/ @lightweb-inc
+/internal/sweep/ @lightweb-inc
+/internal/realchain/ @lightweb-inc
+/core/keys/ @lightweb-inc

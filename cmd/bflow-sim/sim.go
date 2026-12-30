@@ -28,7 +28,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// Lab example values. None is a commercial term (design section 7): bflow
+// Lab example values. None is a commercial term: bflow
 // picks no prices, deposits, fees, caps or throttle rates.
 const (
 	exConsumer       = "cu_sim0000000001"
@@ -106,7 +106,7 @@ func (r *Report) Print(w io.Writer) {
 	}
 	if len(r.Rows) > 0 {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, "main channel, per period (bytes are delivered egress; sat at the LABELED EXAMPLE rate of 1 sat per 1,000 egress bytes)")
+		fmt.Fprintln(w, "main channel, per period (bytes are delivered egress; sat at the example rate of 1 sat per 1,000 egress bytes)")
 		fmt.Fprintf(w, "%3s %10s %10s %6s %4s %8s %8s %8s %-10s %-10s %3s %3s\n", "n", "payee", "payer", "div bp", "flag", "floor", "best", "owed", "gate@end", "gate@after", "leg", "stl")
 		for _, x := range r.Rows {
 			flag := ""
@@ -305,8 +305,8 @@ func (s *sim) setup() error {
 	// changes anything else is refused).
 	s.payerCfg.Policy.AcceptCounter = station.AcceptScheduleCounter(s.exRef)
 	s.payerCfg.StatePath = filepath.Join(s.opt.Dir, "payer-main.json")
-	s.rep.line("bflow-sim: pay-per-flow proof of concept, end to end over loopback on a synthetic lab chain")
-	s.rep.line("  signature backend %s; state in %s; every rate, deposit, fee, cap and throttle is a LABELED EXAMPLE", sigbackend.Name(), s.opt.Dir)
+	s.rep.line("bflow-sim: Pay-Per-Flow end to end on a local test chain")
+	s.rep.line("  signature backend %s; state in %s; rates, deposits, fees, caps and throttles are examples", sigbackend.Name(), s.opt.Dir)
 	return nil
 }
 
@@ -513,7 +513,7 @@ func (s *sim) mainChannel() error {
 		// The payer's meter: what its application has read, which trails
 		// what the socket took by a backlog. Inside tolerance the backlog is
 		// the in-flight bytes at the period boundary (0.1 to 0.4 percent,
-		// both ways across periods, design 3.7's known skews); in periods
+		// both ways across periods, the known skews); in periods
 		// 4 to 6 the application falls behind by 3 percent of a period each
 		// period (outside tolerance), and in period 7 it drains the
 		// backlog, so the cumulatives realign.
@@ -797,9 +797,8 @@ func (s *sim) closeMain(c *contract.Contract) error {
 	if err != nil {
 		return err
 	}
-	// Design decision F9: close pays the payee's freshly derived "<channel_id>
-	// close" key (as the payer derives it), and no settlement's output 0
-	// reuses another's.
+	// The close pays the payee's freshly derived "<channel_id> close" key (as
+	// the payer derives it), and no settlement's output 0 reuses another's.
 	paysClose, distinct := false, true
 	if ch, err := c.Channel(); err == nil {
 		payeeID, _ := c.PayeeKey()

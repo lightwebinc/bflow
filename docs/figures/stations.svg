@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif">
+  <title id="t">The payer and payee stations and the payment lane</title>
+  <desc id="d">The payer station meters, reconciles, signs cumulative commitments and checks settlements by SPV. The payee station meters, reconciles, verifies commitments, gates the service and settles on chain. Between them a payment lane carries signed meter summaries, commitments and settlement notices. The payee publishes settlement tokens on chain, its gate on the funded-state feed, and every signed record on the tee that the edge agent reads.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#9aa3b5"/>
+    </marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#5b93f5"/>
+    </marker>
+    <style>
+      .box { fill: #14171e; stroke: #4a5366; stroke-width: 1.5; }
+      .dash { fill: none; stroke: #4a5366; stroke-width: 1.5; stroke-dasharray: 6 5; }
+      .node { fill: #0b1426; stroke: #5b93f5; stroke-width: 1.5; }
+      .key { fill: #2f6fde; }
+      .h { font-size: 15px; font-weight: 650; fill: #eef1f7; }
+      .s { font-size: 12.5px; fill: #b4bccb; }
+      .w { font-size: 15px; font-weight: 650; fill: #ffffff; }
+      .wb { font-size: 12px; font-weight: 500; fill: #ffffff; }
+      .lab { font-size: 12px; fill: #b4bccb; }
+      .mono { font-size: 12px; fill: #eef1f7; font-family: 'JetBrains Mono', 'DejaVu Sans Mono', monospace; }
+      .num { font-size: 11px; fill: #8b93a5; font-family: 'JetBrains Mono', 'DejaVu Sans Mono', monospace; }
+      .mid { text-anchor: middle; }
+      .line { stroke: #9aa3b5; stroke-width: 1.6; fill: none; }
+      .plane { stroke: #5b93f5; stroke-width: 2.4; fill: none; }
+      .rule { stroke: #2a3140; stroke-width: 1.5; }
+    </style>
+  </defs>
+  <rect width="960" height="420" fill="#000000"/>
+  <rect class="key" x="24" y="40" width="220" height="300" rx="12"/>
+  <text class="w" x="40" y="68">Payer station</text>
+  <circle cx="42" cy="98" r="2.6" fill="#ffffff"/>
+  <text class="wb" x="52" y="102">meters on its own</text>
+  <circle cx="42" cy="134" r="2.6" fill="#ffffff"/>
+  <text class="wb" x="52" y="138">reconciles</text>
+  <circle cx="42" cy="170" r="2.6" fill="#ffffff"/>
+  <text class="wb" x="52" y="174">signs commitments</text>
+  <circle cx="42" cy="206" r="2.6" fill="#ffffff"/>
+  <text class="wb" x="52" y="210">checks settlements</text>
+  <circle cx="42" cy="242" r="2.6" fill="#ffffff"/>
+  <text class="wb" x="52" y="246">funds and refunds</text>
+  <circle cx="42" cy="278" r="2.6" fill="#ffffff"/>
+  <text class="wb" x="52" y="282">closes</text>
+  <rect class="key" x="420" y="40" width="220" height="300" rx="12"/>
+  <text class="w" x="436" y="68">Payee station</text>
+  <circle cx="438" cy="98" r="2.6" fill="#ffffff"/>
+  <text class="wb" x="448" y="102">meters on its own</text>
+  <circle cx="438" cy="134" r="2.6" fill="#ffffff"/>
+  <text class="wb" x="448" y="138">reconciles</text>
+  <circle cx="438" cy="170" r="2.6" fill="#ffffff"/>
+  <text class="wb" x="448" y="174">verifies commitments</text>
+  <circle cx="438" cy="206" r="2.6" fill="#ffffff"/>
+  <text class="wb" x="448" y="210">gates the service</text>
+  <circle cx="438" cy="242" r="2.6" fill="#ffffff"/>
+  <text class="wb" x="448" y="246">settles on chain</text>
+  <circle cx="438" cy="278" r="2.6" fill="#ffffff"/>
+  <text class="wb" x="448" y="282">keeps every record</text>
+  <path class="plane" d="M244 96H416" marker-end="url(#b)"/>
+  <text class="mono" x="258" y="88">METER_SUMMARY</text>
+  <path class="plane" d="M420 140H248" marker-end="url(#b)"/>
+  <text class="mono" x="258" y="132">METER_SUMMARY</text>
+  <path class="plane" d="M244 196H416" marker-end="url(#b)"/>
+  <text class="mono" x="258" y="188">COMMITMENT</text>
+  <path class="plane" d="M420 252H248" marker-end="url(#b)"/>
+  <text class="mono" x="258" y="244">LEG_SETTLED</text>
+  <text class="lab" x="258" y="296">payment lane:</text>
+  <text class="lab" x="258" y="312">signed envelopes over</text>
+  <text class="lab" x="258" y="328">a BRC-103 session</text>
+  <path class="line" d="M640 190H712" marker-end="url(#a)"/>
+  <path class="line" d="M676 190V75H712" marker-end="url(#a)"/>
+  <path class="line" d="M676 190V305H712" marker-end="url(#a)"/>
+  <rect class="box" x="716" y="40" width="220" height="70" rx="12"/>
+  <text class="h" x="732" y="68">Chain</text>
+  <text class="s" x="732" y="90">MCH settlement tokens</text>
+  <rect class="box" x="716" y="155" width="220" height="70" rx="12"/>
+  <text class="h" x="732" y="183">Funded-state feed</text>
+  <text class="s" x="732" y="205">GET /v1/funded, a file</text>
+  <rect class="box" x="716" y="270" width="220" height="70" rx="12"/>
+  <text class="h" x="732" y="298">Tee to the edge agent</text>
+  <text class="s" x="732" y="320">GET /v1/tee, signed records</text>
+  <text class="lab" x="24" y="386">In sovereign mode each station runs one payer half and one payee half: one for each direction of the link.</text>
+</svg>

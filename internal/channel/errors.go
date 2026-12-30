@@ -5,12 +5,12 @@ import (
 )
 
 // refusal is a commitment refusal with its reason code (the
-// COMMITMENT_RESULT reason, design 3.15).
+// COMMITMENT_RESULT reason).
 type refusal struct{ code string }
 
 func (r *refusal) Error() string { return "channel: refused: " + r.code }
 
-// Commitment refusals, in the order the payee checks them (design 3.4).
+// Commitment refusals, in the order the payee checks them.
 // Test with errors.Is; Reason gives the code.
 var (
 	ErrClosed       error = &refusal{"channel_closed"}
@@ -31,7 +31,7 @@ var (
 	ErrBelowFloor      error = &refusal{"below_floor"}
 	// ErrCloseNotFinal: a close over a summary older than the payee's
 	// latest reconciled one; the close pays the final settled floor, so the
-	// payer closes again over the latest period (R308). Not counted: the
+	// payer closes again over the latest period. Not counted: the
 	// two sides reconcile a period at slightly different moments.
 	ErrCloseNotFinal error = &refusal{"close_not_final"}
 	ErrAboveCap      error = &refusal{"above_prepay_cap"}
@@ -49,10 +49,10 @@ func Reason(err error) string {
 }
 
 // countable reports whether a refusal counts towards the ban budget.
-// leg_frozen is a race the payer cannot see coming (design 3.9 step 4),
+// leg_frozen is a race the payer cannot see coming,
 // leg_refund_window depends on the payee's view of the tip,
 // channel_closed and ban_budget_exhausted are states, and a missing
-// settlement key is the payee's own condition (design 3.12 R11).
+// settlement key is the payee's own condition.
 func countable(err error) bool {
 	switch {
 	case errors.Is(err, ErrLegFrozen), errors.Is(err, ErrLegRefundWindow), errors.Is(err, ErrClosed), errors.Is(err, ErrBanned), errors.Is(err, ErrKeyUnknown), errors.Is(err, ErrCloseNotFinal):

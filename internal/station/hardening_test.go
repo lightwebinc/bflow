@@ -97,7 +97,7 @@ func countEvents(st *Station, kind, substr string) int {
 // lane_seq, reaches Accept's exact-duplicate path. It must not move the
 // payer's lane window, take the station's connection or earn a reply; and a
 // re-wrap naming its real signer is refused before Accept. The honest payer
-// carries on funded. (Review finding: the duplicate short-circuit was read
+// carries on funded. (The trap: the duplicate short-circuit was once read
 // as "payer_sig verified".) On the plain lane: on BRC-103 the lane refuses
 // these envelopes first (TestSessionForgeryStopsAtLane).
 func TestForgedResendCannotHijackLane(t *testing.T) {
@@ -514,13 +514,12 @@ func (brokeWallet) Inputs(context.Context, uint64) ([]settle.WalletInput, *scrip
 	return nil, nil, errors.New("lab: wallet empty (injected)")
 }
 
-// TestExhaustedKeyWindowHoldsThenThrottles (design 3.12 R11, design decision
-// F8): an agent whose payee key window is exhausted (here the key holder
-// pushes no window after the first) cannot verify payment. It evaluates
-// nothing, not even its last verified best against its own growing meter,
-// so a drop contract is never dropped for it: the gate holds funded until
-// the control input reads stale, holds one credit window more, then
-// throttles, and stays throttled, never dropped.
+// TestExhaustedKeyWindowHoldsThenThrottles: an agent whose payee key window
+// is exhausted (here the key holder pushes no window after the first) cannot
+// verify payment. It evaluates nothing, not even its last verified best
+// against its own growing meter, so a drop contract is never dropped for it:
+// the gate holds funded until the control input reads stale, holds one credit
+// window more, then throttles, and stays throttled, never dropped.
 func TestExhaustedKeyWindowHoldsThenThrottles(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, func(c *contract.Contract) { c.Enforcement.LapseAction = contract.LapseDrop })

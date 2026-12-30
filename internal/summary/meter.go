@@ -13,8 +13,8 @@ import (
 	"github.com/lightwebinc/bflow/internal/leaf"
 )
 
-// MaxMeterLeaves bounds the leaves in one METER_SUMMARY (design 3.7: a PoC
-// bound, not frozen, so a full message fits the lane's 1 MiB frame with room
+// MaxMeterLeaves bounds the leaves in one METER_SUMMARY (a bound,
+// not frozen, so a full message fits the lane's 1 MiB frame with room
 // for the envelope). The largest leaf of the three schemas encodes in under
 // 700 bytes inside a summary (measured: flow5-v1 with a 128-character link
 // and full counters is 637), so MaxMeterLeaves of them stay under
@@ -47,10 +47,10 @@ type OffMark struct {
 // MeterLimits bounds a METER_SUMMARY body before and while it is parsed.
 var MeterLimits = canon.Limits{MaxBytes: MaxMeterBytes, MaxDepth: 4, MaxMembers: MaxMeterLeaves*20 + MaxOffMarks*3 + 256}
 
-// MeterSummary is the body of a METER_SUMMARY (design 3.7): one party's own
+// MeterSummary is the body of a METER_SUMMARY: one party's own
 // view of period seq, from its own meter. Leaves are carried as raw
 // canonical documents so one leaf the receiver cannot parse is a peer fault
-// on that leaf, never on the whole summary (design 3.1).
+// on that leaf, never on the whole summary.
 type MeterSummary struct {
 	ChannelID  string                    `json:"channel_id"`
 	Directions map[string]MeterDirection `json:"directions"`

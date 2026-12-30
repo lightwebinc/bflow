@@ -9,7 +9,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// TestFlappingLinkOverdue (R316): on a link that never stays up
+// TestFlappingLinkOverdue: on a link that never stays up
 // peerLagSlack, the payer finds the payee's summary overdue once the link
 // has been up that long in all since it fell due, not only at the
 // read-ahead bound.

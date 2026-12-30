@@ -6,191 +6,166 @@
 [![Go version](https://img.shields.io/github/go-mod/go-version/lightwebinc/bflow)](go.mod)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
+**Pay-Per-Flow: network service paid for as it flows.** bflow runs
+Pay-Per-Flow payment channels on BSV. Both sides meter the same service, the
+lower count is what gets paid, and every payment settles on chain with the
+usage it pays for.
+
 > [!WARNING]
-> **Experimental software: proof of concept.** bflow builds on [bstack](https://github.com/lightwebinc/bstack) and [BSV Layered Multicast](https://github.com/lightwebinc/bsv-multicast). It is published to be built on and improved. Interfaces, formats and behavior may change rapidly between releases; pin an exact version.
+> **Experimental software.** bflow builds on
+> [bstack](https://github.com/lightwebinc/bstack) and
+> [BSV Layered Multicast](https://github.com/lightwebinc/bsv-multicast). It is
+> published to be built on and improved. Interfaces, formats and behavior may
+> change rapidly between releases; pin an exact version.
 
-> [!NOTE]
-> **Restarted 2026-12-21.** After a deferral from 2026-10-10 this proof of concept is under active work again, as the channel of the BEEF over IP program. What it does not do yet is listed under Status. The seams it does not build are in [docs/seams.md](docs/seams.md).
+## Pay-Per-Flow
 
-bflow is a runnable proof of concept of **pay-per-flow**: bilateral payment
-channels that settle what two independent meters agreed. A payer and a payee
-agree a canonical-JSON contract, open a half-channel (a bare 2-of-2 funded
-after the payee counter-signs a timelocked refund), meter the service on both
-sides, reconcile on cumulatives (the lower value settles), and the payer
-signs cumulative commitments that the payee gates service on and settles
-on-chain with a spendable `MCH` commitment token: the payment output itself
-commits to an RFC 6962 Merkle root of the usage.
+Pay-Per-Flow pays for a flow of service while it flows: bytes delivered,
+packets carried, a link kept up. The two parties do not need to trust each
+other. The payer funds a channel. Both parties count the service with their
+own meters. Every period the payer signs a commitment to the running total.
+The payee serves only while the commitments keep up, and settles on chain
+when it chooses. Each settlement is a token that commits to the usage it
+pays for, so any period can be proven later.
 
 ![A payer and a payee meter the same service, agree on the lower count, and the payee settles on chain](docs/figures/pay-per-flow.svg)
 
-```text
-   bound mode: one channel, payer = consumer or publisher, payee = operator
+| What you get | How |
+| --- | --- |
+| No trust in the other side's meter | Both sides meter. The lower count settles. A gap beyond the agreed tolerance is flagged, and repeated flags raise a dispute record |
+| Payment keeps pace with delivery | The payer commits every period. A payee that stops delivering stops being paid within one credit window. A payer that falls behind is throttled or dropped, as the contract says |
+| The payee is always covered | The deposit is locked before service starts, and the payee can settle the latest commitment at any time |
+| The payer can always get its money back | The payee signs a timelocked refund before the deposit is sent. Unused credit comes back when the channel settles |
+| Settlements that prove the usage | Each payment commits to a Merkle root of the usage, so one period can be checked against a mined transaction |
+| A gate anyone can check | An edge agent follows every signed record with public keys only and reaches the same funded state as the payee |
 
-   bflow-payer ══ payment lane (signed envelopes, loopback) ══▶ bflow-payee
-     own meter ─▶ METER_SUMMARY ─────────────────────────────▶ own meter ─▶ reconcile (lower settles)
-     COMMITMENT (cumulative, signed) ────────────────────────▶ verify ─▶ gate ─▶ GET /v1/funded
-     SPV check ◀── LEG_SETTLED (txid) ◀──────────────────────── settle ─▶ chain (MCH token)
-                                                                  │
-                                            tee (GET /v1/tee): every record signed by payer or payee
-                                                                  ▼
-                                     bflow-agent: verify-only, no private key
-                                       own meter ─▶ own reconcile ─▶ own gate ─▶ GET /v1/funded
+The full protocol: [docs/protocol.md](docs/protocol.md).
 
-   sovereign mode: two identical stations, each the payer of the carriage it
-   receives and the payee of the carriage it sends
-```
+## How it works
 
-## Status and supported networks
+![A Pay-Per-Flow channel from contract to close](docs/figures/lifecycle.svg)
 
-By default bflow runs **on its own synthetic lab chain, over loopback**.
-Coins on the lab chain come from its faucet, which mints each in a lab
-faucet transaction (faucet and coinbase: only on the synthetic lab chain,
-for development and tests). The simulation and the unit tests always use it.
+1. **Contract.** The payer proposes a contract: the parties, what is
+   metered, a rate schedule pinned by its hash, the period and the credit
+   terms. The payee accepts it or counters.
+2. **Fund.** The payee signs the payer's timelocked refund. Then the payer
+   sends the deposit into a 2-of-2 output.
+3. **Meter and commit.** Each period both sides exchange signed meter
+   summaries, and the lower count settles. The payer signs a commitment to
+   the total owed.
+4. **Gate.** The payee checks each commitment and publishes the result on a
+   funded-state feed. A router or listener reads it and admits, throttles or
+   drops the flow.
+5. **Settle.** The payee settles on chain at a threshold, when a leg rolls
+   over, and at close. The payer checks each settlement by SPV.
+6. **Audit.** `bflow-audit` checks a channel's settlements against the chain
+   and the summaries both sides signed, with no key.
 
-The daemons can also run **on a real chain**, selected with
-`-header-source`: transactions go out through a broadcaster with the ARC
-interface, transactions and proofs are read from a chain view, every proof
-is checked by SPV against a header source (the host's own header daemon,
-or a service whose headers carry their work),
-and a BRC-100 wallet funds each leg within a budget you set
-([docs/architecture.md](docs/architecture.md#a-real-chain)). This path has
-been run end to end on a private test chain with real proof of work. It has
-not been run on mainnet or the public testnet, and several things a real
-deployment needs are still missing: prepaid coin that is left over stays at
-keys derived from the payer's and the payee's identity keys and is not
-swept back to a wallet, and the payee holds its own key. A channel settles
-without new coin only when the payer runs with `-reanchor`; otherwise every
-settlement funds a new leg. A re-anchor carries a risk a funded leg does
-not: a payee can hold up what it carries on, so it is off by default and
-capped ([docs/protocol.md](docs/protocol.md#what-a-re-anchor-puts-at-risk)).
-Use it with coin you can afford to leave behind.
+## Two modes
 
-In both cases the payment lane, the feed and the tee refuse an address that
-is not a loopback IP literal (`127.0.0.1`, `[::1]`).
+![Bound mode: one channel from a customer to the operator. Sovereign mode: two equal stations pay each other for carriage](docs/figures/modes.svg)
 
-bflow picks no prices: every rate, deposit, fee, cap and throttle in code,
-fixtures and the simulation is a labeled example. It proves the mechanism
-end to end in both modes and binds to the bgateway router and the 1BSV
-listener's usage record shape; the commercial seams it names and does not
-build (custody, the consumer wallet, value shaping, rating, pricing,
-admission, durable enforcement, disputes, operations, BRC-103 certificate
-policy) are in [docs/seams.md](docs/seams.md). A sovereign link settles by
-prepay or by net settlement, one net transaction per period
-([docs/protocol.md](docs/protocol.md#net-settlement-sovereign)). Net
-settlement runs in a `station.Host`, a station with many channels (one per
-neighbor, net-settle and prepay side by side, its loop running each net
-step), served by the `bflow-station` daemon (lab chain only), and in the
-simulation; `bflow-payer` and `bflow-payee` refuse a
-net-settle contract at start.
+| Mode | Who pays whom | For |
+| --- | --- | --- |
+| Bound | the consumer or publisher pays the operator, over one channel | a consumer edge paying for delivery, a publisher paying a gateway |
+| Sovereign | two equal stations on one link; each pays for the carriage it receives | interconnect, transit and peering between independent networks |
 
-## Install
-
-```sh
-go install github.com/lightwebinc/bflow/cmd/bflow-sim@latest
-go install github.com/lightwebinc/bflow/cmd/bflow-payee@latest
-go install github.com/lightwebinc/bflow/cmd/bflow-payer@latest
-go install github.com/lightwebinc/bflow/cmd/bflow-agent@latest
-```
-
-Release tarballs `bflow_<version>_<os>_<arch>.tar.gz` (linux and darwin,
-amd64 and arm64) are on [GitHub Releases](https://github.com/lightwebinc/bflow/releases)
-with a `SHA256SUMS` file; each holds every command plus `LICENSE`, `NOTICE`,
-`LICENSE-THIRD-PARTY` and `README.md`. The container image is
-`ghcr.io/lightwebinc/bflow:<version>`; its default command is `bflow-sim`
-([docs/configuration.md](docs/configuration.md#container-image)).
-
-From a checkout, `make build` puts every command in `bin/`.
-
-## Example
-
-The end-to-end simulation runs a bound channel, a refund channel, a channel
-that settles by cooperative re-anchor and a sovereign link in one process on
-the synthetic lab chain, checks 39 invariants and exits non-zero if any
-fails (about 10 seconds):
-
-```console
-$ bflow-sim
-bflow-sim: pay-per-flow proof of concept, end to end over loopback on a synthetic lab chain
-  signature backend go; state in /tmp/bflow-sim-1985454679; every rate, deposit, fee, cap and throttle is a LABELED EXAMPLE
-
-main channel ebbec36e9812c7b2 (bound mode, usage-v1, prepay; payer 02540319a515c4f9, payee 0289957849c4fe6d)
-  ...
-  paid 26498 sat in 4 on-chain settlements for a reconciled floor of 26498 sat; prepaid headroom left at close: 0 sat ...
-...
-RESULT: PASS (39 of 39 invariants held)
-```
-
-[docs/examples.md](docs/examples.md) runs the payee, payer and agent as
-separate processes, reads the funded-state feed, uses a rate schedule of
-your own, runs the bgateway seam test and the container, and settles a
-channel by cooperative re-anchor, claims it and audits it.
+How the pieces fit: [docs/architecture.md](docs/architecture.md).
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `bflow-sim` | the end-to-end simulation: a bound channel, a refund channel and a sovereign link and a re-anchored, claimed and audited channel in one process, 39 invariants checked |
-| `bflow-sim chain` | serves the synthetic lab chain and its faucet on loopback, for the daemons and other projects' tests (coinbase: only on the synthetic lab chain, for development and tests) |
-| `bflow-sim contract` | prints a labeled example contract proposal for `bflow-payer` |
-| `bflow-payee` | the payee: lane listener, one station per channel, the funded-state feed and the tee; holds the payee key (the claim and treasury stand-in). On the lab chain, or on a real chain with `-header-source` |
-| `bflow-station` | a station with many channels: one payee lane for every neighbor, a payer half per net-settle neighbor, the net settlement step of every link each period; `-config` names a JSON host file (key, lab chain, lane, state directory, neighbors). Lab chain only; meters through the meter seam |
-| `bflow-payer` | the payer: proposes, funds legs from the lab faucet or, on a real chain, from a BRC-100 wallet, meters, reconciles, commits, verifies settlements, refunds, closes; with `-reanchor` it settles by cooperative re-anchor, with no new coin per settlement |
-| `bflow-agent` | the verify-only edge agent: follows the tee with public keys only and serves its own feed; its header source is the lab chain's or a real chain's |
-| `bflow-claim` | claims a channel for the payee: completes and broadcasts the smallest commitment held on the open leg that covers the settled floor, with a credit refund of what it pays above the floor, from the payee's state file, and verifies it by SPV |
-| `bflow-sweep` | collects the settlement commitment tokens paid to a station (payee settlements, net payments) into its wallet, lab chain |
-| `bflow-rxmeter` | a channel-mode consumer's own receive counter: a relay in front of the receiver that serves what it counted on the usage tee wire `bflow-payer -meter usage-tee:` reads ([rxmeter/README.md](rxmeter/README.md)) |
-| `bflow-audit` | holds no key: checks a channel's settlements against the chain and the summaries both parties signed, and verifies single-leaf proofs against a mined usage root |
-| `bflow-lab` | not built: a placeholder that prints what replaces it and exits 2 (`bflow-sim`) |
+| `bflow-payee` | the payee: accepts channels, gates the service, settles, serves the funded-state feed and the tee |
+| `bflow-payer` | the payer: proposes, funds, meters, commits, checks settlements, refunds and closes |
+| `bflow-station` | one station with a channel per neighbor, for sovereign links; `bflow-station close` closes one link |
+| `bflow-agent` | the edge agent: checks every signed record with public keys only and serves its own feed |
+| `bflow-claim` | settles a channel for the payee from its state file |
+| `bflow-sweep` | collects the settlement tokens paid to a station into its wallet |
+| `bflow-audit` | checks a channel's settlements against the chain, and single-leaf usage proofs against a mined settlement; holds no key |
+| `bflow-rxmeter` | a consumer's own receive counter, run in front of its receiver ([rxmeter/README.md](rxmeter/README.md)) |
+| `bflow-sim` | runs whole channels end to end in one process and checks 39 invariants; `bflow-sim chain` runs a local test chain; `bflow-sim contract` writes an example contract |
 
-Every flag is in [docs/configuration.md](docs/configuration.md); those of `bflow-rxmeter` are in [rxmeter/README.md](rxmeter/README.md).
+The packages `core/canon` (canonical JSON), `core/keys` (key derivation and
+signing), `core/contract` and `rxmeter` can be imported.
 
-## Make targets
+## Status
 
-Modules come from the public Go module proxy. `make help` lists the targets.
-
-| Target | What |
+| Area | State |
 | --- | --- |
-| `build` | every command into `bin/`, `CGO_ENABLED=0` |
-| `vet`, `test`, `test-race` | `go vet` and `go test`, with the race detector for `test-race` |
-| `test-bdk` | the native libsecp256k1 signature backend (build tag `bdk`, cgo) |
-| `test-nocgo` | build and test with `CGO_ENABLED=0` (the pure-Go backend) |
-| `fuzz` | every Fuzz target for `FUZZTIME` each (default 30s) |
-| `golden` | rewrite the goldens; a diff is a protocol change |
-| `docker-build`, `docker-smoke` | build the image (tagged `bflow:<version>` and `bflow:dev`); run the simulation in it |
+| Local test chain | every command runs against a local test chain from `bflow-sim chain`, with coins from its faucet. The tests, the simulation and the quickstart use it |
+| Real chain | the payer, payee, agent, claim and audit run on a real chain with `-header-source`: a broadcaster with the ARC interface, SPV against a header source, and a BRC-100 wallet that funds each leg within a budget. Proven on a private test chain with real proof of work; not yet run on mainnet or the public testnet |
+| Not built yet | leftover coin at derived keys is not swept back to a wallet; the payee daemon holds its own key; `bflow-station` and net settlement run on the local test chain only |
+
+The payment lane, the feed and the tee listen on loopback only (`127.0.0.1`,
+`[::1]`). Settling by re-anchor saves a funding transaction per settlement
+but lets a payee hold up the coin it carries on, so it is off by default and
+capped ([the risk](docs/protocol.md#what-a-re-anchor-puts-at-risk)). On a real
+chain, start with coin you can afford to lose.
+
+bflow sets no prices: rates, deposits, fees and limits in its examples are
+examples. Custody, pricing, rating, admission, enforcement and operations are
+left to the operator: [docs/seams.md](docs/seams.md).
+
+## Quickstart
+
+```console
+$ go install github.com/lightwebinc/bflow/cmd/bflow-sim@latest
+$ bflow-sim
+bflow-sim: Pay-Per-Flow end to end on a local test chain
+  ...
+RESULT: PASS (39 of 39 invariants held)
+```
+
+The simulation runs a channel, a refund, a re-anchored channel with its
+claim and audit, and a sovereign link in a few seconds.
+[docs/quickstart.md](docs/quickstart.md) then runs the payee, payer and edge
+agent as separate processes.
+
+## Install
+
+| Form | Where |
+| --- | --- |
+| Binary | each [release](https://github.com/lightwebinc/bflow/releases): Linux and macOS, amd64 and arm64, every command, with `SHA256SUMS` and the licenses |
+| Image | `ghcr.io/lightwebinc/bflow:<version>`; it runs `bflow-sim` by default |
+| Go | `go install github.com/lightwebinc/bflow/cmd/<command>@latest` (Go 1.27) |
+| Source | `make build` puts every command in `bin/` |
+
+## What it runs with
+
+| Part | What |
+| --- | --- |
+| [go-sdk](https://github.com/bsv-blockchain/go-sdk) | transactions, scripts, BRC-103 sessions and SPV. Pinned to v1.7.11 exactly |
+| [bcommon](https://github.com/lightwebinc/bcommon) | Merkle roots, key derivation, and the real-chain clients: header source, broadcaster, chain view, BRC-100 wallet |
+| a header source | on a real chain: the host's own header daemon, or a service whose headers carry their proof of work |
+| a broadcaster | on a real chain: one with the ARC interface, such as BSV Broadcaster |
+| bgateway, a 1BSV listener | optional: they read the funded-state feed to admit, throttle or drop traffic |
 
 ## Documentation
 
-| Document | What |
+| Document | For |
 | --- | --- |
-| [Architecture](docs/architecture.md) | modes, stations, the lane, the channel lifecycle, metering and reconciliation, settlement, enforcement, the agent, the lab chain, a real chain, the package map, design decisions and open questions |
-| [Configuration](docs/configuration.md) | every flag of every command, the contract and rate-schedule formats, the container image |
-| [Examples](docs/examples.md) | runnable walkthroughs: the simulation, the daemons, the feed, a custom rate schedule, the bgateway seam test, the container, a channel on a real chain, re-anchor with claim and audit |
-| [Protocol](docs/protocol.md) | the pay-per-flow protocol as bflow builds it, and every place the proof of concept simplifies it |
-| [Seams](docs/seams.md) | the commercial seams (named, not built) and the integration seams (built) |
-| [rxmeter](rxmeter/README.md) | the consumer's receive counter: the relay, the library, its flags |
-| [Golden files](testdata/README.md) | the frozen fixtures |
+| [Quickstart](docs/quickstart.md) | the simulation, then a channel between separate processes |
+| [Protocol](docs/protocol.md) | Pay-Per-Flow as bflow builds it |
+| [Architecture](docs/architecture.md) | modes, stations, the channel lifecycle, running on a real chain, the packages |
+| [Configuration](docs/configuration.md) | every flag of every command, the contract and rate schedule formats |
+| [Examples](docs/examples.md) | walkthroughs: the feed, your own rates, the container, a real chain, re-anchor, claim and audit |
+| [Extension points](docs/seams.md) | what an operator adds, and how other systems connect |
+| [rxmeter](rxmeter/README.md) | the consumer's receive counter |
+| [Golden files](testdata/README.md) | the frozen test fixtures |
 
-## Dependencies
+## Develop
 
-bflow requires Go 1.27.2, [go-sdk](https://github.com/bsv-blockchain/go-sdk)
-v1.7.11 exactly, and [bcommon](https://github.com/lightwebinc/bcommon)
-v0.68.0 for the RFC 6962 roots (`commit`), the anyone-counterparty
-derivation (`pushdrop`), and everything the real-chain path talks to: the
-header source and its proof-of-work check (`headers`), the broadcaster
-(`publish`), the chain view (`nodeapi`), the wallet (`walletfund`,
-`jsonwallet`) and the checks on bytes a service answers (`guard`). Funding
-and settlement evidence is a payment, so it
-goes through go-sdk's `spv.Verify` itself, with its finality and coinbase
-maturity rules. Every externally
-supplied public key passes `keys.ParsePubKey` (length and prefix checks in
-front of bcommon's strict `guard.ParsePubKey`) before go-sdk sees it. The native signature backend
-is libsecp256k1 through go-sdk's `transaction/bdk`, compiled in only with
-`-tags bdk` and cgo. The `core/canon`, `core/keys` and `core/contract`
-packages are importable; everything under `internal/` is not.
+```sh
+make build        # every command into bin/
+make test         # go test ./...; test-race adds the race detector
+make test-bdk     # the native libsecp256k1 signature backend (cgo)
+make fuzz         # every fuzz target
+make golden       # rewrite the golden files: a diff is a protocol change
+make help         # every target
+```
 
-## License
-
-Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). The
-licenses of the modules the static binaries link are in
-[LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY); release tarballs carry all
-three, and the container image carries them under `/usr/share/doc/bflow/`.
+Report a vulnerability privately: [SECURITY.md](SECURITY.md). Contributing:
+[CONTRIBUTING.md](CONTRIBUTING.md). Licensed under the
+[Apache License 2.0](LICENSE); see [NOTICE](NOTICE), and
+[LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY) for the modules the binaries link.

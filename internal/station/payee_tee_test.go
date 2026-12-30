@@ -45,7 +45,7 @@ func (s stationTee) Tee(_ context.Context, _ string, since uint64) (*TeeResponse
 	return &resp, nil
 }
 
-// TestAgentReadsWholeHistory (R306): the payee's tee is complete, so an
+// TestAgentReadsWholeHistory: the payee's tee is complete, so an
 // agent started long after the channel began (here after leg 1 settled and
 // past both legs' refund lock times) reads it from record 1, judges each
 // commitment's refund window at the tip the payee judged it at, and ends
@@ -98,7 +98,7 @@ func TestAgentReadsWholeHistory(t *testing.T) {
 	}
 }
 
-// TestTeeLogRestore (R306): a payee's tee is its own file beside its state
+// TestTeeLogRestore: a payee's tee is its own file beside its state
 // and comes back whole across a restart, numbered on; a last line a crash
 // cut short, and a record flushed before a crash stopped the state write,
 // are cut back to the count the state names; a missing log refuses the

@@ -29,12 +29,12 @@ const NonceLen = 16
 // and verifies the same everywhere.
 const MaxLaneSeq = 1<<53 - 1
 
-// TypeMeterSummary is METER_SUMMARY (design 3.7): a party's own view of a
+// TypeMeterSummary is METER_SUMMARY: a party's own view of a
 // period, signed, exchanged both ways every period. Its body is a
 // summary.MeterSummary.
 const TypeMeterSummary = "METER_SUMMARY"
 
-// Types is every message type the lane carries (design 3.15). Names are not
+// Types is every message type the lane carries. Names are not
 // frozen: they give way to BRC-103 general messages.
 var Types = map[string]bool{
 	contract.TypePropose:         true,
@@ -114,7 +114,7 @@ func (e *Envelope) Encode() ([]byte, error) { return canon.Marshal(e) }
 // Channel is the envelope's channel id.
 func (e *Envelope) Channel() (keys.ChannelID, error) { return keys.ParseChannelID(e.ChannelID) }
 
-// SenderKey passes the sender through the strict key gate (design 3.13).
+// SenderKey passes the sender through the strict key gate.
 func (e *Envelope) SenderKey() (*ec.PublicKey, error) {
 	pub, err := keys.ParsePubKeyHex(e.Sender)
 	if err != nil {
@@ -190,8 +190,7 @@ func (e *Envelope) validate() error {
 
 // Signer signs lane envelopes as one identity. A keys.Deriver does it
 // directly (DeriverSigner); in bound mode a claim service's sign API is the
-// treasury seam that implements it for a payee that holds no key (design
-// 3.8).
+// treasury seam that implements it for a payee that holds no key.
 type Signer interface {
 	IdentityKey() *ec.PublicKey
 	SignLane(ch keys.ChannelID, unsigned []byte) ([]byte, error)

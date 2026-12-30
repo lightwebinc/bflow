@@ -54,7 +54,7 @@ func (r *rig) latePeriod(n, bytes uint64, lag time.Duration) {
 	r.step()
 }
 
-// R275: the payee's meter is fed through a site aggregator scraped every
+// the payee's meter is fed through a site aggregator scraped every
 // 15 s, so the edge's record for a period lands up to 15 s after its end.
 // Closed 2 s after the end, the payee's period misses it and every period
 // is flagged; with a settle delay the payee waits for the record.
@@ -104,7 +104,7 @@ func TestSettleDelayWaitsForTheRecord(t *testing.T) {
 		}
 	})
 
-	// R290: the payee's record for period n+1 lands before its record for
+	// the payee's record for period n+1 lands before its record for
 	// n. The n+1 reading reports past n's end, but it is not n's record, so
 	// it must not end the settle wait for n.
 	t.Run("next period does not end the wait", func(t *testing.T) {
@@ -213,14 +213,14 @@ func TestLostSummaryBelowReconciledHeals(t *testing.T) {
 	}
 }
 
-// R307 (R263, channel mode on the lab edge): the 1BSV listener in channel
-// mode ships each period's record at the next period's end (lagged mode),
-// so the edge's record for period n reaches the payee a whole period after
-// n ended, past any settle delay under the period. Without MeterLagPeriods
-// the payee closes n without it and books it into n+1: its period n holds
-// the edge's n-1, every steady period is flagged at 5,000 bp and a dispute
-// is raised every third period. With MeterLagPeriods 1 the payee waits for
-// n's own record and both sides agree on every period.
+// Lagged edge records (channel mode on the lab edge): the 1BSV listener in
+// channel mode ships each period's record at the next period's end (lagged
+// mode), so the edge's record for period n reaches the payee a whole period
+// after n ended, past any settle delay under the period. Without
+// MeterLagPeriods the payee closes n without it and books it into n+1: its
+// period n holds the edge's n-1, every steady period is flagged at 5,000 bp
+// and a dispute is raised every third period. With MeterLagPeriods 1 the
+// payee waits for n's own record and both sides agree on every period.
 //
 // The lagged payee's cumulative trails the payer's by one period's use, a
 // steady gap where the payer counted more: the reconciliation flags the
@@ -363,7 +363,7 @@ func TestMeterLagBound(t *testing.T) {
 // behindLocked with PeerLagPeriods: an own summary waiting for the payee's
 // is not behind until the payee's is due (the period's end plus the lag,
 // the grace and peerLagSlack), and is behind after that. Without the lag
-// it is behind at once (the hold before R307).
+// it is behind at once (the hold before the lag was counted).
 func TestBehindAccountsForPeerLag(t *testing.T) {
 	t.Parallel()
 	for _, lag := range []uint64{0, 1} {

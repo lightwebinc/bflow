@@ -30,7 +30,7 @@ import (
 // tracker), submission, Atomic BEEF of a known transaction, and, on the lab
 // chain only, mining on demand. labchain.Client implements it over loopback.
 //
-// This is the broadcast seam (DESIGN "Broadcast & proofs"; design section 7).
+// This is the broadcast seam (docs/protocol.md "Broadcast and proofs").
 // realchain.Chain implements it on a real chain: a broadcaster with the ARC
 // interface, a chain view and a header source. The operator's fabric-native
 // transaction ingress lane would attach here too. On a real chain Mine is
@@ -39,7 +39,7 @@ type Chain interface {
 	chaintracker.ChainTracker
 	Submit(ctx context.Context, raw []byte) (chainhash.Hash, error)
 	AtomicBEEF(ctx context.Context, txid chainhash.Hash) ([]byte, error)
-	// Mine mines n blocks. Coinbase: only on the synthetic lab chain
+	// Mine mines n blocks. Coinbase: only on the local test chain
 	// (development and tests).
 	Mine(ctx context.Context, n int) (uint32, error)
 }
@@ -47,13 +47,13 @@ type Chain interface {
 var _ Chain = (*labchain.Client)(nil)
 
 // Funder mints a lab UTXO to a key: the lab stand-in for a wallet that holds
-// coins. Coinbase: only on the synthetic lab chain (development and tests).
+// coins. Coinbase: only on the local test chain (development and tests).
 type Funder interface {
 	FundKey(ctx context.Context, pub *ec.PublicKey, sats uint64) (*transaction.Transaction, error)
 }
 
 // ChainFunder funds from an in-process lab chain. Coinbase: only on the
-// synthetic lab chain (development and tests).
+// local test chain (development and tests).
 type ChainFunder struct{ Chain *labchain.Chain }
 
 // FundKey implements Funder.
@@ -80,7 +80,7 @@ type faucetResp struct {
 // plus a faucet, POST /v1/faucet {"pubkey":<33-byte hex>,"sats":n} returning
 // {"tx":<raw hex>}: a mined lab coin to the key's P2PKH. The faucet mints a
 // lab faucet transaction (labchain.Chain.Fund). Faucet: only on the
-// synthetic lab chain (development and tests); bind it to loopback
+// local test chain (development and tests); bind it to loopback
 // (labchain.Listen).
 func LabChainHandler(c *labchain.Chain) http.Handler {
 	mux := http.NewServeMux()
@@ -118,7 +118,7 @@ func LabChainHandler(c *labchain.Chain) http.Handler {
 }
 
 // FaucetClient funds keys from a lab chain server's faucet over loopback.
-// Coinbase: only on the synthetic lab chain (development and tests).
+// Coinbase: only on the local test chain (development and tests).
 type FaucetClient struct {
 	base string
 	hc   *http.Client
@@ -169,9 +169,9 @@ func (f *FaucetClient) FundKey(ctx context.Context, pub *ec.PublicKey, sats uint
 	return transaction.NewTransactionFromBytes(raw)
 }
 
-// Wallet supplies a payer's funding inputs (design section 7: which UTXOs to
+// Wallet supplies a payer's funding inputs (which UTXOs to
 // spend, and the change policy, are the treasury's or the station wallet's
-// business; value shaping of deposits is a commercial seam). LabWallet is
+// business; value shaping of deposits is an extension point). LabWallet is
 // the lab chain's; realchain.Wallet has a BRC-100 wallet pay each leg.
 type Wallet interface {
 	Inputs(ctx context.Context, sats uint64) ([]settle.WalletInput, *script.Script, error)
@@ -205,7 +205,7 @@ type RecordedWallet interface {
 // LabWallet mints one lab coin per request to a fresh key of the payer's own
 // derivation (key id "bflow lab wallet <random>", counterparty anyone), and
 // sends funding change to another. Its coins come from a Funder.
-// Coinbase: only on the synthetic lab chain (development and tests).
+// Coinbase: only on the local test chain (development and tests).
 type LabWallet struct {
 	D keys.Deriver
 	F Funder

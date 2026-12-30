@@ -11,7 +11,7 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 )
 
-// Lane message types for the contract exchange (design 3.15; message names
+// Lane message types for the contract exchange (message names
 // are not frozen, they give way to BRC-103).
 const (
 	TypePropose = "CONTRACT_PROPOSE"
@@ -196,7 +196,7 @@ func DecodeReject(data []byte) (*RejectBody, error) {
 
 // SignAs signs a canonical lane envelope without its sig (the lane package
 // builds it) as d, which must be a party to c: a contract message is signed
-// by a party's identity under the lane triple of c's channel (design 3.8).
+// by a party's identity under the lane triple of c's channel.
 func SignAs(d keys.Deriver, c *Contract, unsigned []byte) ([]byte, error) {
 	if d == nil {
 		return nil, errors.New("contract: nil deriver")
@@ -236,7 +236,7 @@ func VerifyParty(c *Contract, sender string, unsigned, sig []byte) (Role, error)
 // CheckSegmentAppend checks that next is prev with exactly one segment
 // appended, and that the new segment starts no earlier than
 // reconciledThrough, the end of the latest reconciled period at acceptance
-// (design 3.2: usage before effective_from is never repriced). The period
+// (usage before effective_from is never repriced). The period
 // boundary rule is part of Validate.
 func CheckSegmentAppend(prev, next *Contract, reconciledThrough time.Time) error {
 	if err := prev.Validate(); err != nil {

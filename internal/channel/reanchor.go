@@ -16,9 +16,9 @@ import (
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
-// Cooperative re-anchor (DESIGN "Settlement and re-anchor"). A settlement
-// of leg k's commitment whose output 1 is leg k+1's 2-of-2, so the channel
-// continues on the coin it already holds:
+// Cooperative re-anchor (docs/protocol.md "Cooperative re-anchor"). A
+// settlement of leg k's commitment whose output 1 is leg k+1's 2-of-2, so the
+// channel continues on the coin it already holds:
 //
 //  1. the payer names the commitment (REANCHOR_PROPOSE); the payee signs
 //     the settlement first and returns its signature (REANCHOR_SIGNED).
@@ -150,7 +150,7 @@ func (p *Payer) ProposeReanchor() (*ReanchorPropose, error) {
 
 // ReanchorCumulative is what a re-anchor of the active leg would settle it
 // at now, or the one proposed on leg: the settled floor of the last
-// commitment's summary (R308, ReanchorCumulative). ok is false when there
+// commitment's summary (ReanchorCumulative). ok is false when there
 // is none to make.
 func (p *Payer) ReanchorCumulative(leg uint32) (cum uint64, ok bool) {
 	p.mu.Lock()
@@ -327,7 +327,7 @@ func (p *Payer) reanchorSettledLocked(ctx context.Context, l *payerLeg, m *LegSe
 			return fmt.Errorf("%w: %w", ErrSettlement, err)
 		}
 		// Its output 0 is the payee's commitment token: credit a roll
-		// carried may come back from it (R308).
+		// carried may come back from it.
 		p.tokens[m.Txid] = true
 		l.settled, l.baseAfter = true, l.re.cum
 		return nil
@@ -576,7 +576,7 @@ func (p *Payee) CompleteReanchor(m *ReanchorComplete) (*transaction.Transaction,
 // completed: the leg it would have created is dropped, and leg ends as
 // SettleLeg ends one, at its best commitment (the one the payee may already
 // have broadcast in the re-anchor's place), with refundSat of it returned to
-// the payer as credit it did not use (R308). The returned commitment is the
+// the payer as credit it did not use. The returned commitment is the
 // one to complete and broadcast: the payee's signature on the re-anchor is
 // out, so the leg cannot be used again.
 //

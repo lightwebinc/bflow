@@ -17,7 +17,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
-// Prepaid credit, payee side (R308). Commitments are the settled floor plus
+// Prepaid credit, payee side. Commitments are the settled floor plus
 // prepaid credit; settlement pays the settled floor and unused credit
 // returns to the payer:
 //
@@ -46,7 +46,7 @@ type credit struct {
 	inputs              int
 	in                  uint64 // what the tokens spent hold
 	// extra are earlier settlement tokens the refund spends besides the
-	// settlement's own: the credit a roll carried (R308).
+	// settlement's own: the credit a roll carried.
 	extra []settle.WalletInput
 	// wait: a token that may hold the credit could not be read (the chain
 	// view failed): the credit found is short of what may be returned, and
@@ -271,7 +271,7 @@ func (s *Station) pendingNothingLocked(leg uint32, reason string, c *credit) (p 
 }
 
 // ownSettle is a settlement the payee makes on its own, decided in full
-// before the channel core fixes the leg (R308): the commitment, the credit
+// before the channel core fixes the leg: the commitment, the credit
 // and its refund built, or the credit recorded as not sent. The core then
 // settles with exactly the refund the payer will be told of.
 type ownSettle struct {
@@ -323,8 +323,8 @@ func (s *Station) finishOwnLocked(ctx context.Context, leg uint32, o *ownSettle,
 		s.logLocked("settlement", "leg %d frozen with nothing to settle (%s)", leg, reason)
 		s.settledNothingLocked(pendingTx{Leg: leg, Reason: reason, LateSat: o.c.late})
 	case o.a == nil:
-		// The credit an earlier roll carried as the leg's base goes back
-		// (R308); LEG_SETTLED seq 0 names it once the chain has it.
+		// The credit an earlier roll carried as the leg's base goes back;
+		// LEG_SETTLED seq 0 names it once the chain has it.
 		s.logLocked("settlement", "leg %d frozen with nothing to settle (%s)", leg, reason)
 		s.publishDurableLocked(ctx, *o.p)
 	default:
@@ -418,7 +418,7 @@ func (s *Station) addCreditLocked(r CreditRec) {
 // carried as a base): returned in full, or used up (nothing above the
 // floor to return), or, for a re-anchor, carried in its output 1 to the
 // payer's next 2-of-2. Credit still owed on an earlier leg is reckoned
-// with it (R308), unless a return of it is on its way.
+// with it, unless a return of it is on its way.
 func (s *Station) reckonOwedLocked(leg uint32) {
 	for _, r := range s.snap.Credits {
 		if r.Leg == leg && r.OwedSat > 0 {
@@ -600,7 +600,7 @@ func (s *Station) refusedTokensLocked(ctx context.Context, refused *transaction.
 // closeCreditLocked is the credit the close returns: what the channel paid
 // in all (cum, the close's cumulative, out0 of it to the close token) above
 // the final settled floor, the close token excepted when the close is the
-// zero-owed one (R277). It spends the close token and, newest first, the
+// zero-owed one. It spends the close token and, newest first, the
 // earlier settlement tokens that carried credit forward, as many as it
 // needs. wait: a token could not be read, and the refund is not built yet;
 // with force it is built all the same, what it cannot carry owed.

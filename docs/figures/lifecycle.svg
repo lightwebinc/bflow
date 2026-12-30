@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 380" width="960" height="380" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif">
+  <title id="t">The life of a Pay-Per-Flow channel</title>
+  <desc id="d">A channel starts with a contract. The payee signs the payer's timelocked refund before the deposit is broadcast. Then each period both sides meter and the payer commits to the running total; the payee settles legs on chain at a threshold or when a leg rolls, and the close pays the settled floor and returns unused credit. If the payee disappears, the payer spends its refund after the timelock.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#9aa3b5"/>
+    </marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#5b93f5"/>
+    </marker>
+    <style>
+      .box { fill: #14171e; stroke: #4a5366; stroke-width: 1.5; }
+      .dash { fill: none; stroke: #4a5366; stroke-width: 1.5; stroke-dasharray: 6 5; }
+      .node { fill: #0b1426; stroke: #5b93f5; stroke-width: 1.5; }
+      .key { fill: #2f6fde; }
+      .h { font-size: 15px; font-weight: 650; fill: #eef1f7; }
+      .s { font-size: 12.5px; fill: #b4bccb; }
+      .w { font-size: 15px; font-weight: 650; fill: #ffffff; }
+      .wb { font-size: 12px; font-weight: 500; fill: #ffffff; }
+      .lab { font-size: 12px; fill: #b4bccb; }
+      .mono { font-size: 12px; fill: #eef1f7; font-family: 'JetBrains Mono', 'DejaVu Sans Mono', monospace; }
+      .num { font-size: 11px; fill: #8b93a5; font-family: 'JetBrains Mono', 'DejaVu Sans Mono', monospace; }
+      .mid { text-anchor: middle; }
+      .line { stroke: #9aa3b5; stroke-width: 1.6; fill: none; }
+      .plane { stroke: #5b93f5; stroke-width: 2.4; fill: none; }
+      .rule { stroke: #2a3140; stroke-width: 1.5; }
+    </style>
+  </defs>
+  <rect width="960" height="380" fill="#000000"/>
+  <rect class="box" x="24" y="110" width="136" height="110" rx="12"/>
+  <text class="h" x="40" y="138">1  Contract</text>
+  <text class="s" x="40" y="160">payer proposes,</text>
+  <text class="s" x="40" y="177">payee accepts</text>
+  <text class="s" x="40" y="194">or counters</text>
+  <path class="line" d="M160 165H176" marker-end="url(#a)"/>
+  <rect class="box" x="180" y="110" width="136" height="110" rx="12"/>
+  <text class="h" x="196" y="138">2  Refund</text>
+  <text class="s" x="196" y="160">payee signs a</text>
+  <text class="s" x="196" y="177">timelocked</text>
+  <text class="s" x="196" y="194">refund first</text>
+  <path class="line" d="M316 165H332" marker-end="url(#a)"/>
+  <rect class="box" x="336" y="110" width="136" height="110" rx="12"/>
+  <text class="h" x="352" y="138">3  Fund</text>
+  <text class="s" x="352" y="160">the deposit</text>
+  <text class="s" x="352" y="177">goes into a</text>
+  <text class="s" x="352" y="194">2-of-2 output</text>
+  <path class="line" d="M472 165H488" marker-end="url(#a)"/>
+  <rect class="key" x="492" y="110" width="136" height="110" rx="12"/>
+  <text class="w" x="508" y="138">4  Meter</text>
+  <text class="wb" x="508" y="160">both meter,</text>
+  <text class="wb" x="508" y="177">the payer</text>
+  <text class="wb" x="508" y="194">commits</text>
+  <path class="line" d="M628 165H644" marker-end="url(#a)"/>
+  <rect class="key" x="648" y="110" width="136" height="110" rx="12"/>
+  <text class="w" x="664" y="138">5  Settle</text>
+  <text class="wb" x="664" y="160">a token pays</text>
+  <text class="wb" x="664" y="177">the payee on</text>
+  <text class="wb" x="664" y="194">chain</text>
+  <path class="line" d="M784 165H800" marker-end="url(#a)"/>
+  <rect class="box" x="804" y="110" width="136" height="110" rx="12"/>
+  <text class="h" x="820" y="138">6  Close</text>
+  <text class="s" x="820" y="160">pays the floor,</text>
+  <text class="s" x="820" y="177">returns unused</text>
+  <text class="s" x="820" y="194">credit</text>
+  <path class="plane" d="M532 110C532 62 600 62 600 106" marker-end="url(#b)"/>
+  <text class="lab" x="566" y="58" text-anchor="middle">every period</text>
+  <path class="plane" d="M688 110C688 62 756 62 756 106" marker-end="url(#b)"/>
+  <text class="lab" x="722" y="58" text-anchor="middle">many legs</text>
+  <path class="line" d="M336 220V276" marker-end="url(#a)"/>
+  <rect class="box" x="180" y="280" width="420" height="72" rx="12"/>
+  <text class="h" x="196" y="308">The payee disappears</text>
+  <text class="s" x="196" y="330">after the timelock the payer spends its refund and leaves</text>
+  <text class="h" x="24" y="40">Pay-Per-Flow channel</text>
+</svg>

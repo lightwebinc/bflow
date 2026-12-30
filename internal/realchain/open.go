@@ -230,10 +230,10 @@ func (f *Flags) Check(fs *flag.FlagSet, submits, pays bool, labKey string) error
 		return nil
 	}
 	if set["chain"] {
-		return errors.New("-chain is the synthetic lab chain; give it or -header-source, not both")
+		return errors.New("-chain is a local test chain; give it or -header-source, not both")
 	}
 	if fl := fs.Lookup("lab-mine"); fl != nil && set["lab-mine"] && fl.Value.String() == "true" {
-		return errors.New("-lab-mine is for the synthetic lab chain; a real chain is not mined on demand")
+		return errors.New("-lab-mine is for a local test chain; a real chain is not mined on demand")
 	}
 	if labKey != "" && !f.Regtest {
 		return errors.New("-lab-key is a key anyone can derive; on a real chain it is allowed only with -regtest")

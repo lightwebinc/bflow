@@ -17,7 +17,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// Owed credit returned later (R308 re-review): announced only once mined to
+// Owed credit returned later: announced only once mined to
 // depth, the net moved then; repeat returns, each to its own key; any
 // inputs, a wallet funding what the tokens do not; a refused or evicted
 // return; credit reckoned by a later leg that used it.

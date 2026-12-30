@@ -16,7 +16,7 @@ import (
 // Two stations built from the same Seed see the same true traffic; ScaleBp
 // models one station's meter reading low (or high) by a fixed ratio, which
 // is what reconciliation's tolerance absorbs. The eBPF/XDP meter this
-// stands in for is lever 8.7, not built.
+// stands in for is not built.
 type Flow5SynthConfig struct {
 	Contract *contract.Contract
 	// Link is the subject (a link id in the contract's subjects).

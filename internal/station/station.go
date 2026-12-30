@@ -58,10 +58,9 @@ const (
 	StatusDead = "dead"
 )
 
-// Policy holds a station's PoC parameters. None is a commercial term: the
-// deposit, fees, headroom and roll margin are where a commercial
-// implementation's treasury, value shaping and pricing plug in (design
-// section 7); the defaults are labeled lab values.
+// Policy holds a station's parameters. None is a commercial term: the
+// deposit, fees, headroom and roll margin are where an operator's treasury,
+// value shaping and pricing plug in; the defaults are example values.
 type Policy struct {
 	// Payer: one leg's numbers (the DepositPolicy seam).
 	DepositSat, SettleFeeSat, RefundFeeSat, FundingFeeSat uint64
@@ -75,7 +74,7 @@ type Policy struct {
 	FirstLegWindow time.Duration
 	// InitialSpendSat: the payer's spend estimate before any period has been
 	// reconciled (sizes the opening, pure-headroom commitment). The default
-	// makes the opening headroom the whole prepay_cap_sat (R308): prepaid
+	// makes the opening headroom the whole prepay_cap_sat: prepaid
 	// credit costs the payer nothing it does not use (settlement pays the
 	// settled floor and unused credit returns), and a smaller opening
 	// throttles a consumer whose first period costs more than it.
@@ -86,7 +85,7 @@ type Policy struct {
 	HeadroomPeriods uint64
 
 	// Reanchor: the payer answers the payee's SETTLE_INTENT with a
-	// cooperative re-anchor (DESIGN "Settlement and re-anchor"): the
+	// cooperative re-anchor (docs/protocol.md "Cooperative re-anchor"): the
 	// settlement carries the rest of the deposit into the next leg, and no
 	// funding transaction is sent. Off, or when a re-anchor cannot be made
 	// or is given up, the next leg is funded with new coin.
@@ -116,7 +115,7 @@ type Policy struct {
 	RefuseReanchor bool
 	// CreditFeePerKB: the fee rate of a credit refund, the unused prepaid
 	// credit a payee returns to the payer when it settles a leg itself or
-	// the channel closes (R308), in sat per 1000 bytes (default
+	// the channel closes, in sat per 1000 bytes (default
 	// DefaultCreditFeePerKB, at most channel.MaxCreditFeePerKB). The payee
 	// pays it from its own share where that covers it.
 	CreditFeePerKB  uint64
@@ -157,7 +156,7 @@ type Policy struct {
 	// MeterLagPeriods is how many whole periods after its end the meter's
 	// source ships a period's record: the 1BSV listener in channel mode
 	// (aligned and stamped, "lagged") shipped each period's record at the
-	// next period's end, so 1 (R307). Listeners with -meter-grace ship it
+	// next period's end, so 1. Listeners with -meter-grace ship it
 	// at the period's end plus that grace; 1 stays safe, as the wait ends
 	// once the record is in (Reached). A period waits this many periods plus
 	// SettleDelay for its own record; with the record in, it closes at its
@@ -178,7 +177,7 @@ type Policy struct {
 	// summary is due that much later too (peerDueLocked).
 	PeerSettleDelay time.Duration
 	// AwaitPayeeOff (payer only) applies the payee's off marks (its
-	// summaries' off_channel, R312): this side's own counter cannot tell a
+	// summaries' off_channel): this side's own counter cannot tell a
 	// period the edge served off the channel. Each period's close waits for
 	// the payee's summary of it until that is overdue (payeeOverdueLocked),
 	// and first takes back, per key, what this side counted for a marked
@@ -288,8 +287,8 @@ type Config struct {
 	Schedules map[string]*summary.Schedule
 	Chain     Chain
 	// Wallet: a payer's leg funding; a payee's coin for an owed credit
-	// return the channel's own tokens and credit change do not cover
-	// (R308). Optional for a payee: without one such a return waits.
+	// return the channel's own tokens and credit change do not cover.
+	// Optional for a payee: without one such a return waits.
 	Wallet Wallet
 	// NewWallet, when set and Wallet is not, gives each station of a
 	// server its own wallet (a RecordedWallet keeps its record in that
@@ -337,7 +336,7 @@ type Config struct {
 // Station is one side of one channel: a payer (consumer, publisher, or a
 // sovereign station paying for the direction it receives) or a payee
 // (operator, router, or the station paid). Safe for concurrent use: one lock
-// per channel (design 1.4).
+// per channel.
 type Station struct {
 	mu   sync.Mutex
 	cfg  Config
@@ -373,7 +372,7 @@ type Station struct {
 	attachedAt time.Time
 	// linkUp is the link's up-time summed over its connections, as sampled
 	// by linkUpLocked at upAt; dueN is the period whose payee summary was
-	// last found due and dueUp linkUp then (payeeOverdueLocked, R316).
+	// last found due and dueUp linkUp then (payeeOverdueLocked).
 	linkUp time.Duration
 	upAt   time.Time
 	dueN   uint64
@@ -394,7 +393,7 @@ type Station struct {
 
 	replaying bool
 	replayAt  time.Time
-	// tee: a payee's complete tee (R306), the verify-only agent's input.
+	// tee: a payee's complete tee, the verify-only agent's input.
 	tee *teeLog
 
 	sent, handled uint64
@@ -852,7 +851,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 			}
 		}()
 	}
-	// Late owed returns (R308) widen what a commitment may carry above the
+	// Late owed returns widen what a commitment may carry above the
 	// floor; the total only grows, so the last one admits every commitment
 	// the journal holds.
 	if s.payer != nil {
@@ -1432,7 +1431,7 @@ const MaxMeterLagPeriods = meter.DefaultMaxAhead - 1
 // closeDelayLocked is how long after its end period n closes: Grace once
 // the meter holds a reading of period n itself ending at n's end, else the
 // larger of Grace and MeterLagPeriods periods plus SettleDelay. A reading
-// of a later period does not end the wait for n (R290).
+// of a later period does not end the wait for n.
 func (s *Station) closeDelayLocked(n uint64) time.Duration {
 	g := s.cfg.Policy.Grace
 	wait := time.Duration(s.cfg.Policy.MeterLagPeriods)*s.c.Period() + s.cfg.Policy.SettleDelay
@@ -1487,7 +1486,7 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		s.journal(op{K: opMeterClose, N: n, Adj: adj, Marks: marks})
 		if s.role == contract.RolePayee {
 			// expected_period_spend: owed at each period's end, from this
-			// side's own meter (design 3.14).
+			// side's own meter.
 			if owed, err := s.owedLocked(); err == nil {
 				s.snap.Spend.Observe(owed)
 			}
@@ -1589,7 +1588,7 @@ const payerMaxAhead = summary.OffWindow
 //
 // On a link that flaps faster than peerLagSlack no one connection lasts
 // that long: the summary is then overdue once the link has been up that
-// long in all since it fell due (R316), so the close does not wait for the
+// long in all since it fell due, so the close does not wait for the
 // read-ahead bound.
 func (s *Station) payeeOverdueLocked(n uint64) bool {
 	if cur, ok := summary.PeriodOf(s.c, s.now()); ok && cur+1 >= n+payerMaxAhead {
@@ -2187,8 +2186,8 @@ func (s *Station) commitSummaryLocked(sm *summary.Summary, seq uint32) (channel.
 }
 
 // latestLocked is the summary the next commitment re-issues: the latest
-// reconciled summary, or the empty opening summary before any period (design
-// 3.4), and its period (0 for the empty one).
+// reconciled summary, or the empty opening summary before any period, and its
+// period (0 for the empty one).
 func (s *Station) latestLocked() (*summary.Summary, uint64) {
 	if lat := s.rec.Latest(); lat != nil {
 		return lat, s.rec.Last()
@@ -2197,8 +2196,8 @@ func (s *Station) latestLocked() (*summary.Summary, uint64) {
 }
 
 // owedLocked is owed(c): the payee's rating of its own meter, the period in
-// progress included (design 3.14). PoC: across a segment boundary the base
-// is the latest reconciled summary's.
+// progress included. Across a segment boundary bflow takes the base from
+// the latest reconciled summary.
 func (s *Station) owedLocked() (uint64, error) { return s.owedOfLocked(s.m.Units()) }
 
 // owedOfLocked rates cumulative units of the payee's own meter.
@@ -2447,10 +2446,10 @@ type Info struct {
 	ActiveLeg   uint32
 	Legs        []LegView
 	Settlements []Settlement
-	// Credits are the credit refunds of the channel (R308): unused prepaid
+	// Credits are the credit refunds of the channel: unused prepaid
 	// credit returned to the payer, or recorded as not sent.
 	Credits []CreditRec `json:"credits,omitempty"`
-	// OwedReturns: payee, later returns of credit still owed (R308).
+	// OwedReturns: payee, later returns of credit still owed.
 	OwedReturns   []OwedReturn `json:"owed_returns,omitempty"`
 	Pending       bool         // a payer commitment awaits its result, a leg awaits funding, or a settlement awaits depth
 	Closed        bool
@@ -2466,7 +2465,7 @@ type Info struct {
 	Reanchor string
 	Floor    uint64
 	Owed     uint64
-	// LateSat: late owed returns, settled on top of the floor (R308).
+	// LateSat: late owed returns, settled on top of the floor.
 	LateSat uint64
 	LastErr string
 	// SaveFailing: the last save of the state file failed; the station
@@ -2586,7 +2585,7 @@ type LeafProof struct {
 	Root  [32]byte
 }
 
-// Prove builds a single-leaf disclosure proof (design 3.5) of one leaf of dir
+// Prove builds a single-leaf disclosure proof of one leaf of dir
 // in reconciled period n, from this station's reconciled tree, preferring a
 // per-class leaf (it discloses one class of one subject). The proof verifies
 // against the usage root of any commitment that hashed period n's summary,

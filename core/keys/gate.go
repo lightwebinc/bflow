@@ -1,6 +1,6 @@
 // Package keys holds bflow's key rules: the strict public-key gate every
-// externally supplied key passes before go-sdk sees it (design 3.13), the
-// BRC-42/43 derivation triples and key ids (design 3.8), the Deriver seam a
+// externally supplied key passes before go-sdk sees it, the
+// BRC-42/43 derivation triples and key ids, the Deriver seam a
 // treasury or a BRC-100 wallet fills, lane and descriptor signatures, strict
 // signature parsing, and deterministic lab keys.
 package keys
@@ -25,7 +25,7 @@ var (
 	ErrKeyInvalid = errors.New("keys: public key is not a valid secp256k1 point in its one encoding")
 )
 
-// ParsePubKey is the strict gate (design 3.13). A key is accepted only if
+// ParsePubKey is the strict gate. A key is accepted only if
 //
 //  1. it is exactly 33 bytes;
 //  2. its prefix is 0x02 or 0x03;

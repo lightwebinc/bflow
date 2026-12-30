@@ -105,7 +105,7 @@ func TestReanchorChannel(t *testing.T) {
 	if want := pi.Legs[0].DepositSat - 300 - qi.Settlements[0].Out0Sat; l2.DepositSat != want {
 		t.Fatalf("leg 2 holds %d, want %d", l2.DepositSat, want)
 	}
-	// R308: the re-anchor pays the settled floor, not the best; the unused
+	// the re-anchor pays the settled floor, not the best; the unused
 	// credit stays in leg 2's 2-of-2 and the payer's commitments go on
 	// above it.
 	if st := qi.Settlements[0]; st.Cumulative > qi.Floor || st.Cumulative >= pi.BestCum || pi.BestCum <= l2.Base || len(qi.Credits) != 0 {
@@ -239,7 +239,7 @@ func TestReanchorSilentPeer(t *testing.T) {
 			l2 := pi.Legs[1]
 			// The leg was settled by the payee on its own (the re-anchor
 			// given up): the credit above the floor went back, and leg 2
-			// starts from what the payee kept (R308).
+			// starts from what the payee kept.
 			if l2.ReanchorOf != 0 || l2.Base != qi.Settlements[0].Cumulative-returnedOn(qi, 1) || pi.BestCum != qi.BestCum || qi.Gate.Action != "funded" {
 				t.Fatalf("after the fallback: leg 2 %+v, payer best %d, payee best %d, gate %+v", l2, pi.BestCum, qi.BestCum, qi.Gate)
 			}
@@ -379,7 +379,7 @@ func TestReanchorOnlyWhenAsked(t *testing.T) {
 	})
 	t.Run("late owed returns", func(t *testing.T) {
 		// A re-anchor settles at the floor alone; with late owed returns
-		// outstanding (R308) the payee signs none: the leg rolls.
+		// outstanding the payee signs none: the leg rolls.
 		r, w := reRig(t)
 		r.start()
 		q := r.payee()

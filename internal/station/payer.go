@@ -108,7 +108,7 @@ func (s *Station) Connect(ctx context.Context, addr string) (*Link, error) {
 }
 
 // Close asks the payee to close the channel and signs the close commitment
-// (seq 0xFFFFFFFF, design 3.11) over the final reconciled summary.
+// (seq 0xFFFFFFFF) over the final reconciled summary.
 func (s *Station) Close(ctx context.Context, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -161,7 +161,7 @@ func (s *Station) refundLocked(ctx context.Context, leg uint32) (chainhash.Hash,
 // (mode, schema, directions, subjects) must be the proposal's, and every
 // rate schedule it pins must be held. Beyond that a counter that changes
 // pricing, segments or enforcement terms is refused unless
-// Policy.AcceptCounter accepts it: the PoC never takes a commercial term it
+// Policy.AcceptCounter accepts it: bflow never takes a commercial term it
 // did not propose on its own.
 func (s *Station) counterRefusal(c *contract.Contract) string {
 	p := s.c
@@ -280,7 +280,7 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 			return
 		}
 		if err := s.payer.HandleOpenAck(a); err != nil {
-			// Once per leg: an ack of an open since replaced (R318), delayed
+			// Once per leg: an ack of an open since replaced, delayed
 			// on the way, no longer verifies.
 			s.logOnceLocked(fmt.Sprintf("open ack %d", a.Leg), "error", "open ack leg %d: %v", a.Leg, err)
 			return
@@ -361,7 +361,7 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 	}
 }
 
-// openLegLocked opens the next funding leg (design 3.3): a refund lock time
+// openLegLocked opens the next funding leg: a refund lock time
 // RefundBlocks above the tip, the wallet's coin, CHANNEL_OPEN. The funding
 // transaction is held until the payee's refund signature verifies.
 //
@@ -472,12 +472,12 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 const reopenSlack = 3
 
 // reopenStaleLocked replaces the open leg whose CHANNEL_OPEN is still
-// unacknowledged once the payee would refuse it (R318): its refund lock
+// unacknowledged once the payee would refuse it: its refund lock
 // time is less than the payee's MinRefundBlocks above the tip (this
 // policy's, or the payee core's default for the channel), after the payer
 // was away, or the payee unreachable, that long. The leg could never be
 // funded and no other leg opens beside it. Not sooner: a payee holds an
-// open back on purpose (an owed credit return not yet announced, R308)
+// open back on purpose (an owed credit return not yet announced)
 // until just that point, then counter-signs it; replacing it earlier would
 // start that wait again. Nothing of the
 // leg is on chain (its funding is held until the payee's refund signature
@@ -505,7 +505,7 @@ func (s *Station) reopenStaleLocked(ctx context.Context, h uint32) {
 	}
 	if uint64(p.RefundBlocks) < 2*uint64(minRefund)+reopenSlack {
 		// The payee takes a replacement only with twice its minimum refund
-		// window of room, at its own tip, which may be ahead (R318).
+		// window of room, at its own tip, which may be ahead.
 		s.logOnceLocked("reopen", "error", "leg %d: the open is stale, and a replacement needs RefundBlocks of at least %d (twice the payee's minimum refund window plus %d); it is %d", li.Index, 2*uint64(minRefund)+reopenSlack, reopenSlack, p.RefundBlocks)
 		return
 	}
@@ -699,8 +699,8 @@ func (s *Station) resendFundedLocked() {
 	}
 }
 
-// onLegSettledLocked verifies a settlement with SPV to depth (design 3.9
-// step 5) and moves commitments to the next leg.
+// onLegSettledLocked verifies a settlement with SPV to depth and moves
+// commitments to the next leg.
 func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	m, err := channel.DecodeLegSettled(body)
 	if err != nil {
@@ -729,7 +729,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		}
 	}
 	if m.RefundSat != 0 {
-		// The credit the payee returns with the settlement (R308): the leg
+		// The credit the payee returns with the settlement: the leg
 		// is settled at what the payee kept, once the refund is on chain.
 		if refundBEEF, err = s.cfg.Chain.AtomicBEEF(ctx, m.RefundTxid); err != nil {
 			keep()
@@ -796,8 +796,8 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		cum = signed
 	}
 	if reason == "reanchor" {
-		// The re-anchor paid the settled floor of the commitment's summary
-		// (R308); the credit above it rode on in the next leg.
+		// The re-anchor paid the settled floor of the commitment's summary;
+		// the credit above it rode on in the next leg.
 		cum = reCum
 	}
 	gross := cum
@@ -854,7 +854,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 // creditCheckLocked compares what the payee kept of the leg m settles
 // (gross, what the leg paid in all over base, less the refund m names) with
 // what the payer expects it to keep: its own settled floor, the close token
-// with it at a zero-owed close (R308). A payee that kept more, beyond dust
+// with it at a zero-owed close. A payee that kept more, beyond dust
 // and the refund's fee at the highest rate, returned less credit than it
 // owed: the shortfall is logged (credit_short), counted in results and
 // recorded in credits with OwedSat, the payer's evidence for a dispute.
@@ -864,7 +864,7 @@ func (s *Station) creditCheckLocked(m *channel.LegSettled, gross, base uint64, r
 	if err != nil {
 		return
 	}
-	// Late owed returns (R308) are settled on top of the floor: the payer
+	// Late owed returns are settled on top of the floor: the payer
 	// has them back already.
 	expect := floor + s.snap.LateSat
 	if m.Seq == settle.SeqClose && channel.ZeroOwedClose(settle.SeqClose, gross, base, expect) {
@@ -1009,8 +1009,8 @@ func (s *Station) unpendSettledLocked(leg uint32) {
 }
 
 // commitLocked signs the next commitment when it would raise the best: the
-// rated reconciled floor plus the late owed returns it verified (R308,
-// Snap.LateSat) plus headroom (the HeadroomPolicy seam, design 3.4:
+// rated reconciled floor plus the late owed returns it verified
+// (Snap.LateSat) plus headroom (the HeadroomPolicy seam:
 // HeadroomPeriods periods of recent spend plus the tolerance on the floor,
 // within prepay_cap_sat), clamped to what the active leg holds. It opens the
 // next leg early when the active one is near its deposit (the DepositPolicy
@@ -1056,7 +1056,7 @@ func (s *Station) commitLocked(ctx context.Context, why string) {
 	head := satMul(s.cfg.Policy.HeadroomPeriods, spend)
 	head = satAdd(head, satMul(floor, s.c.Settlement.ReconciliationToleranceBp)/10_000)
 	head = min(head, s.c.Settlement.PrepayCapSat)
-	// Late owed returns (R308) are settled on top of the floor: the
+	// Late owed returns are settled on top of the floor: the
 	// commitments target floor + late total + headroom, so the payee's own
 	// settlement finds one at or above floor + late.
 	want := satAdd(satAdd(floor, s.snap.LateSat), head)
@@ -1111,10 +1111,10 @@ func (s *Station) recordSignedLocked(seq uint32, cum, period uint64) {
 }
 
 // closeLocked sends CLOSE and the close commitment, output 0 to the payee's
-// derived "<channel_id> close" key (design decision F9). It pays what was
-// used (R308): its cumulative is the final reconciled summary's settled
+// derived "<channel_id> close" key. It pays what was
+// used: its cumulative is the final reconciled summary's settled
 // floor, or the leg's base plus the close token when nothing is owed above
-// the base (R277), never the best signed, whose headroom is prepaid credit
+// the base, never the best signed, whose headroom is prepaid credit
 // (channel.SettledCumulative). A payee that has reconciled a later period
 // refuses it (close_not_final); the payer then closes again over that
 // period (closeAgainLocked).
@@ -1138,7 +1138,7 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	if err != nil {
 		return err
 	}
-	// Late owed returns (R308) are paid on top of the floor: the payer has
+	// Late owed returns are paid on top of the floor: the payer has
 	// them back already, and the cumulative still counts them.
 	cum, ok := channel.SettledCumulative(li.Base, floor+s.snap.LateSat)
 	if !ok {
@@ -1146,7 +1146,7 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	}
 	// Nothing owed above the leg's base: the close still settles
 	// cooperatively, paying the payee the minimal commitment token and the
-	// payer the rest less the settle fee (R277).
+	// payer the rest less the settle fee.
 	zero := channel.ZeroOwedClose(settle.SeqClose, cum, li.Base, floor+s.snap.LateSat)
 	if b, err := (&channel.Close{Reason: reason}).Encode(); err == nil {
 		_ = s.sendLocked(channel.TypeClose, b)
@@ -1178,7 +1178,7 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 // closeAgainLocked signs the close again over the latest reconciled period
 // when the payee refused the one signed (close_not_final) and a later period
 // has reconciled since, or this side has verified a late owed return since
-// (R308: the close then pays the floor plus a larger late total).
+// (the close then pays the floor plus a larger late total).
 func (s *Station) closeAgainLocked(ctx context.Context) {
 	if s.snap.Closing == "" || s.snap.Closed || len(s.snap.Pending) > 0 || (s.rec.Last() <= s.snap.ClosePeriod && s.snap.LateSat <= s.snap.CloseLateSat) {
 		return
@@ -1199,8 +1199,8 @@ func (s *Station) closeAgainLocked(ctx context.Context) {
 // not: its deposit may be in the 2-of-2. A refund the chain does not take
 // (the funding never got there, say) is tried again at each step.
 //
-// A leg the payee settled with nothing on it (LEG_SETTLED seq 0, R308: it
-// held no commitment, and any credit an earlier roll carried came back in a
+// A leg the payee settled with nothing on it (LEG_SETTLED seq 0: it held
+// no commitment, and any credit an earlier roll carried came back in a
 // credit refund) still holds its whole deposit in the 2-of-2: it is taken
 // back too, the leg staying "settled" with the refund's txid.
 func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {

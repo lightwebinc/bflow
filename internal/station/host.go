@@ -14,18 +14,17 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 )
 
-// A Host is a station with many channels, one neighbor each (providers
-// design build item 1): one payee Server holds every channel a neighbor
-// pays this station on, the station's own payer halves pay its neighbors,
-// and the host's step runs, per neighbor, the sovereign net settlement step
-// of each net-settle link. Each channel keeps its own lock, state file,
-// gate and ledger; a neighbor's failure, refusal or lapse touches only that
-// neighbor's channels (the feed is by payer, and each neighbor pays with
-// its own key).
+// A Host is a station with many channels, one neighbor each: one payee Server
+// holds every channel a neighbor pays this station on, the station's own
+// payer halves pay its neighbors, and the host's step runs, per neighbor, the
+// sovereign net settlement step of each net-settle link. Each channel keeps
+// its own lock, state file, gate and ledger; a neighbor's failure, refusal or
+// lapse touches only that neighbor's channels (the feed is by payer, and each
+// neighbor pays with its own key).
 //
-// The relation sets a channel's terms, not its format (providers design
-// P7): net-settle by default, rates by relation (the schedule a neighbor's
-// contracts must pin), prepay for a customer with no standing.
+// The relation sets a channel's terms, not its format: net-settle by default,
+// rates by relation (the schedule a neighbor's contracts must pin), prepay
+// for a customer with no standing.
 
 // Relations on a link, named as in RFC 9234.
 const (
@@ -39,8 +38,8 @@ type Neighbor struct {
 	Name     string
 	Key      *ec.PublicKey // the neighbor's identity key
 	Relation string        // RelationCustomer, RelationProvider or RelationPeer
-	// Standing: a customer with standing net-settles; one without prepays
-	// (P7). Providers and peers always net-settle.
+	// Standing: a customer with standing net-settles; one without prepays.
+	// Providers and peers always net-settle.
 	Standing bool
 	// ScheduleRef, when set, is the rate schedule every contract the
 	// neighbor proposes to this station must pin, segments included (rates
@@ -48,7 +47,7 @@ type Neighbor struct {
 	ScheduleRef string
 }
 
-// Discipline is the neighbor's channel discipline under P7.
+// Discipline is the neighbor's channel discipline under its relation.
 func (n Neighbor) Discipline() string {
 	if n.Relation == RelationCustomer && !n.Standing {
 		return contract.DisciplinePrepay

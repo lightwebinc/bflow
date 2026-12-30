@@ -370,7 +370,7 @@ func TestClaim(t *testing.T) {
 	}
 	st := *cl.Settlement
 	// A claim is the payee's own settlement: the smallest commitment at or
-	// above the settled floor, the credit above the floor returned (R308).
+	// above the settled floor, the credit above the floor returned.
 	qa := q.Info()
 	if st.Reason != "claim" || st.Cumulative > qi.BestCum || st.Seq > qi.BestSeq || st.Out0Sat != st.Cumulative || st.Cumulative < qa.Floor {
 		t.Fatalf("settlement %+v, best %d seq %d, floor %d", st, qi.BestCum, qi.BestSeq, qa.Floor)

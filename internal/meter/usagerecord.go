@@ -53,8 +53,8 @@ type UsageWire struct {
 	// consumer's cumulative over its records stamped with ChannelID in this
 	// Epoch. The lifetime *_total fields also run over periods off the
 	// channel; the usage tee bills from these instead and refuses a record
-	// of its channel without them (the listener's first release after
-	// v0.50.0, and rxmeter). Absent on an unstamped record.
+	// of its channel without them (the listener from
+	// v0.51.1, and rxmeter). Absent on an unstamped record.
 	ChannelBytesTotal          *uint64 `json:"channel_bytes_total,omitempty"`
 	ChannelPacketsTotal        *uint64 `json:"channel_packets_total,omitempty"`
 	ChannelTxsTotal            *uint64 `json:"channel_txs_total,omitempty"`
@@ -84,7 +84,7 @@ type ClassVolume struct {
 // PullResponse is the usage aggregator's GET /v1/usage response shape
 // ({usage, cursor, generation}). bflow
 // reads it only from recorded files: a live read moves the journal's served
-// mark (design 5.2).
+// mark.
 type PullResponse struct {
 	Usage      []UsageWire `json:"usage"`
 	Cursor     uint64      `json:"cursor"`
@@ -216,7 +216,7 @@ func parseWireTime(s string) (time.Time, error) {
 	return time.Parse(time.RFC3339, s)
 }
 
-// Map turns one record into a Reading (design 5.2): egress per class
+// Map turns one record into a Reading: egress per class
 // (delta-only samples, the listener carries no per-class cumulative), egress
 // class "all" from the aggregate lifetime cumulatives, and ingress as class
 // "all" when the contract meters ingress. ok is false for a record whose

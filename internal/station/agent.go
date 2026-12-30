@@ -33,7 +33,7 @@ import (
 
 // ErrTeeGap: the payee's tee lacks records this agent has not read, or no
 // longer holds records it has (its log was lost or replaced). The tee is
-// complete by design (R306), so this is a fault on the payee's host, not a
+// complete by design, so this is a fault on the payee's host, not a
 // state of the channel: the agent verifies nothing further, binds nothing it
 // had not bound, and its gate, if it has one, holds (stale, then throttled;
 // never funded, never dropped) until the agent is restarted against a whole
@@ -128,18 +128,18 @@ type AgentConfig struct {
 	StepInterval time.Duration
 	// Tracker is the agent's header source (the BRC-135 header lane in
 	// bound mode); its tip keeps the verify-only payee's refund window
-	// current. Optional in the PoC.
+	// current. Optional.
 	Tracker chaintracker.ChainTracker
 	Now     func() time.Time
 	Log     func(e Event)
 }
 
-// Agent is bound mode's verify-only edge agent (DESIGN "Bound mode", design
-// 3.8): it reads its own meter, follows the channel through the payee's tee,
-// verifies every envelope and commitment with public keys only (the payer's
-// identity from the contract, the pinned payee identity, and the leg and
-// settlement keys the payee pushed in signed descriptors), reconciles the two
-// signed METER_SUMMARY streams itself, and runs its own gate. It holds no
+// Agent is bound mode's verify-only edge agent (docs/protocol.md "Bound
+// mode"): it reads its own meter, follows the channel through the payee's
+// tee, verifies every envelope and commitment with public keys only (the
+// payer's identity from the contract, the pinned payee identity, and the leg
+// and settlement keys the payee pushed in signed descriptors), reconciles the
+// two signed METER_SUMMARY streams itself, and runs its own gate. It holds no
 // private key: its channel.Payee is verify-only (no signer), and nothing in
 // it can sign.
 type Agent struct {
@@ -177,7 +177,7 @@ type Agent struct {
 	hold     string // the caller's hold reason (SetHold)
 	// returned: the owed credit returns (CREDIT_RETURNED txids) mirrored.
 	returned map[chainhash.Hash]bool
-	// late: the late owed returns the payee named (R308); its core admits
+	// late: the late owed returns the payee named; its core admits
 	// commitments that much higher above the floor, and its gate counts
 	// them as owed, as the payee's does.
 	late uint64
@@ -337,10 +337,10 @@ func (a *Agent) Follow(ctx context.Context) error {
 		a.closePeriodsLocked()
 		if a.gap || a.keyGap {
 			// It cannot verify commitments (the tee lacks records, or the
-			// payee's key window is exhausted: design 3.12 R11, design
-			// decision F8), so it evaluates nothing, not even its last
-			// verified best against its growing meter: the timers alone run
-			// (stale, hold stale_windows credit windows, then throttle; never drop).
+			// payee's key window is exhausted), so it
+			// evaluates nothing, not even its last verified best against its
+			// growing meter: the timers alone run (stale, hold stale_windows
+			// credit windows, then throttle; never drop).
 			a.gate.Tick(now)
 		} else {
 			a.evaluateLocked(now)
@@ -457,7 +457,7 @@ func (a *Agent) onEnvLocked(ctx context.Context, data []byte, h uint32) {
 		if err != nil {
 			return
 		}
-		// Owed credit returned later (R308): the payee sends it only once
+		// Owed credit returned later: the payee sends it only once
 		// the return is mined to depth, when it moves its own net, and
 		// never while a next leg is open; the agent mirrors that move once
 		// per return (it is sent again on every connection). A late one
@@ -468,7 +468,7 @@ func (a *Agent) onEnvLocked(ctx context.Context, data []byte, h uint32) {
 		if m.Late {
 			// Mined after the next leg opened on the old base: the payee
 			// moved nothing, and neither does the agent; commitments may
-			// carry it above the floor (R308).
+			// carry it above the floor.
 			a.returned[m.RefundTxid] = true
 			a.late += m.RefundSat
 			a.payee.SetLate(a.late)
@@ -514,7 +514,7 @@ func (a *Agent) onProposeLocked(e *lane.Envelope) {
 	payee, err := c.PayeeKey()
 	if err != nil || !payee.IsEqual(a.cfg.Payee) {
 		// The agent serves one operator: a contract naming any other payee
-		// is refused (design 3.8).
+		// is refused.
 		a.refused["contract_payee"]++
 		a.logLocked("refused", "contract names payee %.16s, pinned %.16s", c.Parties.Payee.IdentityKey, keys.PubKeyHex(a.cfg.Payee))
 		return
@@ -597,7 +597,7 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 
 // agentKeys is the verify-only payee's KeySource: the settlement keys and
 // the close key the payee pushed in signed windows. A seq past the last
-// window is the exhausted-window case of design 3.12 R11 (design decision F8).
+// window is the exhausted-window case.
 type agentKeys struct{ a *Agent }
 
 func (k agentKeys) SettlementKey(seq uint32) (*ec.PublicKey, error) {
@@ -643,7 +643,7 @@ func (a *Agent) onDescLocked(data []byte) {
 		}
 		// The payee signs a leg descriptor only for a funded leg: from the
 		// first one the channel has paid, and its gate goes on the board
-		// (even when the leg cannot be installed, as after a ring wrap).
+		// (even when the leg cannot be installed).
 		if a.cfg.Board != nil && a.cfg.Board.Gate(a.cfg.Channel.String()) != a.gate {
 			a.cfg.Board.Add(a.gate)
 		}
@@ -732,7 +732,7 @@ func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope, h uint
 	switch {
 	case !a.caughtUp:
 		// Reading history (a start or restart reads the channel from its
-		// first record, R306): the refund window is judged at the tip the
+		// first record): the refund window is judged at the tip the
 		// payee judged it at when it took the commitment, not at today's,
 		// past which every old leg's window has run out. The tip is the
 		// payee's word, so it is never taken above the tracker's (the core's
@@ -780,7 +780,7 @@ func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope, h uint
 		break
 	}
 	if cm.Seq == settle.SeqClose && sum.Hash == cm.SummaryHash && period < last {
-		// R308, as the station: the close pays the final settled floor, so
+		// As the station: the close pays the final settled floor, so
 		// its summary must be the latest reconciled period.
 		a.refused[channel.Reason(channel.ErrCloseNotFinal)]++
 		a.logLocked("refused", "close over period %d: period %d is reconciled, the close must cover it", period, last)
@@ -808,14 +808,14 @@ func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
 	}
 	// A roll settles the best (Freeze, with the next leg funded); a
 	// settlement the payee made on its own names the commitment it took and
-	// the credit it returned (R308), and the next leg starts from the net.
+	// the credit it returned, and the next leg starts from the net.
 	var err error
 	b := a.payee.BestOnLeg(m.Leg)
 	if m.RefundSat == 0 && b != nil && b.Commitment.Seq == m.Seq {
 		_, err = a.payee.Freeze(m.Leg)
 		if id, ok := a.payee.FundingTxid(m.Leg + 1); err == nil && ok && id == m.Txid {
 			// A re-anchor: its output 1 is the next leg, and it paid the
-			// settled floor of the commitment's summary (R308).
+			// settled floor of the commitment's summary.
 			base := b.Commitment.CumulativeSat - b.Out0Sat()
 			if cum, ok := channel.ReanchorCumulative(base, b.Summary.FloorSat, b.Commitment.CumulativeSat); ok {
 				if err := a.payee.Rebase(m.Leg, cum); err != nil {
@@ -893,7 +893,7 @@ func (a *Agent) evaluateLocked(now time.Time) {
 	if err != nil {
 		return
 	}
-	// Late owed returns (R308) are owed on top, as at the payee's own gate.
+	// Late owed returns are owed on top, as at the payee's own gate.
 	in := enforce.Inputs{OwedSat: satAdd(owed, a.late), LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected()), BestSat: a.payee.Enforceable()}
 	before := a.gate.Status()
 	after := a.gate.Evaluate(now, in)

@@ -1,16 +1,16 @@
 // Command bflow-sim runs pay-per-flow end to end in one process over
-// loopback, on a synthetic lab chain, and checks every invariant it can see
-// (bflow design 9, F1.7). It prints a report and exits non-zero on any
-// failed invariant.
+// loopback, on a local test chain, and checks every invariant it can see
+// (docs/protocol.md "The simulation's invariants"). It prints a report and
+// exits non-zero on any failed invariant.
 //
 //	bflow-sim [-periods 14] [-state-dir DIR] [-sig-backend native|go] [-v]
 //	bflow-sim chain -listen 127.0.0.1:18332   serve a lab chain and faucet for the daemons
-//	                                           (coinbase: only on the synthetic lab chain, development and tests)
-//	bflow-sim contract [flags]                 print a LABELED EXAMPLE contract proposal for bflow-payer
+//	                                           (coinbase: only on the local test chain, development and tests)
+//	bflow-sim contract [flags]                 print an example contract proposal for bflow-payer
 //
 // Nothing leaves the host: the payment lane, the lab chain API, the faucet,
 // the funded-state feed and the payee tee are all loopback, and the chain is
-// synthetic. Every rate, deposit, fee and cap below is a LABELED EXAMPLE,
+// a local test chain. Every rate, deposit, fee and cap below is an example,
 // never a commercial term.
 package main
 
@@ -97,11 +97,11 @@ func installBackend(name string) error {
 // serveChain runs a lab chain with its faucet on a loopback address, for the
 // bflow-payer, bflow-payee and bflow-agent daemons. The faucet mints lab
 // faucet transactions and POST /v1/mine mines lab coinbases. Coinbase and
-// faucet: only on the synthetic lab chain (development and tests).
+// faucet: only on the local test chain (development and tests).
 func serveChain(args []string) int {
 	fs := flag.NewFlagSet("bflow-sim chain", flag.ExitOnError)
-	listen := fs.String("listen", "127.0.0.1:18332", "loopback address for the lab chain API and faucet; coinbase: only on the synthetic lab chain (development and tests)")
-	seed := fs.Uint64("seed", 1, "lab chain seed")
+	listen := fs.String("listen", "127.0.0.1:18332", "loopback address for the local test chain API and faucet")
+	seed := fs.Uint64("seed", 1, "test chain seed")
 	_ = fs.Parse(args)
 	chain, err := labchain.New(labchain.Options{Seed: *seed})
 	if err != nil {
@@ -120,7 +120,7 @@ func serveChain(args []string) int {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	fmt.Fprintf(os.Stderr, "bflow-sim chain: lab chain and faucet on %s (synthetic; nothing leaves the host)\n", ln.Addr())
+	fmt.Fprintf(os.Stderr, "bflow-sim chain: local test chain and faucet on %s (nothing leaves the host)\n", ln.Addr())
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, "bflow-sim chain:", err)
 		return 1
@@ -128,7 +128,7 @@ func serveChain(args []string) int {
 	return 0
 }
 
-// exampleContract prints a canonical, LABELED EXAMPLE contract proposal for
+// exampleContract prints a canonical example contract proposal for
 // the bflow-payer daemon: lab keys by label, the example schedule, a fresh
 // channel id, effective from the next whole minute and expiring 30 days
 // later.

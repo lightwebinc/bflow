@@ -10,12 +10,11 @@ import (
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
-// The claim (pay-per-flow DESIGN "Settlement and re-anchor", treasury
-// "Claims"): the payee completes and broadcasts the best commitment it
-// holds, with no help from the payer. A running payee does this by itself at
-// close, at the refund-safety trigger and when a re-anchor is not completed;
-// Claim is the same act asked for by an operator, for a channel whose payer
-// is gone or whose payee daemon is stopped.
+// The claim (docs/protocol.md "Claim"): the payee completes and broadcasts
+// the best commitment it holds, with no help from the payer. A running payee
+// does this by itself at close, at the refund-safety trigger and when a
+// re-anchor is not completed; Claim is the same act asked for by an operator,
+// for a channel whose payer is gone or whose payee daemon is stopped.
 
 // Claimed is the outcome of Claim.
 type Claimed struct {
@@ -58,7 +57,7 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 	switch re := s.snap.Reanchor; {
 	case re != nil:
 		// The commitment held, what it pays above the settled floor
-		// returned (R308), decided before the core gives the re-anchor up.
+		// returned, decided before the core gives the re-anchor up.
 		a := s.payee.BestOnLeg(re.Leg)
 		c := s.creditForLocked(ctx, a, nil)
 		if c.wait && !s.creditUrgentLocked(re.Leg, h) {
@@ -78,7 +77,7 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 		s.claimLocked(ctx, re.Leg, o)
 	case leg != 0 && !s.snap.Closed:
 		// The smallest commitment at or above the settled floor, the
-		// credit above it returned (R308).
+		// credit above it returned.
 		a, c := s.creditChoiceLocked(ctx, leg)
 		if c.wait && !s.creditUrgentLocked(leg, h) {
 			return nil, fmt.Errorf("%w: a token holding prepaid credit could not be read; claim again", ErrRetry)

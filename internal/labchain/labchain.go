@@ -1,4 +1,4 @@
-// Package labchain is bflow's synthetic lab chain: a UTXO set, script
+// Package labchain is bflow's local test chain: a UTXO set, script
 // verification through go-sdk's interpreter, lock-time finality, blocks with
 // real Merkle trees over their transactions, headers ground to a small proof
 // of work, BUMPs for every mined transaction, a header store go-sdk's SPV
@@ -9,7 +9,7 @@
 //
 // Every coin on it is minted by the lab chain itself: a lab coinbase (Mine,
 // MineEmpty, POST /v1/mine) or a lab faucet transaction (Fund, FundKey).
-// Coinbase and faucet: only on the synthetic lab chain (development and
+// Coinbase and faucet: only on the local test chain (development and
 // tests).
 package labchain
 
@@ -48,7 +48,7 @@ var (
 	ErrTooLarge     = errors.New("labchain: transaction above the size bound")
 )
 
-// MaxTxBytes bounds a submitted transaction (PoC bound).
+// MaxTxBytes bounds a submitted transaction (not frozen).
 const MaxTxBytes = 1 << 20
 
 // LockTimeThreshold separates height lock times from time lock times.
@@ -284,7 +284,7 @@ func (c *Chain) addOutputs(txid chainhash.Hash, tx *transaction.Transaction) {
 }
 
 // Mine mines the pending transactions into the next block, after a lab
-// coinbase. Coinbase: only on the synthetic lab chain (development and
+// coinbase. Coinbase: only on the local test chain (development and
 // tests).
 func (c *Chain) Mine() (Block, error) {
 	c.mu.Lock()
@@ -314,7 +314,7 @@ func (c *Chain) SubmitAndMine(tx *transaction.Transaction) (Block, error) {
 
 // labCoinbase builds a lab coinbase: a null-outpoint input whose script
 // carries the height, a counter and the chain seed, so every one is unique.
-// Coinbase: only on the synthetic lab chain (development and tests).
+// Coinbase: only on the local test chain (development and tests).
 func (c *Chain) labCoinbase(height uint32, tag string, outs ...*transaction.TransactionOutput) *transaction.Transaction {
 	c.mints++
 	var b [20]byte
@@ -353,7 +353,7 @@ var faucetSource = chainhash.Hash(sha256.Sum256([]byte("bflow lab faucet")))
 // go-sdk's spv.Verify (from v1.7.2) refuses a coinbase spent before it is
 // 100 blocks deep, as a node does; the lab chain has no maturity rule, and
 // a faucet coin keeps every height a test or the simulator counts on.
-// Faucet: only on the synthetic lab chain (development and tests).
+// Faucet: only on the local test chain (development and tests).
 func (c *Chain) labFaucet(height uint32, outs ...*transaction.TransactionOutput) *transaction.Transaction {
 	tx := c.labCoinbase(height, "fund", outs...)
 	tx.Inputs[0].SourceTXID = &faucetSource
@@ -504,7 +504,7 @@ func (c *Chain) Evict(txid chainhash.Hash) error {
 // Fund mints a transaction paying sats to lock and mines it in its own block
 // (after that block's coinbase), so it is a proven parent: the returned copy
 // carries its BUMP. The coin is a lab faucet's (labFaucet). Faucet: only on
-// the synthetic lab chain (development and tests).
+// the local test chain (development and tests).
 func (c *Chain) Fund(lock *script.Script, sats uint64) (*transaction.Transaction, error) {
 	if lock == nil {
 		return nil, errors.New("labchain: nil locking script")
@@ -522,7 +522,7 @@ func (c *Chain) Fund(lock *script.Script, sats uint64) (*transaction.Transaction
 	return c.Transaction(txid)
 }
 
-// FundKey is Fund to pub's P2PKH. Coinbase: only on the synthetic lab chain
+// FundKey is Fund to pub's P2PKH. Coinbase: only on the local test chain
 // (development and tests).
 func (c *Chain) FundKey(pub *ec.PublicKey, sats uint64) (*transaction.Transaction, error) {
 	lock, err := P2PKH(pub)

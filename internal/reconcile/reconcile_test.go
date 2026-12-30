@@ -458,7 +458,7 @@ func TestDispute(t *testing.T) {
 
 // TestSegmentCrossing is the rating golden across a segment boundary: usage
 // before the segment keeps its old price (segment_base), usage after it is
-// rated under the new schedule. Every rate is a LABELED EXAMPLE.
+// rated under the new schedule. Every rate is an example.
 func TestSegmentCrossing(t *testing.T) {
 	s1 := summary.ExampleSchedule() // example: 1 sat per 1,000 egress bytes
 	s2 := &summary.Schedule{        // example: 5 sat per 1,000 egress bytes
@@ -621,7 +621,7 @@ func TestFlow5AndBgwChannels(t *testing.T) {
 	}
 }
 
-// pricedContract pins sched (a labeled example schedule) in a usage-v1
+// pricedContract pins sched (an example schedule) in a usage-v1
 // contract.
 func pricedContract(t *testing.T, sched *summary.Schedule) *contract.Contract {
 	t.Helper()

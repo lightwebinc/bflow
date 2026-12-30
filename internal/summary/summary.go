@@ -1,6 +1,5 @@
-// Package summary is bflow's usage summaries and rating (pay-per-flow
-// DESIGN "Usage summary & Merkle tree" and docs/metering.md "Rating the
-// summary"; bflow design 3.2, 3.5, 3.7).
+// Package summary is bflow's usage summaries and rating (docs/protocol.md
+// "Usage summary and Merkle tree" and "Metering").
 //
 // Two documents live here:
 //
@@ -28,7 +27,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/leaf"
 )
 
-// SeqClose is the close sequence (DESIGN "Close"; design 3.11).
+// SeqClose is the close sequence (docs/protocol.md "Close").
 const SeqClose = 0xFFFFFFFF
 
 // emptyRoot is an empty direction's leaf_root, leaf.EmptyRoot in hex.
@@ -50,18 +49,18 @@ func invalid(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, a...))
 }
 
-// Summary is the reconciled usage summary (design 3.5):
+// Summary is the reconciled usage summary:
 //
 //	{ channel_id, seq, period_start, period_end, rate_schedule_ref, leaf_schema,
 //	  segment_base: { sat, units: { <dim>: cumulative units } },
 //	  directions: { <dir>: { units_cumulative, units_delta, leaf_count, leaf_root,
 //	                         dims: { <dim>: cumulative units } } } }
 //
-// dims and segment_base are PoC additions (design 3.12 R7): dims make
+// dims and segment_base are bflow additions: dims make
 // rate(summary) a function of the summary alone, and segment_base makes it
 // forward-only across segments. leaf_root is the direction's RFC 6962 tree
 // root (leaf.EmptyRoot with no leaves); leaf_count is a field under
-// summary_hash, not bound into the root (design decision F2). Cumulatives are
+// summary_hash, not bound into the root. Cumulatives are
 // channel-local.
 type Summary struct {
 	ChannelID       string               `json:"channel_id"`
@@ -85,14 +84,14 @@ type Direction struct {
 
 // SegmentBase is the reconciled cumulative units and the rating at the end
 // of the last period before the active segment took effect; all zero (and
-// units empty) in the first segment (design 3.2).
+// units empty) in the first segment.
 type SegmentBase struct {
 	Sat   uint64            `json:"sat"`
 	Units map[string]uint64 `json:"units"`
 }
 
 // Empty is the summary the opening commitment (seq 1) hashes: no leaves,
-// zero cumulatives, period_start = period_end = effective_from (design 3.4).
+// zero cumulatives, period_start = period_end = effective_from.
 // It is pure headroom: payment leads service.
 func Empty(c *contract.Contract, seq uint32) *Summary {
 	s := &Summary{
@@ -112,7 +111,7 @@ func Empty(c *contract.Contract, seq uint32) *Summary {
 }
 
 // WithSeq returns a copy under another seq: a top-up inside a period
-// re-issues the latest reconciled summary under its own seq (design 3.4),
+// re-issues the latest reconciled summary under its own seq,
 // and close uses SeqClose.
 func (s *Summary) WithSeq(seq uint32) *Summary {
 	n := *s
@@ -291,7 +290,7 @@ func (s *Summary) DirectionRoots() (map[string][32]byte, error) {
 	return out, nil
 }
 
-// UsageRoot is the usage root the MCH payload carries (design 3.10).
+// UsageRoot is the usage root the MCH payload carries.
 func (s *Summary) UsageRoot() ([32]byte, error) {
 	roots, err := s.DirectionRoots()
 	if err != nil {
@@ -339,7 +338,7 @@ func PeriodBounds(c *contract.Contract, n uint64) (time.Time, time.Time, error) 
 
 // PeriodOf returns the period n whose bounds hold t as its end: the n with
 // start < t <= end. A meter reading is assigned to the contract period that
-// contains its period_end (design 3.6); a reading whose period ends exactly
+// contains its period_end; a reading whose period ends exactly
 // on a boundary belongs to the period that boundary ends. ok is false for
 // t at or before effective_from.
 func PeriodOf(c *contract.Contract, t time.Time) (n uint64, ok bool) {

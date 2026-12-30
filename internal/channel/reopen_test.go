@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// TestReopenLostAck (R318): the payee counter-signed an open whose answer
+// TestReopenLostAck: the payee counter-signed an open whose answer
 // the payer never had, and the open went stale. The payer replaces it from
 // the same inputs (another funding output, a fresh refund lock time); the
 // payee takes the replacement only once it would refuse the old open

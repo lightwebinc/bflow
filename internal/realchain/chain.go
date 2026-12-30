@@ -55,7 +55,7 @@ const DefaultReadTimeout = 20 * time.Second
 var (
 	// ErrConfig is a chain that is missing a part.
 	ErrConfig = errors.New("realchain: not configured")
-	// ErrNoMining refuses Mine: only the synthetic lab chain mines on demand.
+	// ErrNoMining refuses Mine: only the local test chain mines on demand.
 	ErrNoMining = errors.New("realchain: a real chain is not mined on demand")
 	// ErrTx is a transaction that does not parse, is over the bound, or is
 	// not the one asked for.

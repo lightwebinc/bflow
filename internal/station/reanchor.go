@@ -15,11 +15,11 @@ import (
 	"github.com/lightwebinc/bflow/internal/labchain"
 )
 
-// The cooperative re-anchor between two stations (DESIGN "Settlement and
-// re-anchor"; the steps and what each side holds are in internal/channel's
-// reanchor.go). What the stations add: who starts it and when, what is on
-// file before each message leaves, the resends, and the way out when the
-// other side says nothing.
+// The cooperative re-anchor between two stations (docs/protocol.md
+// "Cooperative re-anchor"; the steps and what each side holds are in
+// internal/channel's reanchor.go). What the stations add: who starts it and
+// when, what is on file before each message leaves, the resends, and the way
+// out when the other side says nothing.
 //
 // On file first. Every re-anchor message leaves only once the state it
 // speaks for is written: the payer's proposal, the payee's signature on the
@@ -51,7 +51,7 @@ import (
 // commitment the payee settled with instead, and the payer follows either.
 
 // reanchorWorthLocked reports whether settling leg by re-anchor (at the
-// settled floor of the payer's last commitment, R308) leaves enough to
+// settled floor of the payer's last commitment) leaves enough to
 // carry on: after the settlement and its fee, the next leg's own settle fee
 // plus the roll margin. Below that the channel needs new coin anyway.
 func (s *Station) reanchorWorthLocked(li *legInfo) bool {
@@ -345,7 +345,7 @@ func (s *Station) onReanchorProposeLocked(ctx context.Context, body []byte) {
 		return
 	case s.snap.LateSat > 0:
 		// A re-anchor settles at the floor alone; late owed returns are
-		// settled on top of it (R308), by a roll's best or the payee's own
+		// settled on top of it, by a roll's best or the payee's own
 		// settlement.
 		s.logOnceLocked("reanchor late", "reanchor_refused", "leg %d: late owed returns are outstanding; the leg is settled without a re-anchor", m.Leg)
 		return
@@ -410,8 +410,8 @@ func (s *Station) completeReanchorLocked(ctx context.Context, m *channel.Reancho
 	s.journal(op{K: opPReComplete, A: append(json.RawMessage(nil), body...)})
 	s.rememberTxLocked(tx)
 	s.snap.Reanchor, s.snap.IntentLeg = nil, 0
-	// The re-anchor pays the settled floor of the commitment's summary
-	// (R308): its output 0, on the leg's base.
+	// The re-anchor pays the settled floor of the commitment's summary:
+	// its output 0, on the leg's base.
 	out0 := tx.Outputs[0].Satoshis
 	cum := best.Commitment.CumulativeSat - best.Out0Sat() + out0
 	raw := hex.EncodeToString(tx.Bytes())
@@ -483,7 +483,7 @@ func (s *Station) reanchorFromChainLocked(ctx context.Context, leg uint32) bool 
 	// it, and it cannot be completed here: the refund of its output 1 was
 	// never counter-signed (the payer broadcast before asking), or was
 	// counter-signed for another txid. The leg is settled by it all the
-	// same, at the settled floor it pays (R308). No leg follows from it.
+	// same, at the settled floor it pays. No leg follows from it.
 	best, err := s.payee.AbandonReanchor(leg, true, 0)
 	if err != nil || best == nil {
 		s.logLocked("error", "give up re-anchor of leg %d: %v", leg, err)
@@ -552,7 +552,7 @@ func (s *Station) settledElsewhereLocked(ctx context.Context, p pendingTx) {
 	}
 	// Output 0, the commitment token, is the payment and the payload. The
 	// re-anchor of the same commitment pays the same key and payload, at
-	// the settled floor (R308): no more than the commitment.
+	// the settled floor: no more than the commitment.
 	same := len(by.Outputs) >= 1
 	if same {
 		a, b := by.Outputs[0], tx.Outputs[0]
@@ -614,7 +614,7 @@ func (s *Station) stepPayeeReanchorLocked(ctx context.Context, h uint32) {
 	if s.reanchorFromChainLocked(ctx, re.Leg) {
 		return
 	}
-	// What the settlement returns above the settled floor (R308) is
+	// What the settlement returns above the settled floor is
 	// decided first: while a token holding the credit cannot be read the
 	// give-up waits, the commitment not yet offered to the chain.
 	a := s.payee.BestOnLeg(re.Leg)
@@ -637,7 +637,7 @@ func (s *Station) stepPayeeReanchorLocked(ctx context.Context, h uint32) {
 		s.forgetLocked("reanchor fallback")
 	}
 	// The leg is settled with the commitment held, the payee's own move:
-	// what it pays above the settled floor goes back (R308), the refund
+	// what it pays above the settled floor goes back, the refund
 	// decided before the core gives the re-anchor up.
 	o, err := s.planOwnLocked(re.Leg, a, c, "reanchor_abandoned")
 	if err != nil {

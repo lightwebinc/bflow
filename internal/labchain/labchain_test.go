@@ -143,16 +143,16 @@ func TestFundAndSpendP2PKH(t *testing.T) {
 	}
 }
 
-// TestTwoOfTwo re-runs design 1.8 fact 4: a bare 2-of-2 spend verifies in
-// go-sdk's interpreter with signatures in key order, and fails swapped. It
-// also covers the F1.3 refund path: non-final before its lock time,
-// accepted after, and a double spend once a commitment is mined.
+// TestTwoOfTwo: a bare 2-of-2 spend verifies in go-sdk's interpreter with
+// signatures in key order, and fails swapped. It also covers the refund path:
+// non-final before its lock time, accepted after, and a double spend once a
+// commitment is mined.
 func TestTwoOfTwo(t *testing.T) {
 	c := newChain(t)
 	payer, payee := keys.LabKey("payer"), keys.LabKey("payee")
 	lock := multisig2of2(payer.PubKey(), payee.PubKey())
 	if n := len(*lock); n != 71 {
-		t.Fatalf("2-of-2 locking script is %d bytes, design 1.7 measured 71", n)
+		t.Fatalf("2-of-2 locking script is %d bytes, want 71", n)
 	}
 	fund, err := c.Fund(lock, 100_000)
 	if err != nil {

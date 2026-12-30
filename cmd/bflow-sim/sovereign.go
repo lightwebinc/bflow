@@ -18,7 +18,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// Sovereign link example values (labeled examples, not terms).
+// Sovereign link example values (not terms).
 const (
 	sovPeriods      = 5
 	sovFlows        = 8
@@ -36,14 +36,15 @@ type sovHalf struct {
 	pMeter, qMet *meter.Flow5Synth
 }
 
-// sovereignLink runs a station-to-station link (DESIGN "Sovereign mode"):
-// stations A and B run the same software, each the payer of the half-channel
-// for the carriage it receives and the payee of the other, both directions
-// metered by both stations with synthetic flow5-v1 readings, and each period
-// both compute the same net SettlementSummary. The two half-channels
-// net-settle (contract v4, DESIGN "Net settlement"): each period the net
-// payer pays the net difference in one transaction from its own coins, and
-// the net payee checks it against its own net summary.
+// sovereignLink runs a station-to-station link (docs/protocol.md "Sovereign
+// mode"): stations A and B run the same software, each the payer of the
+// half-channel for the carriage it receives and the payee of the other, both
+// directions metered by both stations with synthetic flow5-v1 readings, and
+// each period both compute the same net SettlementSummary. The two
+// half-channels net-settle (contract v4, docs/protocol.md "Net settlement
+// (sovereign)"): each period the net payer pays the net difference in one
+// transaction from its own coins, and the net payee checks it against its own
+// net summary.
 func (s *sim) sovereignLink() error {
 	r := s.rep
 	ctx := s.ctx

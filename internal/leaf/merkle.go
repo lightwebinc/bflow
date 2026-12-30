@@ -10,10 +10,10 @@ import (
 	"github.com/lightwebinc/bcommon/commit"
 )
 
-// The Merkle construction (pay-per-flow DESIGN "Usage summary & Merkle
-// tree", bflow design 3.5, design decision F2): leaves are sorted by
-// SHA-256 of the leaf key, and each direction's leaf hashes (SHA-256 of a
-// leaf's canonical bytes) are committed with the RFC 6962 routine of bcommon's commit package
+// The Merkle construction (docs/protocol.md "Usage summary and Merkle tree"):
+// leaves are sorted by SHA-256 of the leaf key, and each direction's leaf
+// hashes (SHA-256 of a leaf's canonical bytes) are committed with the
+// RFC 6962 routine of bcommon's commit package
 // (github.com/lightwebinc/bcommon/commit):
 //
 //	leaf node      = SHA-256(0x00 || leaf hash)                     33-byte input
@@ -33,8 +33,8 @@ import (
 // field under summary_hash. The usage root's 0x02 prefix keeps it apart from
 // both node kinds.
 
-// MaxTreeLeaves bounds one tree (a PoC bound). A summary message carries at
-// most 2,048 leaves (design 3.7); a reconciled tree adds derived leaves.
+// MaxTreeLeaves bounds one tree (not frozen). A summary message carries at
+// most 2,048 leaves; a reconciled tree adds derived leaves.
 const MaxTreeLeaves = 1 << 16
 
 // maxDepth is the longest path in a tree of MaxTreeLeaves leaves.

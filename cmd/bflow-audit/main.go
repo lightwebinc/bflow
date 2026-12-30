@@ -51,12 +51,12 @@ func main() { os.Exit(run(os.Args[1:])) }
 func run(args []string) int {
 	fs := flag.NewFlagSet("bflow-audit", flag.ExitOnError)
 	statePath := fs.String("state", "", "a payer's or a payee's state file of the channel; read, never written")
-	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API (loopback). Not with -header-source")
+	chainAddr := fs.String("chain", "127.0.0.1:18332", "local test chain API (loopback). Not with -header-source")
 	headerSource := fs.String("header-source", "", "audit on a real chain: its SPV header source, as bflow-payee takes it")
 	regtest := fs.Bool("regtest", false, "with -header-source: the chain is a test chain with no work floor")
 	view := fs.String("chain-view", "", "with -header-source: where transactions and proofs are read, for example asset:http://node.example.com:8090")
 	var schedules station.Strings
-	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labeled example)")
+	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the example schedule)")
 	asJSON := fs.Bool("json", false, "print the report as JSON")
 	prove := fs.String("prove", "", "with -state: write the proof of one leaf, <period>:<egress|ingress>, and stop (no chain is asked)")
 	out := fs.String("out", "", "with -prove: the file to write (default: standard output)")
@@ -110,7 +110,7 @@ func run(args []string) int {
 		set := false
 		fs.Visit(func(f *flag.Flag) { set = set || f.Name == "chain" })
 		if set {
-			return fail(2, errors.New("-chain is the synthetic lab chain; give it or -header-source, not both"))
+			return fail(2, errors.New("-chain is a local test chain; give it or -header-source, not both"))
 		}
 		rc, err := realchain.OpenReader(ctx, realchain.Config{HeaderSource: *headerSource, Regtest: *regtest, View: *view,
 			Note: func(format string, a ...any) { fmt.Fprintf(os.Stderr, "bflow-audit: "+format+"\n", a...) }})

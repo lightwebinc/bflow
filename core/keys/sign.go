@@ -14,7 +14,7 @@ import (
 	"github.com/lightwebinc/bflow/core/canon"
 )
 
-// Digest domains (frozen, design section 10 item 3).
+// Digest domains (frozen).
 const (
 	// LaneDomain prefixes the canonical lane envelope without its sig.
 	LaneDomain = "channel-lane-v1"
@@ -30,7 +30,7 @@ var (
 )
 
 // signLimits bounds what Sign will canonical-check: a lane frame is at most
-// 1 MiB (design 3.15).
+// 1 MiB.
 var signLimits = canon.Limits{MaxBytes: 1 << 20, MaxDepth: canon.DefaultDepth, MaxMembers: 1 << 16}
 
 // ParseSignature accepts a strict DER signature with low S only (BIP-66 form,
@@ -65,7 +65,7 @@ func VerifyLane(sender *ec.PublicKey, c ChannelID, unsigned, sigDER []byte) erro
 }
 
 // SignDescriptor signs a canonical LegDescriptor or key window as the payee
-// identity (design 3.8), same key as the lane, domain DescDomain.
+// identity, same key as the lane, domain DescDomain.
 func SignDescriptor(d Deriver, c ChannelID, doc []byte) ([]byte, error) {
 	return sign(d, c, DescDomain, doc)
 }
@@ -131,8 +131,8 @@ func verifyWithKey(k *ec.PublicKey, domain string, doc, sigDER []byte) error {
 	return nil
 }
 
-// LabKey is a deterministic private key for a label, for tests, goldens and
-// the lab only: SHA-256("bflow-lab-key-v1" || label || counter), taking the
+// LabKey is a deterministic private key for a label, for tests and goldens
+// only: SHA-256("bflow-lab-key-v1" || label || counter), taking the
 // first digest that is a valid nonzero scalar. Never use it for value.
 func LabKey(label string) *ec.PrivateKey {
 	for ctr := uint32(0); ; ctr++ {

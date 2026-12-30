@@ -1,5 +1,5 @@
 {
-  "comment": "Channel tee shape vectors: bflow internal/meter misaligned(start, end, interval, fresh) and rating usage misaligned (a verbatim port). fresh is the record's own \"fresh\" flag, written by the listener on a consumer's first record after process start, an epoch change or a counter reset; neither side infers it. Identical copies in bflow internal/meter/testdata and 1bsv-ops services/rating/usage/testdata; change both. accept: misaligned returns \"\"; reason: a substring of the refusal.",
+  "comment": "Channel tee shape vectors: bflow internal/meter misaligned(start, end, interval, fresh) and rating usage misaligned (a verbatim port). fresh is the record's own \"fresh\" flag, written by the listener on a consumer's first record after process start, an epoch change or a counter reset; neither side infers it. An identical copy lives beside the rating service's usage shape; change both. accept: misaligned returns \"\"; reason: a substring of the refusal.",
   "vectors": [
     {
       "name": "full period",

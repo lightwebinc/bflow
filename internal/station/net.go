@@ -23,8 +23,8 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// Net settlement (contract v4 discipline net-settle; DESIGN "Net settlement
-// (sovereign)", phase 6, arrangement A4).
+// Net settlement (contract v4 discipline net-settle; docs/protocol.md "Net
+// settlement (sovereign)").
 //
 // The two half-channels of a sovereign link exchange signed METER_SUMMARY
 // messages and reconcile every period as in prepay. They are not funded and

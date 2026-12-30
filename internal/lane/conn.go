@@ -12,7 +12,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/labchain"
 )
 
-// Per-connection defaults (PoC parameters, not frozen).
+// Per-connection defaults (not frozen).
 const (
 	DefaultIdle      = 10 * time.Minute
 	DefaultOutbox    = 256
@@ -245,7 +245,7 @@ func (c *Conn) refuse(counted bool, err error) error {
 	return err
 }
 
-// Fault counts one refusal against the connection (design 3.4: a refusal
+// Fault counts one refusal against the connection (a refusal
 // whose envelope does not verify is not the payer's, so it counts here,
 // never against the channel). It closes the connection and returns
 // ErrBudget once the budget is spent.
@@ -284,7 +284,7 @@ type Listener struct {
 }
 
 // Listen opens a lane listener. Anything but a loopback IP literal is
-// refused: the PoC lane never leaves the host (design 1.6).
+// refused: the lane never leaves the host.
 func Listen(addr string, lim Limits, maxConns int) (*Listener, error) {
 	ln, err := labchain.Listen(addr)
 	if err != nil {

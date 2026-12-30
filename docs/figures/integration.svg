@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif">
+  <title id="t">Where bflow meets other systems</title>
+  <desc id="d">Meters feed bflow: usage records from a 1BSV listener, a consumer's own receive counter, a bgateway router's usage tap, or a synthetic meter for tests. bflow serves the funded state to routers and listeners and every signed record to edge agents, and settles on chain. An operator adds custody, pricing and rating, admission, durable enforcement, disputes and operations.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#9aa3b5"/>
+    </marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#5b93f5"/>
+    </marker>
+    <style>
+      .box { fill: #14171e; stroke: #4a5366; stroke-width: 1.5; }
+      .dash { fill: none; stroke: #4a5366; stroke-width: 1.5; stroke-dasharray: 6 5; }
+      .node { fill: #0b1426; stroke: #5b93f5; stroke-width: 1.5; }
+      .key { fill: #2f6fde; }
+      .h { font-size: 15px; font-weight: 650; fill: #eef1f7; }
+      .s { font-size: 12.5px; fill: #b4bccb; }
+      .w { font-size: 15px; font-weight: 650; fill: #ffffff; }
+      .wb { font-size: 12px; font-weight: 500; fill: #ffffff; }
+      .lab { font-size: 12px; fill: #b4bccb; }
+      .mono { font-size: 12px; fill: #eef1f7; font-family: 'JetBrains Mono', 'DejaVu Sans Mono', monospace; }
+      .num { font-size: 11px; fill: #8b93a5; font-family: 'JetBrains Mono', 'DejaVu Sans Mono', monospace; }
+      .mid { text-anchor: middle; }
+      .line { stroke: #9aa3b5; stroke-width: 1.6; fill: none; }
+      .plane { stroke: #5b93f5; stroke-width: 2.4; fill: none; }
+      .rule { stroke: #2a3140; stroke-width: 1.5; }
+    </style>
+  </defs>
+  <rect width="960" height="400" fill="#000000"/>
+  <rect class="box" x="24" y="64" width="240" height="170" rx="12"/>
+  <text class="h" x="40" y="92">Meters in</text>
+  <circle cx="42" cy="116" r="2.6" fill="#5b93f5"/>
+  <text class="s" x="52" y="120">1BSV listener records</text>
+  <circle cx="42" cy="146" r="2.6" fill="#5b93f5"/>
+  <text class="s" x="52" y="150">consumer's own count</text>
+  <circle cx="42" cy="176" r="2.6" fill="#5b93f5"/>
+  <text class="s" x="52" y="180">bgateway usage tap</text>
+  <circle cx="42" cy="206" r="2.6" fill="#5b93f5"/>
+  <text class="s" x="52" y="210">test meters</text>
+  <path class="line" d="M264 150H346" marker-end="url(#a)"/>
+  <rect class="key" x="350" y="80" width="240" height="140" rx="12"/>
+  <text class="w" x="366" y="108">bflow</text>
+  <text class="wb" x="366" y="130">payer and payee stations,</text>
+  <text class="wb" x="366" y="147">the edge agent, and</text>
+  <text class="wb" x="366" y="164">claim, sweep and audit</text>
+  <path class="line" d="M590 120H696" marker-end="url(#a)"/>
+  <path class="line" d="M590 190H696" marker-end="url(#a)"/>
+  <path class="line" d="M470 220V266" marker-end="url(#a)"/>
+  <rect class="box" x="700" y="64" width="236" height="76" rx="12"/>
+  <text class="h" x="716" y="92">Funded-state feed</text>
+  <text class="s" x="716" y="114">read by a bgateway router</text>
+  <text class="s" x="716" y="131">or a 1BSV listener</text>
+  <rect class="box" x="700" y="160" width="236" height="76" rx="12"/>
+  <text class="h" x="716" y="188">Tee</text>
+  <text class="s" x="716" y="210">every signed record,</text>
+  <text class="s" x="716" y="227">for verify-only agents</text>
+  <rect class="box" x="350" y="270" width="240" height="70" rx="12"/>
+  <text class="h" x="366" y="298">Chain</text>
+  <text class="s" x="366" y="320">settlement tokens, refunds</text>
+  <rect class="dash" x="616" y="262" width="320" height="124" rx="12"/>
+  <text class="h" x="632" y="290">What an operator adds</text>
+  <circle cx="636" cy="310" r="2.6" fill="#9aa3b5"/>
+  <text class="s" x="646" y="314">custody, the consumer wallet</text>
+  <circle cx="636" cy="328" r="2.6" fill="#9aa3b5"/>
+  <text class="s" x="646" y="332">pricing, rating, invoicing</text>
+  <circle cx="636" cy="346" r="2.6" fill="#9aa3b5"/>
+  <text class="s" x="646" y="350">admission, enforcement</text>
+  <circle cx="636" cy="364" r="2.6" fill="#9aa3b5"/>
+  <text class="s" x="646" y="368">disputes and operations</text>
+</svg>

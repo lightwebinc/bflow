@@ -15,7 +15,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
-// Body bounds (PoC bounds, not frozen). Every decoder checks the document's
+// Body bounds (not frozen). Every decoder checks the document's
 // length before it parses, and each hex field's length before it decodes.
 const (
 	// MaxRefundTxBytes bounds an unsigned refund (one input, one output:

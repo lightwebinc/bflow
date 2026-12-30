@@ -21,7 +21,7 @@ import (
 // KeySource yields the payee's settlement key for a seq and its close key.
 // A payee holding its key derives them (DeriverKeys); a verify-only agent
 // reads them from the signed key windows claim pushes, each of which carries
-// the close key (design 3.8, 3.12 R2; design decision F9).
+// the close key.
 type KeySource interface {
 	// SettlementKey is the payee's "<channel_id> <seq>" key, seq 1 to
 	// 0xFFFFFFFE.
@@ -48,8 +48,7 @@ func (k DeriverKeys) CloseKey() (*ec.PublicKey, error) {
 	return keys.PayeeCloseKey(k.Payee, k.Payer, k.Channel)
 }
 
-// PayeePolicy holds the payee's PoC parameters (design section 7: policy,
-// not terms).
+// PayeePolicy holds the payee's parameters (policy, not terms).
 type PayeePolicy struct {
 	// MinRefundBlocks: a leg's refund lock time must be at least this many
 	// blocks above the tip when the payee counter-signs, so the payee has
@@ -81,7 +80,7 @@ type PayeePolicy struct {
 // EnvelopeCheck verifies the lane envelope a commitment arrived in under the
 // payer's identity key. Accept calls it lazily, only when a refusal is to be
 // counted: an honest commitment rests on payer_sig and pays one ECDSA
-// (design 3.4 "Ban budget").
+// (docs/protocol.md "Commitments", the ban budget).
 type EnvelopeCheck func() bool
 
 // Attribution says where a refusal was counted.
@@ -175,7 +174,7 @@ type payeeLeg struct {
 // Payee is the payee's side of one channel: it counter-signs refunds (with a
 // signer), checks funding, verifies commitments cheapest first, keeps the
 // best, rolls legs and completes settlements. Safe for concurrent use; one
-// lock per channel (design 1.4).
+// lock per channel.
 type Payee struct {
 	mu      sync.Mutex
 	t       Terms
@@ -197,13 +196,13 @@ type Payee struct {
 	// included: a second refund of the same output (another lock time, the
 	// same leg keys) is never counter-signed.
 	acked map[transaction.Outpoint]uint32
-	// late is the total of late owed returns (R308): the payer has them
+	// late is the total of late owed returns: the payer has them
 	// back while the cumulative still counts them, so every commitment may
 	// carry that much more above the floor (SetLate).
 	late uint64
 }
 
-// SetLate raises the total of late owed returns to sat (R308; never
+// SetLate raises the total of late owed returns to sat (never
 // lowered): commitments may then be up to the floor plus sat plus the
 // prepay cap.
 func (p *Payee) SetLate(sat uint64) {
@@ -268,8 +267,8 @@ func (p *Payee) Terms() Terms { return p.t }
 // its default).
 func (p *Payee) MinRefundBlocks() uint32 { return p.pol.MinRefundBlocks }
 
-// AckOpen checks CHANNEL_OPEN at lab height and counter-signs the refund
-// (design 3.3 step 3): the contract, the leg number, the deposit and fee, a
+// AckOpen checks CHANNEL_OPEN at lab height and counter-signs the refund:
+// the contract, the leg number, the deposit and fee, a
 // height lock time far enough ahead, and a refund byte-identical to the one
 // this side rebuilds (one input on the funding outpoint with nSequence
 // 0xFFFFFFFE, nLockTime = refund_locktime, one P2PKH output to the payer's
@@ -295,7 +294,7 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 		// At most one acked, unfunded leg at a time: each open costs an
 		// ECDSA verify, a signature and state, and a funded leg k+2 beside
 		// an unfunded k+1 would wedge Freeze(k). A payer that never funds
-		// its pending leg cannot open another on this channel (PoC; a
+		// its pending leg cannot open another on this channel (bflow; a
 		// commercial build may expire and replace it).
 		return nil, fmt.Errorf("%w: leg %d is awaiting funding", ErrOpen, p.next-1)
 	case o.DepositSat < 1 || o.DepositSat > contract.MaxMoneySat || o.SettleFeeSat >= o.DepositSat:
@@ -365,7 +364,7 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 	return &OpenAck{Leg: o.Leg, PayeeRefundSig: sig}, nil
 }
 
-// replaceableLocked reports whether o replaces the pending leg (R318): the
+// replaceableLocked reports whether o replaces the pending leg: the
 // last leg is counter-signed and unfunded, its refund lock time is now too
 // near the tip for this side to counter-sign it (so it can never be
 // funded safely), and o is a plain open of the same index on another
@@ -386,7 +385,7 @@ func (p *Payee) replaceableLocked(o *Open, height uint32) bool {
 		uint64(o.RefundLockTime) >= uint64(height)+2*uint64(p.pol.MinRefundBlocks)
 }
 
-// Funded checks CHANNEL_FUNDED (design 3.3 step 4): the funding transaction
+// Funded checks CHANNEL_FUNDED: the funding transaction
 // SPV-verified to confirmation_depth, its output the leg's 2-of-2 for the
 // deposit. A shallow proof is refused with a retryable error
 // (settle.Retryable). The first funded leg becomes active; a later one
@@ -473,7 +472,7 @@ func (l *payeeLeg) holdLocked(a *Accepted) {
 const MaxHeld = 256
 
 // SettleChoice is the commitment a payee-initiated settlement of leg takes
-// at the settled floor floorSat (R308): the smallest held whose cumulative
+// at the settled floor floorSat: the smallest held whose cumulative
 // is at least the floor, so the least unused credit is paid; when none
 // reaches the floor (the payer fell behind), the best. Nil when the leg
 // holds none. It changes nothing: SettleLeg does.
@@ -509,7 +508,7 @@ func (l *payeeLeg) heldLocked(seq uint32) *Accepted {
 // active leg's best commitment, or, with none on it, the settled base it
 // starts from (what the settlements before it paid, net of credit
 // returned). While a re-anchor of the active leg is signed the best still
-// counts, prepaid credit included (R308): until the re-anchor is mined the
+// counts, prepaid credit included: until the re-anchor is mined the
 // payee can settle the leg with the best, and if the payer completes the
 // re-anchor instead, which pays the settled floor, the credit above it
 // stays the payer's in the leg it makes. The gate's funded predicate reads
@@ -569,7 +568,7 @@ func (p *Payee) SetHeight(h uint32) {
 }
 
 // InstallLeg installs a funded leg vouched for by the key holder (the
-// verify-only agent's LegDescriptor, design 3.8): the caller has verified the
+// verify-only agent's LegDescriptor): the caller has verified the
 // descriptor's signature under the pinned payee identity.
 func (p *Payee) InstallLeg(l Leg) error {
 	p.mu.Lock()
@@ -593,7 +592,7 @@ func (p *Payee) InstallLeg(l Leg) error {
 }
 
 // Accept verifies a commitment against the payee's cached reconciled summary
-// s for it, cheapest check first (design 3.4), and keeps it as the best:
+// s for it, cheapest check first, and keeps it as the best:
 //
 //  1. channel open, ban budget not exhausted;
 //  2. channel id, leg active, funded and not frozen;
@@ -679,8 +678,8 @@ func (p *Payee) checkLocked(cm *Commitment, s Summary) (*Accepted, error) {
 		return nil, fmt.Errorf("%w: %d, best %d", ErrSeq, cm.Seq, p.bestSeq)
 	}
 	if cm.CumulativeSat < p.bestCum && cm.Seq != settle.SeqClose {
-		// The close pays the settled floor, not the credit signed before it
-		// (R308): it may be below the best, never below its summary's floor.
+		// The close pays the settled floor, not the credit signed before it:
+		// it may be below the best, never below its summary's floor.
 		return nil, fmt.Errorf("%w: %d, best %d", ErrCumulative, cm.CumulativeSat, p.bestCum)
 	}
 	// 4. the leg's bounds.
@@ -809,7 +808,7 @@ func (p *Payee) CompleteBest() (*transaction.Transaction, error) {
 }
 
 // SettleLeg ends the active leg without requiring a funded successor
-// (design 3.9: a payer that never opens leg k+1 is settled at the
+// (a payer that never opens leg k+1 is settled at the
 // refund-safety trigger at the latest). Like Freeze it fixes the leg and
 // refuses later commitments on it (leg_frozen, not counted), so Best stops
 // moving; the returned commitment is the one to complete and broadcast (nil
@@ -820,7 +819,7 @@ func (p *Payee) CompleteBest() (*transaction.Transaction, error) {
 //
 // It settles at seq, a commitment held on the leg (SettleChoice: the
 // smallest at or above the settled floor), or 0 when the leg holds none,
-// and returns refundSat of it to the payer as credit it did not use (R308):
+// and returns refundSat of it to the payer as credit it did not use:
 // the successor starts from the commitment's cumulative less refundSat, the
 // net the payee keeps. refundSat is at most the commitment's cumulative
 // (credit an earlier roll carried is returned from that roll's token too);
@@ -846,7 +845,7 @@ func (p *Payee) SettleLeg(leg, seq uint32, refundSat uint64) (*Accepted, error) 
 func (l *payeeLeg) settleAtLocked(seq uint32, refundSat uint64) (*Accepted, error) {
 	if seq == 0 {
 		// Nothing settled on the leg; credit an earlier roll carried as its
-		// base may still be returned (R308).
+		// base may still be returned.
 		if refundSat > l.SettledBase {
 			return nil, fmt.Errorf("%w: returning %d of leg %d's base %d", ErrState, refundSat, l.Index, l.SettledBase)
 		}
@@ -878,7 +877,7 @@ func (p *Payee) settleLocked(l *payeeLeg) {
 }
 
 // Net is what the payee keeps of the frozen leg, the base the leg after it
-// starts from: its settlement's cumulative less the credit returned (R308).
+// starts from: its settlement's cumulative less the credit returned.
 // ok is false for a leg not frozen.
 func (p *Payee) Net(leg uint32) (uint64, bool) {
 	p.mu.Lock()
@@ -905,7 +904,7 @@ func (p *Payee) FundingTxid(leg uint32) (chainhash.Hash, bool) {
 // another spend than the one the payee chose (the re-anchor it had signed,
 // which pays the settled floor, mined in place of the commitment it settled
 // the leg with after giving the re-anchor up), or settled with a credit
-// refund that changed before LEG_SETTLED named it (R308: the chain refused
+// refund that changed before LEG_SETTLED named it (the chain refused
 // it and it was built again, or nothing was sent). The net may be below
 // the leg's base (credit an earlier roll carried, returned) and is at most
 // what the leg holds in all. It is refused once the leg after it holds a
@@ -944,7 +943,7 @@ func (p *Payee) leaveFrozenLocked(l *payeeLeg) {
 	p.active = 0
 }
 
-// Freeze ends leg (design 3.9 step 4): it requires the next leg funded to
+// Freeze ends leg: it requires the next leg funded to
 // depth, freezes leg at its best commitment (later commitments on it are
 // refused leg_frozen and not counted), sets the next leg's settled base to
 // that commitment's cumulative (prepaid credit included: it carries forward

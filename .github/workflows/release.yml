@@ -12,7 +12,7 @@ jobs:
   # Every command under cmd/ for four platforms, each set of static binaries
   # in one tarball beside the licenses.
   build:
-    runs-on: [self-hosted, lax]
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         include:
@@ -26,10 +26,12 @@ jobs:
             goarch: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.5"
-          # No Actions cache on our own runners: the Go caches stay on the runner's disk, and the upload saturates the uplink.
+          # No Actions cache in a release build: nothing restored from a cache goes into a released binary.
           cache: false
 
       - name: Build
@@ -63,7 +65,7 @@ jobs:
 
   release:
     needs: build
-    runs-on: [self-hosted, lax]
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
@@ -78,8 +80,8 @@ jobs:
         run: |
           set -eux
           cd "${{ runner.temp }}/dist-${{ github.run_id }}-${{ github.run_attempt }}"
-          cat *.sha256 | sort -k2 > SHA256SUMS
-          rm -f *.tar.gz.sha256
+          cat ./*.sha256 | sort -k2 > SHA256SUMS
+          rm -f ./*.tar.gz.sha256
           ls -l
       - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:

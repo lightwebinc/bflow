@@ -530,7 +530,7 @@ func TestUsageTeeLateTickSplit(t *testing.T) {
 	}
 }
 
-// TestUsageTeeChannelLocal (R312): the listener's bytes_total runs over every
+// TestUsageTeeChannelLocal: the listener's bytes_total runs over every
 // period of its epoch, on the channel or off it, so the tee bills from the
 // record's channel-local cumulative: only the channel's periods are billed,
 // whatever is lost, refused, reordered or trimmed around them.
@@ -647,7 +647,7 @@ func TestUsageTeeChannelIngress(t *testing.T) {
 }
 
 // TestMeterOffChannel: an Off reading marks its subject for the period
-// whose end it covers, never the period before it (R312 review finding 2),
+// whose end it covers, never the period before it,
 // a late one marks its own closed period, OffMarks repeats the window, and
 // Adjust takes volume back from the open period or, for a closed one, from
 // the channel-local cumulative at the next close, never more than the period

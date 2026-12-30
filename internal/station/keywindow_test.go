@@ -9,7 +9,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/lane"
 )
 
-// R369: the next settlement key window is derived off the station lock and
+// The next settlement key window is derived off the station lock and
 // is the same window an in-line derivation gives.
 func TestKeyWindowDerivedOffLock(t *testing.T) {
 	t.Parallel()

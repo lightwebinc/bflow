@@ -70,12 +70,12 @@ func (l *netLink) stepNoPayerAB() {
 	}
 }
 
-// TestRev6MeterFullAtSummaryLimit: the peer's use spans one more flow than
+// TestNetMeterFullAtSummaryLimit: the peer's use spans one more flow than
 // a METER_SUMMARY may carry (MaxMeterLeaves). The meter takes no more keys
 // than that, so the payee's own summary of the period is always built; the
 // flow past the limit is not metered on this side, and the station says so
 // once.
-func TestRev6MeterFullAtSummaryLimit(t *testing.T) {
+func TestNetMeterFullAtSummaryLimit(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
@@ -117,11 +117,11 @@ func TestRev6MeterFullAtSummaryLimit(t *testing.T) {
 	}
 }
 
-// TestRev6ReorgAfterGiveCount: the payer's transaction mines late (the
+// TestNetReorgAfterGiveCount: the payer's transaction mines late (the
 // give-up count already reached at the step that sees it mined), then a
 // one-block reorg un-mines it. The payer puts it back to its chain (which
 // holds it), never gives it up, and it mines again: final on both.
-func TestRev6ReorgAfterGiveCount(t *testing.T) {
+func TestNetReorgAfterGiveCount(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.ExpiresAt = "2026-09-28T00:02:00Z" })
 	if !l.stA.SideA() {
@@ -173,11 +173,11 @@ func TestRev6ReorgAfterGiveCount(t *testing.T) {
 	}
 }
 
-// TestRev6HonestBoundaryJitter: an honest payer whose own meter puts 5% of
+// TestNetHonestBoundaryJitter: an honest payer whose own meter puts 5% of
 // period 1's bytes in period 2 (clock skew at the boundary), exact from
 // period 2 on. The shortfall of period 1 is cured before it has stood the
 // lapse distance: the payee's gate is never lapsed or dropped.
-func TestRev6HonestBoundaryJitter(t *testing.T) {
+func TestNetHonestBoundaryJitter(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) {
 		c.Enforcement.LapseAction = contract.LapseDrop
@@ -224,10 +224,10 @@ func TestRev6HonestBoundaryJitter(t *testing.T) {
 	}
 }
 
-// TestRev6RefusalDefeatsBackoff: a payee that refuses every proof each
+// TestNetRefusalDefeatsBackoff: a payee that refuses every proof each
 // second draws at most one proof per half credit window for the refusals
 // (the rest are counted and ignored), besides the proofs' own backoff.
-func TestRev6RefusalDefeatsBackoff(t *testing.T) {
+func TestNetRefusalDefeatsBackoff(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
@@ -269,10 +269,10 @@ func TestRev6RefusalDefeatsBackoff(t *testing.T) {
 	}
 }
 
-// TestRev6RefusalAfterIntervalSendsAtOnce: a refusal past half a credit
+// TestNetRefusalAfterIntervalSendsAtOnce: a refusal past half a credit
 // window after the last honored one sends the proof at once, ahead of the
 // proofs' own backoff.
-func TestRev6RefusalAfterIntervalSendsAtOnce(t *testing.T) {
+func TestNetRefusalAfterIntervalSendsAtOnce(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
@@ -319,9 +319,9 @@ func TestRev6RefusalAfterIntervalSendsAtOnce(t *testing.T) {
 	}
 }
 
-// TestRev6RefuseAgainBounded: the payee repeats NET_REFUSED for at most
+// TestNetRefuseAgainBounded: the payee repeats NET_REFUSED for at most
 // netSendsPerStep periods a step, each with backoff.
-func TestRev6RefuseAgainBounded(t *testing.T) {
+func TestNetRefuseAgainBounded(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
@@ -361,9 +361,9 @@ func withheldOwe(t *testing.T) *netLink {
 	return l
 }
 
-// TestRev6StalledTipGivesNothingUp: past the final period, a tip that
+// TestNetStalledTipGivesNothingUp: past the final period, a tip that
 // does not move counts nothing, however many steps and however long.
-func TestRev6StalledTipGivesNothingUp(t *testing.T) {
+func TestNetStalledTipGivesNothingUp(t *testing.T) {
 	t.Parallel()
 	l := withheldOwe(t)
 	l.next(900_000, 300_000)
@@ -379,9 +379,9 @@ func TestRev6StalledTipGivesNothingUp(t *testing.T) {
 	}
 }
 
-// TestRev6CountStartsAtFinalEnd: blocks before the final period's end
+// TestNetCountStartsAtFinalEnd: blocks before the final period's end
 // count nothing toward giving up.
-func TestRev6CountStartsAtFinalEnd(t *testing.T) {
+func TestNetCountStartsAtFinalEnd(t *testing.T) {
 	t.Parallel()
 	l := withheldOwe(t)
 	l.next(900_000, 300_000)
@@ -404,10 +404,10 @@ func TestRev6CountStartsAtFinalEnd(t *testing.T) {
 	}
 }
 
-// TestRev6CloseCompletesUnrecordedFinal: the final period is never
+// TestNetCloseCompletesUnrecordedFinal: the final period is never
 // recorded (the peer's summary of it never comes); the payer still counts
 // from the final period's end and gives its unmined period up.
-func TestRev6CloseCompletesUnrecordedFinal(t *testing.T) {
+func TestNetCloseCompletesUnrecordedFinal(t *testing.T) {
 	t.Parallel()
 	l := withheldOwe(t)
 	l.next(900_000, 300_000)
@@ -436,9 +436,9 @@ func TestRev6CloseCompletesUnrecordedFinal(t *testing.T) {
 	}
 }
 
-// TestRev6TipDropKeepsCount: a tip that drops (a reorg) neither counts nor
+// TestNetTipDropKeepsCount: a tip that drops (a reorg) neither counts nor
 // resets the count: only tips higher than any read before count.
-func TestRev6TipDropKeepsCount(t *testing.T) {
+func TestNetTipDropKeepsCount(t *testing.T) {
 	t.Parallel()
 	l := withheldOwe(t)
 	l.next(900_000, 300_000)
@@ -463,9 +463,9 @@ func TestRev6TipDropKeepsCount(t *testing.T) {
 	}
 }
 
-// TestRev6ResendPastGiveCount: a mined period the peer has not
+// TestNetResendPastGiveCount: a mined period the peer has not
 // acknowledged is still sent once the give-up count has passed.
-func TestRev6ResendPastGiveCount(t *testing.T) {
+func TestNetResendPastGiveCount(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.ExpiresAt = "2026-09-28T00:02:00Z" })
 	if !l.stA.SideA() {
@@ -490,9 +490,9 @@ func TestRev6ResendPastGiveCount(t *testing.T) {
 	}
 }
 
-// TestRev6NoProofNoSend: a BEEF its chain hands back without a proof never
+// TestNetNoProofNoSend: a BEEF its chain hands back without a proof never
 // leaves (it would push a good proof out of the payee's inbox).
-func TestRev6NoProofNoSend(t *testing.T) {
+func TestNetNoProofNoSend(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
@@ -528,9 +528,9 @@ func TestRev6NoProofNoSend(t *testing.T) {
 	}
 }
 
-// TestRev6DeadlineBaseEveryPeriod: every ended period gets its deadline
+// TestNetDeadlineBaseEveryPeriod: every ended period gets its deadline
 // base, recorded or not.
-func TestRev6DeadlineBaseEveryPeriod(t *testing.T) {
+func TestNetDeadlineBaseEveryPeriod(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {
@@ -558,9 +558,9 @@ func TestRev6DeadlineBaseEveryPeriod(t *testing.T) {
 	}
 }
 
-// TestRev6LateSummaryRecovers: the missing-summary lapse lifts once the
+// TestNetLateSummaryRecovers: the missing-summary lapse lifts once the
 // summary arrives and the period is paid.
-func TestRev6LateSummaryRecovers(t *testing.T) {
+func TestNetLateSummaryRecovers(t *testing.T) {
 	t.Parallel()
 	const sb, sw = 2, 1
 	l := newNetLink(t, func(c *contract.Contract) {
@@ -627,9 +627,9 @@ func (c fakeHold) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error
 	return c.Chain.Submit(ctx, raw)
 }
 
-// TestRev6HeldNotGivenUp: a version its chain took (and does not mine) is
+// TestNetHeldNotGivenUp: a version its chain took (and does not mine) is
 // never given up, however far the count goes.
-func TestRev6HeldNotGivenUp(t *testing.T) {
+func TestNetHeldNotGivenUp(t *testing.T) {
 	t.Parallel()
 	l := withheldOwe(t)
 	noMining(l.stA.Pays, l.stA.Paid, l.stB.Pays, l.stB.Paid)
@@ -658,10 +658,10 @@ func TestRev6HeldNotGivenUp(t *testing.T) {
 	}
 }
 
-// TestRev6LeftMinedCountsAgain: a period that leaves mined past the count,
+// TestNetLeftMinedCountsAgain: a period that leaves mined past the count,
 // whose chain then does not take it back at once (broadcasts fail), starts
 // its own count again: it is not given up at the next step, and it mines.
-func TestRev6LeftMinedCountsAgain(t *testing.T) {
+func TestNetLeftMinedCountsAgain(t *testing.T) {
 	t.Parallel()
 	l := withheldOwe(t)
 	noMining(l.stA.Pays, l.stA.Paid, l.stB.Pays, l.stB.Paid)
@@ -710,10 +710,10 @@ func TestRev6LeftMinedCountsAgain(t *testing.T) {
 	}
 }
 
-// TestRev6RecordedLateCountsOwn: a period recorded only after the count
+// TestNetRecordedLateCountsOwn: a period recorded only after the count
 // has passed the bound (its summary came late) is built and put to the
 // chain, not given up at once.
-func TestRev6RecordedLateCountsOwn(t *testing.T) {
+func TestNetRecordedLateCountsOwn(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.ExpiresAt = "2026-09-28T00:02:00Z" })
 	if !l.stA.SideA() {
@@ -751,10 +751,10 @@ func TestRev6RecordedLateCountsOwn(t *testing.T) {
 	}
 }
 
-// TestRev6ShortfallThrottlesThenLapses: a shortfall is stale settle_blocks
+// TestNetShortfallThrottlesThenLapses: a shortfall is stale settle_blocks
 // above the tip it was first seen at (throttled) and lapses
 // settle_blocks*(1+stale_windows) above it.
-func TestRev6ShortfallThrottlesThenLapses(t *testing.T) {
+func TestNetShortfallThrottlesThenLapses(t *testing.T) {
 	t.Parallel()
 	const sb, sw = 2, 1
 	l := newNetLink(t, func(c *contract.Contract) {
@@ -810,9 +810,9 @@ func TestRev6ShortfallThrottlesThenLapses(t *testing.T) {
 	}
 }
 
-// TestRev6NewShortfallCountsAgain: a shortfall cured clears its mark; a new
+// TestNetNewShortfallCountsAgain: a shortfall cured clears its mark; a new
 // one later counts from its own first tip, not the old one.
-func TestRev6NewShortfallCountsAgain(t *testing.T) {
+func TestNetNewShortfallCountsAgain(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) {
 		c.Enforcement.LapseAction = contract.LapseDrop
@@ -860,9 +860,9 @@ func TestRev6NewShortfallCountsAgain(t *testing.T) {
 	}
 }
 
-// TestRev6EitherHalfClosedLapses: an unrecorded period lapses once either
+// TestNetEitherHalfClosedLapses: an unrecorded period lapses once either
 // half's meter is closed through it.
-func TestRev6EitherHalfClosedLapses(t *testing.T) {
+func TestNetEitherHalfClosedLapses(t *testing.T) {
 	t.Parallel()
 	for _, skipPaid := range []bool{true, false} {
 		t.Run(fmt.Sprintf("paid half closed %v", !skipPaid), func(t *testing.T) {

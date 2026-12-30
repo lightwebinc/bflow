@@ -20,7 +20,7 @@ const (
 	teeDesc = "desc" // a signed LegDescriptor or KeyWindow (lane.SignedDoc)
 )
 
-// Tee bounds (PoC bounds).
+// Tee bounds (not frozen).
 const (
 	defaultTeeMax = 256
 	// MaxTeeBytes bounds one tee response.
@@ -30,7 +30,7 @@ const (
 )
 
 // TeeRecord is one record of the payee's tee: what a verify-only agent needs
-// to follow the channel with public keys only (design 3.8): the contract
+// to follow the channel with public keys only: the contract
 // exchange, both parties' signed METER_SUMMARY envelopes, the payer's
 // accepted COMMITMENT envelopes, the payee's LEG_SETTLED and CLOSE, and the
 // signed leg descriptors and key windows. Every record is signed by the
@@ -43,12 +43,11 @@ const (
 // which every old leg's window has run out; once it has read the tee to
 // its end it judges new ones at its own tracker's tip.
 //
-// PoC reading: DESIGN puts the agent on the payment lane itself, signing the
-// payee's messages through claim's sign API (design 3.8). claim is a later
-// build step; until then the lane terminates at the key holder (bflow-payee)
-// and the agent follows it through this tee. Only the transport of the
-// agent's input differs: what the agent verifies, and with which keys, is
-// the same.
+// The protocol puts the agent on the payment lane itself, signing the
+// payee's messages through claim's sign API. claim is not built yet; until
+// then the lane terminates at the key holder (bflow-payee) and the
+// agent follows it through this tee. Only the transport of the agent's input
+// differs: what the agent verifies, and with which keys, is the same.
 type TeeRecord struct {
 	I    uint64          `json:"i"`
 	Kind string          `json:"kind"`
@@ -56,7 +55,7 @@ type TeeRecord struct {
 	Data json.RawMessage `json:"data"`
 }
 
-// TeeResponse is GET /v1/tee. The tee is complete (R306): it keeps every
+// TeeResponse is GET /v1/tee. The tee is complete: it keeps every
 // record of the channel from the first, numbered from 1, so an agent that
 // starts late, restarts, or moves to another host reads the channel from its
 // start and verifies all of it. First is 1 once there is a record; an agent
