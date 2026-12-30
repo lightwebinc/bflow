@@ -363,9 +363,10 @@ is a separate prepaid channel.
 4. The payer takes a counter only if it keeps the channel, parties,
    arrangement and version, the payer holds every schedule and agreement
    document it names, and it loosens no party limit past both the payer's
-   own setting and its proposal. Pricing, segments, enforcement, the party
-   limits and the agreement documents must equal the proposal's, unless
-   the operator lists schedules it accepts (`-accept-counter-schedule`).
+   own setting and its proposal. Pricing, segments, enforcement,
+   settlement, the dates, the party limits and the agreement documents
+   must equal the proposal's. The one exception: the rate schedule may
+   change to one the operator lists (`-accept-counter-schedule`).
    The payer then proposes the counter.
 
 **No `operator_output`.** The close pays the payee's derived

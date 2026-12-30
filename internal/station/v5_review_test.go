@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
@@ -440,5 +441,45 @@ func TestHeaderWatch(t *testing.T) {
 	w.setTime(14, t0.Add(5*time.Hour), true, true)
 	if got := w.staleSince(limit, t0.Add(limit)); !got.Equal(t0.Add(limit)) {
 		t.Fatalf("a header ahead of the clock: stale since %s", got)
+	}
+}
+
+// TestCounterChangingSettlementNeedsPolicy: a counter that changes only a
+// settlement term or a date is refused by a payer with no counter policy,
+// and by the schedule counter policy, in every contract version.
+func TestCounterChangingSettlementNeedsPolicy(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		policy func(p, c *contract.Contract) bool
+		change func(c *contract.Contract)
+	}{
+		{"depth, no policy", nil, func(c *contract.Contract) { c.Settlement.ConfirmationDepth++ }},
+		{"expiry, no policy", nil, func(c *contract.Contract) {
+			at, _ := canon.ParseTime(c.ExpiresAt)
+			c.ExpiresAt = canon.FormatTime(at.Add(time.Hour))
+		}},
+		{"depth, schedule policy", func(p, c *contract.Contract) bool {
+			return AcceptScheduleCounter(p.Pricing.RateScheduleRef)(p, c)
+		}, func(c *contract.Contract) { c.Settlement.ConfirmationDepth++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.pcfg.Policy.AcceptCounter = tc.policy
+			var first *contract.Contract
+			r.qcfg.Policy.AcceptContract = func(c *contract.Contract) (string, *contract.Contract) {
+				if first != nil {
+					return "", nil
+				}
+				first = c
+				counter := *c
+				tc.change(&counter)
+				return "want_other_terms", &counter
+			}
+			r.start()
+			if got := r.payer.Info().Status; got != StatusRejected {
+				t.Fatalf("status %s, want %s: %v", got, StatusRejected, r.payer.Events())
+			}
+		})
 	}
 }

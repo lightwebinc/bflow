@@ -248,8 +248,8 @@ refunds, and closes.
   bound is its `min_refund_blocks`, and a `-refund-blocks` below it stops
   the payer at start.
 - Without `-accept-counter-schedule`, the payer refuses any counter that
-  changes pricing, segments, enforcement, the party limits or the agreement
-  documents. It never accepts a counter that changes the channel, the
+  changes pricing, segments, enforcement, settlement, the dates, the party
+  limits or the agreement documents. It never accepts a counter that changes the channel, the
   parties, the arrangement or the contract version, one that names a
   document it does not hold, or one that loosens a party limit past both
   its own setting and its own proposal (`party_limits_not_acceptable`).
