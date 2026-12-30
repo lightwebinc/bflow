@@ -185,6 +185,28 @@ type NetRefused struct {
 	Reason string
 }
 
+// NET_REFUSED reasons. A net payer stops sending a transaction refused
+// with a final reason (NetRefusalFinal); underpaid is the one that is not.
+const (
+	NetMalformed     = "malformed"        // step 1, 3 or 4 fails
+	NetProofFailed   = "proof_failed"     // step 2 fails
+	NetNotThisPeriod = "not_this_period"  // step 5 fails
+	NetUnderpaid     = "underpaid"        // step 6 fails
+	NetPaidByThisTry = "paid_by_this_try" // a credit proof of a version of the try that paid
+	NetNotHeld       = "not_held"         // a credit proof past the period's evidence retention
+	NetTryCredited   = "try_credited"     // a credit proof of another transaction of a credited try
+)
+
+// NetRefusalFinal reports whether reason is final: the payer stops sending
+// the transaction. A reason outside the table is not final.
+func NetRefusalFinal(reason string) bool {
+	switch reason {
+	case NetMalformed, NetProofFailed, NetNotThisPeriod, NetPaidByThisTry, NetNotHeld, NetTryCredited:
+		return true
+	}
+	return false
+}
+
 // Close is CLOSE {reason}. On a net-settle half-channel a
 // CLOSE with FinalPeriod set is a sovereign close notice: the payer closes
 // once every period through FinalPeriod is paid, and the peer adopts that

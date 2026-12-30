@@ -241,6 +241,11 @@ type netRec struct {
 	Out bool `json:"out,omitempty"`
 	// Acked (payer): the peer acknowledged the mined transaction.
 	Acked bool `json:"acked,omitempty"`
+	// Stopped (payer): the transactions the peer refused with a final
+	// reason (channel.NetRefusalFinal): never sent to the peer again, and
+	// their tries are not taken as mined; the period is paid by the next
+	// try.
+	Stopped []string `json:"stopped,omitempty"`
 	// Refused (payee): the transaction this station held as paid until its
 	// block left this station's headers. NET_REFUSED for it is repeated,
 	// with backoff, until a proof checks again.
@@ -682,25 +687,43 @@ func (s *Station) onNetLateAckLocked(m *channel.NetAck) bool {
 	return false
 }
 
-// netNotCredit and netNotHeld begin the NET_REFUSED reasons that are a
-// payee's last word on a late try: no credit, or a period it no longer
-// holds. Any other refusal (a proof its headers do not take yet) is not.
-const (
-	netNotCredit = "not credit: "
-	netNotHeld   = "the period is no longer held here"
-)
+// netRefusal is the NET_REFUSED reason for a check that failed with err
+// (settle.MinedProof, settle.CheckNetTx): underpaid, not_this_period,
+// proof_failed, else malformed.
+func netRefusal(err error) string {
+	switch {
+	case errors.Is(err, settle.ErrNetUnderpaid):
+		return channel.NetUnderpaid
+	case errors.Is(err, settle.ErrNetToken):
+		return channel.NetNotThisPeriod
+	case errors.Is(err, settle.ErrSPV):
+		return channel.NetProofFailed
+	}
+	return channel.NetMalformed
+}
+
+// netStops reports whether a NET_REFUSED reason stops this station sending
+// the transaction: a final reason (channel.NetRefusalFinal) other than
+// proof_failed. A proof fails against the payee's headers while they
+// follow another branch, or after they leave the block it named, and the
+// transaction may be mined in the branch that wins: its proof is sent again
+// with backoff, as for underpaid, so an honest payer is neither dropped
+// nor paid twice by a reorganization.
+func netStops(reason string) bool {
+	return channel.NetRefusalFinal(reason) && reason != channel.NetProofFailed
+}
 
 // onNetLateRefusedLocked takes NET_REFUSED naming a late try this station
-// follows (paying station) with a last-word reason (netNotCredit,
-// netNotHeld): it is no longer sent. The try the period's record names is
-// left to the ordinary refusal (the peer may hold no proof of the payment
-// yet), and so is any other reason: the try is sent again with backoff.
+// follows (paying station) with a reason that stops it (netStops):
+// it is no longer sent. The try the period's record names is left to the
+// ordinary refusal, and so is a reason that is not final: the try is sent
+// again with backoff.
 func (s *Station) onNetLateRefusedLocked(m *channel.NetRefused) bool {
 	txid := m.Txid.String()
 	if r := s.netRecAtLocked(m.Period); r != nil && r.Self && r.Txid == txid {
 		return false
 	}
-	if !strings.HasPrefix(m.Reason, netNotCredit) && !strings.HasPrefix(m.Reason, netNotHeld) {
+	if !netStops(m.Reason) {
 		return slices.ContainsFunc(s.snap.NetLate, func(l *netLate) bool { return l.Period == m.Period && l.Mined == txid })
 	}
 	for i, l := range s.snap.NetLate {
@@ -737,6 +760,17 @@ func (s *Station) onNetRefusedLocked(body []byte) {
 	}
 	r := s.netRecAtLocked(m.Period)
 	if r == nil || !r.Self || r.Txid != m.Txid.String() || (r.State != netMined && r.State != netSettled) {
+		return
+	}
+	if netStops(m.Reason) {
+		// Final: this transaction is never sent again. A period still in
+		// the ledger is paid again by its next try (pay, at once: credit
+		// covers a double payment); a final one stays as it is.
+		if !r.stopped(r.Txid) {
+			r.Stopped, r.Acked = append(r.Stopped, r.Txid), false
+			delete(s.netBackoff, m.Period)
+			s.logLocked("net_peer_refused", "period %d: the peer refuses net transaction %s for good (%s); it is no longer sent", m.Period, short(r.Txid), m.Reason)
+		}
 		return
 	}
 	now := s.now()
@@ -1289,6 +1323,17 @@ func (sv Sovereign) pay(ctx context.Context) {
 			}
 			s.buildNetLocked(ctx, r)
 		case netMined:
+			if r.stopped(r.Txid) {
+				if tipErr == nil && tryOf(r.Try) < netTriesOf(s.c) && !s.snap.Withhold {
+					// The peer refused it for good: paid again at once.
+					r.Height, r.Block, r.Acked = 0, "", false
+					s.repayLocked(r, tip)
+					s.buildNetLocked(ctx, r)
+				} else {
+					s.logOnceLocked(fmt.Sprintf("net stopped %d", r.Period), "net_peer_refused", "period %d: the peer refuses net transaction %s for good and no try is left; the period waits", r.Period, short(r.Txid))
+				}
+				continue
+			}
 			if tipErr == nil {
 				s.minedLocked(ctx, r, tip)
 			}
@@ -1349,8 +1394,9 @@ func (s *Station) watchLateLocked(r *netRec) {
 		}
 	}
 	byTry := map[int][]netTx{}
+	stopped := stoppedTries(r)
 	for _, v := range r.Vers {
-		if t := tryOf(v.Try); t != paid {
+		if t := tryOf(v.Try); t != paid && !stopped[t] {
 			byTry[t] = append(byTry[t], v)
 		}
 	}
@@ -1388,7 +1434,7 @@ func (s *Station) lateLocked(ctx context.Context, now time.Time, budget int) {
 	for _, l := range s.snap.NetLate {
 		if l.Mined == "" && s.netRecAtLocked(l.Period) == nil {
 			// The period left NetDone: the peer no longer holds it either
-			// (netNotHeld), so an unmined try is no longer looked for.
+			// (not_held), so an unmined try is no longer looked for.
 			s.logLocked("net_late_expired", "period %d: try %d is no longer watched for a late mine (the period is no longer held)", l.Period, l.Try)
 			continue
 		}
@@ -1527,7 +1573,11 @@ func (s *Station) sentLocked(ctx context.Context, r *netRec) {
 // minedVersionLocked makes the period mined when its chain shows one of
 // its versions mined with a proof that checks against its own headers.
 func (s *Station) minedVersionLocked(ctx context.Context, r *netRec) bool {
+	stopped := stoppedTries(r)
 	for _, v := range r.Vers {
+		if stopped[tryOf(v.Try)] {
+			continue // refused for good by the peer: never the payment
+		}
 		h, root, ok := s.provenLocked(ctx, v.Txid)
 		if !ok {
 			continue
@@ -1545,6 +1595,20 @@ func (s *Station) minedVersionLocked(ctx context.Context, r *netRec) bool {
 		return true
 	}
 	return false
+}
+
+// stopped reports whether the peer refused txid for good.
+func (r *netRec) stopped(txid string) bool { return slices.Contains(r.Stopped, txid) }
+
+// stoppedTries is the tries of r's Stopped transactions.
+func stoppedTries(r *netRec) map[int]bool {
+	out := map[int]bool{}
+	for _, v := range r.Vers {
+		if r.stopped(v.Txid) {
+			out[tryOf(v.Try)] = true
+		}
+	}
+	return out
 }
 
 // provenLocked reports whether txid is mined with a proof that checks
@@ -1620,12 +1684,12 @@ func (s *Station) minedLocked(ctx context.Context, r *netRec, tip uint32) {
 func (s *Station) resendNetLocked(ctx context.Context, now time.Time) int {
 	var due []*netRec
 	for _, r := range s.snap.NetDone {
-		if r.Self && r.State == netSettled && !r.Acked {
+		if r.Self && r.State == netSettled && !r.Acked && !r.stopped(r.Txid) {
 			due = append(due, r)
 		}
 	}
 	for _, rec := range s.netRecsLocked() {
-		if r := s.snap.Net[rec.Period]; r != nil && r.Self && r.State == netMined && !r.Acked {
+		if r := s.snap.Net[rec.Period]; r != nil && r.Self && r.State == netMined && !r.Acked && !r.stopped(r.Txid) {
 			due = append(due, r)
 		}
 	}
@@ -1852,9 +1916,9 @@ func (sv Sovereign) receive(ctx context.Context) {
 	if b := s.snap.NetBase; b != nil {
 		base = b.Period
 	}
-	refuse := func(p uint64, txid, why string) {
-		s.logOnceLocked(fmt.Sprintf("net refused %d", p), "net_refused", "period %d: the peer's net settlement %s is refused: %s", p, short(txid), why)
-		if m, ok := netRefusedMsg(p, txid, why); ok {
+	refuse := func(p uint64, txid, reason, why string) {
+		s.logOnceLocked(fmt.Sprintf("net refused %d", p), "net_refused", "period %d: the peer's net settlement %s is refused (%s): %s", p, short(txid), reason, why)
+		if m, ok := netRefusedMsg(p, txid, reason); ok {
 			msgs = append(msgs, m)
 		}
 	}
@@ -1887,7 +1951,7 @@ func (sv Sovereign) receive(ctx context.Context) {
 			// A period no longer held here (past the final periods kept):
 			// said, so a payer following a late try stops.
 			done = append(done, e)
-			refuse(p, txid, netNotHeld)
+			refuse(p, txid, channel.NetNotHeld, "the period is no longer held here")
 			continue
 		case r.Self || r.State == netNone:
 			done = append(done, e)
@@ -1899,7 +1963,7 @@ func (sv Sovereign) receive(ctx context.Context) {
 				if m, ok := netAckMsg(p, txid, credit); ok {
 					msgs = append(msgs, m)
 				}
-			}, func(why string) { refuse(p, txid, why) }); !wait {
+			}, func(reason, why string) { refuse(p, txid, reason, why) }); !wait {
 				done = append(done, e)
 			}
 			continue
@@ -1923,13 +1987,17 @@ func (sv Sovereign) receive(ctx context.Context) {
 			continue
 		case err != nil:
 			done = append(done, e)
-			refuse(p, txid, err.Error())
+			refuse(p, txid, netRefusal(err), err.Error())
 			continue
 		}
-		try, why := q.checkNetLocked(*r, tx, r.Sat-min(avail, r.Sat-1))
-		if why != "" {
+		try, err := q.checkNetLocked(*r, tx, r.Sat-min(avail, r.Sat-1))
+		if err != nil {
 			done = append(done, e)
-			refuse(p, txid, why)
+			if errors.Is(err, settle.ErrNet) {
+				refuse(p, txid, netRefusal(err), err.Error())
+			} else {
+				s.logOnceLocked(fmt.Sprintf("net check %d", p), "error", "period %d: net transaction %s cannot be checked here: %v", p, short(txid), err)
+			}
 			continue
 		}
 		var used uint64
@@ -1994,27 +2062,29 @@ func (sv Sovereign) receive(ctx context.Context) {
 // station's own net key of some try of the period (keys.NetTryKeyID, 1 to
 // keys.MaxNetTries), the period's payload, and output 0 paying at least
 // least (net_sat less the peer's credit, at least 1 sat). It returns the
-// try it paid, or why it was refused.
-func (s *Station) checkNetLocked(rec netRec, tx *transaction.Transaction, least uint64) (int, string) {
+// try it paid, or why it was refused: a settle.ErrNet error (underpaid when
+// output 0 is the token of some try and pays less), or another when this
+// station cannot build its own key or payload.
+func (s *Station) checkNetLocked(rec netRec, tx *transaction.Transaction, least uint64) (int, error) {
 	payload, err := netPayload(s, rec)
 	if err != nil {
-		return 0, err.Error()
+		return 0, err
 	}
 	var first error
 	for t := 1; t <= netTriesOf(s.c); t++ {
 		key, err := keys.PayeeNetTryKey(s.cfg.Deriver, s.peer, s.ch, rec.Period, t)
 		if err != nil {
-			return 0, err.Error()
+			return 0, err
 		}
 		err = settle.CheckNetTx(tx, key, max(least, 1), payload)
 		if err == nil {
-			return t, ""
+			return t, nil
 		}
-		if first == nil {
+		if first == nil || errors.Is(err, settle.ErrNetUnderpaid) {
 			first = err
 		}
 	}
-	return 0, first.Error()
+	return 0, first
 }
 
 // creditLateLocked takes a further try of period r, which is paid already
@@ -2023,10 +2093,11 @@ func (s *Station) checkNetLocked(rec netRec, tx *transaction.Transaction, least 
 // counted once per txid, and only once the period is final (buried) and
 // the try is not the one that paid; ack is called with the credit for every
 // proof of a credited try, so a lost acknowledgment is answered again, and
-// refuse with why a try is no credit, so the payer stops sending it. It
+// refuse with the reason (and why) a try is no credit, so the payer stops
+// sending it. It
 // reports whether the message waits (for this station's headers, or for
 // the period to be final).
-func (s *Station) creditLateLocked(ctx context.Context, q *Station, r *netRec, beef []byte, id *chainhash.Hash, ack func(uint64), refuse func(string)) bool {
+func (s *Station) creditLateLocked(ctx context.Context, q *Station, r *netRec, beef []byte, id *chainhash.Hash, ack func(uint64), refuse func(reason, why string)) bool {
 	txid := id.String()
 	if c, ok := creditedIn(s.snap.NetCredited, r.Period, 0, txid); ok {
 		if c.Period == r.Period {
@@ -2049,15 +2120,19 @@ func (s *Station) creditLateLocked(ctx context.Context, q *Station, r *netRec, b
 	if tip, err := q.cfg.Chain.CurrentHeight(ctx); err != nil || tip < h || tip-h+1 < netBury {
 		return true
 	}
-	try, why := q.checkNetLocked(*r, tx, 1)
-	if why == "" && try == tryOf(r.Try) {
-		why = fmt.Sprintf("it is a version of try %d, the try that paid", try)
+	try, err := q.checkNetLocked(*r, tx, 1)
+	switch {
+	case err != nil && errors.Is(err, settle.ErrNet):
+		refuse(netRefusal(err), err.Error())
+		return false
+	case err != nil:
+		return false
+	case try == tryOf(r.Try):
+		refuse(channel.NetPaidByThisTry, fmt.Sprintf("it is a version of try %d, the try that paid", try))
+		return false
 	}
-	if c, ok := creditedIn(s.snap.NetCredited, r.Period, try, ""); why == "" && ok {
-		why = fmt.Sprintf("try %d is credited already, by %s", try, short(c.Txid))
-	}
-	if why != "" {
-		refuse(netNotCredit + why)
+	if c, ok := creditedIn(s.snap.NetCredited, r.Period, try, ""); ok {
+		refuse(channel.NetTryCredited, fmt.Sprintf("try %d is credited already, by %s", try, short(c.Txid)))
 		return false
 	}
 	sat := tx.Outputs[0].Satoshis
@@ -2150,7 +2225,8 @@ func (s *Station) refuseAgainLocked(now time.Time) []peerMsg {
 			b = &netBack{txid: rec.Refused}
 			s.netBackoff[rec.Period] = b
 		}
-		m, ok := netRefusedMsg(rec.Period, rec.Refused, "its block left this side's headers")
+		// Step 2 fails: the proof no longer checks here (proof_failed).
+		m, ok := netRefusedMsg(rec.Period, rec.Refused, channel.NetProofFailed)
 		if !ok {
 			continue
 		}

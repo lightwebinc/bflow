@@ -89,8 +89,15 @@ type NetParams struct {
 	ChangeLock *script.Script
 }
 
-// Net settlement refusals.
-var ErrNet = errors.New("settle: invalid net settlement")
+// Net settlement refusals. ErrNet wraps every one; CheckNetTx's also wrap
+// the step that failed: ErrNetShape (inputs and outputs), ErrNetToken
+// (output 0 is not the token expected) or ErrNetUnderpaid (it pays less).
+var (
+	ErrNet          = errors.New("settle: invalid net settlement")
+	ErrNetShape     = errors.New("net transaction shape")
+	ErrNetToken     = errors.New("not the period's token")
+	ErrNetUnderpaid = errors.New("underpaid")
+)
 
 // BuildNetTx builds and signs the net payer's settlement transaction:
 // out 0 the commitment token, NetSat locked to the recipient's derived net
@@ -151,20 +158,20 @@ func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat 
 		return ErrNilTx
 	}
 	if len(tx.Inputs) == 0 {
-		return fmt.Errorf("%w: no inputs", ErrNet)
+		return fmt.Errorf("%w: %w: no inputs", ErrNet, ErrNetShape)
 	}
 	for i, in := range tx.Inputs {
 		if in.SequenceNumber != transaction.DefaultSequenceNumber {
-			return fmt.Errorf("%w: input %d is not final (sequence %#x)", ErrNet, i, in.SequenceNumber)
+			return fmt.Errorf("%w: %w: input %d is not final (sequence %#x)", ErrNet, ErrNetShape, i, in.SequenceNumber)
 		}
 	}
 	if len(tx.Outputs) < 1 || len(tx.Outputs) > 2 {
-		return fmt.Errorf("%w: %d outputs", ErrNet, len(tx.Outputs))
+		return fmt.Errorf("%w: %w: %d outputs", ErrNet, ErrNetShape, len(tx.Outputs))
 	}
 	var sum uint64
 	for _, o := range tx.Outputs {
 		if o.Satoshis > contract.MaxMoneySat-sum {
-			return fmt.Errorf("%w: outputs sum past the money supply", ErrNet)
+			return fmt.Errorf("%w: %w: outputs sum past the money supply", ErrNet, ErrNetShape)
 		}
 		sum += o.Satoshis
 	}
@@ -174,10 +181,10 @@ func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat 
 	}
 	o0 := tx.Outputs[0]
 	if o0.LockingScript == nil || !bytes.Equal(*o0.LockingScript, *lock) {
-		return fmt.Errorf("%w: output 0 is not the commitment token expected", ErrNet)
+		return fmt.Errorf("%w: %w: output 0 is not the commitment token expected", ErrNet, ErrNetToken)
 	}
 	if o0.Satoshis < netSat {
-		return fmt.Errorf("%w: output 0 pays %d, want at least %d", ErrNet, o0.Satoshis, netSat)
+		return fmt.Errorf("%w: %w: output 0 pays %d, want at least %d", ErrNet, ErrNetUnderpaid, o0.Satoshis, netSat)
 	}
 	return nil
 }

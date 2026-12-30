@@ -473,7 +473,7 @@ func TestNetCreditWaitsForBurial(t *testing.T) {
 	s.mu.Lock()
 	r := *s.netRecAtLocked(1)
 	acked := false
-	wait := s.creditLateLocked(l.ctx, q, &r, beef, first.TxID(), func(uint64) { acked = true }, func(string) {})
+	wait := s.creditLateLocked(l.ctx, q, &r, beef, first.TxID(), func(uint64) { acked = true }, func(string, string) {})
 	s.mu.Unlock()
 	// Buried, the period taken as not final: the credit waits too.
 	if err := l.chain.MineEmpty(netBury); err != nil {
@@ -482,7 +482,7 @@ func TestNetCreditWaitsForBurial(t *testing.T) {
 	s.mu.Lock()
 	notFinal := r
 	notFinal.State = netMined
-	waitNF := s.creditLateLocked(l.ctx, q, &notFinal, beef, first.TxID(), func(uint64) { acked = true }, func(string) {})
+	waitNF := s.creditLateLocked(l.ctx, q, &notFinal, beef, first.TxID(), func(uint64) { acked = true }, func(string, string) {})
 	s.mu.Unlock()
 	if !wait || !waitNF || acked {
 		t.Fatalf("credit before burial (wait %v) or before the period is final (wait %v)", wait, waitNF)
