@@ -1442,8 +1442,12 @@ summaries of a period, plus the checkpoint and, on a payee, the tee:
 | A payee's tee | the commitments and descriptors of the channel, and the summaries not yet collected |
 
 Measured on the test chain with retention 0, a 60 s dispute window and a
-collection every second (both stations of one channel together): see the
-pull request that added collection for the figures at 65,536 flows.
+collection every second, both stations of one version 5 channel
+together, 65,536 flows a period: 178 MB after period 1, 816 MB at period
+5 when collection begins, 859 MB at period 10, 886 MB at period 20. The
+small rise after period 5 (about 2.5 MB a period) is the meter's late
+off-mark record in the checkpoint, which stops at 64 periods. Without
+collection the same channel grows by about 110 MB a period.
 
 ## Container image
 
