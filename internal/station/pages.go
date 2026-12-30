@@ -2,10 +2,17 @@ package station
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 
+	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/lane"
 	"github.com/lightwebinc/bflow/internal/reconcile"
 	"github.com/lightwebinc/bflow/internal/summary"
@@ -78,6 +85,9 @@ func storedSummary(raw json.RawMessage, check func(*lane.Envelope) error) (*summ
 
 // storedSide is a kept summary as the reconciler takes it.
 func storedSide(raw json.RawMessage, check func(*lane.Envelope) error) (reconcile.Side, error) {
+	if bytes.Equal(raw, setAsideNull) {
+		return reconcile.Side{}, nil // set aside: as if none was sent
+	}
 	ms, err := storedSummary(raw, check)
 	if err != nil {
 		return reconcile.Side{}, err
@@ -120,6 +130,7 @@ type pageSet struct {
 	bodies [][]byte
 	pages  []*summary.MeterSummary
 	held   int
+	size   int
 }
 
 // pageCollector gathers a party's pages, period by period, until a
@@ -166,6 +177,7 @@ func (c *pageCollector) add(raw json.RawMessage, body []byte, ms *summary.MeterS
 		return nil, nil, fmt.Errorf("period %d: a second, different page %d; its pages are dropped", ms.Seq, ms.Page)
 	}
 	set.envs[i] = append(json.RawMessage(nil), raw...)
+	set.size += len(raw) + len(body)
 	set.bodies[i] = append([]byte(nil), body...)
 	set.pages[i] = ms
 	set.held++
@@ -180,6 +192,9 @@ func (c *pageCollector) add(raw json.RawMessage, body []byte, ms *summary.MeterS
 	return packPages(set.envs), whole, nil
 }
 
+// drop drops what is held for period n.
+func (c *pageCollector) drop(n uint64) { delete(c.sets, n) }
+
 // forget drops what is held for periods at or below n.
 func (c *pageCollector) forget(n uint64) {
 	for q := range c.sets {
@@ -187,4 +202,124 @@ func (c *pageCollector) forget(n uint64) {
 			delete(c.sets, q)
 		}
 	}
+}
+
+// Paged summaries are kept out of the state file. A summary that came in
+// pages (a JSON array of envelopes, up to summary.MaxPages of about 1 MiB)
+// is written once to a side file named by its SHA-256, in the directory
+// beside the state file (sumDir), and the state (Own, Peer) and the
+// journal's reconcile op carry only a reference to it: the JSON string
+// "pages:<sha256 hex>:<bytes>". A summary of one envelope stays inline, as
+// before. A reference is read back and checked against its hash; the side
+// file is written before any state that names it. Without a state file
+// (a station in memory) the store is in memory.
+const sumRefPrefix = "pages:"
+
+// sumDir is the side directory of the paged summaries of state file path.
+func sumDir(statePath string) string { return statePath + ".pages" }
+
+// sumStore keeps paged summaries by hash.
+type sumStore struct {
+	dir string
+	mem map[string][]byte
+}
+
+// isSumRef reports whether raw is a reference to a side file.
+func isSumRef(raw json.RawMessage) bool { return len(raw) > 0 && raw[0] == '"' }
+
+// parseSumRef is the hash and size a reference names.
+func parseSumRef(raw json.RawMessage) (string, int, error) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", 0, err
+	}
+	rest, ok := strings.CutPrefix(s, sumRefPrefix)
+	h, n, ok2 := strings.Cut(rest, ":")
+	size, err := strconv.Atoi(n)
+	if !ok || !ok2 || len(h) != 64 || err != nil || size < 0 {
+		return "", 0, fmt.Errorf("summary reference %q", s)
+	}
+	if _, err := hex.DecodeString(h); err != nil {
+		return "", 0, fmt.Errorf("summary reference %q", s)
+	}
+	return h, size, nil
+}
+
+// heldBytes is the bytes a kept summary holds: its size, or the size its
+// reference names.
+func heldBytes(raw json.RawMessage) int {
+	if isSumRef(raw) {
+		if _, n, err := parseSumRef(raw); err == nil {
+			return n
+		}
+	}
+	return len(raw)
+}
+
+// put keeps raw: one envelope is returned as it is; pages are written to
+// their side file (once) and their reference is returned.
+func (st *sumStore) put(raw json.RawMessage) (json.RawMessage, error) {
+	if len(raw) == 0 || raw[0] != '[' {
+		return raw, nil
+	}
+	sum := sha256.Sum256(raw)
+	h := hex.EncodeToString(sum[:])
+	ref, _ := json.Marshal(fmt.Sprintf("%s%s:%d", sumRefPrefix, h, len(raw)))
+	if st.dir == "" {
+		if st.mem == nil {
+			st.mem = map[string][]byte{}
+		}
+		st.mem[h] = append([]byte(nil), raw...)
+		return ref, nil
+	}
+	path := filepath.Join(st.dir, h)
+	if _, err := os.Stat(path); err == nil {
+		return ref, nil
+	}
+	if err := os.MkdirAll(st.dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := enforce.AtomicWrite(path, raw, 0o600); err != nil {
+		return nil, err
+	}
+	return ref, nil
+}
+
+// get is the summary raw keeps: raw itself, or the side file its reference
+// names, checked against the hash.
+func (st *sumStore) get(raw json.RawMessage) (json.RawMessage, error) {
+	if !isSumRef(raw) {
+		return raw, nil
+	}
+	h, n, err := parseSumRef(raw)
+	if err != nil {
+		return nil, err
+	}
+	var b []byte
+	if st.dir == "" {
+		b = st.mem[h]
+	} else if b, err = os.ReadFile(filepath.Join(st.dir, h)); err != nil {
+		return nil, fmt.Errorf("paged summary %s: %w", h[:16], err)
+	}
+	sum := sha256.Sum256(b)
+	if len(b) != n || hex.EncodeToString(sum[:]) != h {
+		return nil, fmt.Errorf("paged summary %s: missing or changed", h[:16])
+	}
+	return b, nil
+}
+
+// maxPeerHeldBytes bounds the bytes of the peer's summaries a station holds
+// unreconciled (Peer and the pages not all in yet): four periods of the
+// largest pages. The summary of the next period to reconcile is always taken;
+// one of a later period past the bound is dropped and comes again with the
+// peer's resend.
+const maxPeerHeldBytes = 4 * summary.MaxPages * summary.MaxMeterBytes
+
+// bytes is what the collector holds.
+func (c *pageCollector) bytes() int {
+	n := 0
+	for _, set := range c.sets {
+		n += set.size
+	}
+	return n
 }

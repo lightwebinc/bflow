@@ -16,7 +16,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/contract"
-	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
@@ -334,9 +333,9 @@ func (l *netLink) mineToGive(less int) {
 
 // TestNetConflictStaysPending: the payer's chain says every version
 // conflicts and none is mined. Within a try the payer asks for no other
-// coin and builds no replacement: the period stays pending (logged). Past
-// settle_blocks blocks it re-pays from a fresh coin, at most
-// keys.MaxNetTries tries. The clock alone never gives it up; it is final
+// coin and builds no replacement: the period stays pending (logged). A try
+// its chain never took starts no re-pay deadline, so no further coin is
+// taken however many blocks pass. The clock alone never gives it up; it is final
 // unsettled on the payer once its own tip is payerGive blocks above the tip
 // at the final period's end.
 func TestNetConflictStaysPending(t *testing.T) {
@@ -371,7 +370,7 @@ func TestNetConflictStaysPending(t *testing.T) {
 	}
 	l.mine(1)
 	r = netRecOf(t, l.stA, 1)
-	if coins := countEvents(l.stA.Pays, "wallet_coin", ""); r.State != netUnsettled || r.Try < 2 || r.Try > keys.MaxNetTries || coins != r.Try {
+	if coins := countEvents(l.stA.Pays, "wallet_coin", ""); r.State != netUnsettled || tryOf(r.Try) != 1 || coins != 1 {
 		t.Fatalf("past the bound: %d coins, %+v", coins, r)
 	}
 	if v := l.view(l.stB, 1); v.State != netAwait {

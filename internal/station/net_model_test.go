@@ -535,8 +535,11 @@ type model struct {
 	cw      time.Duration
 	hold    time.Duration
 	sb, sw  uint64
-	minSat  uint64
-	ackErr  error
+	// v4: the seed runs version 4 contracts (one payment a period, no
+	// write-off), else version 5.
+	v4     bool
+	minSat uint64
+	ackErr error
 	// fault stretches: remaining steps per proc
 	stretch map[*mProc]int
 }
@@ -813,6 +816,10 @@ func modelDeliver(st *Station, typ string, body []byte) {
 		st.onNetAckLocked(body)
 	case channel.TypeNetRefused:
 		st.onNetRefusedLocked(body)
+	case channel.TypeNetCreditOwed:
+		st.onNetCreditOwedLocked(body, body)
+	case channel.TypeNetCreditReturned:
+		st.onNetCreditReturnedLocked(context.Background(), body)
 	case channel.TypeClose:
 		cl, err := channel.DecodeClose(body)
 		if err != nil || st.role != contract.RolePayee || cl.FinalPeriod == 0 {
@@ -892,6 +899,7 @@ func (m *model) setup(dir string) error {
 	periods := 20 + r.IntN(21)
 	lookahead := uint64(1 + r.IntN(3))
 	m.sw = uint64(1 + r.IntN(4))
+	m.v4 = m.seed%3 == 0
 	m.sb = uint64(1 + r.IntN(6))
 	expires := start.Add(time.Duration(periods) * time.Minute)
 	if r.IntN(2) == 0 {
@@ -913,6 +921,9 @@ func (m *model) setup(dir string) error {
 		c.Enforcement.SettleBlocks = m.sb
 		if drop {
 			c.Enforcement.LapseAction = contract.LapseDrop
+		}
+		if !m.v4 {
+			netV5(c)
 		}
 		return c
 	}
@@ -1503,6 +1514,16 @@ func (m *model) bounded(p *mProc) error {
 	p.pays.mu.Lock()
 	nNet, nDone, nTips := len(p.pays.snap.Net), len(p.pays.snap.NetDone), len(p.pays.snap.NetTips)
 	nLate, nCredited := len(p.pays.snap.NetLate), len(p.pays.snap.NetCredited)
+	perTry := map[[2]uint64]int{}
+	for _, c := range append(append([]netCredit(nil), p.pays.snap.NetCredited...), p.pays.snap.NetCreditTaken...) {
+		if c.Try > 0 {
+			perTry[[2]uint64{c.Period, uint64(c.Try)}]++
+		}
+	}
+	twice := 0
+	for _, n := range perTry {
+		twice = max(twice, n)
+	}
 	maxVers := 0
 	for _, r := range p.pays.snap.Net {
 		maxVers = max(maxVers, len(r.Vers))
@@ -1511,8 +1532,8 @@ func (m *model) bounded(p *mProc) error {
 	p.paid.mu.Lock()
 	nIn := len(p.paid.snap.NetInbox)
 	p.paid.mu.Unlock()
-	if nLate > maxNetLate || nCredited > maxNetCredited {
-		return m.fail("%s state grows: late %d credited %d", p.name, nLate, nCredited)
+	if nLate > maxNetLate || nCredited > (nNet+nDone)*(keys.MaxNetTries-1) || twice > 2 {
+		return m.fail("%s state grows: late %d credited %d (a try credited %d times)", p.name, nLate, nCredited, twice)
 	}
 	if nNet > int(m.last)+2 || nDone > maxNetDone || nTips > int(m.last)+2 || maxVers > keys.MaxNetTries*(1+netMaxBumps) || nIn > maxNetInbox {
 		return m.fail("%s state grows: net %d done %d tips %d vers %d inbox %d", p.name, nNet, nDone, nTips, maxVers, nIn)
@@ -1854,9 +1875,46 @@ func (m *model) liveness(subs, msgs int) error {
 		return int64(p.pays.snap.NetCreditPeer) //nolint:gosec // lab amounts
 	}
 	open := credit(m.b) - credit(m.a)
+	// Credit returned on chain after the final period goes back to its
+	// payer: B's returns to A take from what A paid, A's to B from B's.
+	returned := func(p *mProc) int64 {
+		p.pays.mu.Lock()
+		defer p.pays.mu.Unlock()
+		return int64(p.pays.snap.NetReturnedSat) //nolint:gosec // lab amounts
+	}
+	paid -= returned(m.b) - returned(m.a)
+	// Both ledgers of the credit agree: what one counts open at the peer
+	// the peer counts open for it, and so with what was returned.
+	for _, pq := range [][2]*mProc{{m.a, m.b}, {m.b, m.a}} {
+		o, h := pq[0].pays, pq[1].pays
+		o.mu.Lock()
+		own, got := o.snap.NetCreditOwn, o.snap.NetCreditReturned
+		o.mu.Unlock()
+		h.mu.Lock()
+		peer, ret := h.snap.NetCreditPeer, h.snap.NetReturnedSat
+		h.mu.Unlock()
+		if own != peer || got != ret {
+			return m.fail("%s counts %d sat open at %s (%d returned), %s counts %d open (%d returned)", pq[0].name, own, pq[1].name, got, pq[1].name, peer, ret)
+		}
+	}
 	want := int64(m.floors[0][fa]) - int64(m.floors[1][fa]) //nolint:gosec // lab amounts
+	if m.v4 {
+		// Version 4: no re-pay and no credit, and the final period's
+		// change below the minimum is carried, not written off: what was
+		// paid is the position paid through.
+		m.a.pays.mu.Lock()
+		var paidPos int64
+		if b := m.a.pays.snap.NetBase; b != nil {
+			paidPos = b.PaidPos
+		}
+		m.a.pays.mu.Unlock()
+		if pos != want || off != 0 || open != 0 || paid != paidPos {
+			return m.fail("version 4: position %d, mined %d, paid through %d, reconciled %d, written off %d, credit open %d through period %d", pos, paid, paidPos, want, off, open, fa)
+		}
+		return nil
+	}
 	if pos != want || paid != want-off+open {
-		return m.fail("position %d, mined %d, reconciled %d, written off %d, credit open %d through period %d", pos, paid, want, off, open, fa)
+		return m.fail("position %d, mined %d (less returns), reconciled %d, written off %d, credit open %d through period %d", pos, paid, want, off, open, fa)
 	}
 	if subs != 0 || msgs != 0 {
 		return m.fail("still busy at the end: %d submits, %d messages", subs, msgs)

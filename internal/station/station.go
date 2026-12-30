@@ -475,11 +475,21 @@ type Station struct {
 	// peerPages holds the peer's pages of periods not all in yet (in
 	// memory: the peer sends them again on a new link or a stall).
 	peerPages pageCollector
-	// resendAt, stalled: the reconciled period at the last step, and
-	// whether it did not move then (an unreconciled own summary is sent
-	// again at the second such step).
+	// resendAt, stallSteps, stallEvery: the reconciled period at the last
+	// step, the steps it has not moved since the last resend, and how many
+	// such steps the next resend of the unreconciled own summaries waits
+	// for (2, doubling to maxStallEvery while nothing moves).
 	resendAt uint64
-	stalled  bool
+	// netOwedNext, netOwedEvery: when NET_CREDIT_OWED is next sent again,
+	// and the wait after that (netcredit.go).
+	netOwedNext            time.Time
+	netOwedEvery           time.Duration
+	stallSteps, stallEvery int
+	// noTee: a kept own summary is being sent again (sendStoredLocked); its
+	// body is in the tee already, so the re-sealed copy is not teed.
+	noTee bool
+	// sums keeps paged summaries out of the state file (pages.go).
+	sums sumStore
 	// echoedThrough: the highest already reconciled own summary sent again
 	// on this connection because the peer sent its own (echoOwnLocked).
 	echoedThrough uint64
@@ -571,6 +581,9 @@ func newStation(cfg Config, c *contract.Contract) (*Station, error) {
 	}
 	s := &Station{cfg: cfg, role: role, trig: map[uint32]*settle.Trigger{}, results: map[uint64]*reconcile.Result{},
 		changed: make(chan struct{}), snap: newSnapshot(), openSeen: map[uint32]bool{}}
+	if cfg.StatePath != "" {
+		s.sums.dir = sumDir(cfg.StatePath)
+	}
 	if s.cfg.Wallet == nil && s.cfg.NewWallet != nil {
 		s.cfg.Wallet = s.cfg.NewWallet()
 	}
@@ -661,6 +674,9 @@ func (s *Station) setContract(c *contract.Contract) error {
 		sched[r] = sc
 	}
 	mc := meter.Config{Contract: c, Now: s.cfg.Now}
+	if !pagedContract(c) {
+		mc.MaxKeys = summary.MaxMeterLeaves // versions 3 and 4: one message a period
+	}
 	if s.role == contract.RolePayer && s.cfg.Policy.AwaitPayeeOff {
 		mc.MaxAhead = payerMaxAhead
 	}
@@ -1264,7 +1280,7 @@ func (s *Station) sendLocked(typ string, body []byte) error {
 	}
 	if raw, err := e.Encode(); err == nil {
 		s.lastSent = raw
-		if s.role == contract.RolePayee {
+		if s.role == contract.RolePayee && !s.noTee {
 			s.teeLocked(teeEnv, raw)
 		}
 	}
@@ -1367,7 +1383,8 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 	// still takes the net messages: the payer sends each net transaction
 	// until the payee acknowledges it, close or no close.
 	// A CLOSE too: a close notice may arrive after the close itself.
-	netMsg := e.Type == channel.TypeNetSettlement || e.Type == channel.TypeNetAck || e.Type == channel.TypeNetRefused || e.Type == channel.TypeClose
+	netMsg := e.Type == channel.TypeNetSettlement || e.Type == channel.TypeNetAck || e.Type == channel.TypeNetRefused || e.Type == channel.TypeClose ||
+		e.Type == channel.TypeNetCreditOwed || e.Type == channel.TypeNetCreditReturned
 	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && e.Type != channel.TypeCreditReturned && !(netMsg && s.netSettleLocked())) {
 		return
 	}
@@ -1589,7 +1606,12 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 			raw, _ := env.Encode()
 			envs, raws = append(envs, env), append(raws, raw)
 		}
-		s.snap.Own[n] = packPages(raws)
+		kept, err := s.sums.put(packPages(raws))
+		if err != nil {
+			s.logLocked("error", "keep the pages of summary %d: %v", n, err)
+			return
+		}
+		s.snap.Own[n] = kept
 		if s.role == contract.RolePayee {
 			for _, raw := range raws {
 				s.teeLocked(teeEnv, raw)
@@ -1716,6 +1738,10 @@ func (s *Station) payeeAdjustLocked(n uint64) (adj []adjRec, marks []markRec, wa
 	}
 	peers := map[uint64]*summary.MeterSummary{}
 	for q, raw := range s.snap.Peer {
+		raw, err := s.sums.get(raw)
+		if err != nil {
+			continue
+		}
 		if ms, err := storedSummary(raw, nil); err == nil {
 			peers[q] = ms
 		}
@@ -1893,22 +1919,26 @@ func (s *Station) applyAdjustLocked(adj []adjRec, marks []markRec) error {
 func (s *Station) resendAheadLocked() {
 	last := s.rec.Last()
 	switch {
-	case s.m.Closed() <= last || s.conn == nil || !s.peerDueLocked(last+1):
-		// Nothing unreconciled, no link, or the peer's summary for the
-		// first unreconciled period is not due yet (PeerLagPeriods): no
-		// resend while it is expected late.
-		s.stalled = false
-	case s.resendAt != last:
-		s.stalled = false
-	case !s.stalled:
-		s.stalled = true
+	case s.m.Closed() <= last || s.conn == nil || !s.peerDueLocked(last+1) || s.resendAt != last:
+		// Nothing unreconciled, no link, the peer's summary for the first
+		// unreconciled period not due yet (PeerLagPeriods: no resend while
+		// it is expected late), or reconciliation moved.
+		s.stallSteps, s.stallEvery = 0, 2
 	default:
-		s.stalled = false
-		s.sentThrough = last // send them all again
+		s.stallSteps++
+		if s.stallSteps >= max(s.stallEvery, 2) {
+			// Send them all again, then wait twice as long for the next.
+			s.stallSteps, s.stallEvery = 0, min(max(s.stallEvery, 2)*2, maxStallEvery)
+			s.sentThrough = last
+		}
 	}
 	s.resendAt = last
 	s.flushOwnLocked()
 }
+
+// maxStallEvery bounds the steps between two resends of the unreconciled
+// own summaries to a peer that reconciles nothing.
+const maxStallEvery = 64
 
 // ownKeep is how many own summaries at or below the reconciled period a
 // station keeps: the peer may not have reconciled them (this side's own
@@ -1939,10 +1969,16 @@ func (s *Station) echoOwnLocked(n uint64) {
 // sendStoredLocked sends a kept own summary again: every page of it, in
 // order, each re-sealed.
 func (s *Station) sendStoredLocked(raw json.RawMessage) error {
+	raw, err := s.sums.get(raw)
+	if err != nil {
+		return err
+	}
 	bodies, err := storedBodies(raw)
 	if err != nil {
 		return err
 	}
+	s.noTee = true
+	defer func() { s.noTee = false }()
 	for _, b := range bodies {
 		if err := s.sendLocked(lane.TypeMeterSummary, b); err != nil {
 			return err
@@ -1986,7 +2022,22 @@ func (s *Station) onPeerSummaryLocked(ctx context.Context, e *lane.Envelope, raw
 			"meter summary for period %d, reconciled through %d: kept up to %d ahead, sent again later", ms.Seq, last, maxPeerAhead)
 		return
 	}
-	if _, ok := s.snap.Peer[ms.Seq]; ok {
+	if held, ok := s.snap.Peer[ms.Seq]; ok {
+		s.heldAgainLocked(ctx, ms, e.Body, held)
+		return
+	}
+	if ms.Pages != 0 && !pagedContract(s.c) {
+		s.setAsideLocked(ctx, ms.Seq, "a page under a version 3 or 4 contract")
+		return
+	}
+	if _, end, err := summary.PeriodBounds(s.c, ms.Seq); err == nil && end.After(s.now().Add(s.freshnessFor(lane.TypeMeterSummary))) {
+		s.logOnceLocked(fmt.Sprintf("peer summary early %d", ms.Seq), "lane_refused",
+			"meter summary for period %d, which has not ended: dropped, sent again later", ms.Seq)
+		return
+	}
+	if ms.Seq != last+1 && s.peerHeldLocked()+len(raw)+len(e.Body) > maxPeerHeldBytes {
+		s.logOnceLocked(fmt.Sprintf("peer held full %d", last), "lane_refused",
+			"meter summary for period %d: the peer's unreconciled summaries hold %d bytes already (at most %d), sent again later", ms.Seq, s.peerHeldLocked(), maxPeerHeldBytes)
 		return
 	}
 	whole, _, err := s.peerPages.add(raw, e.Body, ms)
@@ -1996,12 +2047,17 @@ func (s *Station) onPeerSummaryLocked(ctx context.Context, e *lane.Envelope, raw
 			"meter summary page %d of %d for period %d: pages of %d periods are open already, sent again later", ms.Page, ms.Pages, ms.Seq, maxPagedPeriods)
 		return
 	case err != nil:
-		s.logOnceLocked("peer pages", "peer_fault", "the peer's summary pages: %v", err)
+		s.setAsideLocked(ctx, ms.Seq, err.Error())
 		return
 	case whole == nil:
 		return // more pages to come
 	}
-	s.snap.Peer[ms.Seq] = whole
+	kept, err := s.sums.put(whole)
+	if err != nil {
+		s.logLocked("error", "keep the peer's pages of summary %d (sent again later): %v", ms.Seq, err)
+		return
+	}
+	s.snap.Peer[ms.Seq] = kept
 	if s.role == contract.RolePayee {
 		envs, _ := pageEnvs(whole)
 		for _, r := range envs {
@@ -2017,6 +2073,59 @@ func (s *Station) onPeerSummaryLocked(ctx context.Context, e *lane.Envelope, raw
 	s.reconcileLocked(ctx)
 }
 
+// setAsideNull is the peer's summary of a period set aside: held as if the
+// peer had sent none, so the period reconciles without it (the reconciler
+// says "no summary"), and nothing the peer sends for the period later
+// changes that.
+var setAsideNull = json.RawMessage("null")
+
+// setAsideLocked sets the peer's summary of period n aside, for good.
+func (s *Station) setAsideLocked(ctx context.Context, n uint64, why string) {
+	s.peerPages.drop(n)
+	s.snap.Peer[n] = setAsideNull
+	s.logLocked("peer_fault", "period %d: the peer's summary is set aside, as if it sent none (%s)", n, why)
+	s.reconcileLocked(ctx)
+}
+
+// heldAgainLocked takes a summary or page of period ms.Seq when the
+// peer's whole summary of it is held already: one with the body held is
+// ignored; a page of an unpaged summary, an unpaged summary for a paged
+// one, or a page whose body differs sets the period aside.
+func (s *Station) heldAgainLocked(ctx context.Context, ms *summary.MeterSummary, body []byte, held json.RawMessage) {
+	if bytes.Equal(held, setAsideNull) {
+		return
+	}
+	raw, err := s.sums.get(held)
+	if err != nil {
+		return
+	}
+	bodies, err := storedBodies(raw)
+	if err != nil {
+		return
+	}
+	paged := len(bodies) > 1
+	switch {
+	case paged != (ms.Pages != 0):
+		s.setAsideLocked(ctx, ms.Seq, "both an unpaged summary and a page")
+	case !paged:
+		// A second unpaged summary: the first is kept, as before.
+	case ms.Page < 1 || int(ms.Page) > len(bodies):
+		s.setAsideLocked(ctx, ms.Seq, fmt.Sprintf("page %d of %d", ms.Page, len(bodies)))
+	case !bytes.Equal(bodies[ms.Page-1], body):
+		s.setAsideLocked(ctx, ms.Seq, fmt.Sprintf("a second, different page %d", ms.Page))
+	}
+}
+
+// peerHeldLocked is the bytes of the peer's unreconciled summaries held:
+// whole ones (Peer) and pages not all in yet.
+func (s *Station) peerHeldLocked() int {
+	n := s.peerPages.bytes()
+	for _, raw := range s.snap.Peer {
+		n += heldBytes(raw)
+	}
+	return n
+}
+
 // inWindowLocked reports whether period n is one of the contract's.
 func (s *Station) inWindowLocked(n uint64) bool {
 	if n == 0 {
@@ -2028,6 +2137,13 @@ func (s *Station) inWindowLocked(n uint64) bool {
 
 // reconcileSides runs the reconciler on two signed envelopes.
 func (s *Station) reconcileSides(n uint64, seq uint32, payerEnv, payeeEnv json.RawMessage) (*reconcile.Result, error) {
+	payerEnv, err := s.sums.get(payerEnv)
+	if err != nil {
+		return nil, err
+	}
+	if payeeEnv, err = s.sums.get(payeeEnv); err != nil {
+		return nil, err
+	}
 	ps, err := storedSide(payerEnv, nil)
 	if err != nil {
 		return nil, err
@@ -2560,6 +2676,14 @@ type Info struct {
 	// SaveFailing: the last save of the state file failed; the station
 	// answers no commitment accepted until a save succeeds.
 	SaveFailing bool
+	// Net credit (a net-settle paying half, version 5): NetCreditOpen is
+	// this station's credit open at the peer, NetCreditReturned what the
+	// peer returned of it on chain; NetCreditOwed is the peer's credit open
+	// here, NetCreditReturnedPeer what this station returned of it.
+	NetCreditOpen         uint64 `json:"net_credit_open,omitempty"`
+	NetCreditReturned     uint64 `json:"net_credit_returned,omitempty"`
+	NetCreditOwed         uint64 `json:"net_credit_owed,omitempty"`
+	NetCreditReturnedPeer uint64 `json:"net_credit_returned_peer,omitempty"`
 }
 
 // LegView is a leg as the station records it.
@@ -2610,6 +2734,8 @@ func (s *Station) infoLocked() Info {
 		in.LastErr = s.lastErr.Error()
 	}
 	in.SaveFailing = s.saveErr != nil
+	in.NetCreditOpen, in.NetCreditReturned = s.snap.NetCreditOwn, s.snap.NetCreditReturned
+	in.NetCreditOwed, in.NetCreditReturnedPeer = s.snap.NetCreditPeer, s.snap.NetReturnedSat
 	if s.payer != nil {
 		in.BestSeq, in.BestCum = s.payer.Best()
 		in.ActiveLeg = s.payer.ActiveLeg()

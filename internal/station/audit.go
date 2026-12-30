@@ -117,6 +117,13 @@ type AuditReport struct {
 	// file, so the audit follows none (their deposit went back to the payer
 	// by refund, which the audit does not look for).
 	UnsettledLegs []uint32 `json:"unsettled_legs,omitempty"`
+	// Net credit (a net-settle paying half's state file): the credit open
+	// at the peer and what it returned, and the peer's credit open here
+	// and what was returned of it.
+	NetCreditOpenSat         uint64 `json:"net_credit_open_sat,omitempty"`
+	NetCreditReturnedSat     uint64 `json:"net_credit_returned_sat,omitempty"`
+	NetCreditOwedSat         uint64 `json:"net_credit_owed_sat,omitempty"`
+	NetCreditReturnedPeerSat uint64 `json:"net_credit_returned_peer_sat,omitempty"`
 	// Findings is everything that did not check. Empty: the settlements
 	// match what was metered.
 	Findings []string `json:"findings"`
@@ -192,7 +199,12 @@ func loadAudit(path string, schedules map[string]*summary.Schedule) (*auditState
 	a := &auditState{sf: sf, c: c, hash: hash, sched: sched, results: map[uint64]*reconcile.Result{}}
 	var v lane.Verifier
 	// Every page of a summary that came in pages is checked the same way.
+	sums := sumStore{dir: sumDir(path)}
 	side := func(env json.RawMessage, who string, key []byte) (reconcile.Side, error) {
+		env, err := sums.get(env)
+		if err != nil {
+			return reconcile.Side{}, fmt.Errorf("the %s's summary: %w", who, err)
+		}
 		return storedSide(env, func(e *lane.Envelope) error {
 			pub, err := v.Verify(e)
 			if err != nil {
@@ -274,6 +286,8 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	r := &AuditReport{
 		Channel: a.c.ChannelID, Role: a.sf.Role, ContractHash: hex.EncodeToString(a.hash[:]), Depth: depth,
 		Periods: a.last, Flagged: a.flagged, PrepayCapSat: a.c.Settlement.PrepayCapSat, Findings: []string{},
+		NetCreditOpenSat: a.sf.Snap.NetCreditOwn, NetCreditReturnedSat: a.sf.Snap.NetCreditReturned,
+		NetCreditOwedSat: a.sf.Snap.NetCreditPeer, NetCreditReturnedPeerSat: a.sf.Snap.NetReturnedSat,
 	}
 	if a.last > 0 {
 		if r.FloorSat, err = a.rate(a.results[a.last].Summary); err != nil {

@@ -58,6 +58,24 @@ type netLink struct {
 	period   uint64
 }
 
+// netV5 makes c a version 5 contract, its party limits the ones the
+// stations recommend themselves and its terms an empty list.
+func netV5(c *contract.Contract) {
+	c.Version = contract.Version5
+	l, _ := ownLimits(Policy{}, 0, c.Settlement.ConfirmationDepth)
+	contract.SetPartyLimits(c, l)
+	c.Terms = &[]contract.Term{}
+}
+
+// netV4 makes c a version 4 contract again (netV5 undone): one summary
+// message and one net payment a period, a carry never written off.
+func netV4(c *contract.Contract) {
+	c.Version = contract.Version4
+	contract.SetPartyLimits(c, contract.PartyLimits{})
+	c.Settlement.ReanchorCapBp = nil
+	c.Terms = nil
+}
+
 func newNetLink(t *testing.T, mutate func(*contract.Contract)) *netLink {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -90,6 +108,7 @@ func newNetLink(t *testing.T, mutate func(*contract.Contract)) *netLink {
 		c.Arrangement.Discipline = contract.DisciplineNetSettle
 		c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(from.IdentityKey()), Role: "station"}
 		c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(to.IdentityKey()), Role: "station"}
+		netV5(c) // the version with pages, re-pay and credit; netV4 undoes it
 		if mutate != nil {
 			mutate(c)
 		}

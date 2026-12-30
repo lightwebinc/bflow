@@ -31,7 +31,34 @@ const (
 	TypeNetSettlement = "NET_SETTLEMENT"
 	TypeNetAck        = "NET_ACK"
 	TypeNetRefused    = "NET_REFUSED"
+	// TypeNetCreditOwed and TypeNetCreditReturned settle credit still open
+	// once a version 5 channel's final period is final: the station that
+	// owes it states what it owes (a signed statement the owed station
+	// keeps as evidence) and returns it on chain to the owed station's
+	// "<channel_id> net-return <n>" key, announcing each return once mined
+	// to depth.
+	TypeNetCreditOwed     = "NET_CREDIT_OWED"
+	TypeNetCreditReturned = "NET_CREDIT_RETURNED"
 )
+
+// NetCreditOwed is NET_CREDIT_OWED {final_period, credit_sat, used_sat,
+// returned_sat}: all the credit the sender counted for the receiver, what
+// the receiver's payments used of it, and what the sender returned on
+// chain. The rest is open.
+type NetCreditOwed struct {
+	FinalPeriod uint64
+	CreditSat   uint64
+	UsedSat     uint64
+	ReturnedSat uint64
+}
+
+// NetCreditReturned is NET_CREDIT_RETURNED {n, txid, return_sat}: return n
+// of open credit, mined to depth, pays return_sat at output 0.
+type NetCreditReturned struct {
+	N         uint32
+	Txid      chainhash.Hash
+	ReturnSat uint64
+}
 
 // Open is CHANNEL_OPEN (the protocol's, plus leg and settle_fee_sat): the
 // payer's proposal of a funding leg. The funding transaction is signed but

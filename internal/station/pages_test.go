@@ -2,7 +2,13 @@ package station
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,6 +61,8 @@ func TestPagedSummaryPrepay(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, func(c *contract.Contract) {
 		*c = *summary.ExampleContract("paged "+t.Name(), contract.SchemaFlow5V1, []string{netLinkID}, []string{contract.DirEgress})
+		c.Enforcement.StaleWindows = 1
+		netV5(c) // pages are version 5
 	})
 	r.start()
 	c := r.payer.Contract()
@@ -119,6 +127,52 @@ func TestPagedSummaryPrepay(t *testing.T) {
 	r.quiesce()
 	if !r.payer.Info().Closed || !r.payee().Info().Closed {
 		t.Fatal("not closed")
+	}
+	// The pages are kept beside the state file, by hash: the state holds
+	// only references, and the audit reconciles every period from them,
+	// each page's signature checked.
+	b, err := os.ReadFile(r.pcfg.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"pages":2`) || !strings.Contains(string(b), sumRefPrefix) {
+		t.Fatal("paged summaries inside the state file")
+	}
+	rep := r.audit(r.pcfg.StatePath)
+	if rep.Periods != 3 || rep.Flagged != 0 {
+		t.Fatalf("audit: %d periods, %d flagged", rep.Periods, rep.Flagged)
+	}
+	// A page 2 whose signature is broken, under a consistent reference,
+	// fails the audit.
+	dir := t.TempDir()
+	cp := filepath.Join(dir, "payer.json")
+	re := regexp.MustCompile(`"` + sumRefPrefix + `([0-9a-f]{64}):[0-9]+"`)
+	ref := re.FindSubmatch(b)
+	if ref == nil {
+		t.Fatal("no reference")
+	}
+	pages, err := os.ReadFile(filepath.Join(sumDir(r.pcfg.StatePath), string(ref[1])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envs []map[string]any
+	if err := json.Unmarshal(pages, &envs); err != nil || len(envs) != 2 {
+		t.Fatalf("pages: %v", err)
+	}
+	sig := []byte(envs[1]["sig"].(string))
+	sig[len(sig)-3] ^= 1
+	envs[1]["sig"] = string(sig)
+	bad, _ := json.Marshal(envs)
+	st := sumStore{dir: sumDir(cp)}
+	newRef, err := st.put(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cp, []byte(strings.ReplaceAll(string(b), string(ref[0]), string(newRef))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Audit(r.ctx, AuditConfig{StatePath: cp, Schedules: r.qcfg.Schedules, Chain: r.client}); !errors.Is(err, ErrAudit) {
+		t.Fatalf("a broken page 2 signature audits: %v", err)
 	}
 }
 
@@ -250,5 +304,103 @@ func TestPageCollector(t *testing.T) {
 	pc.forget(maxPagedPeriods)
 	if len(pc.sets) != 0 {
 		t.Fatal("forget kept periods")
+	}
+}
+
+// TestPagedSummaryResent: every page of a period the payer sent on a
+// connection that lost them is sent again on the next connection, so the
+// period reconciles from the resend.
+func TestPagedSummaryResent(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, func(c *contract.Contract) {
+		*c = *summary.ExampleContract("resent "+t.Name(), contract.SchemaFlow5V1, []string{netLinkID}, []string{contract.DirEgress})
+		c.Enforcement.StaleWindows = 1
+		netV5(c)
+	})
+	r.start()
+	c := r.payer.Contract()
+	var lose atomic.Bool
+	lose.Store(true)
+	r.payer.mu.Lock()
+	r.payer.closeDrop = lose.Load
+	r.payer.sendDrop = func(typ string) bool { return lose.Load() && typ == lane.TypeMeterSummary }
+	r.payer.mu.Unlock()
+	for _, st := range []*Station{r.payer, r.payee()} {
+		if _, err := st.Ingest(flowsReading(c, netLinkID, 1, pagedFlows, 1000)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, end, _ := summary.PeriodBounds(c, 1)
+	r.clock.Set(end.Add(3 * time.Second))
+	r.step()
+	lose.Store(false)
+	if r.payee().Info().Reconciled != 0 {
+		t.Fatal("reconciled from lost pages")
+	}
+	// A new connection: the payer sends its own unreconciled summaries
+	// again (every page), with any the peer may lack.
+	r.link.Close()
+	var err error
+	if r.link, err = r.payer.Connect(r.ctx, r.sv.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.link.Close)
+	for i := 0; i < 8 && r.payee().Info().Reconciled < 1; i++ {
+		r.clock.Set(r.clock.Now().Add(time.Second))
+		r.step()
+	}
+	if got := r.payee().Info().Reconciled; got != 1 {
+		for _, e := range append(r.payer.Events(), r.payee().Events()...) {
+			t.Log(e.Kind, e.Detail)
+		}
+		t.Fatalf("the resent pages did not reconcile: %d (payer %d)", got, r.payer.Info().Reconciled)
+	}
+	if got := leafCount(t, r.payee(), 1); got != pagedFlows {
+		t.Fatalf("%d leaves", got)
+	}
+}
+
+// TestResendNotTeed: a payee's own summary sent again (re-sealed, every
+// page) is not written to its tee again: the first copy is there. The
+// agent reconciles the paged period from the tee.
+func TestResendNotTeed(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, func(c *contract.Contract) {
+		*c = *summary.ExampleContract("tee "+t.Name(), contract.SchemaFlow5V1, []string{netLinkID}, []string{contract.DirEgress})
+		c.Enforcement.StaleWindows = 1
+		netV5(c)
+	})
+	r.start()
+	c := r.payer.Contract()
+	for _, st := range []*Station{r.payer, r.payee()} {
+		if _, err := st.Ingest(flowsReading(c, netLinkID, 1, pagedFlows, 1000)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, end, _ := summary.PeriodBounds(c, 1)
+	r.clock.Set(end.Add(3 * time.Second))
+	r.step()
+	q := r.payee()
+	q.mu.Lock()
+	if q.tee == nil {
+		q.mu.Unlock()
+		t.Skip("no tee")
+	}
+	before := q.tee.count()
+	q.resendLocked()
+	q.resendLocked()
+	after := q.tee.count()
+	q.mu.Unlock()
+	if after != before {
+		t.Fatalf("a resend teed %d records", after-before)
+	}
+	// The verify-only agent reads the paged summaries from the tee and
+	// reconciles the period as the payee did.
+	ag := r.newTestAgent(stationTee{st: q})
+	if err := ag.Follow(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ai := ag.Info(); ai.Reconciled != 1 || len(ai.Refused) != 0 {
+		t.Fatalf("agent over pages: reconciled %d, refused %v", ai.Reconciled, ai.Refused)
 	}
 }

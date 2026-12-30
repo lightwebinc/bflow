@@ -54,6 +54,10 @@ func (s *sim) sovereignLink() error {
 	half := func(label string, from, to *keys.LocalDeriver, seed uint64) (*sovHalf, error) {
 		c := summary.ExampleContractV4(label, contract.SchemaFlow5V1, []string{sovLink}, []string{contract.DirEgress})
 		c.Arrangement.Discipline = contract.DisciplineNetSettle
+		// Version 5: summary pages, the net re-pay and the final period's
+		// write-off of a change below the minimum.
+		c.Version = contract.Version5
+		contract.SetDefaultPartyLimits(c)
 		ch, err := keys.NewChannelID()
 		if err != nil {
 			return nil, err

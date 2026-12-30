@@ -803,13 +803,33 @@ type snapshot struct {
 	// no payment of this station has used yet. NetCreditPeer: the peer's
 	// credit this station holds, from the further tries it proved. NetLate
 	// (paying station): earlier tries of paid periods, watched for a late
-	// mine. NetCredited (holding station): the tries credited, by txid.
+	// mine. NetCredited (holding station): the tries credited, at most one
+	// per try of a period, kept while the period is held.
 	NetCreditOwn  uint64      `json:"net_credit_own,omitempty"`
 	NetCreditPeer uint64      `json:"net_credit_peer,omitempty"`
 	NetLate       []*netLate  `json:"net_late,omitempty"`
 	NetCredited   []netCredit `json:"net_credited,omitempty"`
-	// NetCreditTaken (paying station): the txids whose credit it took.
-	NetCreditTaken []string          `json:"net_credit_taken,omitempty"`
+	// NetCreditTaken (paying station): the tries whose credit it took, at
+	// most one per try of a period, kept while the period is held.
+	NetCreditTaken []netCredit `json:"net_credit_taken,omitempty"`
+	// NetCreditTotal (holding station): all the credit counted for the
+	// peer. NetReturns: its returns of credit still open after the final
+	// period (netcredit.go), NetReturnedSat what they returned once mined,
+	// NetOwedSent the last NET_CREDIT_OWED body sent (hex).
+	NetCreditTotal uint64      `json:"net_credit_total,omitempty"`
+	NetReturns     []netReturn `json:"net_returns,omitempty"`
+	NetReturnedSat uint64      `json:"net_returned_sat,omitempty"`
+	NetOwedSent    string      `json:"net_owed_sent,omitempty"`
+	// NetStatement (paying station): the peer's latest signed
+	// NET_CREDIT_OWED envelope, evidence of what it owes this station.
+	// NetReturnsTaken: the peer's returns verified on chain, and
+	// NetCreditReturned what they returned.
+	NetStatement      json.RawMessage  `json:"net_statement,omitempty"`
+	NetReturnsTaken   []netReturnTaken `json:"net_returns_taken,omitempty"`
+	NetCreditReturned uint64           `json:"net_credit_returned,omitempty"`
+	// NetReturnsWait: NET_CREDIT_RETURNED bodies (hex) checked again each
+	// step until they verify or are refused.
+	NetReturnsWait []string          `json:"net_returns_wait,omitempty"`
 	NetTips        map[uint64]uint32 `json:"net_tips,omitempty"`
 	// NetClose: the sovereign close under way (net.go).
 	NetClose *netClose `json:"net_close,omitempty"`

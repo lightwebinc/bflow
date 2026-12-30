@@ -331,8 +331,19 @@ func (m *MeterSummary) Validate() error {
 		return invalid("%d leaves in page %d", len(m.Leaves), m.Page)
 	case m.Page < m.Pages && len(m.Leaves) != MaxMeterLeaves:
 		return invalid("page %d of %d holds %d leaves, not %d", m.Page, m.Pages, len(m.Leaves), MaxMeterLeaves)
+	case m.Page == m.Pages && len(m.Leaves) == 0:
+		// pages is the least number that holds the leaves: the last page
+		// carries 1 to MaxMeterLeaves.
+		return invalid("the last page, %d, holds no leaves", m.Page)
 	case m.Page > 1 && len(m.OffChannel) > 0:
 		return invalid("off_channel on page %d", m.Page)
+	}
+	var declared uint64
+	for _, d := range m.Directions {
+		if d.LeafCount > MaxPeriodLeaves || declared+d.LeafCount > MaxPeriodLeaves {
+			return invalid("leaf_count above %d over the directions", MaxPeriodLeaves)
+		}
+		declared += d.LeafCount
 	}
 	if len(m.OffChannel) > MaxOffMarks {
 		return invalid("%d off_channel marks", len(m.OffChannel))
