@@ -22,8 +22,9 @@ import (
 // dropped too soon. The payer records a settlement only once it is at
 // depth; the payee records one at broadcast, and a settlement broadcast and
 // not yet at depth opens no window (stepSettledDepthLocked). The signed
-// METER_SUMMARY envelopes of every period stay in the station's journal;
-// the dispute records (snapshot.Disputes) are kept until every period's
+// METER_SUMMARY envelopes of every period stay in the station's journal
+// until the evidence collector (collect.go) finds the period past the
+// floor; the dispute records (snapshot.Disputes) are kept until every period's
 // window has passed.
 
 // maxDisputesKept bounds the dispute records once every window has passed,

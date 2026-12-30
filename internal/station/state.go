@@ -686,7 +686,7 @@ type snapshot struct {
 	AcceptedAt   string `json:"accepted_at,omitempty"` // when the contract was accepted (payee: unfunded expiry; payer: the first leg's window)
 	// AcceptSigned is the signed CONTRACT_ACCEPT envelope (payer: as
 	// received; payee: as sent): evidence of the agreement, kept with the
-	// contract until every period's dispute window has passed.
+	// contract for the channel's life.
 	AcceptSigned json.RawMessage             `json:"accept_signed,omitempty"`
 	OutSeq       uint64                      `json:"out_seq"`
 	Replay       map[string]lane.ReplayState `json:"replay"`

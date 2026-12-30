@@ -324,16 +324,13 @@ func (st *sumStore) remove(h string) error {
 
 // What the side files keep, and for how long. Every reconciled period's
 // two summaries (the journal's reconcile op) and every large reading's
-// leaves (its ingest op) stay as long as the journal names them: a restart
-// and the audit replay the journal from the channel's start, and section
-// 4.6 of the channel's specification keeps both parties' signed summaries,
-// every page, until the dispute window of every period has passed. The
-// journal names them for the life of the state file, so that evidence
-// grows with the periods; bounding it needs a journal checkpoint (the
-// operations seam), not pruning. A side file that Own or Peer named and no
-// longer names (a summary rebuilt, a peer's summary replaced or set aside)
-// is an orphan: kept until its period's dispute window has passed, then
-// removed, unless the journal or the state names it again by then.
+// leaves (its ingest op) stay as long as the journal names them. The
+// evidence collector (collect.go) drops a period's entries once it is past
+// the floor of section 4.6 plus the operator's retention, and removes the
+// side files nothing names any more. A side file that Own or Peer named and
+// no longer names (a summary rebuilt, a peer's summary replaced or set
+// aside) is an orphan: kept until its period's dispute window has passed,
+// then removed, unless the journal or the state names it again by then.
 
 // orphanSumLocked records raw, the summary Own or Peer kept for period n
 // and is about to drop, as an orphan when it names a side file.
