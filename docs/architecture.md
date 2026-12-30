@@ -319,7 +319,7 @@ arrives.
 | Flag | Default |
 | --- | --- |
 | `bflow-payee -meter-lag` | one period for the 1BSV usage tee, whose listener ships each record at the period's end plus 10 s |
-| `bflow-payee -settle-delay` | 30 s |
+| `bflow-payee -settle-delay` | 30 s, or half the period when that is shorter |
 
 ### Reconciling
 

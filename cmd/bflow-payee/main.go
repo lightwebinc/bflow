@@ -76,7 +76,7 @@ func run(args []string) int {
 	throttleBps := fs.Uint64("throttle-bps", 8_333, "the feed's throttle, bytes per second (an example default)")
 	noReanchor := fs.Bool("no-reanchor", false, "sign no cooperative re-anchor: every leg is settled once the payer funds the next one with new coin")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
-	settleDelay := fs.Duration("settle-delay", 30*time.Second, "how long after its end (plus -meter-lag periods) a period waits for the meter's record before it closes without it; above the meter path's delay (an aggregator tee scraped every 15 s). With the record in, the period closes 2 s after its end. The gate is not delayed. Must be under the contract's period (settlement.interval_sec); a channel whose period is not longer is refused")
+	settleDelay := fs.Duration("settle-delay", 30*time.Second, "how long after its end (plus -meter-lag periods) a period waits for the meter's record before it closes without it; above the meter path's delay (an aggregator tee scraped every 15 s). With the record in, the period closes 2 s after its end. The gate is not delayed. Unset, a channel whose period (settlement.interval_sec) is under 60 s gets half its period. Set, it must be under the contract's period; a channel whose period is not longer is refused")
 	meterLag := fs.Int("meter-lag", -1, "whole periods after its end the meter's source ships a period's record; a period waits this many periods plus -settle-delay for it. -1: 1 for usage-tee, else 0. The 1BSV listener in channel mode ships each period's record at its end plus its -meter-grace (10 s); releases before that ship it at the next period's end. 1 is safe for both: the wait ends as soon as the record is in")
 	closedGrace := fs.Duration("closed-grace", enforce.DefaultClosedGrace, "how long a closed channel stays listed in the feed (0: the default)")
 	var real realchain.Flags
@@ -87,6 +87,7 @@ func run(args []string) int {
 	ownersSrc := fs.String("subject-owners", "", "the subject owners document: a file, or an https URL (token, CA and client certificate from BFLOW_OWNERS_TOKEN, BFLOW_OWNERS_CA, BFLOW_OWNERS_CERT, BFLOW_OWNERS_KEY). A proposal naming a subject not listed for its payer is refused (subject_not_owned). Reloaded on SIGHUP; a file also when it changes, a URL every -subject-owners-refresh. Empty: first come, first held")
 	ownersRefresh := fs.Duration("subject-owners-refresh", station.DefaultOwnersRefresh, "with an https -subject-owners: how often it is fetched again")
 	_ = fs.Parse(args)
+	settleDelaySet := flagSet(fs, "settle-delay")
 
 	if *settleDelay < 0 {
 		fmt.Fprintf(os.Stderr, "bflow-payee: -settle-delay %s is negative\n", *settleDelay)
@@ -187,7 +188,7 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payee: -wallet-clear-hold names a hold in a channel's state file: it needs -wallet and -state-dir")
 		return 2
 	}
-	pol := station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, MeterLagPeriods: lag}
+	pol := station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, SettleDelayCapped: !settleDelaySet, MeterLagPeriods: lag}
 	if owners != nil {
 		pol.SubjectAllowed = owners.Allowed
 	}
@@ -297,4 +298,11 @@ func install(name string) error {
 		return err
 	}
 	return sigbackend.Install(b)
+}
+
+// flagSet reports whether name was given on the command line.
+func flagSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }
