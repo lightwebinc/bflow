@@ -345,6 +345,10 @@ type Station struct {
 	// holdCleared: a payee's Restore cleared the wallet hold
 	// Config.ClearWalletHold names.
 	holdCleared bool
+	// kwPre: the next settlement key window, derived off the lock by
+	// prederiveKeysLocked; kwBusy while a derivation runs.
+	kwPre  *lane.KeyWindow
+	kwBusy bool
 
 	c     *contract.Contract
 	cb    []byte
