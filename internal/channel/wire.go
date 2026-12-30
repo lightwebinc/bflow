@@ -435,13 +435,14 @@ func DecodeNetSettlement(b []byte) (*NetSettlement, error) {
 }
 
 type netAckWire struct {
-	Period uint64 `json:"period"`
-	Txid   string `json:"txid"`
+	CreditSat uint64 `json:"credit_sat,omitempty"`
+	Period    uint64 `json:"period"`
+	Txid      string `json:"txid"`
 }
 
-// Encode writes NET_ACK's canonical body.
+// Encode writes NET_ACK's canonical body (credit_sat absent when 0).
 func (n *NetAck) Encode() ([]byte, error) {
-	return canon.Marshal(netAckWire{Period: n.Period, Txid: n.Txid.String()})
+	return canon.Marshal(netAckWire{CreditSat: n.CreditSat, Period: n.Period, Txid: n.Txid.String()})
 }
 
 // DecodeNetAck reads a canonical NET_ACK body.
@@ -457,7 +458,10 @@ func DecodeNetAck(b []byte) (*NetAck, error) {
 	if w.Period < 1 {
 		return nil, wireErr("net ack period 0")
 	}
-	return &NetAck{Period: w.Period, Txid: txid}, nil
+	if w.CreditSat > contract.MaxMoneySat {
+		return nil, wireErr("net ack credit_sat above the money supply")
+	}
+	return &NetAck{Period: w.Period, Txid: txid, CreditSat: w.CreditSat}, nil
 }
 
 // MaxNetRefusedReason bounds NET_REFUSED's reason (UTF-8 bytes).

@@ -138,11 +138,14 @@ type NetSettlement struct {
 	Beef   []byte
 }
 
-// NetAck is NET_ACK {period, txid}: the net payee holds period as paid by
-// the mined net transaction txid.
+// NetAck is NET_ACK {period, txid, credit_sat}: the net payee holds period
+// as paid by the mined net transaction txid; or, with CreditSat, holds
+// txid, a further try of a period already paid, as that much credit of the
+// net payer, used against its later payments.
 type NetAck struct {
-	Period uint64
-	Txid   chainhash.Hash
+	Period    uint64
+	Txid      chainhash.Hash
+	CreditSat uint64
 }
 
 // NetRefused is NET_REFUSED {period, txid, reason}: the net payee does not

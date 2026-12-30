@@ -797,8 +797,20 @@ type snapshot struct {
 	NetDone []*netRec          `json:"net_done,omitempty"` // the recent final periods
 	// NetTokens: a net-settle payer half's periods the peer paid that left
 	// NetDone, kept for the sweeper (bflow-sweep) up to maxNetTokens.
-	NetTokens []netToken        `json:"net_tokens,omitempty"`
-	NetTips   map[uint64]uint32 `json:"net_tips,omitempty"`
+	NetTokens []netToken `json:"net_tokens,omitempty"`
+	// NetCreditOwn (paying station): credit the peer told this station of
+	// (NET_ACK credit_sat for a further try of its own that mined) and that
+	// no payment of this station has used yet. NetCreditPeer: the peer's
+	// credit this station holds, from the further tries it proved. NetLate
+	// (paying station): earlier tries of paid periods, watched for a late
+	// mine. NetCredited (holding station): the tries credited, by txid.
+	NetCreditOwn  uint64      `json:"net_credit_own,omitempty"`
+	NetCreditPeer uint64      `json:"net_credit_peer,omitempty"`
+	NetLate       []*netLate  `json:"net_late,omitempty"`
+	NetCredited   []netCredit `json:"net_credited,omitempty"`
+	// NetCreditTaken (paying station): the txids whose credit it took.
+	NetCreditTaken []string          `json:"net_credit_taken,omitempty"`
+	NetTips        map[uint64]uint32 `json:"net_tips,omitempty"`
 	// NetClose: the sovereign close under way (net.go).
 	NetClose *netClose `json:"net_close,omitempty"`
 	// NetCloseNotice: a net-settle payee half, the peer's close notice (a
@@ -809,10 +821,10 @@ type snapshot struct {
 	// are never pruned, and a NET_SETTLEMENT far past it is refused.
 	NetNext uint64 `json:"net_next,omitempty"`
 	// NetInbox: a net-settle payee half, NET_SETTLEMENT Atomic BEEF (hex)
-	// by period, not yet checked. NetFresh (the last sovereign step),
+	// by "<period> <txid>" (netInboxKey), not yet checked. NetFresh (the last sovereign step),
 	// NetStale, NetOverdue and NetLapse are its gate's net control input,
 	// set by the sovereign step.
-	NetInbox   map[uint64]string `json:"net_inbox,omitempty"`
+	NetInbox   map[string]string `json:"net_inbox,omitempty"`
 	NetFresh   string            `json:"net_fresh,omitempty"`
 	NetStale   bool              `json:"net_stale,omitempty"`
 	NetOverdue uint64            `json:"net_overdue,omitempty"`

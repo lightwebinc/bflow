@@ -162,13 +162,15 @@ type Agent struct {
 	verifier  lane.Verifier
 	lastSeq   map[string]uint64
 	own, peer map[uint64]json.RawMessage
-	results   map[uint64]*reconcile.Result
-	since     uint64
-	pendingR  []meter.Reading
-	refused   map[string]uint64
-	events    []Event
-	keyGap    bool
-	gap       bool // the tee is missing records (ErrTeeGap)
+	// ownPages, peerPages: each side's pages of periods not all in yet.
+	ownPages, peerPages pageCollector
+	results             map[uint64]*reconcile.Result
+	since               uint64
+	pendingR            []meter.Reading
+	refused             map[string]uint64
+	events              []Event
+	keyGap              bool
+	gap                 bool // the tee is missing records (ErrTeeGap)
 	// liveTip: the tracker's tip read at the start of a Follow that reads
 	// history; a record's tip above it is taken as this.
 	liveTip uint32
@@ -450,14 +452,22 @@ func (a *Agent) onEnvLocked(ctx context.Context, data []byte, h uint32) {
 		if ms.Seq <= a.rec.Last() {
 			return
 		}
-		dst := a.peer
+		dst, pages := a.peer, &a.peerPages
 		if fromPayee {
-			dst = a.own
+			dst, pages = a.own, &a.ownPages
 		}
-		if _, ok := dst[ms.Seq]; !ok {
-			dst[ms.Seq] = append(json.RawMessage(nil), data...)
+		if _, ok := dst[ms.Seq]; ok {
+			return
 		}
-		a.reconcileLocked()
+		whole, _, err := pages.add(data, e.Body, ms)
+		if err != nil {
+			a.refused["summary"]++
+			return
+		}
+		if whole != nil {
+			dst[ms.Seq] = whole
+			a.reconcileLocked()
+		}
 	case channel.TypeCommitment:
 		if fromPayee {
 			a.refused["commitment_sender"]++
@@ -721,28 +731,19 @@ func (a *Agent) reconcileLocked() {
 		}
 		delete(a.own, n)
 		delete(a.peer, n)
+		a.ownPages.forget(n)
+		a.peerPages.forget(n)
 		a.results[n] = res
 		delete(a.results, n-4)
 	}
 }
 
 func reconcileEnvs(rec *reconcile.Reconciler, n uint64, payerEnv, payeeEnv json.RawMessage) (*reconcile.Result, error) {
-	side := func(env json.RawMessage) (reconcile.Side, error) {
-		e, err := lane.Decode(env, 0)
-		if err != nil {
-			return reconcile.Side{}, err
-		}
-		ms, err := summary.DecodeMeterSummary(e.Body)
-		if err != nil {
-			return reconcile.Side{}, err
-		}
-		return reconcile.Side{Summary: ms, Signed: env}, nil
-	}
-	ps, err := side(payerEnv)
+	ps, err := storedSide(payerEnv, nil)
 	if err != nil {
 		return nil, err
 	}
-	qs, err := side(payeeEnv)
+	qs, err := storedSide(payeeEnv, nil)
 	if err != nil {
 		return nil, err
 	}

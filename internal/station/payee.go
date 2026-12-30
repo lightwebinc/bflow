@@ -1584,7 +1584,7 @@ func (s *Station) resendLocked() {
 		if n > s.sendLimitLocked() {
 			break // past what the peer keeps: flushOwnLocked sends it later
 		}
-		if e, err := lane.Decode(s.snap.Own[n], 0); err == nil && s.sendLocked(lane.TypeMeterSummary, e.Body) == nil && n > last {
+		if s.sendStoredLocked(s.snap.Own[n]) == nil && n > last {
 			s.sentThrough = max(s.sentThrough, n) // not sent again by flushOwnLocked
 		}
 	}

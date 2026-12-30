@@ -191,23 +191,18 @@ func loadAudit(path string, schedules map[string]*summary.Schedule) (*auditState
 	}
 	a := &auditState{sf: sf, c: c, hash: hash, sched: sched, results: map[uint64]*reconcile.Result{}}
 	var v lane.Verifier
+	// Every page of a summary that came in pages is checked the same way.
 	side := func(env json.RawMessage, who string, key []byte) (reconcile.Side, error) {
-		e, err := lane.Decode(env, 0)
-		if err != nil {
-			return reconcile.Side{}, err
-		}
-		pub, err := v.Verify(e)
-		if err != nil {
-			return reconcile.Side{}, fmt.Errorf("the %s's summary: %w", who, err)
-		}
-		if e.Type != lane.TypeMeterSummary || e.ChannelID != c.ChannelID || hex.EncodeToString(pub.Compressed()) != hex.EncodeToString(key) {
-			return reconcile.Side{}, fmt.Errorf("the %s's summary is not a METER_SUMMARY of this channel signed by the %s", who, who)
-		}
-		ms, err := summary.DecodeMeterSummary(e.Body)
-		if err != nil {
-			return reconcile.Side{}, err
-		}
-		return reconcile.Side{Summary: ms, Signed: env}, nil
+		return storedSide(env, func(e *lane.Envelope) error {
+			pub, err := v.Verify(e)
+			if err != nil {
+				return fmt.Errorf("the %s's summary: %w", who, err)
+			}
+			if e.Type != lane.TypeMeterSummary || e.ChannelID != c.ChannelID || hex.EncodeToString(pub.Compressed()) != hex.EncodeToString(key) {
+				return fmt.Errorf("the %s's summary is not a METER_SUMMARY of this channel signed by the %s", who, who)
+			}
+			return nil
+		})
 	}
 	for _, o := range sf.Ops {
 		if o.K != opReconcile {

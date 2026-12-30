@@ -76,11 +76,14 @@ type NetParams struct {
 	Payer     keys.Deriver
 	Recipient *ec.PublicKey // recipient identity key, already through keys.ParsePubKey
 	Channel   keys.ChannelID
-	Period    uint64  // 1 to MaxSeq
-	Payload   Payload // Payload.Seq must equal Period
-	NetSat    uint64
-	FeeSat    uint64
-	Inputs    []WalletInput
+	Period    uint64 // 1 to MaxSeq
+	// Try is the period's try (its coin): 0 or 1 the first, 2 to
+	// keys.MaxNetTries a re-pay, paying keys.NetTryKeyID.
+	Try     int
+	Payload Payload // Payload.Seq must equal Period
+	NetSat  uint64
+	FeeSat  uint64
+	Inputs  []WalletInput
 	// ChangeLock is output 1's lock, the payer wallet's change (required
 	// when the inputs exceed the net amount and the fee).
 	ChangeLock *script.Script
@@ -103,8 +106,10 @@ func BuildNetTx(p NetParams) (*transaction.Transaction, error) {
 		return nil, fmt.Errorf("%w: payload seq %d, want period %d", ErrNet, p.Payload.Seq, p.Period)
 	case p.NetSat < 1 || p.NetSat > contract.MaxMoneySat || p.FeeSat > contract.MaxMoneySat:
 		return nil, fmt.Errorf("%w: amount", ErrNet)
+	case p.Try < 0 || p.Try > keys.MaxNetTries:
+		return nil, fmt.Errorf("%w: try %d", ErrNet, p.Try)
 	}
-	recipKey, err := keys.PayeeNetKeyByPayer(p.Payer, p.Recipient, p.Channel, p.Period)
+	recipKey, err := keys.PayeeNetTryKeyByPayer(p.Payer, p.Recipient, p.Channel, p.Period, p.Try)
 	if err != nil {
 		return nil, err
 	}

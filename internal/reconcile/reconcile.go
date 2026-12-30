@@ -109,7 +109,9 @@ type Side struct {
 	// (the lane envelope, as claim's sign API: {type, channel_id,
 	// body}), byte-identical to Summary.Encode(); an envelope that does not
 	// is dropped and recorded as a whole-summary fault, so evidence always
-	// binds the summary the reconciler used.
+	// binds the summary the reconciler used. A summary that came in pages
+	// is a JSON array of the pages' envelopes, in page order, whose bodies
+	// join (summary.JoinPages) to Summary.
 	Signed json.RawMessage
 }
 
@@ -278,9 +280,25 @@ func bindSigned(env json.RawMessage, m *summary.MeterSummary) (json.RawMessage, 
 	if m == nil {
 		return nil, "signed envelope without a summary"
 	}
+	if env[0] == '[' {
+		return bindPages(env, m)
+	}
 	if len(env) > MaxSignedBytes {
 		return nil, fmt.Sprintf("signed envelope of %d bytes", len(env))
 	}
+	body, why := signedBody(env)
+	if why != "" {
+		return nil, why
+	}
+	want, err := m.Encode()
+	if err != nil || !bytes.Equal(body, want) {
+		return nil, "signed envelope body is not the summary reconciled"
+	}
+	return append(json.RawMessage(nil), env...), ""
+}
+
+// signedBody is the canonical bytes of an envelope's top-level "body".
+func signedBody(env json.RawMessage) ([]byte, string) {
 	v, err := canon.Parse(env, signedLimits)
 	if err != nil {
 		return nil, "signed envelope: " + err.Error()
@@ -289,9 +307,42 @@ func bindSigned(env json.RawMessage, m *summary.MeterSummary) (json.RawMessage, 
 	if !ok {
 		return nil, "signed envelope carries no body"
 	}
-	want, err := m.Encode()
-	if err != nil || !bytes.Equal(canon.Encode(body), want) {
-		return nil, "signed envelope body is not the summary reconciled"
+	return canon.Encode(body), ""
+}
+
+// bindPages returns env, a JSON array of page envelopes, when their bodies
+// join (in order) to the summary reconciled, else nil and the reason.
+func bindPages(env json.RawMessage, m *summary.MeterSummary) (json.RawMessage, string) {
+	if len(env) > summary.MaxPages*(MaxSignedBytes+1)+2 {
+		return nil, fmt.Sprintf("signed pages of %d bytes", len(env))
+	}
+	var envs []json.RawMessage
+	if err := json.Unmarshal(env, &envs); err != nil || len(envs) < 2 || len(envs) > summary.MaxPages {
+		return nil, "signed pages: not an array of 2 to 64 envelopes"
+	}
+	pages := make([]*summary.MeterSummary, 0, len(envs))
+	for i, e := range envs {
+		if len(e) > MaxSignedBytes {
+			return nil, fmt.Sprintf("signed page %d of %d bytes", i+1, len(e))
+		}
+		body, why := signedBody(e)
+		if why != "" {
+			return nil, fmt.Sprintf("page %d: %s", i+1, why)
+		}
+		p, err := summary.DecodeMeterSummary(body)
+		if err != nil {
+			return nil, fmt.Sprintf("page %d: %v", i+1, err)
+		}
+		pages = append(pages, p)
+	}
+	whole, err := summary.JoinPages(pages)
+	if err != nil {
+		return nil, "signed pages: " + err.Error()
+	}
+	got, err1 := whole.Encode()
+	want, err2 := m.Encode()
+	if err1 != nil || err2 != nil || !bytes.Equal(got, want) {
+		return nil, "signed pages are not the summary reconciled"
 	}
 	return append(json.RawMessage(nil), env...), ""
 }
@@ -1172,7 +1223,8 @@ type Dispute struct {
 // DisputeSide is one party's evidence.
 type DisputeSide struct {
 	Proofs []leaf.Proof `json:"proofs"`
-	// Signed is the signed envelope as received (canonical JSON), or null.
+	// Signed is the signed envelope as received (canonical JSON), or a
+	// JSON array of the page envelopes of a paged summary, or null.
 	Signed json.RawMessage `json:"signed"`
 	// UsageRoot is the party's own usage root, or "" when its summary was
 	// absent or inconsistent with its leaves.

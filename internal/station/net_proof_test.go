@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
@@ -332,10 +333,12 @@ func (l *netLink) mineToGive(less int) {
 }
 
 // TestNetConflictStaysPending: the payer's chain says every version
-// conflicts and none is mined. The payer never asks for another coin and
-// builds no replacement: the period stays pending (logged). The clock alone
-// never gives it up; it is final unsettled on the payer once its own tip is
-// payerGive blocks above the tip at the final period's end.
+// conflicts and none is mined. Within a try the payer asks for no other
+// coin and builds no replacement: the period stays pending (logged). Past
+// settle_blocks blocks it re-pays from a fresh coin, at most
+// keys.MaxNetTries tries. The clock alone never gives it up; it is final
+// unsettled on the payer once its own tip is payerGive blocks above the tip
+// at the final period's end.
 func TestNetConflictStaysPending(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.ExpiresAt = "2026-09-28T00:01:00Z" })
@@ -367,8 +370,9 @@ func TestNetConflictStaysPending(t *testing.T) {
 		t.Fatalf("one block early: %+v", r)
 	}
 	l.mine(1)
-	if r := netRecOf(t, l.stA, 1); r.State != netUnsettled || countEvents(l.stA.Pays, "wallet_coin", "") != 1 {
-		t.Fatalf("past the bound: %+v", r)
+	r = netRecOf(t, l.stA, 1)
+	if coins := countEvents(l.stA.Pays, "wallet_coin", ""); r.State != netUnsettled || r.Try < 2 || r.Try > keys.MaxNetTries || coins != r.Try {
+		t.Fatalf("past the bound: %d coins, %+v", coins, r)
 	}
 	if v := l.view(l.stB, 1); v.State != netAwait {
 		t.Fatalf("the payee forgave it: %+v", v)
@@ -982,10 +986,10 @@ func TestNetPlainCloseIgnored(t *testing.T) {
 	}
 }
 
-// TestNetContractEndPaysCarry: the contract's last period pays everything
-// carried below the minimum, with or without a close, and no period past
-// it is recorded.
-func TestNetContractEndPaysCarry(t *testing.T) {
+// TestNetContractEndWritesOffCarry: at the contract's last period a change
+// carried below the minimum is written off by both sides, with or without
+// a close, and no period past it is recorded.
+func TestNetContractEndWritesOffCarry(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, expires string
@@ -1002,7 +1006,7 @@ func TestNetContractEndPaysCarry(t *testing.T) {
 			}
 			l.next(900_000, 300_000) // A pays 600
 			l.next(300_000, 0)       // +300 carried
-			l.next(0, 0)             // the last period pays the 300 carried
+			l.next(0, 0)             // the last period writes off the 300 carried
 			if tc.close {
 				l.clock.Set(l.ab.c.End().Add(2 * time.Minute))
 				for _, s := range []Sovereign{l.stA, l.stB} {
@@ -1016,7 +1020,7 @@ func TestNetContractEndPaysCarry(t *testing.T) {
 				l.step()
 			}
 			va, vb := l.view(l.stA, 3), l.view(l.stB, 3)
-			if va.Sat != 300 || l.payerOf(va) != "A" || va.Doc != vb.Doc || va.State != netSettled || vb.State != netSettled || va.Txid != vb.Txid {
+			if va.Sat != 0 || va.Payer != "none" || va.WrittenOff != 300 || vb.WrittenOff != 300 || va.Doc != vb.Doc || va.State != netNone || vb.State != netNone {
 				t.Fatalf("the carry at the contract's end: A %+v B %+v", va, vb)
 			}
 			for _, s := range []Sovereign{l.stA, l.stB} {
@@ -1061,8 +1065,8 @@ func TestNetGatePastEnd(t *testing.T) {
 	}
 }
 
-// TestNetOneSidedClose: A closes; B adopts its notice; the final period
-// pays the change below the minimum; both close.
+// TestNetOneSidedClose: A closes; B adopts its notice; the final period's
+// change, below the minimum, is written off by both sides; both close.
 func TestNetOneSidedClose(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
@@ -1079,10 +1083,10 @@ func TestNetOneSidedClose(t *testing.T) {
 	if closing, final := l.stB.Closing(); !closing || final != 2 {
 		t.Fatalf("B did not adopt the notice: closing %v through %d", closing, final)
 	}
-	l.next(200_000, 0) // +200, below the minimum: paid in the final period
+	l.next(200_000, 0) // +200, below the minimum: written off at the close
 	l.step()
 	va, vb := l.view(l.stA, 2), l.view(l.stB, 2)
-	if va.Doc != vb.Doc || va.Sat != 200 || l.payerOf(va) != "A" || va.State != netSettled || vb.State != netSettled || !va.Acked {
+	if va.Doc != vb.Doc || vb.WrittenOff != 200 || va.Sat != 0 || va.Payer != "none" || va.WrittenOff != 200 || va.Pos != 800 || va.State != netNone {
 		t.Fatalf("final period: A %+v B %+v", va, vb)
 	}
 	for _, s := range []Sovereign{l.stA, l.stB} {
@@ -1125,7 +1129,7 @@ func TestNetCloseWaitsForOwed(t *testing.T) {
 }
 
 // TestNetSimultaneousCloseAgrees: A closes in period 2 (a change below the
-// minimum is under way); B's operator closes in period 3 after A's notice
+// minimum is under way, written off at the close); B's operator closes in period 3 after A's notice
 // has arrived, before B's own step. B adopts the pending notice first,
 // both make period 2 final with identical documents, and both close.
 func TestNetSimultaneousCloseAgrees(t *testing.T) {
@@ -1161,8 +1165,8 @@ func TestNetSimultaneousCloseAgrees(t *testing.T) {
 		l.step()
 	}
 	sameDocs(t, l)
-	if va := l.view(l.stA, 2); va.Sat != 200 || va.State != netSettled {
-		t.Fatalf("period 2: %+v", va)
+	if va := l.view(l.stA, 2); va.Sat != 0 || va.WrittenOff != 200 || va.State != netNone {
+		t.Fatalf("period 2, its change written off: %+v", va)
 	}
 	for _, s := range []Sovereign{l.stA, l.stB} {
 		if closing, final := s.Closing(); closing || !s.Pays.Info().Closed {
@@ -1179,7 +1183,8 @@ func TestNetSimultaneousCloseAgrees(t *testing.T) {
 // TestNetCloseLaterWhenEarlierRecorded: A closes in period 2, but its
 // notices are lost until B has recorded period 2 with a change carried:
 // B names period 3. A gives way a credit window after its own notice, and
-// both close through period 3 with identical documents.
+// both close through period 3 with identical documents, the carry written
+// off.
 func TestNetCloseLaterWhenEarlierRecorded(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
@@ -1217,8 +1222,8 @@ func TestNetCloseLaterWhenEarlierRecorded(t *testing.T) {
 			t.Fatalf("through %d, want 3", through)
 		}
 	}
-	if v := l.view(l.stA, 3); v.Sat != 200 || v.State != netSettled {
-		t.Fatalf("period 3 pays the carry: %+v", v)
+	if v := l.view(l.stA, 3); v.Sat != 0 || v.WrittenOff != 200 || v.State != netNone {
+		t.Fatalf("period 3 writes off the carry: %+v", v)
 	}
 }
 
@@ -1504,7 +1509,7 @@ func TestNetInboxBound(t *testing.T) {
 		l.sendNet(p, []byte{1, 2, 3})
 	}
 	q.mu.Lock()
-	_, kept := q.snap.NetInbox[limit]
+	_, kept := q.snap.NetInbox[netInboxKey(limit, "-")]
 	n := len(q.snap.NetInbox)
 	q.mu.Unlock()
 	if next != 1 || !kept || n != 1 {
@@ -1545,8 +1550,8 @@ func TestNetMinimumCarry(t *testing.T) {
 }
 
 // TestNetClosePaysPending: a close before the period holding it is
-// reconciled waits for that final period, pays the change carried below
-// the minimum, and only then closes. A closed paying half still sends its
+// reconciled waits for that final period, pays its change, and only then
+// closes. A closed paying half still sends its
 // proof until the peer acknowledges it.
 func TestNetClosePaysPending(t *testing.T) {
 	t.Parallel()
@@ -1556,7 +1561,7 @@ func TestNetClosePaysPending(t *testing.T) {
 	}
 	l.next(900_000, 300_000) // A pays 600
 	l.period++
-	l.meterBoth(2, 200_000, 0)
+	l.meterBoth(2, 700_000, 0)
 	_, end, _ := summary.PeriodBounds(l.ab.c, 2)
 	l.clock.Set(end.Add(-30 * time.Second))
 	for _, s := range []Sovereign{l.stA, l.stB} {
@@ -1579,7 +1584,7 @@ func TestNetClosePaysPending(t *testing.T) {
 	l.clock.Set(end.Add(3 * time.Second))
 	l.step()
 	va := l.view(l.stA, 2)
-	if !l.stA.Pays.Info().Closed || va.Sat != 200 || l.payerOf(va) != "A" || va.Acked {
+	if !l.stA.Pays.Info().Closed || va.Sat != 700 || l.payerOf(va) != "A" || va.Acked {
 		t.Fatalf("A after the final period: closed %v, %+v", l.stA.Pays.Info().Closed, va)
 	}
 	b.mu.Lock()

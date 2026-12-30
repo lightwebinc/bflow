@@ -21,7 +21,7 @@ type Flow5SynthConfig struct {
 	Contract *contract.Contract
 	// Link is the subject (a link id in the contract's subjects).
 	Link string
-	// Flows is the number of 5-tuple flows (1 to 1024).
+	// Flows is the number of 5-tuple flows (1 to summary.MaxPeriodLeaves).
 	Flows int
 	// Seed makes the traffic deterministic.
 	Seed uint64
@@ -53,8 +53,8 @@ func NewFlow5Synth(cfg Flow5SynthConfig) (*Flow5Synth, error) {
 	if c == nil || c.Arrangement.LeafSchema != leaf.SchemaFlow5V1 {
 		return nil, errors.New("meter: flow5 synth needs a flow5-v1 contract")
 	}
-	if cfg.Flows < 1 || cfg.Flows > 1024 {
-		return nil, fmt.Errorf("meter: flows %d, want 1 to 1024", cfg.Flows)
+	if cfg.Flows < 1 || cfg.Flows > summary.MaxPeriodLeaves {
+		return nil, fmt.Errorf("meter: flows %d, want 1 to %d", cfg.Flows, summary.MaxPeriodLeaves)
 	}
 	if err := leaf.ValidID(cfg.Link); err != nil {
 		return nil, fmt.Errorf("meter: link: %v", err)

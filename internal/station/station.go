@@ -436,6 +436,8 @@ type Station struct {
 	// netBackoff (net-settle payer half): each period's NET_SETTLEMENT
 	// resend backoff.
 	netBackoff map[uint64]*netBack
+	// netLateBack: the backoff of each late try's proof, by txid.
+	netLateBack map[string]*netBack
 	// netRefusedAt (net-settle payer half): when a NET_REFUSED last made a
 	// period's proof go again; netRefusedIgnored counts those ignored
 	// inside the interval.
@@ -470,6 +472,9 @@ type Station struct {
 	// moves (flushOwnLocked). In memory: a restart or a new link starts
 	// from the last reconciled period.
 	peerHigh, sentThrough uint64
+	// peerPages holds the peer's pages of periods not all in yet (in
+	// memory: the peer sends them again on a new link or a stall).
+	peerPages pageCollector
 	// resendAt, stalled: the reconciled period at the last step, and
 	// whether it did not move then (an unreconciled own summary is sent
 	// again at the second such step).
@@ -1395,11 +1400,11 @@ func (s *Station) Ingest(r meter.Reading) (bool, error) {
 		}
 	}
 	if s.m.Stats().KeysRefused > 0 {
-		// The meter tracks as many flows as a summary can carry, over the
-		// channel's life. Use on a flow past that is not metered on this
+		// The meter tracks as many flows as a period's summary can carry
+		// in its pages, over the channel's life. Use on a flow past that is not metered on this
 		// side and so is never billed. Said once.
 		s.logOnceLocked("meter full", "meter_full",
-			"this side's meter tracks %d flows, the most a METER_SUMMARY carries: use on further flows is not metered here", meter.DefaultMaxKeys)
+			"this side's meter tracks %d flows, the most a period's METER_SUMMARY pages carry: use on further flows is not metered here", meter.DefaultMaxKeys)
 	}
 	return ok, nil
 }
@@ -1458,8 +1463,7 @@ func (s *Station) flushOwnLocked() {
 		if !ok {
 			continue
 		}
-		e, err := lane.Decode(raw, 0)
-		if err != nil || s.sendLocked(lane.TypeMeterSummary, e.Body) != nil {
+		if s.sendStoredLocked(raw) != nil {
 			return
 		}
 		s.sentThrough = n
@@ -1549,42 +1553,73 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 				"period %d: this side's METER_SUMMARY cannot be built (%v): the period is never reconciled", n, err)
 			return
 		}
-		body, dropped, err := encodeFitting(ms)
-		if dropped > 0 {
-			s.logOnceLocked("off marks trimmed", "off_channel",
-				"period %d: %d oldest off marks left out to fit the summary in %d bytes (later summaries repeat the rest)", n, dropped, summary.MaxMeterBytes)
+		pages := ms.Paginate()
+		bodies := make([][]byte, 0, len(pages))
+		for i, pg := range pages {
+			var body []byte
+			if i == 0 {
+				var dropped int
+				body, dropped, err = encodeFitting(pg)
+				if dropped > 0 {
+					s.logOnceLocked("off marks trimmed", "off_channel",
+						"period %d: %d oldest off marks left out to fit the summary in %d bytes (later summaries repeat the rest)", n, dropped, summary.MaxMeterBytes)
+				}
+			} else {
+				body, err = pg.Encode()
+			}
+			if err == nil && len(body) > summary.MaxMeterBytes {
+				err = fmt.Errorf("body of %d bytes, at most %d", len(body), summary.MaxMeterBytes)
+			}
+			if err != nil {
+				s.logOnceLocked(fmt.Sprintf("meter summary %d", n), "summary_failed",
+					"period %d: this side's METER_SUMMARY cannot be built (%v): the period is never reconciled", n, err)
+				return
+			}
+			bodies = append(bodies, body)
 		}
-		if err == nil && len(body) > summary.MaxMeterBytes {
-			err = fmt.Errorf("body of %d bytes, at most %d", len(body), summary.MaxMeterBytes)
+		envs := make([]*lane.Envelope, 0, len(bodies))
+		raws := make([]json.RawMessage, 0, len(bodies))
+		for _, body := range bodies {
+			env, err := lane.Seal(lane.DeriverSigner{D: s.cfg.Deriver}, s.ch, lane.TypeMeterSummary, s.snap.OutSeq+1, now, body)
+			if err != nil {
+				s.logLocked("error", "seal summary %d: %v", n, err)
+				return
+			}
+			s.snap.OutSeq++
+			raw, _ := env.Encode()
+			envs, raws = append(envs, env), append(raws, raw)
 		}
-		if err != nil {
-			s.logOnceLocked(fmt.Sprintf("meter summary %d", n), "summary_failed",
-				"period %d: this side's METER_SUMMARY cannot be built (%v): the period is never reconciled", n, err)
-			return
-		}
-		env, err := lane.Seal(lane.DeriverSigner{D: s.cfg.Deriver}, s.ch, lane.TypeMeterSummary, s.snap.OutSeq+1, now, body)
-		if err != nil {
-			s.logLocked("error", "seal summary %d: %v", n, err)
-			return
-		}
-		s.snap.OutSeq++
-		raw, _ := env.Encode()
-		s.snap.Own[n] = raw
+		s.snap.Own[n] = packPages(raws)
 		if s.role == contract.RolePayee {
-			s.teeLocked(teeEnv, raw)
+			for _, raw := range raws {
+				s.teeLocked(teeEnv, raw)
+			}
 		}
 		// Sent now unless it is further ahead than the peer keeps (then
 		// flushOwnLocked sends it as the peer moves; this side cannot
 		// reconcile it before, the peer's own for it not being here).
-		if s.conn != nil && n <= s.sendLimitLocked() && s.sendClosedLocked(env) == nil {
-			s.sent++
-			s.sentThrough = max(s.sentThrough, n)
+		if s.conn != nil && n <= s.sendLimitLocked() {
+			sentAll := true
+			for _, env := range envs {
+				if s.sendClosedLocked(env) != nil {
+					sentAll = false
+					break
+				}
+			}
+			if sentAll {
+				s.sent++
+				s.sentThrough = max(s.sentThrough, n)
+			}
 		}
 		primary := uint64(0)
 		for _, d := range ms.Directions {
 			primary += d.UnitsDelta
 		}
-		s.logLocked("meter_summary", "period %d closed: %d leaves, %d primary units", n, len(leaves), primary)
+		if len(pages) > 1 {
+			s.logLocked("meter_summary", "period %d closed: %d leaves in %d pages, %d primary units", n, len(leaves), len(pages), primary)
+		} else {
+			s.logLocked("meter_summary", "period %d closed: %d leaves, %d primary units", n, len(leaves), primary)
+		}
 		s.reconcileLocked(ctx)
 	}
 }
@@ -1681,10 +1716,8 @@ func (s *Station) payeeAdjustLocked(n uint64) (adj []adjRec, marks []markRec, wa
 	}
 	peers := map[uint64]*summary.MeterSummary{}
 	for q, raw := range s.snap.Peer {
-		if e, err := lane.Decode(raw, 0); err == nil {
-			if ms, err := summary.DecodeMeterSummary(e.Body); err == nil {
-				peers[q] = ms
-			}
+		if ms, err := storedSummary(raw, nil); err == nil {
+			peers[q] = ms
 		}
 	}
 	seen := map[summary.OffMark]bool{}
@@ -1896,15 +1929,26 @@ func (s *Station) echoOwnLocked(n uint64) {
 	if !ok {
 		return
 	}
-	e, err := lane.Decode(raw, 0)
-	if err != nil {
-		return
-	}
 	// The marker moves only once the send succeeds: a failed echo is tried
 	// again when the peer next sends its own on this connection.
-	if s.sendLocked(lane.TypeMeterSummary, e.Body) == nil {
+	if s.sendStoredLocked(raw) == nil {
 		s.echoedThrough = n
 	}
+}
+
+// sendStoredLocked sends a kept own summary again: every page of it, in
+// order, each re-sealed.
+func (s *Station) sendStoredLocked(raw json.RawMessage) error {
+	bodies, err := storedBodies(raw)
+	if err != nil {
+		return err
+	}
+	for _, b := range bodies {
+		if err := s.sendLocked(lane.TypeMeterSummary, b); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // sendClosedLocked sends the summary of the period just closed on the
@@ -1945,9 +1989,24 @@ func (s *Station) onPeerSummaryLocked(ctx context.Context, e *lane.Envelope, raw
 	if _, ok := s.snap.Peer[ms.Seq]; ok {
 		return
 	}
-	s.snap.Peer[ms.Seq] = append(json.RawMessage(nil), raw...)
+	whole, _, err := s.peerPages.add(raw, e.Body, ms)
+	switch {
+	case errors.Is(err, errPagesFull):
+		s.logOnceLocked(fmt.Sprintf("peer pages full %d", last), "lane_refused",
+			"meter summary page %d of %d for period %d: pages of %d periods are open already, sent again later", ms.Page, ms.Pages, ms.Seq, maxPagedPeriods)
+		return
+	case err != nil:
+		s.logOnceLocked("peer pages", "peer_fault", "the peer's summary pages: %v", err)
+		return
+	case whole == nil:
+		return // more pages to come
+	}
+	s.snap.Peer[ms.Seq] = whole
 	if s.role == contract.RolePayee {
-		s.teeLocked(teeEnv, raw)
+		envs, _ := pageEnvs(whole)
+		for _, r := range envs {
+			s.teeLocked(teeEnv, r)
+		}
 	}
 	if ms.Seq > s.peerHigh {
 		// Kept, so inside the window and at most maxPeerAhead past this
@@ -1969,22 +2028,11 @@ func (s *Station) inWindowLocked(n uint64) bool {
 
 // reconcileSides runs the reconciler on two signed envelopes.
 func (s *Station) reconcileSides(n uint64, seq uint32, payerEnv, payeeEnv json.RawMessage) (*reconcile.Result, error) {
-	side := func(env json.RawMessage) (reconcile.Side, error) {
-		e, err := lane.Decode(env, 0)
-		if err != nil {
-			return reconcile.Side{}, err
-		}
-		ms, err := summary.DecodeMeterSummary(e.Body)
-		if err != nil {
-			return reconcile.Side{}, err
-		}
-		return reconcile.Side{Summary: ms, Signed: env}, nil
-	}
-	ps, err := side(payerEnv)
+	ps, err := storedSide(payerEnv, nil)
 	if err != nil {
 		return nil, err
 	}
-	qs, err := side(payeeEnv)
+	qs, err := storedSide(payeeEnv, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2129,6 +2177,7 @@ func (s *Station) reconcileNextLocked() bool {
 		s.journal(op{K: opReconcile, N: n, H: uint32(n), A: payerEnv, B: payeeEnv})
 		s.keepResult(res)
 		delete(s.snap.Peer, n)
+		s.peerPages.forget(n)
 		for k := range s.snap.Own {
 			if k+ownKeep < n {
 				delete(s.snap.Own, k)

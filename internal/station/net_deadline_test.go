@@ -70,9 +70,10 @@ func (l *netLink) stepNoPayerAB() {
 	}
 }
 
-// TestNetMeterFullAtSummaryLimit: the peer's use spans one more flow than
-// a METER_SUMMARY may carry (MaxMeterLeaves). The meter takes no more keys
-// than that, so the payee's own summary of the period is always built; the
+// TestNetMeterFullAtSummaryLimit: the peer's use spans more flows than a
+// period's METER_SUMMARY pages may carry (MaxPeriodLeaves, in MaxPages
+// pages). The meter takes no more keys than that, so the payee's own
+// summary of the period is always built; the
 // flow past the limit is not metered on this side, and the station says so
 // once.
 func TestNetMeterFullAtSummaryLimit(t *testing.T) {
@@ -83,11 +84,12 @@ func TestNetMeterFullAtSummaryLimit(t *testing.T) {
 	}
 	q := l.ab.payee(t) // B meters A's use
 	var cum uint64
-	for i := 0; i < summary.MaxMeterLeaves+2; i++ {
+	for i := 0; i < summary.MaxPeriodLeaves+2; i++ {
 		cum += 1000
 		r := netReading(l.ab.c, 1, 1000, 1000)
 		lf := r.Leaves[0].Leaf.(leaf.Flow5V1)
-		lf.Sport = uint16(10000 + i) //nolint:gosec // a test port
+		lf.Sport = uint16(1 + i%60000)    //nolint:gosec // a test port
+		lf.Dport = uint16(1000 + i/60000) //nolint:gosec // a test port
 		r.Leaves[0].Leaf = lf
 		r.UnitsCum, r.RecordID = cum, fmt.Sprintf("%s/1/%d", netLinkID, i)
 		if _, err := q.Ingest(r); err != nil {
@@ -112,7 +114,7 @@ func TestNetMeterFullAtSummaryLimit(t *testing.T) {
 	if n := countEvents(q, "summary_failed", ""); n != 0 {
 		t.Fatalf("%d summary_failed events", n)
 	}
-	if n := countEvents(q, "meter_summary", fmt.Sprintf("period 1 closed: %d leaves", summary.MaxMeterLeaves)); n != 1 {
+	if n := countEvents(q, "meter_summary", fmt.Sprintf("period 1 closed: %d leaves in %d pages", summary.MaxPeriodLeaves, summary.MaxPages)); n != 1 {
 		t.Fatalf("%d meter_summary events for a full period", n)
 	}
 }

@@ -151,6 +151,21 @@ func NetKeyID(c ChannelID, period uint64) string {
 	return c.String() + " net " + strconv.FormatUint(period, 10)
 }
 
+// MaxNetTries bounds the tries (coins) of one net period: the first and
+// at most three re-pays (docs/protocol.md "Net settlement (sovereign)").
+const MaxNetTries = 4
+
+// NetTryKeyID is the net payee's key for output 0 of try t of a net period:
+// NetKeyID for the first try (t 0 or 1), "<channel_id> net <period> <t>"
+// for a re-pay (t 2 to MaxNetTries), so two tries that both mine never pay
+// one address.
+func NetTryKeyID(c ChannelID, period uint64, t int) string {
+	if t <= 1 {
+		return NetKeyID(c, period)
+	}
+	return NetKeyID(c, period) + " " + strconv.Itoa(t)
+}
+
 // LaneKeyID is "<channel_id> lane": the sender's lane and descriptor signing
 // key, counterparty anyone.
 func LaneKeyID(c ChannelID) string { return c.String() + " lane" }
@@ -323,6 +338,23 @@ func PayeeNetKeyByPayer(payer Deriver, payee *ec.PublicKey, c ChannelID, period 
 		return nil, errors.New("keys: nil payee key")
 	}
 	return payer.DerivePublicKey(NetKeyID(c, period), Other(payee), false)
+}
+
+// PayeeNetTryKeyByPayer is the net payee's key of try t (NetTryKeyID) as
+// the net payer computes it.
+func PayeeNetTryKeyByPayer(payer Deriver, payee *ec.PublicKey, c ChannelID, period uint64, t int) (*ec.PublicKey, error) {
+	if payee == nil {
+		return nil, errors.New("keys: nil payee key")
+	}
+	return payer.DerivePublicKey(NetTryKeyID(c, period, t), Other(payee), false)
+}
+
+// PayeeNetTryKey is the net payee's own key of try t (NetTryKeyID).
+func PayeeNetTryKey(payee Deriver, payer *ec.PublicKey, c ChannelID, period uint64, t int) (*ec.PublicKey, error) {
+	if payer == nil {
+		return nil, errors.New("keys: nil payer key")
+	}
+	return payee.DerivePublicKey(NetTryKeyID(c, period, t), Other(payer), true)
 }
 
 // PayeeNetKey is the net payee's own key "<channel_id> net <period>".
