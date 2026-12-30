@@ -648,7 +648,9 @@ Each `-state` is one of:
   - a mined bump of an owed return: output 0 at
     `"<channel_id> credit-owed-bump <leg> <n>"`.
 - **a net-settle payer half.** Its tokens are the periods the neighbor
-  paid: output 0 at `"<paid half's channel_id> net <period>"`. The file
+  paid: output 0 at `"<paid half's channel_id> net <period>"`, or for a
+  re-pay's try c (2 to 4) `"<paid half's channel_id> net <period> <c>"`,
+  and the neighbor's late tries credited to it. The file
   keeps these after they leave its recent final periods (`net_tokens`, the
   latest 4096), so a sweep missed for a while loses none.
 
@@ -1166,9 +1168,14 @@ tests.
 
 - **Minimum settlement.** A period's net change below
   `pricing.minimum_settlement_sat` is carried forward. It is paid once the
-  carried change reaches the minimum. It is always paid in the contract's
-  last period (the last whole period ending at or before `expires_at`) and
-  in the final period of a close.
+  carried change reaches the minimum. A change still below the minimum in
+  the final period (the contract's last whole period ending at or before
+  `expires_at`, or a close's final period) is written off by both sides.
+- **Re-pay.** A net transaction the network holds and never mines is paid
+  again from a fresh coin `settle_blocks` blocks after it was first sent,
+  at most 4 tries a period. A try that mines late is credit of the payer
+  once the period is final: its next net payment pays that much less (at
+  least 1 sat).
 - **`settle_blocks`** is how many blocks the payee's own headers move past
   a period's end before an unproven period throttles the gate. Both halves
   of a sovereign link must carry the same value. The funded-state feed
@@ -1186,6 +1193,10 @@ tests.
   `settle_blocks` × (1 + `stale_windows`) blocks after that.
 - **A lagging header source** shortens the deadline. The payee reads the
   period's end at its own lagging tip and counts from there.
+- **Flows per period.** A period's `METER_SUMMARY` goes in pages of 1,024
+  leaves when it has more, at most 65,536 leaves (64 pages). A meter tracks
+  at most 65,536 keys per channel; use on further keys is not metered
+  (`meter_full`).
 - **Period length.** The period must be long compared with the block time.
   Otherwise periods pile up unpaid to the 256-period cap and the link
   throttles.
