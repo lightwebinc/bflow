@@ -1168,14 +1168,18 @@ tests.
 
 - **Minimum settlement.** A period's net change below
   `pricing.minimum_settlement_sat` is carried forward. It is paid once the
-  carried change reaches the minimum. A change still below the minimum in
-  the final period (the contract's last whole period ending at or before
-  `expires_at`, or a close's final period) is written off by both sides.
-- **Re-pay.** A net transaction the network holds and never mines is paid
-  again from a fresh coin `settle_blocks` blocks after it was first sent,
-  at most 4 tries a period. A try that mines late is credit of the payer
-  once the period is final: its next net payment pays that much less (at
-  least 1 sat).
+  carried change reaches the minimum. Under a version 5 contract a change
+  still below the minimum in the final period (the contract's last whole
+  period ending at or before `expires_at`, or a close's final period) is
+  written off by both sides; under versions 3 and 4 it stays carried.
+- **Re-pay (version 5).** A net transaction the network holds and never
+  mines is paid again from a fresh coin `settle_blocks` blocks after the
+  chain first held it, at most 4 tries a period; earlier tries stay with
+  the chain. A try that mines late is credit of the payer once the period
+  is final: its next net payment pays that much less (at least 1 sat).
+  Credit still open after the final period is returned on chain to the
+  payer's `"<channel_id> net-return <n>"` key from the owing station's
+  wallet (`Info`: `net_credit_open`, `net_credit_owed`).
 - **`settle_blocks`** is how many blocks the payee's own headers move past
   a period's end before an unproven period throttles the gate. Both halves
   of a sovereign link must carry the same value. The funded-state feed
@@ -1193,10 +1197,13 @@ tests.
   `settle_blocks` × (1 + `stale_windows`) blocks after that.
 - **A lagging header source** shortens the deadline. The payee reads the
   period's end at its own lagging tip and counts from there.
-- **Flows per period.** A period's `METER_SUMMARY` goes in pages of 1,024
-  leaves when it has more, at most 65,536 leaves (64 pages). A meter tracks
-  at most 65,536 keys per channel; use on further keys is not metered
-  (`meter_full`).
+- **Flows per period.** Under a version 5 contract a period's
+  `METER_SUMMARY` goes in pages of 1,024 leaves when it has more, at most
+  65,536 leaves (64 pages), and a meter tracks at most 65,536 keys per
+  channel; under versions 3 and 4, 1,024. Use on further keys is not
+  metered (`meter_full`). Paged summaries are kept beside the state file,
+  in `<state>.pages/`, one file per summary named by its SHA-256: back it
+  up and move it with the state file.
 - **Period length.** The period must be long compared with the block time.
   Otherwise periods pile up unpaid to the 256-period cap and the link
   throttles.

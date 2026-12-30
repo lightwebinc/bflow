@@ -147,17 +147,41 @@ func TestPagedSummaryPrepay(t *testing.T) {
 	dir := t.TempDir()
 	cp := filepath.Join(dir, "payer.json")
 	re := regexp.MustCompile(`"` + sumRefPrefix + `([0-9a-f]{64}):[0-9]+"`)
-	ref := re.FindSubmatch(b)
-	if ref == nil {
-		t.Fatal("no reference")
+	var ref [][]byte
+	var envs []map[string]any
+	for _, m := range re.FindAllSubmatch(b, -1) {
+		pages, err := os.ReadFile(filepath.Join(sumDir(r.pcfg.StatePath), string(m[1])))
+		if err != nil {
+			t.Fatal(err)
+		}
+		envs = nil
+		if json.Unmarshal(pages, &envs) == nil && len(envs) == 2 && envs[1]["sig"] != nil {
+			ref = m
+			break
+		}
 	}
-	pages, err := os.ReadFile(filepath.Join(sumDir(r.pcfg.StatePath), string(ref[1])))
-	if err != nil {
+	if ref == nil {
+		t.Fatal("no reference to pages")
+	}
+	// The copy has every side file, and page 2 of one summary broken.
+	if err := os.MkdirAll(sumDir(cp), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	var envs []map[string]any
-	if err := json.Unmarshal(pages, &envs); err != nil || len(envs) != 2 {
-		t.Fatalf("pages: %v", err)
+	side, _ := os.ReadDir(sumDir(r.pcfg.StatePath))
+	for _, f := range side {
+		d, err := os.ReadFile(filepath.Join(sumDir(r.pcfg.StatePath), f.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sumDir(cp), f.Name()), d, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(cp, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := Audit(r.ctx, AuditConfig{StatePath: cp, Schedules: r.qcfg.Schedules, Chain: r.client}); err != nil || rep.Periods != 3 {
+		t.Fatalf("the copy does not audit: %v", err)
 	}
 	sig := []byte(envs[1]["sig"].(string))
 	sig[len(sig)-3] ^= 1

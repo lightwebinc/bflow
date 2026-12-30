@@ -551,7 +551,7 @@ func DecodeNetCreditReturned(b []byte) (*NetCreditReturned, error) {
 	if err != nil {
 		return nil, err
 	}
-	if w.N == 0 || w.ReturnSat == 0 || w.ReturnSat > contract.MaxMoneySat {
+	if w.N == 0 || txid == (chainhash.Hash{}) || w.ReturnSat == 0 || w.ReturnSat > contract.MaxMoneySat {
 		return nil, wireErr("net credit returned names a return number, a transaction and an amount")
 	}
 	return &NetCreditReturned{N: w.N, Txid: txid, ReturnSat: w.ReturnSat}, nil

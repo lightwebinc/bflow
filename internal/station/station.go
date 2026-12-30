@@ -1049,7 +1049,17 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 	}
 	switch o.K {
 	case opIngest:
-		r, err := o.Read.reading()
+		rd := *o.Read // the op on file keeps only the reference
+		if len(rd.LeavesRef) > 0 {
+			b, err := s.sums.get(rd.LeavesRef)
+			if err != nil {
+				return fmt.Errorf("%w: %v", ErrState, err)
+			}
+			if err := json.Unmarshal(b, &rd.Leaves); err != nil {
+				return fmt.Errorf("%w: %v", ErrState, err)
+			}
+		}
+		r, err := rd.reading()
 		if err != nil {
 			return err
 		}
@@ -1406,7 +1416,17 @@ func (s *Station) Ingest(r meter.Reading) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	s.journal(op{K: opIngest, Read: readingRecOf(r)})
+	rr := readingRecOf(r)
+	if len(rr.Leaves) > summary.MaxMeterLeaves {
+		// A large reading's leaves are kept beside the state file, so the
+		// journal stays small.
+		if b, err := json.Marshal(rr.Leaves); err == nil {
+			if ref, err := s.sums.put(b); err == nil {
+				rr.Leaves, rr.LeavesRef = nil, ref
+			}
+		}
+	}
+	s.journal(op{K: opIngest, Read: rr})
 	if s.m.Stats().Late > late {
 		// Its use is billed one period late. Steady late records mean the
 		// period closes before the meter's record is in: a gap the

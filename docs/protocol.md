@@ -267,7 +267,7 @@ All bodies are canonical JSON inside the signed envelope.
 | Metering and payment | `METER_SUMMARY`, `COMMITMENT`, `COMMITMENT_RESULT` |
 | Settlement | `SETTLE_INTENT`, `LEG_SETTLED`, `CREDIT_RETURNED`, `CLOSE` |
 | Cooperative re-anchor | `REANCHOR_PROPOSE`, `REANCHOR_SIGNED`, `REANCHOR_REFUSED`, `REANCHOR_COMPLETE` (fields under [Cooperative re-anchor](#cooperative-re-anchor)) |
-| Net settlement | `NET_SETTLEMENT` (Atomic BEEF of at most 64 KiB), `NET_ACK` (with `credit_sat` for a credited late try), `NET_REFUSED` (a reason of at most 256 bytes) (under [Net settlement](#net-settlement-sovereign)) |
+| Net settlement | `NET_SETTLEMENT` (Atomic BEEF of at most 64 KiB), `NET_ACK` (with `credit_sat` for a credited late try), `NET_REFUSED` (a reason of at most 256 bytes), `NET_CREDIT_OWED` and `NET_CREDIT_RETURNED` (version 5, credit open after the final period) (under [Net settlement](#net-settlement-sovereign)) |
 
 The tee also serves two payee-signed documents that are not lane messages:
 `LEG_DESCRIPTOR` and `KEY_WINDOW` ([Payment addresses](#payment-addresses)).
@@ -766,29 +766,52 @@ settlement and capped meters need nothing special. Each fault class (each
 summary check, a bad leaf, a summary set aside) is logged once while it
 repeats (`peer_fault`), and again if it returns after a clean period.
 
-**Pages.** One `METER_SUMMARY` message carries at most 1,024 leaves. A
+**Pages (version 5).** One `METER_SUMMARY` message carries at most 1,024
+leaves. Under a version 3 or 4 contract a period is one message, and a
+summary that carries `page` or `pages` is set aside. Under version 5 a
 period with more goes in pages (`summary.Paginate`): `page` and `pages`
 members, `pages` from 2 to 64, every page but the last exactly 1,024
-leaves. Every page repeats the period's channel, schema, seq, bounds,
+leaves and the last 1 to 1,024 (so `pages` is the least number that holds
+them). The declared `leaf_count` over the directions is at most 65,536.
+Every page repeats the period's channel, schema, seq, bounds,
 `pages` and `directions` (counts, roots and totals over the whole period);
 `off_channel` rides on page 1 only. Each page is its own signed envelope on
 the lane, with its own `lane_seq`. A period of 1,024 leaves or fewer is one
 message without `page` or `pages`, byte for byte as before.
 
-- The receiver holds pages until every page of the period is in, then
-  joins them (`summary.JoinPages`) and reconciles the whole. A page that
-  disagrees with another in a shared member, or a different second copy of
-  one page, is a fault (`peer_fault`): the period is set aside like a
-  missing summary. A byte-identical repeat is ignored.
-- At most 4 paged periods are held incomplete at once; past that a new one
-  waits (logged).
+- The receiver holds pages until every page of the period is in, in any
+  order, then joins them (`summary.JoinPages`) and reconciles the whole.
+- A repeat whose body (not its envelope) is byte for byte the page held is
+  ignored, before or after the whole period is in.
+- The peer's summary of the period is set aside (`peer_fault`), as if it
+  sent none, when a page breaks a page rule, two pages differ in a shared
+  member, a page's body differs from the copy held, or both an unpaged
+  summary and a page come for one period. Set-aside is final: a clean
+  resend does not restore it, and the period reconciles without that
+  party's summary.
+- Pages are held only for periods not yet reconciled that have ended (a
+  `period_end` later than the clock plus the freshness window is dropped,
+  sent again later). At most 4 paged periods are held incomplete at once,
+  and the peer's unreconciled summaries hold at most 256 MiB; past either a
+  new one waits (logged), except the next period to reconcile, which is
+  always taken.
 - Evidence is the JSON array of the page envelopes, in page order: the
   journal, dispute records and the audit carry it, and a checker joins the
   pages and compares the result with the summary reconciled
   (`reconcile.bindPages`).
+- Paged summaries are kept out of the state file: each is written once to
+  a file named by its SHA-256 in the directory beside the state file
+  (`<state>.pages/`), and the state and the journal hold only the reference
+  `"pages:<sha256>:<bytes>"`. A reference is checked against its hash when
+  read. A summary of one message stays inline, as before.
+- A kept own summary sent again (a resend or an echo, each page re-sealed)
+  is not written to the tee again. While reconciliation does not move, the
+  unreconciled own summaries are sent again after 2 steps, then 4, doubling
+  to 64.
 
-**Key limit.** A meter tracks at most 65,536 leaf keys per channel, the
-most a period's pages carry (64 pages of 1,024, the tree bound). Keys are
+**Key limit.** Under version 5 a meter tracks at most 65,536 leaf keys per
+channel, the most a period's pages carry (64 pages of 1,024, the tree
+bound); under versions 3 and 4, 1,024. Keys are
 never retired. Use on further keys is not metered and settles nothing
 (`meter_full`, logged once). A summary that still cannot be built or is too
 large is logged once (`summary_failed`) and never reconciled. On `flow5-v1`
@@ -886,9 +909,10 @@ payer** builds the transaction (`station.Sovereign.Step`,
    payment is the change since n-1: positive, a pays; negative, b pays;
    zero, no transaction.
 3. A change below `minimum_settlement_sat` is carried forward until the
-   change since the last payment reaches it. In the final period (the
-   contract's last, or a close's) a change still below the minimum is
-   written off by both sides: the period pays nothing (payer `none`) and
+   change since the last payment reaches it. Under version 5, in the final
+   period (the contract's last, or a close's) a change still below the
+   minimum is written off by both sides (under versions 3 and 4 it is
+   carried in every period): the period pays nothing (payer `none`) and
    the ledger records the amount written off (logged with `net_summary`).
 4. Net periods are the contract's whole periods, the last ending at or
    before `expires_at`.
@@ -938,28 +962,50 @@ proof, rebuilt from its chain each time.
 - If the proof's block leaves its headers, the period goes back to
   following the chain, and is sent again once mined.
 
-**Re-pay.** A try is held by the network and never mined: no version of
-it is mined `settle_blocks` blocks of the payer's own headers after its tip
-when the try was first sent. The payer then pays the same period again from
-a fresh coin (`net_repay`): the same document, payload and amount, output 0
-to the key `"<channel_id> net <period> <c>"` (c from 2 to 4), so no key is
-reused. At most 4 tries a period. Earlier tries stay out; any try that
-mines pays the period, and the payer adopts it.
+**Re-pay (version 5).** A try is held by the network and never mined: no
+version of it is mined `settle_blocks` blocks of the payer's own headers
+after its tip when the chain first held the try (accepted or mined). A try
+the chain never took starts no deadline, and a reorganization that takes a
+mined try's block away restarts it from the tip at that step. The payer
+then pays the same period again from a fresh coin (`net_repay`): the same
+document, payload and amount, output 0 to the key
+`"<channel_id> net <period> <c>"` (c from 2 to 4), so no key is reused. At
+most 4 tries a period; under versions 3 and 4, one. Earlier tries stay
+out: the newest version of each is put to the chain again every step, also
+while a re-pay waits for a coin, and any try that mines pays the period
+(the payer adopts it).
 
 **Credit.** Every try but the one the payee counts as the payment that
 mines anyway is an over-payment of its output 0. Once the period is final
 the payer sends the proof of each such try (`net_late_mined`), with the
 proofs' backoff, until the payee credits it. The payee checks it like a
 payment (proven against its own headers, buried 6 blocks, a try key of the
-period) and counts its output 0 as credit of the payer, once per txid
-(`net_credit`), answering `NET_ACK {period, txid, credit_sat}`. A try that
-is no credit (a version of the paying try, or a period no longer held) is
+period) and counts its output 0 as credit of the payer (`net_credit`),
+answering `NET_ACK {period, txid, credit_sat}`. A try is credited at most
+once: one credit per try of a period (at most 3), kept while the period is
+held, so a repeated proof gets the same answer and a further version of a
+credited try is refused. A try that is no credit (a version of the paying
+try, a version of a try credited already, or a period no longer held) is
 answered `NET_REFUSED` and no longer sent. The payer's next payment, in a
 period where it is the net payer, pays `net_sat` less the credit it was
 told of, at least 1 sat at output 0 (`net_credit_used`). The payee checks
 output 0 against its own credit, which is never lower than what the payer
-was told. The net documents do not change. Credit still open after the
-final period is recorded as owed: no transaction returns it.
+was told. The net documents do not change.
+
+**Returning credit (version 5).** Credit still open once the final period
+is final is returned, never kept (`netcredit.go`):
+
+| Step | Detail |
+| --- | --- |
+| Statement | The station that owes it sends `NET_CREDIT_OWED {final_period, credit_sat, used_sat, returned_sat}`: all the credit it counted for the peer, what the peer's payments used, what it returned. The owed station keeps the latest signed envelope as evidence. When the statement shows more credit than it counts (a lost `NET_ACK`), it takes the statement's word; less is logged as a fault (`net_credit_disagrees`) and both are kept. Sent once the final period is final, after each credit or return, and again with the proofs' backoff while any is open. |
+| Return | A transaction from the owing station's wallet: output 0 pays the open credit to the owed station's key `"<channel_id> net-return <n>"` (n from 1; the channel is the half on which the owed station pays), change to the wallet. The owing station pays the fee. It is on file before it leaves and is put to the chain every step. |
+| Announce | Mined to `confirmation_depth`, it is taken off the open credit and `NET_CREDIT_RETURNED {n, txid, return_sat}` goes to the peer, again with each statement. |
+| Check | The owed station verifies it by SPV on its own chain to the same depth: output 0 pays exactly `return_sat` to its key of return n, each txid once, never more than the credit it counts open. A return not yet on its chain, or above that credit, waits and is checked again each step. |
+| Dust | Open credit below 20 sat is stated, not returned. |
+
+Late credit after a return adds to the open credit and gets a further
+return. `Info`, the audit report and the close log (`net_close_credit`)
+show the credit open each way and what was returned.
 
 **Giving up, by blocks only.** From its first step after the final period
 ends by the clock, the payer reads its header tip and counts steps that see
@@ -968,8 +1014,11 @@ catching up counts once, and a drop counts nothing. Each period counts from
 there, or from when it is recorded or leaves mined, if later. A period not
 mined after `settle_blocks * (1 + stale_windows) + 6` blocks is recorded
 final but unsettled (`net_unsettled`), on the payer only, and no longer
-sent. A period mined or held by the chain is never given up. A tip that
-does not move gives nothing up.
+sent. A period with any try mined or held by the chain is never given up.
+A tip that does not move gives nothing up. The tries of an unsettled
+period are still watched: one that mines and that the payee counts as the
+payment makes the period paid after all, and the credit it used is taken
+again.
 
 Close notices are resent until `stale_windows` plus one credit window after
 the final period ends, or after the close records its final period (at
@@ -1087,6 +1136,7 @@ All payment keys are BRC-42 keys under `[2, "metered channel"]`:
 | Settlement | `"<channel_id> <seq>"` |
 | Close | `"<channel_id> close"` |
 | Net-settle period | `"<channel_id> net <period>"`, on the net payer's half-channel; a re-pay's try c (2 to 4) `"<channel_id> net <period> <c>"` |
+| Net credit return | `"<channel_id> net-return <n>"`, the owed station's key, on the half-channel where it pays |
 | Funding, change, refund | with `fund`, `change` and `refund` |
 
 No address is reused, and no key id can take another's form. A test checks

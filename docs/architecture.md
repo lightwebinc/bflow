@@ -148,9 +148,9 @@ Every envelope must come from the session's peer.
 | --- | --- |
 | contract | `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT`, `CONTRACT_REJECT` |
 | legs | `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `CHANNEL_FUNDED`, `SETTLE_INTENT`, `LEG_SETTLED`, `CREDIT_RETURNED`, `CLOSE` |
-| payment | `METER_SUMMARY` (in pages past 1,024 leaves), `COMMITMENT`, `COMMITMENT_RESULT` |
+| payment | `METER_SUMMARY` (version 5: in pages past 1,024 leaves), `COMMITMENT`, `COMMITMENT_RESULT` |
 | re-anchor | `REANCHOR_PROPOSE`, `REANCHOR_SIGNED`, `REANCHOR_COMPLETE` |
-| net settlement | `NET_SETTLEMENT`, `NET_ACK`, `NET_REFUSED` |
+| net settlement | `NET_SETTLEMENT`, `NET_ACK`, `NET_REFUSED`, `NET_CREDIT_OWED`, `NET_CREDIT_RETURNED` |
 | tee only | `LEG_DESCRIPTOR`, `KEY_WINDOW` (payee-signed, for the agent) |
 
 ## Channel lifecycle

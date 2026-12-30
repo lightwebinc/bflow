@@ -406,6 +406,10 @@ type readingRec struct {
 	RecordID    string      `json:"record_id"`
 	Leaves      []sampleRec `json:"leaves"`
 	Off         bool        `json:"off,omitempty"`
+	// LeavesRef: a reading of more than summary.MaxMeterLeaves leaves keeps
+	// them beside the state file, as paged summaries are (pages.go), and
+	// this names them; Leaves is then empty.
+	LeavesRef json.RawMessage `json:"leaves_ref,omitempty"`
 }
 
 func readingRecOf(r meter.Reading) *readingRec {

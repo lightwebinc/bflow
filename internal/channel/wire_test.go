@@ -203,3 +203,38 @@ func FuzzDecodeLegSettled(f *testing.F) {
 	f.Add(b)
 	f.Fuzz(func(t *testing.T, b []byte) { fuzzRoundTrip(t, b, DecodeLegSettled) })
 }
+
+// TestNetCreditWire: NET_CREDIT_OWED and NET_CREDIT_RETURNED round-trip
+// and refuse what cannot be: used and returned above the credit, a
+// return of no number, transaction or amount.
+func TestNetCreditWire(t *testing.T) {
+	o := &NetCreditOwed{FinalPeriod: 9, CreditSat: 600, UsedSat: 100, ReturnedSat: 500}
+	b, err := o.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := DecodeNetCreditOwed(b); err != nil || *got != *o {
+		t.Fatalf("owed: %+v %v", got, err)
+	}
+	for _, bad := range []NetCreditOwed{{FinalPeriod: 0, CreditSat: 1}, {FinalPeriod: 1, CreditSat: 10, UsedSat: 11}, {FinalPeriod: 1, CreditSat: 10, UsedSat: 5, ReturnedSat: 6}} {
+		b, _ := bad.Encode()
+		if _, err := DecodeNetCreditOwed(b); err == nil {
+			t.Fatalf("%+v decodes", bad)
+		}
+	}
+	r := &NetCreditReturned{N: 1, ReturnSat: 500}
+	r.Txid[0] = 1
+	b, err = r.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := DecodeNetCreditReturned(b); err != nil || *got != *r {
+		t.Fatalf("returned: %+v %v", got, err)
+	}
+	for _, bad := range []NetCreditReturned{{N: 0, ReturnSat: 1, Txid: r.Txid}, {N: 1, ReturnSat: 0, Txid: r.Txid}, {N: 1, ReturnSat: 1}} {
+		b, _ := bad.Encode()
+		if _, err := DecodeNetCreditReturned(b); err == nil {
+			t.Fatalf("%+v decodes", bad)
+		}
+	}
+}
