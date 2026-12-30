@@ -25,8 +25,8 @@ import (
 //     NET_CREDIT_OWED, a signed statement of all the credit it counted for
 //     the peer, what the peer's payments used and what it returned: the
 //     owed station keeps it as evidence and may claim from it. It is sent
-//     once the final period is final, after each credit or return, and
-//     again with backoff (at most half a credit window) while any is open;
+//     once the final period is final, after each credit or return, on
+//     every new connection, and again with backoff (at most half a credit window) while any is open;
 //   - it returns the open credit on chain: output 0 pays the owed
 //     station's "<channel_id> net-return <n>" key (keys.NetReturnKeyID,
 //     the channel being the half on which the owed station pays), from a
@@ -75,6 +75,9 @@ func (s *Station) netCreditStatementLocked(final uint64) channel.NetCreditOwed {
 // creditReturn is the owing station's work on open credit, every step.
 func (sv Sovereign) creditReturn(ctx context.Context) {
 	s, q := sv.Pays, sv.Paid
+	q.mu.Lock()
+	conn := q.attaches // the lane the statement goes on
+	q.mu.Unlock()
 	s.mu.Lock()
 	s.retryReturnsLocked(ctx)
 	final, done := s.netFinalDoneLocked()
@@ -102,15 +105,17 @@ func (sv Sovereign) creditReturn(ctx context.Context) {
 	if !pending && s.snap.NetCreditPeer > 0 {
 		s.buildNetReturnLocked(ctx, q)
 	}
-	// The statement: when it changes, and again with backoff while any
-	// credit is open or a return is on its way.
+	// The statement: when it changes, on every new connection, and again
+	// with backoff, while any credit is open or a return is on its way.
 	st := s.netCreditStatementLocked(final)
 	body, err := st.Encode()
 	now := s.now()
 	if err == nil {
 		changed := hex.EncodeToString(body) != s.snap.NetOwedSent
 		open := s.snap.NetCreditPeer > 0 || pending
-		if changed || (open && !now.Before(s.netOwedNext)) {
+		fresh := conn != s.netOwedConn
+		if changed || (open && (fresh || !now.Before(s.netOwedNext))) {
+			s.netOwedConn = conn
 			msgs = append(msgs, peerMsg{channel.TypeNetCreditOwed, body})
 			if changed {
 				s.snap.NetOwedSent = hex.EncodeToString(body)

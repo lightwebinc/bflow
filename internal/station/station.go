@@ -386,8 +386,10 @@ type Station struct {
 	snap snapshot
 
 	conn *lane.Conn // where this station sends
-	// attachedAt is when conn was attached (payeeOverdueLocked).
+	// attachedAt is when conn was attached (payeeOverdueLocked); attaches
+	// counts the connections attached.
 	attachedAt time.Time
+	attaches   uint64
 	// linkUp is the link's up-time summed over its connections, as sampled
 	// by linkUpLocked at upAt; dueN is the period whose payee summary was
 	// last found due and dueUp linkUp then (payeeOverdueLocked).
@@ -482,8 +484,11 @@ type Station struct {
 	resendAt uint64
 	// netOwedNext, netOwedEvery: when NET_CREDIT_OWED is next sent again,
 	// and the wait after that (netcredit.go).
-	netOwedNext            time.Time
-	netOwedEvery           time.Duration
+	netOwedNext  time.Time
+	netOwedEvery time.Duration
+	// netOwedConn: the paid half's connection count (attaches) when
+	// NET_CREDIT_OWED was last sent: a new connection sends it again.
+	netOwedConn            uint64
 	stallSteps, stallEvery int
 	// noTee: a kept own summary is being sent again (sendStoredLocked); its
 	// body is in the tee already, so the re-sealed copy is not teed.
@@ -866,6 +871,7 @@ func (s *Station) durableLocked() error {
 		return err
 	}
 	s.saveErr = nil
+	s.pruneSumsLocked(s.now())
 	return nil
 }
 
@@ -1255,6 +1261,7 @@ func (s *Station) attachLocked(c *lane.Conn) bool {
 	}
 	s.conn = c
 	s.attachedAt = s.now()
+	s.attaches++
 	s.behindSteps = 0 // a new link: the step hold starts again
 	s.sentThrough = 0 // nothing sent on it yet (flushOwnLocked)
 	s.echoedThrough = 0
@@ -1631,6 +1638,7 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 			s.logLocked("error", "keep the pages of summary %d: %v", n, err)
 			return
 		}
+		s.orphanSumLocked(s.snap.Own[n], n)
 		s.snap.Own[n] = kept
 		if s.role == contract.RolePayee {
 			for _, raw := range raws {
@@ -2077,6 +2085,7 @@ func (s *Station) onPeerSummaryLocked(ctx context.Context, e *lane.Envelope, raw
 		s.logLocked("error", "keep the peer's pages of summary %d (sent again later): %v", ms.Seq, err)
 		return
 	}
+	s.orphanSumLocked(s.snap.Peer[ms.Seq], ms.Seq)
 	s.snap.Peer[ms.Seq] = kept
 	if s.role == contract.RolePayee {
 		envs, _ := pageEnvs(whole)
@@ -2102,6 +2111,7 @@ var setAsideNull = json.RawMessage("null")
 // setAsideLocked sets the peer's summary of period n aside, for good.
 func (s *Station) setAsideLocked(ctx context.Context, n uint64, why string) {
 	s.peerPages.drop(n)
+	s.orphanSumLocked(s.snap.Peer[n], n)
 	s.snap.Peer[n] = setAsideNull
 	s.logLocked("peer_fault", "period %d: the peer's summary is set aside, as if it sent none (%s)", n, why)
 	s.reconcileLocked(ctx)

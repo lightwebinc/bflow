@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/lane"
@@ -306,6 +307,107 @@ func (st *sumStore) get(raw json.RawMessage) (json.RawMessage, error) {
 		return nil, fmt.Errorf("paged summary %s: missing or changed", h[:16])
 	}
 	return b, nil
+}
+
+// remove drops the side file of hash h.
+func (st *sumStore) remove(h string) error {
+	if st.dir == "" {
+		delete(st.mem, h)
+		return nil
+	}
+	err := os.Remove(filepath.Join(st.dir, h))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// What the side files keep, and for how long. Every reconciled period's
+// two summaries (the journal's reconcile op) and every large reading's
+// leaves (its ingest op) stay as long as the journal names them: a restart
+// and the audit replay the journal from the channel's start, and section
+// 4.6 of the channel's specification keeps both parties' signed summaries,
+// every page, until the dispute window of every period has passed. The
+// journal names them for the life of the state file, so that evidence
+// grows with the periods; bounding it needs a journal checkpoint (the
+// operations seam), not pruning. A side file that Own or Peer named and no
+// longer names (a summary rebuilt, a peer's summary replaced or set aside)
+// is an orphan: kept until its period's dispute window has passed, then
+// removed, unless the journal or the state names it again by then.
+
+// orphanSumLocked records raw, the summary Own or Peer kept for period n
+// and is about to drop, as an orphan when it names a side file.
+func (s *Station) orphanSumLocked(raw json.RawMessage, n uint64) {
+	if !isSumRef(raw) {
+		return
+	}
+	h, _, err := parseSumRef(raw)
+	if err != nil {
+		return
+	}
+	if s.snap.SumOrphans == nil {
+		s.snap.SumOrphans = map[string]uint64{}
+	}
+	if p, ok := s.snap.SumOrphans[h]; !ok || n > p {
+		s.snap.SumOrphans[h] = n
+	}
+}
+
+// sumRefsLocked is every side file the journal or the state names.
+func (s *Station) sumRefsLocked() map[string]bool {
+	refs := map[string]bool{}
+	add := func(raw json.RawMessage) {
+		if isSumRef(raw) {
+			if h, _, err := parseSumRef(raw); err == nil {
+				refs[h] = true
+			}
+		}
+	}
+	for i := range s.ops {
+		o := &s.ops[i]
+		add(o.A)
+		add(o.B)
+		if o.Read != nil {
+			add(o.Read.LeavesRef)
+		}
+	}
+	for _, raw := range s.snap.Own {
+		add(raw)
+	}
+	for _, raw := range s.snap.Peer {
+		add(raw)
+	}
+	return refs
+}
+
+// pruneSumsLocked removes each orphan side file that nothing names and
+// whose period's dispute window has passed. Run after a save: the state
+// on file then names what the state in memory names.
+func (s *Station) pruneSumsLocked(now time.Time) {
+	var due []string
+	for h, n := range s.snap.SumOrphans {
+		if !s.disputeOpenLocked(n, now) {
+			due = append(due, h)
+		}
+	}
+	if len(due) == 0 {
+		return
+	}
+	refs := s.sumRefsLocked()
+	for _, h := range due {
+		if !refs[h] {
+			if err := s.sums.remove(h); err != nil {
+				s.logOnceLocked("pages prune", "error", "remove the paged summary %s: %v", h[:16], err)
+				continue
+			}
+		}
+		delete(s.snap.SumOrphans, h)
+	}
+	for h := range s.snap.SumOrphans {
+		if refs[h] {
+			delete(s.snap.SumOrphans, h) // named again: the journal keeps it
+		}
+	}
 }
 
 // maxPeerHeldBytes bounds the bytes of the peer's summaries a station holds

@@ -686,17 +686,21 @@ type snapshot struct {
 	// AcceptSigned is the signed CONTRACT_ACCEPT envelope (payer: as
 	// received; payee: as sent): evidence of the agreement, kept with the
 	// contract until every period's dispute window has passed.
-	AcceptSigned   json.RawMessage             `json:"accept_signed,omitempty"`
-	OutSeq         uint64                      `json:"out_seq"`
-	Replay         map[string]lane.ReplayState `json:"replay"`
-	Own            map[uint64]json.RawMessage  `json:"own"`  // own signed METER_SUMMARY envelopes by period
-	Peer           map[uint64]json.RawMessage  `json:"peer"` // the peer's, awaiting reconciliation
-	Spend          enforce.Spend               `json:"spend"`
-	Legs           map[uint32]*legInfo         `json:"legs"`
-	Signed         map[uint32]uint64           `json:"signed"`                    // payer: recent seq -> cumulative signed
-	SeqPeriod      map[uint32]uint64           `json:"seq_period"`                // recent seq -> reconciled period hashed
-	Pending        json.RawMessage             `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
-	PendingSettled json.RawMessage             `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
+	AcceptSigned json.RawMessage             `json:"accept_signed,omitempty"`
+	OutSeq       uint64                      `json:"out_seq"`
+	Replay       map[string]lane.ReplayState `json:"replay"`
+	Own          map[uint64]json.RawMessage  `json:"own"`  // own signed METER_SUMMARY envelopes by period
+	Peer         map[uint64]json.RawMessage  `json:"peer"` // the peer's, awaiting reconciliation
+	// SumOrphans: paged summaries (side files, by hash) that Own or Peer
+	// named and no longer name, with their period: removed once nothing
+	// names them and the period's dispute window has passed (pruneSums).
+	SumOrphans     map[string]uint64   `json:"sum_orphans,omitempty"`
+	Spend          enforce.Spend       `json:"spend"`
+	Legs           map[uint32]*legInfo `json:"legs"`
+	Signed         map[uint32]uint64   `json:"signed"`                    // payer: recent seq -> cumulative signed
+	SeqPeriod      map[uint32]uint64   `json:"seq_period"`                // recent seq -> reconciled period hashed
+	Pending        json.RawMessage     `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
+	PendingSettled json.RawMessage     `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
 	// PendingSettledNext: payer, a LEG_SETTLED of a later leg that arrived
 	// while PendingSettled waits (a re-anchored leg's settlement still short
 	// of depth when the next leg is settled or closed).
