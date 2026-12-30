@@ -205,8 +205,7 @@ inter-domain peers is a seam.
    ([protocol.md](protocol.md#legs)). Service
    does not blink: leg k keeps counting until k+1 is confirmed. The payer
    also opens k+1 early when leg k nears its deposit. Rolling legs wait for
-   a funding transaction to confirm at every settlement (design decision
-   F4).
+   a funding transaction to confirm at every settlement.
    **Cooperative re-anchor.** A payer started with `-reanchor` answers
    `SETTLE_INTENT` another way: the settlement of leg k itself carries leg
    k+1 as its output 1, a new 2-of-2 holding the rest of the deposit. The
@@ -224,7 +223,7 @@ inter-domain peers is a seam.
    ([protocol.md](protocol.md#what-a-re-anchor-puts-at-risk)).
 5. **Close.** The payer sends `CLOSE {reason}` and a close commitment with
    seq `0xFFFFFFFF` paying the payee's freshly derived BRC-42 key
-   `"<channel_id> close"` (design decision F9: addresses are never reused, so
+   `"<channel_id> close"` (addresses are never reused, so
    the contract carries no fixed close output); the payee completes and
    broadcasts it, closes the gate and sends `LEG_SETTLED`. The close pays
    what was used: the final reconciled summary's settled floor, or the leg's
@@ -378,12 +377,11 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   signature, when it collects the payment; that spend retires the token. No
   settlement output is unspendable, and settlements do not spend each
   other's tokens ([protocol.md](protocol.md#transaction-structure)).
-- **`MCH` payload** (104 bytes, design decision F1): `"MCH"`, version `0x03`,
+- **`MCH` payload** (104 bytes): `"MCH"`, version `0x03`,
   the contract hash (32), seq (4, big-endian), the usage root (32), the
   summary hash (32).
 - **Usage root:** each metered direction's leaf hashes, sorted by leaf-key
-  hash, in an RFC 6962 tree built by bcommon's `commit` package (design
-  decision F2); the usage root is SHA-256(`0x02` || the tree roots, egress
+  hash, in an RFC 6962 tree built by bcommon's `commit` package; the usage root is SHA-256(`0x02` || the tree roots, egress
   before ingress). A single leaf's proof verifies against the on-chain usage
   root alone; the simulation plays that auditor.
 - **Receipts:** every settlement is SPV-verified by the payer; a settlement
@@ -428,12 +426,11 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   state for `stale_windows` credit windows (a credit window is
   `lookahead_periods` periods, at least one; `stale_windows` is a contract
   version 4 term, 1 to 4, and 1 for a version 3 contract), then throttles a
-  funded payer, and never drops or escalates on an outage alone (design
-  decision F7). A net-settle payee half's unproven period is not
+  funded payer, and never drops or escalates on an outage alone. A net-settle payee half's unproven period is not
   an outage: past its block deadline its gate lapses with `lapse_action`. An agent whose payee key window
   is exhausted cannot verify payment, so it treats that the same way and
   evaluates nothing meanwhile, not even its last verified commitment against
-  its growing meter (design decision F8).
+  its growing meter.
 - **Funded-state feed:** each payee and agent publishes its gate on a
   `Board`: `GET /v1/funded`, `?payer=<key>`, `?subject=<id>`, and an atomic
   file (`-feed-file`). Subjects of a `gateway-v1` channel appear under
@@ -644,25 +641,23 @@ Each stand-in and interface is in [seams.md](seams.md).
 | `cmd/bflow-claim` | claims a channel's open leg for the payee from its state file |
 | `cmd/bflow-sweep` | collects the commitment tokens paid to a station into its wallet (`internal/sweep`) |
 | `cmd/bflow-audit` | keyless audit of a channel's settlements against the chain and the signed summaries; leaf proofs |
-| `cmd/bflow-lab` | not built: a stub that prints what replaces it and exits 2 |
 
 Only `core/canon`, `core/keys`, `core/contract` and `rxmeter` are
 importable; the rest of the settlement core lives under `internal/`.
 
 ## Design decisions
 
-These rules shape bflow. The ids are stable anchors cited across these
-documents.
+These rules shape bflow.
 
-| Id | Decision | In bflow |
-| --- | --- | --- |
-| F1 | the `MCH` payload is 104 bytes (the protocol's field list sums to 104) | `settle.PayloadLen`; a test refuses 105 |
-| F2 | usage-root trees are RFC 6962 before any on-chain anchor | built on bcommon's `commit`; no leaf-count binding in the root ([protocol.md](protocol.md#usage-summary-and-merkle-tree)) |
-| F4 | rolling funding legs are a lab-only reading | built, and the default; the cooperative re-anchor used outside the lab is built behind the payer's `-reanchor`, with the rolling leg as its fallback |
-| F7 | a stale funded-state feed holds `stale_windows` credit windows (one for contract v3), then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; the feed's `channels` entry carries the contract's `stale_windows` for a router to apply (bgateway reads one window today) |
-| F8 | an exhausted payee key window throttles after the stale hold (`stale_windows` credit windows) | the agent reads it as a stale control input and evaluates nothing meanwhile |
-| F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; the headroom is prepaid credit, never payment: the opening commitment carries the whole cap, settlement pays the settled floor (the close its final floor, a payee's own settlement the smallest commitment covering it, a re-anchor its commitment's floor), and unused credit returns to the payer in a credit refund to `"<channel_id> credit-refund <leg>"` (spending only settlement tokens of the channel) or stays in its 2-of-2; close pays `"<channel_id> close"`, carried in every key window; the contract has no `operator_output` |
-| | shared routines come from bcommon rather than being duplicated | `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `headers`, `publish`, `nodeapi`, `producer`, `walletfund`, `jsonwallet` and `guard` (a real chain); not `verify`, the carrier SPV with no finality rule: funding and settlement are payments and go through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)) |
+| Decision | In bflow |
+| --- | --- |
+| the `MCH` payload is 104 bytes (the protocol's field list sums to 104) | `settle.PayloadLen`; a test refuses 105 |
+| usage-root trees are RFC 6962 before any on-chain anchor | built on bcommon's `commit`; no leaf-count binding in the root ([protocol.md](protocol.md#usage-summary-and-merkle-tree)) |
+| rolling funding legs are a lab-only reading | built, and the default; the cooperative re-anchor used outside the lab is built behind the payer's `-reanchor`, with the rolling leg as its fallback |
+| a stale funded-state feed holds `stale_windows` credit windows (one for contract v3), then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; the feed's `channels` entry carries the contract's `stale_windows` for a router to apply (bgateway reads one window today) |
+| an exhausted payee key window throttles after the stale hold (`stale_windows` credit windows) | the agent reads it as a stale control input and evaluates nothing meanwhile |
+| commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; the headroom is prepaid credit, never payment: the opening commitment carries the whole cap, settlement pays the settled floor (the close its final floor, a payee's own settlement the smallest commitment covering it, a re-anchor its commitment's floor), and unused credit returns to the payer in a credit refund to `"<channel_id> credit-refund <leg>"` (spending only settlement tokens of the channel) or stays in its 2-of-2; close pays `"<channel_id> close"`, carried in every key window; the contract has no `operator_output` |
+| shared routines come from bcommon rather than being duplicated | `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `headers`, `publish`, `nodeapi`, `producer`, `walletfund`, `jsonwallet` and `guard` (a real chain); not `verify`, the carrier SPV with no finality rule: funding and settlement are payments and go through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)) |
 
 The contract has no `operator_output`: a contract carrying it on either party
 is refused as an unknown key, and the refusal names it

@@ -33,7 +33,6 @@ the `go` signature backend. The image is described
 | [`bflow-sweep`](#bflow-sweep) | collects a station's commitment tokens into its wallet (lab chain only) |
 | [`bflow-sim`](#bflow-sim) | the end-to-end simulation, the lab chain, an example contract |
 | `bflow-rxmeter` | a consumer's own receive counter; its flags are in [rxmeter/README.md](../rxmeter/README.md) |
-| [`bflow-lab`](#stubs) | a stub |
 
 ## Networks
 
@@ -549,10 +548,6 @@ by label, the example schedule pinned, a fresh channel id, a 30-day term.
 | `-payer-lab-key` | `payer` | the payer's lab key label |
 | `-payee-lab-key` | `payee` | the payee's lab key label |
 
-### Stubs
-
-`bflow-lab` takes no flags; it prints what replaces it and exits 2.
-
 ## Meter specs
 
 `-meter` selects the adapter a daemon reads its own meter from. The adapter
@@ -588,7 +583,7 @@ every level, no insignificant whitespace, integers only, lowercase hex,
 timestamps RFC 3339 UTC with `Z` and whole seconds. The parser refuses
 unknown keys and any input that is not already canonical; surrounding
 whitespace in the file is ignored, and the file is at most 32 KiB. The protocol's
-`operator_output` is not a version 3 key (design decision F9: close pays the
+`operator_output` is not a version 3 key (close pays the
 payee's derived `"<channel_id> close"` key); a party carrying it is refused
 as an unknown key, and the message names it.
 `bflow-sim contract` writes one. Shown indented for reading (the golden
