@@ -57,7 +57,32 @@ const (
 	TypeReanchorPropose  = "REANCHOR_PROPOSE"
 	TypeReanchorSigned   = "REANCHOR_SIGNED"
 	TypeReanchorComplete = "REANCHOR_COMPLETE"
+	TypeReanchorRefused  = "REANCHOR_REFUSED"
 )
+
+// ReasonReanchorAboveCap is REANCHOR_REFUSED's reason for a re-anchor that
+// would carry more than the contract's reanchor_cap_bp of the leg's
+// deposit into the next leg.
+const ReasonReanchorAboveCap = "reanchor_above_cap"
+
+// ReanchorCapSat is the most a re-anchor of a leg with deposit sat may
+// carry into the next leg under a cap of bp basis points.
+func ReanchorCapSat(deposit, bp uint64) uint64 {
+	if bp >= 10_000 {
+		return deposit
+	}
+	// deposit is at most the money supply, so this does not overflow.
+	return deposit/10_000*bp + deposit%10_000*bp/10_000
+}
+
+// ReanchorRefused is REANCHOR_REFUSED (payee to payer): the payee does not
+// sign the re-anchor of leg at seq, for reason. The payer settles the leg
+// and funds the next one with new coin.
+type ReanchorRefused struct {
+	Leg    uint32
+	Seq    uint32
+	Reason string
+}
 
 // ReanchorPropose is REANCHOR_PROPOSE (payer to payee): settle leg by its
 // commitment seq, and carry the rest of the deposit into leg+1.
@@ -426,6 +451,12 @@ func (p *Payee) SignReanchor(m *ReanchorPropose, height uint32) (*ReanchorSigned
 	if err != nil {
 		return nil, err
 	}
+	// Above the contract's cap nothing is signed.
+	if bp := p.pol.ReanchorCapBp; bp != nil {
+		if out1, limit := tx.Outputs[ReanchorVout].Satoshis, ReanchorCapSat(l.DepositSat, *bp); out1 > limit {
+			return nil, fmt.Errorf("%w: leg %d: the re-anchor carries %d sat, above the cap of %d sat (%d bp of the deposit)", ErrReanchorAboveCap, m.Leg, out1, limit, *bp)
+		}
+	}
 	sig, err := signFund(p.signer, p.t.Payer, p.t.Channel, m.Leg, tx)
 	if err != nil {
 		return nil, err
@@ -706,4 +737,31 @@ func DecodeReanchorComplete(b []byte) (*ReanchorComplete, error) {
 		return nil, err
 	}
 	return &ReanchorComplete{Leg: w.Leg, PayerSig: sig}, nil
+}
+
+type reanchorRefusedWire struct {
+	Leg    uint32 `json:"leg"`
+	Reason string `json:"reason"`
+	Seq    uint32 `json:"seq"`
+}
+
+// Encode writes REANCHOR_REFUSED's canonical body.
+func (m *ReanchorRefused) Encode() ([]byte, error) {
+	if m.Leg == 0 || m.Seq == 0 || m.Seq > settle.MaxSeq || !validReason(m.Reason) {
+		return nil, wireErr("reanchor refused: leg %d seq %d reason %q", m.Leg, m.Seq, m.Reason)
+	}
+	return canon.Marshal(reanchorRefusedWire{Leg: m.Leg, Reason: m.Reason, Seq: m.Seq})
+}
+
+// DecodeReanchorRefused reads a canonical REANCHOR_REFUSED body.
+func DecodeReanchorRefused(b []byte) (*ReanchorRefused, error) {
+	var w reanchorRefusedWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("reanchor refused: %v", err)
+	}
+	m := &ReanchorRefused{Leg: w.Leg, Seq: w.Seq, Reason: w.Reason}
+	if m.Leg == 0 || m.Seq == 0 || m.Seq > settle.MaxSeq || !validReason(m.Reason) {
+		return nil, wireErr("reanchor refused: leg %d seq %d reason %q", m.Leg, m.Seq, m.Reason)
+	}
+	return m, nil
 }

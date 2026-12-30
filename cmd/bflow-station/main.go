@@ -52,7 +52,11 @@ type Config struct {
 	Step      string   `json:"step"` // step interval (default 1s)
 	Session   string   `json:"session"`
 	Schedules []string `json:"schedules"`
-	LabMine   bool     `json:"lab_mine"`
+	// TermsDir holds the agreement documents the station has (each named
+	// by the SHA-256 of its bytes): a version 5 contract naming one it
+	// lacks is neither proposed nor accepted.
+	TermsDir string `json:"terms_dir"`
+	LabMine  bool   `json:"lab_mine"`
 	// HTTP serves GET /v1/funded (the channels the neighbors pay this
 	// station on), GET /v1/tee and POST /v1/close (the operator closes a
 	// net-settle neighbor's link: bflow-station close), on a loopback IP
@@ -167,7 +171,12 @@ func run(ctx context.Context, path string, log io.Writer) int {
 	logEv := func(role contract.Role, ch string, e station.Event) {
 		say("%s %s %.8s %-20s %s", e.At, role, ch, e.Kind, e.Detail)
 	}
-	base := station.Config{Deriver: d, Schedules: sch, Chain: client, Session: cfg.Session,
+	terms, err := station.LoadTerms(cfg.TermsDir)
+	if err != nil {
+		say("%v", err)
+		return 2
+	}
+	base := station.Config{Deriver: d, Schedules: sch, Chain: client, Session: cfg.Session, Terms: terms,
 		Policy: station.Policy{MineOnBroadcast: cfg.LabMine, StepInterval: every}, Log: logEv}
 	hc := station.HostConfig{StateDir: payeeDir, Payee: base}
 	board := enforce.NewBoard(cfg.Throttle, time.Now)

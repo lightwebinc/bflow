@@ -198,6 +198,9 @@ func (h *Host) admit(c *contract.Contract) string {
 	if c.NetSettle() && len(h.openNet(n.key)) > 0 {
 		return RefuseNeighborHasOpen
 	}
+	// Only a net-settle neighbor has a payer half (Attach), so pays is nil
+	// for a prepay proposal. periodTermsDiffer holds the two halves to one
+	// contract version, and under version 5 to one set of party limits.
 	if c.NetSettle() && pays != nil && !pays.Info().Closed && periodTermsDiffer(pays.Contract(), c) != "" {
 		return RefuseTermsNotMirror
 	}

@@ -10,12 +10,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 
 	"github.com/lightwebinc/bcommon/headers"
 
 	"github.com/lightwebinc/bflow/internal/settle"
+	"github.com/lightwebinc/bflow/internal/station"
 )
 
 // testBits is a test chain's target (the easiest there is).
@@ -187,5 +189,36 @@ func TestProveDepth(t *testing.T) {
 	}
 	if err := nat.ProveDepth(ctx, 890, 6, chainhash.Hash{}); err != nil {
 		t.Fatalf("native: %v", err)
+	}
+}
+
+// TestHeaderTime: a source that serves header fields gives the time a
+// header carries, read and held to its work; through the chain too. A
+// native source, or a chain whose header source gives none, answers
+// station.ErrNoHeaderTime.
+func TestHeaderTime(t *testing.T) {
+	ctx := context.Background()
+	_, spec := newHeaderChain(t, 6)
+	hs, err := OpenHeaders(ctx, spec, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.Unix(1_794_000_000+5, 0).UTC()
+	if got, err := hs.HeaderTime(ctx, 5); err != nil || !got.Equal(want) {
+		t.Fatalf("header 5: %s %v, want %s", got, err, want)
+	}
+	if got, err := (&Chain{Headers: hs}).HeaderTime(ctx, 5); err != nil || !got.Equal(want) {
+		t.Fatalf("through the chain: %s %v", got, err)
+	}
+	if _, err := hs.HeaderTime(ctx, 9); err == nil || errors.Is(err, station.ErrNoHeaderTime) {
+		t.Fatalf("a header it does not hold: %v", err)
+	}
+	native := &Headers{Client: &headers.Client{Kind: headers.Native}}
+	if _, err := native.HeaderTime(ctx, 5); !errors.Is(err, station.ErrNoHeaderTime) {
+		t.Fatalf("native source: %v", err)
+	}
+	n := newNetwork(t, 31)
+	if _, err := chainOver(n, &lagging{t: n.c.Tracker()}).HeaderTime(ctx, 1); !errors.Is(err, station.ErrNoHeaderTime) {
+		t.Fatalf("a header source with no times: %v", err)
 	}
 }

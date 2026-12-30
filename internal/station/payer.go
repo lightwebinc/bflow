@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +34,9 @@ func NewPayer(cfg Config) (*Station, error) {
 	}
 	if cfg.Wallet == nil {
 		return nil, fmt.Errorf("%w: a payer needs a wallet", ErrConfig)
+	}
+	if err := cfg.assent(cfg.Contract, contract.RolePayer, false); err != nil {
+		return nil, err
 	}
 	s, err := newStation(cfg, cfg.Contract)
 	if err != nil {
@@ -160,7 +164,7 @@ func (s *Station) refundLocked(ctx context.Context, leg uint32) (chainhash.Hash,
 // the parties (identity keys and roles) and the arrangement
 // (mode, schema, directions, subjects) must be the proposal's, and every
 // rate schedule it pins must be held. Beyond that a counter that changes
-// pricing, segments or enforcement terms is refused unless
+// pricing, segments, enforcement or settlement terms or the dates is refused unless
 // Policy.AcceptCounter accepts it: bflow never takes a commercial term it
 // did not propose on its own.
 func (s *Station) counterRefusal(c *contract.Contract) string {
@@ -182,7 +186,27 @@ func (s *Station) counterRefusal(c *contract.Contract) string {
 			return "rate schedule " + r + " not held"
 		}
 	}
-	same := reflect.DeepEqual(c.Pricing, p.Pricing) && reflect.DeepEqual(c.Segments, p.Segments) && reflect.DeepEqual(c.Enforcement, p.Enforcement)
+	if c.Version != p.Version {
+		return "contract version changed"
+	}
+	if miss := s.cfg.Terms.Missing(c); len(miss) > 0 {
+		return "agreement document not held: " + strings.Join(miss, ", ")
+	}
+	if err := checkRefundBlocks(s.cfg.Policy.RefundBlocks, c); err != nil {
+		return err.Error()
+	}
+	// A counter may tighten a party limit, never loosen one past both the
+	// payer's own setting (or the recommended value where it has none) and
+	// what the payer proposed.
+	if loose := looserCounter(s.own, s.cfg.Freshness, p, c); len(loose) > 0 {
+		return RefusePartyLimits + ": " + strings.Join(loose, ", ")
+	}
+	// Under version 5 the party limits and the agreement documents are
+	// terms too: a counter that changes them needs the counter policy.
+	pl, _ := contract.PartyLimitsOf(p)
+	cl, _ := contract.PartyLimitsOf(c)
+	same := reflect.DeepEqual(c.Pricing, p.Pricing) && reflect.DeepEqual(c.Segments, p.Segments) && reflect.DeepEqual(c.Enforcement, p.Enforcement) &&
+		pl == cl && reflect.DeepEqual(contract.TermsOf(c), contract.TermsOf(p)) && sameSettlementAndDates(p, c)
 	if s.cfg.Policy.AcceptCounter != nil {
 		if !s.cfg.Policy.AcceptCounter(p, c) {
 			return "refused by the payer's counter policy"
@@ -190,7 +214,7 @@ func (s *Station) counterRefusal(c *contract.Contract) string {
 		return ""
 	}
 	if !same {
-		return "pricing, segments or enforcement changed (needs an explicit counter policy)"
+		return "pricing, segments, enforcement, settlement, dates, party limits or agreement documents changed (needs an explicit counter policy)"
 	}
 	return ""
 }
@@ -198,7 +222,8 @@ func (s *Station) counterRefusal(c *contract.Contract) string {
 // AcceptScheduleCounter is a counter policy (Policy.AcceptCounter) that
 // takes a counter-proposal whose only change is its rate_schedule_ref, to
 // one of refs: the payer's operator lists the schedules it agrees to pay
-// under. Segments, enforcement and every other pricing member must be the
+// under. Segments, enforcement, settlement, the dates, the party limits,
+// the agreement documents and every other pricing member must be the
 // proposal's.
 func AcceptScheduleCounter(refs ...string) func(proposal, counter *contract.Contract) bool {
 	return func(p, c *contract.Contract) bool {
@@ -207,8 +232,18 @@ func AcceptScheduleCounter(refs ...string) func(proposal, counter *contract.Cont
 		}
 		pr := c.Pricing
 		pr.RateScheduleRef = p.Pricing.RateScheduleRef
-		return reflect.DeepEqual(pr, p.Pricing) && reflect.DeepEqual(c.Segments, p.Segments) && reflect.DeepEqual(c.Enforcement, p.Enforcement)
+		pl, _ := contract.PartyLimitsOf(p)
+		cl, _ := contract.PartyLimitsOf(c)
+		return reflect.DeepEqual(pr, p.Pricing) && reflect.DeepEqual(c.Segments, p.Segments) && reflect.DeepEqual(c.Enforcement, p.Enforcement) &&
+			pl == cl && reflect.DeepEqual(contract.TermsOf(c), contract.TermsOf(p)) && sameSettlementAndDates(p, c)
 	}
+}
+
+// sameSettlementAndDates reports whether a counter keeps the proposal's
+// settlement terms (deposit cap, confirmation depth and the rest) and its
+// effective and expiry times: terms too, never taken unasked.
+func sameSettlementAndDates(p, c *contract.Contract) bool {
+	return reflect.DeepEqual(c.Settlement, p.Settlement) && c.EffectiveFrom == p.EffectiveFrom && c.ExpiresAt == p.ExpiresAt
 }
 
 func (s *Station) proposeLocked() {
@@ -241,6 +276,7 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		}
 		s.snap.Status = StatusAccepted
 		s.snap.AcceptedAt = fmtTime(s.now())
+		s.snap.AcceptSigned = append(json.RawMessage(nil), raw...)
 		s.logLocked("contract", "payee accepted contract %x", s.hash[:6])
 		if s.netSettleLocked() {
 			s.logLocked("contract", "net-settle: no leg is funded, the link settles by net transactions")
@@ -340,6 +376,8 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		}
 	case channel.TypeReanchorSigned:
 		s.onReanchorSignedLocked(ctx, e.Body, raw)
+	case channel.TypeReanchorRefused:
+		s.onReanchorRefusedLocked(ctx, e.Body)
 	case channel.TypeCreditReturned:
 		s.onCreditReturnedLocked(ctx, e.Body)
 	case channel.TypeLegSettled:
@@ -834,7 +872,7 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 	if m.Seq != 0 {
 		s.snap.Settlements = append(s.snap.Settlements, Settlement{
 			Leg: m.Leg, Seq: m.Seq, Txid: m.Txid.String(), Cumulative: gross, Out0Sat: gross - min(li.Base, gross),
-			Period: s.snap.SeqPeriod[m.Seq], Reason: reason, At: fmtTime(s.now()), Verified: true,
+			Period: s.snap.SeqPeriod[m.Seq], Reason: reason, At: fmtTime(s.now()), Verified: true, DepthAt: fmtTime(s.now()),
 		})
 		s.logLocked("settlement_verified", "leg %d settled by seq %d, txid %s: SPV verified to depth %d", m.Leg, m.Seq, m.Txid, s.c.Settlement.ConfirmationDepth)
 	} else {

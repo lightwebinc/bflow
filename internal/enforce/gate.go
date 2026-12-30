@@ -138,6 +138,9 @@ type Gate struct {
 	// hold, when set, is a reason the gate may never show funded: a funded
 	// action is throttled instead (SetHold).
 	hold string
+	// headerStale, when set, is when the party's header source went stale
+	// (SetHeaderStale): from then every control input is stale.
+	headerStale time.Time
 }
 
 // NewGate starts a gate funded (nothing delivered, nothing owed) with its
@@ -189,6 +192,24 @@ func (g *Gate) Evaluate(now time.Time, in Inputs) Status {
 		cb(st)
 	}
 	return st
+}
+
+// SetHeaderStale marks every control input stale from since: the party's
+// newest block header is older than the contract's header_stale_sec, and
+// the stale_windows hold counts from since. A zero since lifts it (the
+// next fresh evaluation decides). It takes effect at the next Evaluate or
+// Tick.
+func (g *Gate) SetHeaderStale(since time.Time) {
+	g.mu.Lock()
+	g.headerStale = since
+	g.mu.Unlock()
+}
+
+// HeaderStale is the time SetHeaderStale last set (zero: not stale).
+func (g *Gate) HeaderStale() time.Time {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.headerStale
 }
 
 // Throttle throttles a funded gate at now without evaluating the
@@ -284,14 +305,20 @@ func (g *Gate) applyLocked(now time.Time, fresh bool) (Status, bool, func(Status
 	if g.state == StateClosed {
 		return g.statusLocked(), false, nil
 	}
-	age := now.Sub(g.lastControl)
-	g.stale = age > g.staleAfter()
+	// The control input is stale staleAfter past its last refresh, or from
+	// the moment the header source went stale, whichever is first.
+	staleAt := g.lastControl.Add(g.staleAfter())
+	headers := !g.headerStale.IsZero() && !now.Before(g.headerStale)
+	if headers && g.headerStale.Before(staleAt) {
+		staleAt = g.headerStale
+	}
+	g.stale = now.After(staleAt) || headers
 	switch {
 	case g.stale:
 		// Hold the last known state for stale_windows credit windows; past
 		// them a funded subject is throttled. Nothing is ever dropped for an
 		// outage.
-		if age > g.staleAfter()+g.cfg.Terms.StaleHold() && g.action == ActionFunded {
+		if now.Sub(staleAt) > g.cfg.Terms.StaleHold() && g.action == ActionFunded {
 			g.action, g.reason = ActionThrottled, ReasonControlStale
 		}
 	case fresh || g.reason == ReasonControlStale:

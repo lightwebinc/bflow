@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -67,10 +68,12 @@ func (s *Station) reanchorWorthLocked(li *legInfo) bool {
 	if rest < satAdd(s.cfg.Policy.SettleFeeSat, s.cfg.Policy.RollMarginSat) {
 		return false
 	}
-	if limit := s.cfg.Policy.ReanchorCapSat(); rest > limit {
+	if limit := s.reanchorCapLocked(li.DepositSat); rest > limit {
 		// What a re-anchor carries on is at the payee's mercy if the payee
-		// signs the settlement again (see above): it is bounded.
-		s.logOnceLocked(fmt.Sprintf("reanchor cap %d", li.Index), "reanchor_capped", "leg %d: a re-anchor would carry %d sat on, above the cap of %d sat (%d%% of the deposit); the leg is settled and the next leg is funded with new coin", li.Index, rest, limit, s.cfg.Policy.ReanchorCapPct)
+		// signs the settlement again (see above): it is bounded. Under a
+		// version 5 contract the bound is the contract's, and a payer
+		// must not propose above it.
+		s.logOnceLocked(fmt.Sprintf("reanchor cap %d", li.Index), "reanchor_capped", "leg %d: a re-anchor would carry %d sat on, above the cap of %d sat (%s); the leg is settled and the next leg is funded with new coin", li.Index, rest, limit, s.reanchorCapText())
 		return false
 	}
 	return true
@@ -277,8 +280,8 @@ func (s *Station) stepReanchorLocked(ctx context.Context) {
 		return
 	}
 	if re.State != reReleased {
-		if at, err := canon.ParseTime(re.At); err != nil || s.now().Sub(at) >= s.cfg.Policy.ReanchorWait {
-			s.abandonReanchorLocked(ctx, "no answer from the payee within "+s.cfg.Policy.ReanchorWait.String())
+		if wait := s.reanchorWaitLocked(); func() bool { at, err := canon.ParseTime(re.At); return err != nil || s.now().Sub(at) >= wait }() {
+			s.abandonReanchorLocked(ctx, "no answer from the payee within "+wait.String())
 			return
 		}
 	} else if !re.Broadcast {
@@ -286,6 +289,24 @@ func (s *Station) stepReanchorLocked(ctx context.Context) {
 		return
 	}
 	s.resendReanchorLocked(false)
+}
+
+// onReanchorRefusedLocked is the payer's answer to REANCHOR_REFUSED: a
+// re-anchor the payee will not sign (above the contract's cap) is given
+// up; the leg is settled by the payee and the next leg is funded with new
+// coin. A refusal of anything but the proposal on file is ignored.
+func (s *Station) onReanchorRefusedLocked(ctx context.Context, body []byte) {
+	m, err := channel.DecodeReanchorRefused(body)
+	if err != nil {
+		_ = s.faultLocked("reanchor refused body")
+		return
+	}
+	re := s.snap.Reanchor
+	if re == nil || re.State != reProposed || re.Leg != m.Leg || re.Seq != m.Seq {
+		return
+	}
+	s.logLocked("reanchor_refused", "leg %d seq %d: the payee refused the re-anchor: %s", m.Leg, m.Seq, m.Reason)
+	s.abandonReanchorLocked(ctx, "refused by the payee: "+m.Reason)
 }
 
 // resendReanchorLocked sends the re-anchor's message on file again: at once
@@ -365,6 +386,13 @@ func (s *Station) onReanchorProposeLocked(ctx context.Context, body []byte) {
 	signed, err := s.payee.SignReanchor(m, h)
 	if err != nil {
 		s.logLocked("reanchor_refused", "leg %d seq %d: %v", m.Leg, m.Seq, err)
+		if errors.Is(err, channel.ErrReanchorAboveCap) {
+			// Answered, so the payer settles the leg and funds the next
+			// one at once rather than after its wait.
+			if b, err := (&channel.ReanchorRefused{Leg: m.Leg, Seq: m.Seq, Reason: channel.ReasonReanchorAboveCap}).Encode(); err == nil {
+				_ = s.sendLocked(channel.TypeReanchorRefused, b)
+			}
+		}
 		return
 	}
 	s.journal(op{K: opPReSign, H: h, A: body})

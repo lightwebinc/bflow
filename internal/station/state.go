@@ -507,7 +507,12 @@ type Settlement struct {
 	SummaryHash string `json:"summary_hash"`
 	Reason      string `json:"reason"`
 	At          string `json:"at"`
-	Verified    bool   `json:"verified"` // payer: SPV-verified to depth
+	Verified    bool   `json:"verified"` // SPV-verified to depth (payer: when recorded; payee: once DepthAt is set)
+	// DepthAt is when this station saw the settlement at the contract's
+	// confirmation depth, SPV-verified (by its clock): the payer records a
+	// settlement only then (At), the payee at broadcast and DepthAt later.
+	// A dispute window opens from it (disputeWindowLocked).
+	DepthAt string `json:"depth_at,omitempty"`
 }
 
 // OwedReturn is a later return of credit owed back on Leg: what a
@@ -671,9 +676,13 @@ type Event struct {
 
 // snapshot is the station's own state.
 type snapshot struct {
-	Status         string                      `json:"status"` // proposed, accepted, rejected, closed
-	RejectReason   string                      `json:"reject_reason,omitempty"`
-	AcceptedAt     string                      `json:"accepted_at,omitempty"` // when the contract was accepted (payee: unfunded expiry; payer: the first leg's window)
+	Status       string `json:"status"` // proposed, accepted, rejected, closed
+	RejectReason string `json:"reject_reason,omitempty"`
+	AcceptedAt   string `json:"accepted_at,omitempty"` // when the contract was accepted (payee: unfunded expiry; payer: the first leg's window)
+	// AcceptSigned is the signed CONTRACT_ACCEPT envelope (payer: as
+	// received; payee: as sent): evidence of the agreement, kept with the
+	// contract until every period's dispute window has passed.
+	AcceptSigned   json.RawMessage             `json:"accept_signed,omitempty"`
 	OutSeq         uint64                      `json:"out_seq"`
 	Replay         map[string]lane.ReplayState `json:"replay"`
 	Own            map[uint64]json.RawMessage  `json:"own"`  // own signed METER_SUMMARY envelopes by period
@@ -723,14 +732,19 @@ type snapshot struct {
 	Seeds         map[uint32]uint64          `json:"seeds"`
 	UnitsAtSettle uint64                     `json:"units_at_settle"`
 	Settlements   []Settlement               `json:"settlements"`
-	Unbroadcast   []pendingTx                `json:"unbroadcast,omitempty"`
-	Gate          *enforce.Snapshot          `json:"gate,omitempty"`
-	Flagged       uint64                     `json:"flagged"`
-	FlaggedN      []uint64                   `json:"flagged_periods,omitempty"`
-	Disputes      []json.RawMessage          `json:"disputes,omitempty"`
-	Results       map[string]uint64          `json:"results"` // COMMITMENT_RESULT reasons received or sent
-	Withhold      bool                       `json:"withhold"`
-	Closed        bool                       `json:"closed"`
+	// HeaderTip and HeaderMovedAt: the header tip last read and when it
+	// moved, by this station's clock (header_stale_sec where the header
+	// source gives no header times), kept so a restart does not reset it.
+	HeaderTip     uint32            `json:"header_tip,omitempty"`
+	HeaderMovedAt string            `json:"header_moved_at,omitempty"`
+	Unbroadcast   []pendingTx       `json:"unbroadcast,omitempty"`
+	Gate          *enforce.Snapshot `json:"gate,omitempty"`
+	Flagged       uint64            `json:"flagged"`
+	FlaggedN      []uint64          `json:"flagged_periods,omitempty"`
+	Disputes      []json.RawMessage `json:"disputes,omitempty"`
+	Results       map[string]uint64 `json:"results"` // COMMITMENT_RESULT reasons received or sent
+	Withhold      bool              `json:"withhold"`
+	Closed        bool              `json:"closed"`
 	// Closing: payer, the reason of the close signed and not yet settled,
 	// and ClosePeriod the reconciled period it was signed over. A payee
 	// that reconciled a later period refuses it (close_not_final), and the

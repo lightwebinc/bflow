@@ -483,6 +483,7 @@ func (s *Station) evaluateNetLocked() {
 		fresh = now
 	}
 	s.gate.ControlSeen(fresh)
+	s.headerStaleLocked(now)
 	before := s.gate.Status()
 	var after enforce.Status
 	switch {
@@ -1551,6 +1552,9 @@ func (sv Sovereign) control(ctx context.Context) {
 	sb, sw := contract.SettleBlocksOf(c), contract.StaleWindowsOf(c)
 	tip, tipErr := q.cfg.Chain.CurrentHeight(ctx)
 	q.mu.Lock()
+	if tipErr == nil {
+		q.observeTipLocked(ctx, tip, now) // header_stale_sec (headerStaleLocked)
+	}
 	closedQ := q.netClosedLocked()
 	nm := q.snap.NetMeter
 	if q.netMeterHook != nil {

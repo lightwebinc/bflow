@@ -58,9 +58,17 @@ func (sv Sovereign) Check() error {
 // not share, or is "". Both stations number, close and net the periods of
 // both halves together, so the halves must agree on the periods, the
 // credit window, the stale hold, the confirmation depth, the settlement
-// minimum and the discipline.
+// minimum and the discipline. Both halves carry the same contract version,
+// and under version 5 the same party limits: one set of limits for the
+// link.
 func periodTermsDiffer(a, b *contract.Contract) string {
+	la, _ := contract.PartyLimitsOf(a)
+	lb, _ := contract.PartyLimitsOf(b)
 	switch {
+	case a.Version != b.Version:
+		return "version"
+	case la != lb:
+		return "the party limits"
 	case a.Arrangement.Discipline != b.Arrangement.Discipline:
 		return "arrangement.discipline"
 	case a.Settlement.IntervalSec != b.Settlement.IntervalSec:

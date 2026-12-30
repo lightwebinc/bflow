@@ -48,7 +48,10 @@ func (k DeriverKeys) CloseKey() (*ec.PublicKey, error) {
 	return keys.PayeeCloseKey(k.Payee, k.Payer, k.Channel)
 }
 
-// PayeePolicy holds the payee's parameters (policy, not terms).
+// PayeePolicy holds the payee's parameters. Under a version 5 contract
+// MinRefundBlocks, SafetyBlocks, BanBudget and ReanchorCapBp are the
+// contract's party limits (contract.PartyLimitsOf), the same for both
+// parties; under versions 3 and 4 they are the payee's own policy.
 type PayeePolicy struct {
 	// MinRefundBlocks: a leg's refund lock time must be at least this many
 	// blocks above the tip when the payee counter-signs, so the payee has
@@ -73,6 +76,11 @@ type PayeePolicy struct {
 	// BanBudget: refusals attributable to the payer per period before the
 	// channel's commitments are refused for the rest of the period. Default 3.
 	BanBudget uint32
+	// ReanchorCapBp, when set, is the most a re-anchor may carry into the
+	// next leg, in basis points of the leg's deposit: SignReanchor refuses
+	// one above it (ErrReanchorAboveCap). A version 5 contract's
+	// settlement.reanchor_cap_bp; nil signs any (versions 3 and 4).
+	ReanchorCapBp *uint64
 	// Now is the clock; default time.Now.
 	Now func() time.Time
 }

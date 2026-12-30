@@ -57,7 +57,8 @@ func run(args []string) int {
 	fs := flag.NewFlagSet("bflow-payer", flag.ExitOnError)
 	keyFile := fs.String("key-file", "", "identity private key, 32 bytes as hex")
 	labKey := fs.String("lab-key", "", "test chain only: a fixed test identity, by label")
-	contractFile := fs.String("contract", "", "the proposal: a canonical contract v3 file (channel_id of 64 zeros draws a fresh one)")
+	contractFile := fs.String("contract", "", "the proposal: a canonical contract file, version 3, 4 or 5 (channel_id of 64 zeros draws a fresh one)")
+	termsDir := fs.String("terms-dir", "", "directory of the agreement documents this payer holds (any file names; each is named by the SHA-256 of its bytes). A version 5 contract naming a document not held is not proposed, and a counter-proposal naming one is not taken")
 	payeeAddr := fs.String("payee", "127.0.0.1:9600", "the payee's payment lane (loopback)")
 	session := fs.String("session", lane.SessionBRC103, "payment lane session: brc103 (BRC-103 mutual authentication, the peer key must be the contract's counterparty) or plain")
 	chainAddr := fs.String("chain", "127.0.0.1:18332", "local test chain API and faucet (loopback); the faucet funds each deposit. Not with -header-source")
@@ -69,7 +70,7 @@ func run(args []string) int {
 	deposit := fs.Uint64("deposit", 100_000, "deposit per leg, in satoshis (an example default)")
 	refundBlocks := fs.Uint("refund-blocks", 144, "refund lock time above the tip, in blocks")
 	reanchor := fs.Bool("reanchor", false, "settle by cooperative re-anchor: when the payee asks to settle, the rest of the leg's deposit becomes the next leg in the settlement itself, with no new coin; a re-anchor the payee does not take falls back to a newly funded leg")
-	reanchorCap := fs.Uint64("reanchor-cap", station.DefaultReanchorCapPct, "with -reanchor: the most a re-anchor may carry into the next leg, as a percentage of -deposit (1 to 100). What is carried can be held up by a payee that signs the settlement twice; above the cap the leg is settled and a new leg is funded")
+	reanchorCap := fs.Uint64("reanchor-cap", station.DefaultReanchorCapPct, "with -reanchor: the most a re-anchor may carry into the next leg, as a percentage of -deposit (1 to 100). What is carried can be held up by a payee that signs the settlement twice; above the cap the leg is settled and a new leg is funded. A version 5 contract's settlement.reanchor_cap_bp replaces it")
 	payeeLag := fs.Int("payee-lag", -1, "whole periods after its end the payee's summary for a period is expected (its -meter-lag): until then an own summary waiting for it holds no commitment and is not sent again. -1: 1 with a usage-tee meter (a 1BSV channel, whose payee reads the edge's lagged records), else 0")
 	payeeSettle := fs.Duration("payee-settle-delay", 30*time.Second, "the payee's -settle-delay: its summary of a period whose record is late comes that much later, so this side waits that much longer for it. Unset, a contract whose period is under 60 s gets half its period, as the payee's default does. Set, it must be under the contract's period. If the payee sets -settle-delay, set the same value here")
 	closeAfter := fs.Duration("close-after", 0, "close the channel after this long (0: run until interrupted)")
@@ -169,8 +170,13 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payer: -payee-lag 0 with a usage-tee meter: the payee's off marks would always come after the close; use 1 or more")
 		return 2
 	}
+	terms, err := station.LoadTerms(*termsDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+		return 2
+	}
 	cfg := station.Config{
-		Role: contract.RolePayer, Deriver: d, Schedules: sch, Chain: chain,
+		Role: contract.RolePayer, Deriver: d, Schedules: sch, Chain: chain, Terms: terms,
 		Wallet: wallet, StatePath: *statePath, Session: *session,
 		Policy: station.Policy{DepositSat: *deposit, RefundBlocks: uint32(*refundBlocks), MineOnBroadcast: *mine, Reanchor: *reanchor, ReanchorCapPct: *reanchorCap, PeerLagPeriods: peerLag, PeerSettleDelay: *payeeSettle, PeerSettleDelayCapped: !payeeSettleSet, AwaitPayeeOff: awaitOff},
 		Log: func(role contract.Role, ch string, e station.Event) {

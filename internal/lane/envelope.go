@@ -53,6 +53,7 @@ var Types = map[string]bool{
 	channel.TypeReanchorPropose:  true,
 	channel.TypeReanchorSigned:   true,
 	channel.TypeReanchorComplete: true,
+	channel.TypeReanchorRefused:  true,
 	channel.TypeNetSettlement:    true,
 	channel.TypeNetAck:           true,
 	channel.TypeNetRefused:       true,

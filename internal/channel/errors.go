@@ -78,6 +78,10 @@ var (
 	// ErrReanchor refuses a re-anchor step: a proposal, a signature or a
 	// completion that does not fit the settlement both sides rebuild.
 	ErrReanchor = errors.New("channel: invalid re-anchor")
+	// ErrReanchorAboveCap refuses a re-anchor that would carry more than
+	// the contract's reanchor_cap_bp of the leg's deposit into the next leg
+	// (REANCHOR_REFUSED, ReasonReanchorAboveCap).
+	ErrReanchorAboveCap = errors.New("channel: re-anchor above the cap")
 	// ErrWire refuses a malformed message body.
 	ErrWire = errors.New("channel: invalid message body")
 )

@@ -35,6 +35,7 @@ import (
 	"github.com/lightwebinc/bcommon/publish"
 
 	"github.com/lightwebinc/bflow/internal/settle"
+	"github.com/lightwebinc/bflow/internal/station"
 )
 
 // MaxTxBytes bounds one transaction this package submits or reads from the
@@ -154,6 +155,19 @@ func (c *Chain) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, 
 		return false, fmt.Errorf("%w: no header source", ErrConfig)
 	}
 	return c.Headers.IsValidRootForHeight(ctx, root, height)
+}
+
+// HeaderTime implements station.HeaderTimer over Headers, when they give
+// header times; otherwise station.ErrNoHeaderTime.
+func (c *Chain) HeaderTime(ctx context.Context, height uint32) (time.Time, error) {
+	if c == nil || isNilTracker(c.Headers) {
+		return time.Time{}, fmt.Errorf("%w: no header source", ErrConfig)
+	}
+	ht, ok := c.Headers.(station.HeaderTimer)
+	if !ok {
+		return time.Time{}, station.ErrNoHeaderTime
+	}
+	return ht.HeaderTime(ctx, height)
 }
 
 // CurrentHeight implements chaintracker.ChainTracker over Headers.
@@ -387,3 +401,8 @@ func orDefault(d, def time.Duration) time.Duration {
 	}
 	return def
 }
+
+var (
+	_ station.HeaderTimer = (*Chain)(nil)
+	_ station.HeaderTimer = (*Headers)(nil)
+)

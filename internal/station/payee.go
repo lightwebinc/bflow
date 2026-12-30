@@ -556,10 +556,22 @@ func (sv *Server) onPropose(conn *lane.Conn, e *lane.Envelope, raw []byte) {
 	if sv.stateDir != "" {
 		scfg.StatePath = filepath.Join(sv.stateDir, c.ChannelID+".json")
 	}
-	st, err := newStation(scfg, c)
+	// The payee accepts by its own settings: every agreement document held,
+	// and party limits no looser than its own.
+	err = scfg.assent(c, contract.RolePayee, true)
+	var st *Station
+	if err == nil {
+		st, err = newStation(scfg, c)
+	}
 	if err != nil {
 		reason := "invalid"
-		if errors.Is(err, ErrPolicy) {
+		switch {
+		case errors.Is(err, ErrTermsNotHeld):
+			reason = "terms_not_held"
+		case errors.Is(err, ErrPartyLimits):
+			reason = RefusePartyLimits
+			sv.logf(c.ChannelID, "contract", "refused the proposal: %v", err)
+		case errors.Is(err, ErrPolicy):
 			reason = "rate_schedule_not_held"
 		}
 		var counter *contract.Contract
@@ -597,6 +609,7 @@ func (sv *Server) onPropose(conn *lane.Conn, e *lane.Envelope, raw []byte) {
 		var b []byte
 		if b, err = ab.Encode(); err == nil {
 			_ = st.sendLocked(contract.TypeAccept, b)
+			st.snap.AcceptSigned = st.lastSent
 		}
 	}
 	st.logLocked("contract", "accepted contract %x (%s, %s, subjects %v)", st.hash[:6], c.Arrangement.Mode, c.Arrangement.LeafSchema, c.Arrangement.Subjects)
@@ -1198,6 +1211,7 @@ func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 		return
 	}
 	s.gate.ControlSeen(now) // the station is its own control plane
+	s.headerStaleLocked(now)
 	after := s.gate.Evaluate(now, in)
 	if before.State != after.State || before.Action != after.Action {
 		s.logLocked("gate", "%s/%s -> %s/%s (best %d, owed %d, lookahead %d)", before.State, before.Action, after.State, after.Action, in.BestSat, in.OwedSat, in.LookaheadSat)
@@ -1594,6 +1608,7 @@ func (s *Station) resendLocked() {
 // stepPayeeLocked is the payee's periodic work.
 func (s *Station) stepPayeeLocked(ctx context.Context) {
 	s.republishLocked(ctx)
+	s.stepSettledDepthLocked(ctx)
 	s.stepOwedLocked(ctx)
 	h := s.heightLocked(ctx)
 	s.stepReanchorWatchLocked(ctx, h)

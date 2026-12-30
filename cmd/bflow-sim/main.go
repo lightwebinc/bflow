@@ -16,12 +16,17 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/lightwebinc/bcommon/sigbackend"
@@ -39,7 +44,7 @@ func main() {
 		case "chain":
 			os.Exit(serveChain(os.Args[2:]))
 		case "contract":
-			os.Exit(exampleContract(os.Args[2:]))
+			os.Exit(exampleContract(os.Args[2:], os.Stdout))
 		}
 	}
 	os.Exit(runMain(os.Args[1:]))
@@ -131,8 +136,9 @@ func serveChain(args []string) int {
 // exampleContract prints a canonical example contract proposal for
 // the bflow-payer daemon: lab keys by label, the example schedule, a fresh
 // channel id, effective from the next whole minute and expiring 30 days
-// later.
-func exampleContract(args []string) int {
+// later. -version 5 writes a version 5 contract with the recommended party
+// limits, naming each -term document by the SHA-256 of its file.
+func exampleContract(args []string, out io.Writer) int {
 	fs := flag.NewFlagSet("bflow-sim contract", flag.ExitOnError)
 	payer := fs.String("payer-lab-key", "payer", "payer lab key label")
 	payee := fs.String("payee-lab-key", "payee", "payee lab key label")
@@ -140,12 +146,52 @@ func exampleContract(args []string) int {
 	subject := fs.String("subject", "cu_lab000000001", "the metered subject")
 	interval := fs.Uint64("interval", 60, "period in seconds")
 	in := fs.Duration("in", 0, "effective this long from now, in whole seconds (default: the next whole minute)")
+	version := fs.Uint64("version", contract.Version3, "contract version: 3, 4 or 5 (5: agreement documents and the party limits, at their recommended values)")
+	var termFlags station.Strings
+	fs.Var(&termFlags, "term", "with -version 5: an agreement document as kind=file (repeatable); the contract names it by the SHA-256 of the file's bytes. None: the contract names no document")
 	_ = fs.Parse(args)
+	if *version < contract.Version3 || *version > contract.Version5 {
+		fmt.Fprintln(os.Stderr, "bflow-sim contract: -version is 3, 4 or 5")
+		return 2
+	}
+	if len(termFlags) > 0 && *version != contract.Version5 {
+		fmt.Fprintln(os.Stderr, "bflow-sim contract: -term needs -version 5")
+		return 2
+	}
 	metered := []string{contract.DirEgress}
 	if *schema == contract.SchemaUsageV1 {
 		metered = append(metered, contract.DirIngress)
 	}
 	c := summary.ExampleContract("daemon", *schema, []string{*subject}, metered)
+	if *version >= contract.Version4 {
+		c = summary.ExampleContractV4("daemon", *schema, []string{*subject}, metered)
+	}
+	if *version == contract.Version5 {
+		c.Version = contract.Version5
+		contract.SetDefaultPartyLimits(c)
+		terms := []contract.Term{}
+		for _, tf := range termFlags {
+			kind, path, ok := strings.Cut(tf, "=")
+			if !ok {
+				fmt.Fprintf(os.Stderr, "bflow-sim contract: -term %q is not kind=file\n", tf)
+				return 2
+			}
+			b, err := os.ReadFile(path)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "bflow-sim contract:", err)
+				return 2
+			}
+			h := sha256.Sum256(b)
+			terms = append(terms, contract.Term{Kind: kind, Ref: hex.EncodeToString(h[:])})
+		}
+		sort.Slice(terms, func(i, j int) bool {
+			if terms[i].Kind != terms[j].Kind {
+				return terms[i].Kind < terms[j].Kind
+			}
+			return terms[i].Ref < terms[j].Ref
+		})
+		c.Terms = &terms
+	}
 	ch, err := keys.NewChannelID()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -171,6 +217,6 @@ func exampleContract(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-sim contract:", err)
 		return 1
 	}
-	fmt.Println(string(b))
+	fmt.Fprintln(out, string(b))
 	return 0
 }

@@ -257,10 +257,16 @@ type Agent struct {
 	gap       bool // the tee is missing records (ErrTeeGap)
 	// liveTip: the tracker's tip read at the start of a Follow that reads
 	// history; a record's tip above it is taken as this.
-	liveTip  uint32
-	caughtUp bool   // a Follow has read the tee to its end
-	unknown  bool   // the last Follow found the channel unknown to the tee
-	hold     string // the caller's hold reason (SetHold)
+	liveTip uint32
+	// hdr follows the tracker's tip, read at every Follow; headerStale is a
+	// version 5 contract's header_stale_sec (0 otherwise): while the newest
+	// header's time (HeaderTimer), or else the tip's last move, is that far
+	// behind the clock every control input of the channel is stale.
+	hdr         headerWatch
+	headerStale time.Duration
+	caughtUp    bool   // a Follow has read the tee to its end
+	unknown     bool   // the last Follow found the channel unknown to the tee
+	hold        string // the caller's hold reason (SetHold)
 	// returned: the owed credit returns (CREDIT_RETURNED txids) mirrored.
 	returned map[chainhash.Hash]bool
 	// late: the late owed returns the payee named; its core admits
@@ -377,10 +383,27 @@ func (a *Agent) Follow(ctx context.Context) error {
 	a.mu.Lock()
 	src, since, history := a.cfg.Tee, a.since, !a.caughtUp
 	a.mu.Unlock()
-	if history && a.cfg.Tracker != nil {
+	if a.cfg.Tracker != nil {
+		// The tip is read at every Follow, so that an idle channel (no
+		// commitment for a long period) does not look as if its headers
+		// stopped; and while history is read it bounds a record's tip.
 		if h, err := a.cfg.Tracker.CurrentHeight(ctx); err == nil {
 			a.mu.Lock()
-			a.liveTip = h
+			want := a.headerStale > 0 && a.hdr.wantTime(h)
+			a.mu.Unlock()
+			var t time.Time
+			ok, asked := false, false
+			if want {
+				t, ok, asked = headerTime(ctx, a.cfg.Tracker, h)
+			}
+			a.mu.Lock()
+			if history {
+				a.liveTip = h
+			}
+			a.hdr.observe(h, a.cfg.Now())
+			if want {
+				a.hdr.setTime(h, t, ok, asked)
+			}
 			a.mu.Unlock()
 		}
 	}
@@ -420,6 +443,7 @@ func (a *Agent) Follow(ctx context.Context) error {
 		if err == nil && !a.keyGap {
 			a.gate.ControlSeen(now)
 		}
+		a.gate.SetHeaderStale(a.hdr.staleSince(a.headerStale, now))
 		a.closePeriodsLocked()
 		if a.gap || a.keyGap {
 			// It cannot verify commitments (the tee lacks records, or the
@@ -651,12 +675,21 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 	if err != nil {
 		return err
 	}
-	rec, err := reconcile.New(reconcile.Config{Contract: c, Schedules: sched})
+	// A version 5 contract fixes the party limits for both parties; the
+	// verify-only payee holds the channel to them as the key holder does.
+	pol := channel.PayeePolicy{Now: a.cfg.Now}
+	threshold := 0
+	a.headerStale = 0
+	if l, ok := contract.PartyLimitsOf(c); ok {
+		pol.SafetyBlocks, pol.MinRefundBlocks, pol.BanBudget = uint32(l.SafetyBlocks), uint32(l.MinRefundBlocks), uint32(l.RefusalBudget)
+		threshold, a.headerStale = int(l.DisputeAfterFlags), time.Duration(l.HeaderStaleSec)*time.Second
+	}
+	rec, err := reconcile.New(reconcile.Config{Contract: c, Schedules: sched, DisputeThreshold: threshold})
 	if err != nil {
 		return err
 	}
 	// Verify-only: no signer. Settlement keys come from signed key windows.
-	py, err := channel.NewPayee(c, agentKeys{a}, nil, channel.PayeePolicy{Now: a.cfg.Now})
+	py, err := channel.NewPayee(c, agentKeys{a}, nil, pol)
 	if err != nil {
 		return err
 	}
@@ -833,6 +866,7 @@ func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope, h uint
 	case a.cfg.Tracker != nil:
 		if h, err := a.cfg.Tracker.CurrentHeight(ctx); err == nil {
 			a.payee.SetHeight(h)
+			a.hdr.observe(h, a.cfg.Now())
 		}
 	}
 	var sum channel.Summary
