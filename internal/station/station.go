@@ -206,7 +206,18 @@ type Policy struct {
 	CatchUpPeriods int
 	// StepInterval: how often the station is stepped (its daemon's step),
 	// for the bound above; 0 when unknown.
-	StepInterval    time.Duration
+	StepInterval time.Duration
+	// Retain is how long evidence is kept above the floor of the channel's
+	// specification (section 4.6, collect.go): its zero value collects at
+	// the floor; Retention{Forever: true} keeps everything.
+	Retain Retention
+	// CollectEvery is how often the evidence collector runs
+	// (DefaultCollectEvery when 0; never when negative).
+	CollectEvery time.Duration
+	// ReorgMargin is the blocks past confirmation_depth a settling
+	// transaction must be buried before its periods are collected
+	// (DefaultReorgMargin when 0; never below MinReorgMargin).
+	ReorgMargin     uint32
 	MineOnBroadcast bool // lab: mine confirmation_depth blocks after each broadcast (net: at least 6)
 }
 
@@ -478,6 +489,17 @@ type Station struct {
 	netRefusedAt      map[uint64]time.Time
 	netRefusedN       map[uint64]int
 	netRefusedIgnored uint64
+	// recCfg is the reconciler's config (a checkpoint's reconciler is
+	// built from it).
+	recCfg reconcile.Config
+	// lastCollect: when the evidence collector last ran (collect.go);
+	// netThrough: a net-settle paid half, the periods its payer half
+	// found past the floor, which bounds its own collection.
+	lastCollect time.Time
+	netThrough  uint64
+	// collectHook, when set, is called between the checkpoint's write and
+	// the state's save (tests: a crash there).
+	collectHook func() error
 	// saveFail, when set and true, fails the next save (tests).
 	saveFail func() bool
 	// netReconciled, when set, stands in for the reconciled periods of a
@@ -721,7 +743,8 @@ func (s *Station) setContract(c *contract.Contract) error {
 	if err != nil {
 		return err
 	}
-	rec, err := reconcile.New(reconcile.Config{Contract: c, Schedules: sched, DisputeThreshold: lim.disputeAfter})
+	recCfg := reconcile.Config{Contract: c, Schedules: sched, DisputeThreshold: lim.disputeAfter}
+	rec, err := reconcile.New(recCfg)
 	if err != nil {
 		return err
 	}
@@ -747,6 +770,7 @@ func (s *Station) setContract(c *contract.Contract) error {
 		}
 	}
 	s.applyLimitsLocked(lim)
+	s.recCfg = recCfg
 	s.c, s.cb, s.hash, s.ch, s.sched, s.m, s.rec = c, cb, hash, ch, sched, m, rec
 	s.peerDeltas, s.peerCum = nil, nil
 	if s.role == contract.RolePayer {
@@ -951,6 +975,9 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 	} else if s.payee != nil {
 		s.payee.SetLate(sf.Snap.LateSat)
 	}
+	if err := s.restoreCkptLocked(sf.Snap.Ckpt); err != nil {
+		return nil, err
+	}
 	s.replaying = true
 	for i := range sf.Ops {
 		if err := s.replayOp(ctx, &sf.Ops[i]); err != nil {
@@ -1051,6 +1078,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 		s.restoreAssentLocked()
 	}
 	s.restoreHeaderWatchLocked()
+	s.sweepLocked() // files a crash left that the state does not name
 	s.boardLocked()
 	s.logLocked("restore", "resumed from %d journal entries, reconciled through period %d", len(s.ops), s.rec.Last())
 	return s, nil

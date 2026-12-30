@@ -1645,7 +1645,8 @@ func (s *Station) Step(ctx context.Context) {
 	defer s.finishLocked()
 	if s.role == contract.RolePayee {
 		s.stepPayeeLocked(ctx)
-		return
+	} else {
+		s.stepPayerLocked(ctx)
 	}
-	s.stepPayerLocked(ctx)
+	s.stepCollectLocked(ctx)
 }

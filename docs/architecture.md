@@ -472,7 +472,12 @@ from the tee instead.
   cannot save holds its gate.
 - A payee server restores each channel separately. One that fails stays
   held at its snapshot and is retried.
-- The journal is limited to 256 MiB.
+- The journal is limited to 256 MiB. The evidence collector bounds it: a
+  period past the specification's floor plus the operator's retention is
+  folded into a checkpoint signed by the station (the reconciler and the
+  meter as of the collection), and its journal entries, summaries and
+  tee records are dropped. Restart, audit and the agent start from the
+  checkpoint ([protocol.md](protocol.md#evidence-retention-and-collection)).
 - The agent keeps no state file. It rebuilds from the tee.
 
 

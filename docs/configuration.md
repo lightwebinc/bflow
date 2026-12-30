@@ -1341,12 +1341,9 @@ tests.
   65,536 leaves (64 pages), and a meter tracks at most 65,536 keys per
   channel; under versions 3 and 4, 1,024. Use on further keys is not
   metered (`meter_full`). Paged summaries are kept beside the state file,
-  in `<state>.pages/`, one file per summary named by its SHA-256: back it
-  up and move it with the state file. It keeps every summary the journal
-  names for the life of the state file (up to about 67 MB a period at the
-  largest pages; size the disk for the contract's periods); a file the
-  state no longer names is removed once its period's dispute window has
-  passed.
+  in `<state>.pages/`, one file per summary named by its SHA-256, with the
+  station's checkpoint: back it up and move it with the state file. See
+  [Evidence retention](#evidence-retention) for how long it keeps them.
 - **Period length.** The period must be long compared with the block time.
   Otherwise periods pile up unpaid to the 256-period cap and the link
   throttles.
@@ -1414,6 +1411,39 @@ Never delete a payee's state file: it holds the best commitment, which
 One process writes a state file at a time. `bflow-payee` holds a lock on
 `<state-dir>/.bflow.lock`. `bflow-payer` and `bflow-claim` hold
 `<state>.lock` beside their file. A second process is refused at start.
+
+## Evidence retention
+
+| Setting | `bflow-payer`, `bflow-payee` | `bflow-station` config | Default |
+| --- | --- | --- | --- |
+| Retention past the floor | `-evidence-retain` | `evidence_retain` | `0` |
+| Collector interval | `-evidence-collect-every` | `evidence_collect_every` | `1h` (negative: never) |
+| Reorg margin | `-reorg-margin` | `reorg_margin` | `6` (at least 6) |
+
+A period's evidence (both signed summaries, every page, the readings
+behind them) is collected once it is past the specification's floor: its
+dispute window has passed, its settling transaction is buried at
+`confirmation_depth` plus the reorg margin in blocks of the station's own
+headers, and nothing open cites it
+([protocol.md](protocol.md#evidence-retention-and-collection)).
+`-evidence-retain` keeps it longer: `144b` asks that many more blocks of
+burial, `720h` or `30d` that long after the dispute window closed, and
+`forever` collects nothing. The audit still verifies what is kept and
+names the periods collected.
+
+Sizing. Disk is about the periods not yet collected, times both parties'
+summaries of a period, plus the checkpoint and, on a payee, the tee:
+
+| Term | Size |
+| --- | --- |
+| Periods held | the last 4 reconciled, plus those whose dispute window, burial or retention has not passed: about (`dispute_window_sec` + retention) / `interval_sec`, plus the blocks of `confirmation_depth` + reorg margin in periods, plus the periods between settlements |
+| A period's summaries | both parties', about 1 KB a flow each (about 67 MB a period at 65,536 flows); a large reading adds about the same once more until the next collection |
+| The checkpoint | the reconciler and the meter: about 1.5 KB a flow, plus the meter's late off-mark record of up to 64 periods |
+| A payee's tee | the commitments and descriptors of the channel, and the summaries not yet collected |
+
+Measured on the test chain with retention 0, a 60 s dispute window and a
+collection every second (both stations of one channel together): see the
+pull request that added collection for the figures at 65,536 flows.
 
 ## Container image
 

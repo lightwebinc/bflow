@@ -3,6 +3,7 @@ package station
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -276,6 +277,10 @@ type Agent struct {
 	// them as owed, as the payee's does.
 	late uint64
 	held string // the hold last applied to the gate
+	// ckptHead and ckptParts: the tee checkpoint being read (its signed
+	// head and the parts so far).
+	ckptHead  string
+	ckptParts [][]byte
 }
 
 // Settled reports whether the agent's channel no longer needs to hold its
@@ -486,6 +491,8 @@ func (a *Agent) applyLocked(ctx context.Context, resp *TeeResponse) error {
 			a.onEnvLocked(ctx, r.Data, r.H)
 		case teeDesc:
 			a.onDescLocked(r.Data)
+		case teeCkpt:
+			a.onCkptLocked(r.Data)
 		}
 		a.since = r.I
 	}
@@ -886,6 +893,9 @@ func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope, h uint
 			cands = append(cands, cand{r.Summary, n})
 		}
 	}
+	if lat := a.rec.Latest(); last > 0 && a.results[last] == nil && lat != nil {
+		cands = append(cands, cand{lat, last}) // from a tee checkpoint
+	}
 	if last == 0 {
 		cands = append(cands, cand{summary.Empty(a.c, 1), 0})
 	}
@@ -1085,4 +1095,70 @@ func (a *Agent) Contract() *contract.Contract {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.c
+}
+
+// onCkptLocked takes one part of the payee's tee checkpoint (tee.go): the
+// reconciler as of the last period the payee collected, signed by the
+// pinned payee. Once every part is in and it is past what this agent has
+// reconciled, it takes the reconciler from it and drops the summaries of
+// the periods it covers.
+func (a *Agent) onCkptLocked(data []byte) {
+	var p teeCkptPart
+	var head teeCkptHead
+	if a.c == nil || json.Unmarshal(data, &p) != nil || json.Unmarshal(p.Head, &head) != nil ||
+		head.Type != teeCkptType || head.ChannelID != a.cfg.Channel.String() || head.Parts < 1 || p.Part < 0 || p.Part >= head.Parts {
+		a.refused["checkpoint"]++
+		return
+	}
+	if head.Through <= a.rec.Last() {
+		return
+	}
+	if string(p.Head) != a.ckptHead {
+		sig, err := hex.DecodeString(p.Sig)
+		if err != nil || keys.VerifyCheckpoint(a.cfg.Payee, a.cfg.Channel, p.Head, sig) != nil {
+			a.refused["checkpoint"]++
+			a.logLocked("refused", "tee checkpoint: signature")
+			return
+		}
+		a.ckptHead, a.ckptParts = string(p.Head), make([][]byte, head.Parts)
+	}
+	a.ckptParts[p.Part] = p.Data
+	var body []byte
+	for _, d := range a.ckptParts {
+		if d == nil {
+			return
+		}
+		body = append(body, d...)
+	}
+	a.ckptHead, a.ckptParts = "", nil
+	sum := sha256.Sum256(body)
+	var st reconcile.State
+	if len(body) != head.BodyBytes || hex.EncodeToString(sum[:]) != head.BodySHA256 || json.Unmarshal(body, &st) != nil || st.Last != head.Through {
+		a.refused["checkpoint"]++
+		return
+	}
+	if err := a.rec.Import(&st); err != nil {
+		a.refused["checkpoint"]++
+		a.logLocked("refused", "tee checkpoint: %v", err)
+		return
+	}
+	for n := range a.own {
+		if n <= head.Through {
+			delete(a.own, n)
+		}
+	}
+	for n := range a.peer {
+		if n <= head.Through {
+			delete(a.peer, n)
+		}
+	}
+	a.ownPages.forget(head.Through)
+	a.peerPages.forget(head.Through)
+	for n := range a.results {
+		if n+4 <= head.Through {
+			delete(a.results, n)
+		}
+	}
+	a.logLocked("checkpoint", "the payee collected periods through %d: reconciled state taken from its signed checkpoint", head.Through)
+	a.reconcileLocked()
 }

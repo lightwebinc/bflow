@@ -964,6 +964,14 @@ func (sv Sovereign) Step(ctx context.Context) error {
 	sv.control(ctx)
 	sv.closeIfPaid(ctx)
 	sv.creditReturn(ctx)
+	// The paid half collects only what the payer half, which holds the
+	// ledger, found past the floor (collect.go).
+	sv.Pays.mu.Lock()
+	through := sv.Pays.netThrough
+	sv.Pays.mu.Unlock()
+	sv.Paid.mu.Lock()
+	sv.Paid.netThrough = through
+	sv.Paid.mu.Unlock()
 	return nil
 }
 
@@ -1152,6 +1160,12 @@ func (s *Station) netPutLocked(rec *netRec) {
 		delete(s.snap.NetTips, r.Period)
 		if r.Self && (r.State == netSettled || r.State == netUnsettled) {
 			s.watchLateLocked(r)
+		}
+		if r.State == netSettled && r.Txid != "" {
+			if s.snap.NetSettled == nil {
+				s.snap.NetSettled = map[uint64]string{}
+			}
+			s.snap.NetSettled[r.Period] = r.Txid // until collected (collect.go)
 		}
 		r.Vers, r.Coin = nil, nil // nothing more is done with them
 		s.snap.NetDone = append(s.snap.NetDone, r)

@@ -2,6 +2,8 @@ package station
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +13,10 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/lane"
+	"github.com/lightwebinc/bflow/internal/reconcile"
 )
 
 // Tee kinds.
@@ -377,4 +382,183 @@ func (sv *Server) TeeHandler() http.Handler {
 		_, _ = w.Write(b)
 	})
 	return mux
+}
+
+// Tee compaction (collect.go). The tee keeps every record's number, so an
+// agent reading it finds no gap: a collected period's METER_SUMMARY
+// records become "gone" records (no data), and the last of them carry, in
+// "ckpt" records, the payee's signed checkpoint of the reconciler as of the
+// last collected period, in parts. An agent that reads them takes the
+// checkpoint in place of the summaries it no longer gets.
+const (
+	teeGone = "gone" // a collected record: its number only
+	teeCkpt = "ckpt" // one part of a tee checkpoint (teeCkptPart)
+	// teeCkptChunk bounds one part's body bytes.
+	teeCkptChunk = 4 << 20
+	teeCkptType  = "bflow-tee-checkpoint"
+)
+
+// teeCkptHead is what the payee signs: the reconciler state by hash.
+type teeCkptHead struct {
+	BodyBytes  int    `json:"body_bytes"`
+	BodySHA256 string `json:"body_sha256"`
+	ChannelID  string `json:"channel_id"`
+	Parts      int    `json:"parts"`
+	Through    uint64 `json:"through"`
+	Type       string `json:"type"`
+}
+
+// teeCkptPart is one record's data.
+type teeCkptPart struct {
+	Head json.RawMessage `json:"head"`
+	Sig  string          `json:"sig"`
+	Part int             `json:"part"`
+	Data []byte          `json:"data"`
+}
+
+// teeCollected reports whether record r is cut by a compaction through
+// period through: a METER_SUMMARY of a period at or before it, or a
+// checkpoint part of an earlier compaction.
+func teeCollected(r *TeeRecord, through uint64) bool {
+	switch r.Kind {
+	case teeCkpt:
+		return true
+	case teeEnv:
+	default:
+		return false
+	}
+	e, err := lane.Decode(r.Data, 0)
+	if err != nil || e.Type != lane.TypeMeterSummary {
+		return false
+	}
+	var head struct {
+		Seq uint64 `json:"seq"`
+	}
+	return json.Unmarshal(e.Body, &head) == nil && head.Seq != 0 && head.Seq <= through
+}
+
+// teeCompactLocked cuts the tee's records of the periods through and puts
+// the checkpoint of rec in the last cut records. With too few records cut
+// to carry it, nothing is cut this time.
+func (s *Station) teeCompactLocked(through uint64, rec *reconcile.State) error {
+	t := s.tee
+	if err := t.flush(); err != nil {
+		return err
+	}
+	all, err := t.all()
+	if err != nil {
+		return err
+	}
+	var cut []int
+	for i := range all {
+		if teeCollected(&all[i], through) {
+			cut = append(cut, i)
+		}
+	}
+	body, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	parts := (len(body) + teeCkptChunk - 1) / teeCkptChunk
+	if len(cut) < parts || len(cut) == 0 {
+		s.logLocked("collected", "the tee keeps periods through %d this time: %d records to cut, the checkpoint needs %d", through, len(cut), parts)
+		return nil
+	}
+	sum := sha256.Sum256(body)
+	head, err := canon.Marshal(teeCkptHead{BodyBytes: len(body), BodySHA256: hex.EncodeToString(sum[:]), ChannelID: s.ch.String(), Parts: parts, Through: through, Type: teeCkptType})
+	if err != nil {
+		return err
+	}
+	sig, err := keys.SignCheckpoint(s.cfg.Deriver, s.ch, head)
+	if err != nil {
+		return err
+	}
+	first := len(cut) - parts
+	for j, i := range cut {
+		all[i].Data, all[i].Kind = nil, teeGone
+		if j >= first {
+			p := j - first
+			end := min((p+1)*teeCkptChunk, len(body))
+			d, err := json.Marshal(teeCkptPart{Head: head, Sig: hex.EncodeToString(sig), Part: p, Data: body[p*teeCkptChunk : end]})
+			if err != nil {
+				return err
+			}
+			all[i].Kind, all[i].Data = teeCkpt, d
+		}
+	}
+	return t.rewrite(all)
+}
+
+// all is every flushed record.
+func (t *teeLog) all() ([]TeeRecord, error) {
+	if t.path == "" {
+		return append([]TeeRecord(nil), t.mem...), nil
+	}
+	out := make([]TeeRecord, 0, len(t.off))
+	for i := range t.off {
+		buf := make([]byte, t.recEnd(uint64(i))-t.off[i]-1)
+		if _, err := t.f.ReadAt(buf, t.off[i]); err != nil {
+			return nil, err
+		}
+		var r TeeRecord
+		if err := json.Unmarshal(buf, &r); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// rewrite replaces the flushed records with recs (the same numbers), by a
+// whole new file renamed into place.
+func (t *teeLog) rewrite(recs []TeeRecord) error {
+	if t.path == "" {
+		t.mem = recs
+		return nil
+	}
+	tmp := t.path + ".compact"
+	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	w := bufio.NewWriterSize(f, 1<<16)
+	offs := make([]int64, 0, len(recs))
+	var at int64
+	for _, r := range recs {
+		b, err := json.Marshal(r)
+		if err == nil {
+			offs = append(offs, at)
+			at += int64(len(b)) + 1
+			_, err = w.Write(append(b, '\n'))
+		}
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
+	}
+	if err := w.Flush(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, t.path); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(t.path)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	if t.f != nil {
+		_ = t.f.Close()
+	}
+	t.f, t.off, t.end = f, offs, at
+	return nil
 }

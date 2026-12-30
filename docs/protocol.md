@@ -807,14 +807,13 @@ message without `page` or `pages`, byte for byte as before.
   `"pages:<sha256>:<bytes>"`. A reference is checked against its hash when
   read. A summary of one message stays inline, as before.
 - What the side files keep: every summary the journal names (each
-  reconciled period's two, and each large reading's leaves) stays as long
-  as the state file, since a restart and the audit replay the journal from
-  the channel's start, and the evidence of every period is kept until
-  every period's dispute window has passed ([Disputes](#disputes)). This
-  evidence grows with the periods (up to about 67 MB a period at the
-  largest pages); bounding it needs a journal checkpoint. A side file the
-  state no longer names (an own summary rebuilt, a peer's summary replaced
-  or set aside) is removed once its period's dispute window has passed.
+  reconciled period's two, and each large reading's leaves). The evidence
+  collector ([Evidence retention](#evidence-retention-and-collection))
+  drops a period from the journal once it is past the floor plus the
+  operator's retention, and the side files nothing names any more are
+  removed. A side file the state no longer names for other reasons (an own
+  summary rebuilt, a peer's summary replaced or set aside) is removed once
+  its period's dispute window has passed.
 - A kept own summary sent again (a resend or an echo, each page re-sealed)
   is not written to the tee again. While reconciliation does not move, the
   unreconciled own summaries are sent again after 2 steps, then 4, doubling
@@ -1421,14 +1420,63 @@ the station's clock counts from when the station saw the tip move. Versions
 
 A dispute is evidence only: like a flag, it moves no payment and no gate.
 `enforcement.dispute_window_sec` bounds how long a period stays open to
-dispute and how long its evidence is kept, under every contract version.
+dispute, under every contract version. How long its evidence is kept is
+the operator's, above the specification's floor
+([Evidence retention](#evidence-retention-and-collection)).
 
 | Rule | In bflow |
 | --- | --- |
 | A period's window opens | when the first channel transaction mined after the period's end reaches `confirmation_depth`; when none is ever mined, at `expires_at`. bflow takes the first settlement on file that pays for the period or a later one, which was built after the period ended, from when the station saw it at depth by SPV: the payer records a settlement only then, and the payee, which records one at broadcast, marks it once it is at depth. A settlement broadcast and not yet at depth opens no window, so bflow never opens a window early. A payee state file written before this rule has no depth times: each settlement is checked again at the first step, and its window opens from then |
 | Disputing a period | a dispute is recorded until `dispute_window_sec` after its window opens; after that the period stands as settled and none is recorded |
-| What is kept | the contract, every agreement document it names, the signed `CONTRACT_ACCEPT`, both parties' signed `METER_SUMMARY` envelopes of every period, its own leaves and every settlement transaction. The state file holds the contract, the signed `CONTRACT_ACCEPT` and a journal that is never pruned: both signed summaries of every reconciled period, the station's own meter readings, and the settlements (the payer's with their Atomic BEEF). The agreement documents stay in `-terms-dir`, which the operator keeps |
-| For how long | until every period's window has passed. Dispute records stay on file until then (at most 1,024 while a window is open, then the last 16) |
+| What is kept | the contract, every agreement document it names, the signed `CONTRACT_ACCEPT`, both parties' signed `METER_SUMMARY` envelopes of every period not yet collected, its own leaves and every settlement transaction. The state file holds the contract, the signed `CONTRACT_ACCEPT`, the checkpoint reference and the journal since the checkpoint: both signed summaries of every reconciled period not collected, the station's own meter readings since the checkpoint, and the settlements (the payer's with their Atomic BEEF). The agreement documents stay in `-terms-dir`, which the operator keeps |
+| For how long | at least until the period is past the floor below, then as long as `-evidence-retain` says. Dispute records stay on file until every period's window has passed (at most 1,024 while a window is open, then the last 16) |
+
+### Evidence retention and collection
+
+The specification sets a floor: no evidence of a period is discarded
+until all of these hold. Above it, retention is the operator's.
+
+| Condition | In bflow |
+| --- | --- |
+| The dispute window has passed | as above |
+| The settling transaction is buried | the first settlement on file at depth that pays for the period or a later one; under `net-settle`, the mined net transaction of the first final period from it on. Checked by SPV against the station's own headers at `confirmation_depth` + `-reorg-margin` (default and least 6) + the retention's blocks, at every collection: a chain whose blocks are slow only delays it, whatever the clock says, and a reorganization that removed the transaction fails it until it is buried again |
+| Nothing depends on it | no re-anchor, refund, settlement or owed return on its way; no prepaid credit of a settlement at or before it still owed; no flag or dispute citing it while any period it cites is in its window (or it is the last reconciled); under `net-settle`, no try of it not final or watched for a late mine, no proof not yet judged, no open credit from it on, no credit return not yet announced. A paid half collects only what its payer half, which holds the ledger, found past the floor |
+| Recent periods | the last 4 reconciled periods are never collected: commitments re-issue them |
+
+`-evidence-retain` is `0` (collect at the floor, the default), a block
+count (`144b`: that much deeper burial), a duration (`720h`, `30d`: that
+long after the dispute window closed) or `forever` (nothing is
+collected). The collector runs every `-evidence-collect-every` (default
+1 h) and collects at most 256 periods a run, the longest run of periods
+from the last checkpoint that are past the floor plus the retention:
+
+1. It writes a checkpoint in `<state>.pages/`, named by the SHA-256 of
+   its bytes: a head (channel, role, the last period collected, the body's
+   SHA-256) signed by the station's identity key under the domain
+   `bflow-ckpt-v1`, and the body: the reconciler's state after the last
+   collected period, the meter's state now, each collected period's
+   reconciled hash, usage root and floor, and the net ledger's base and
+   credit counts.
+2. A payee rewrites its tee: each collected period's `METER_SUMMARY`
+   record becomes a `gone` record that keeps its number, and the last of
+   them carry `ckpt` records: the reconciler's state, signed by the payee
+   under the same domain, in parts of at most 4 MiB.
+3. It saves the state naming the checkpoint, without the journal's meter
+   entries and the collected periods' reconciliations, and without its own
+   summaries of those periods.
+4. It removes every file in `<state>.pages/` the saved state does not name.
+
+A crash before step 3 leaves the old state, which restores as before; the
+new checkpoint is a file nothing names, removed at the next restore or
+collection, as is anything a crash leaves after step 3. A restore checks
+the checkpoint's hash and signature, loads the reconciler and the meter
+from it and replays the rest of the journal. The audit verifies the
+checkpoint's signature under the role's key, reconciles the remaining
+periods again from their signed summaries starting from it, reports
+`collected_through`, and checks a settlement of a collected period
+against the checkpoint's usage root and floor (marked `collected`). An
+agent reading the tee takes the reconciler from the `ckpt` records when
+its summaries are gone.
 
 ## Custody and treasury
 
@@ -1509,7 +1557,7 @@ An agent that finds records missing reports `ErrTeeGap` and holds its gate
 | Chain | The test chain or `realchain.Chain`, polled each step. | The fabric-native ingress lane (the `Chain` seam). |
 | Actuation | Shown only by the simulation's stand-in for the listener: a throttled payer's next period arrives at the feed's token-bucket rate. | The listener admission input and the broker's suspend primitive. |
 | Meter | At most 65,536 keys per channel (64 pages of 1,024 leaves), never retired. No eBPF/XDP meter. | Folding excess keys into one leaf; retiring idle keys. |
-| Persistence | The journal grows with the channel (limit 256 MiB); rewriting it whole each step costs O(n^2) writes over a channel's life. | Compaction, replication and HA. |
+| Persistence | The journal is bounded by evidence collection for meter and reconcile entries; channel entries (commitments, legs) still grow with the channel (limit 256 MiB), and the file is rewritten whole each step. A meter keeps 64 periods of folded volume for late off marks, so its checkpoint grows for the first 64 periods. | Compacting channel entries, replication and HA. |
 | Net settlement | Runs on the test chain. | A real chain; replacing a neighbor's channel in place. |
 
 ## The simulation's invariants

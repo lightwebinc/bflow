@@ -89,8 +89,9 @@ var ErrRetry = errors.New("station: restore needs the chain; retry later")
 // settlement records) is plain data in the snapshot. The whole file is
 // rewritten atomically (temporary file, fsync, rename) after every step and
 // every handled message; an accepted commitment is answered only once the
-// file holding it is written. Compaction, replication and HA are the
-// operations seam; the journal grows with the channel.
+// file holding it is written. The evidence collector (collect.go) bounds
+// the journal: it folds what the collected periods built into a signed
+// checkpoint and drops them. Replication and HA are the operations seam.
 
 // op is one journalled core call.
 type op struct {
@@ -694,7 +695,14 @@ type snapshot struct {
 	// SumOrphans: paged summaries (side files, by hash) that Own or Peer
 	// named and no longer name, with their period: removed once nothing
 	// names them and the period's dispute window has passed (pruneSums).
-	SumOrphans     map[string]uint64   `json:"sum_orphans,omitempty"`
+	SumOrphans map[string]uint64 `json:"sum_orphans,omitempty"`
+	// Ckpt names the journal checkpoint (collect.go): the periods through
+	// Ckpt.Through are collected, and the journal holds nothing of them.
+	Ckpt *ckptRef `json:"ckpt,omitempty"`
+	// NetSettled: a net-settle payer half, the mined net transaction of
+	// each final period not yet collected (the transaction that settled
+	// it, for the floor's burial check).
+	NetSettled     map[uint64]string   `json:"net_settled,omitempty"`
 	Spend          enforce.Spend       `json:"spend"`
 	Legs           map[uint32]*legInfo `json:"legs"`
 	Signed         map[uint32]uint64   `json:"signed"`                    // payer: recent seq -> cumulative signed
