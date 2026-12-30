@@ -28,6 +28,10 @@
 // chain the lab faucet, on a real chain the BRC-100 wallet named by -wallet
 // (optional; without it such a return waits, logged, and the audit reports
 // the credit still owed).
+//
+// With -subject-owners the payee refuses a proposal that names a subject its
+// payer does not own (subject_not_owned), as the operator's owners document
+// lists them; SIGHUP reloads it.
 package main
 
 import (
@@ -38,6 +42,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lightwebinc/bcommon/sigbackend"
@@ -79,6 +84,8 @@ func run(args []string) int {
 	fs.StringVar(&real.WalletURL, "wallet", "", "with -header-source, optional: the BRC-100 wallet that funds an owed credit return the channel's tokens do not cover, json+http://127.0.0.1:3321 or http://127.0.0.1:PORT (this host only)")
 	fs.Uint64Var(&real.WalletBudget, "wallet-budget", 0, "with -wallet: the most satoshis each channel may take from the wallet for owed credit returns, counted in its state file across restarts (required with -wallet)")
 	fs.StringVar(&real.WalletClearHold, "wallet-clear-hold", "", "with -wallet and -state-dir: the key id of a wallet hold to drop, as the wallet_held log line names it; cleared in the one channel whose state file holds it. The hold was left by a payment the wallet may have made and this payee does not hold; look into that payment first. Refused when no channel's state file holds it. What was asked so far stays counted against the budget")
+	ownersSrc := fs.String("subject-owners", "", "the subject owners document: a file, or an https URL (token, CA and client certificate from BFLOW_OWNERS_TOKEN, BFLOW_OWNERS_CA, BFLOW_OWNERS_CERT, BFLOW_OWNERS_KEY). A proposal naming a subject not listed for its payer is refused (subject_not_owned). Reloaded on SIGHUP; a file also when it changes, a URL every -subject-owners-refresh. Empty: first come, first held")
+	ownersRefresh := fs.Duration("subject-owners-refresh", station.DefaultOwnersRefresh, "with an https -subject-owners: how often it is fetched again")
 	_ = fs.Parse(args)
 	settleDelaySet := flagSet(fs, "settle-delay")
 
@@ -118,6 +125,24 @@ func run(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	var owners *station.Owners
+	if *ownersSrc != "" {
+		if *ownersRefresh <= 0 {
+			fmt.Fprintf(os.Stderr, "bflow-payee: -subject-owners-refresh %s is not positive\n", *ownersRefresh)
+			return 2
+		}
+		if owners, err = station.OpenOwners(ctx, *ownersSrc); err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+			return 2
+		}
+		owners.Note = func(format string, a ...any) { fmt.Fprintf(os.Stderr, "bflow-payee: "+format+"\n", a...) }
+		fmt.Fprintf(os.Stderr, "bflow-payee: subject owners from %s\n", *ownersSrc)
+		// Notify before the first proposal: an unhandled SIGHUP ends the process.
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		defer signal.Stop(hup)
+		go reloadOwners(ctx, owners, hup, *ownersRefresh)
+	}
 	var chain station.Chain
 	var labWallet station.Wallet
 	var newWallet func() station.Wallet
@@ -163,11 +188,15 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payee: -wallet-clear-hold names a hold in a channel's state file: it needs -wallet and -state-dir")
 		return 2
 	}
+	pol := station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, SettleDelayCapped: !settleDelaySet, MeterLagPeriods: lag}
+	if owners != nil {
+		pol.SubjectAllowed = owners.Allowed
+	}
 	cfg := station.Config{
 		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board, Session: *session, Wallet: labWallet, NewWallet: newWallet,
 		ClearWalletHold: real.WalletClearHold,
 		Escalator:       &enforce.RecordEscalator{Path: *escalations},
-		Policy:          station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, SettleDelayCapped: !settleDelaySet, MeterLagPeriods: lag},
+		Policy:          pol,
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
 		},
@@ -236,6 +265,26 @@ func run(args []string) int {
 				fmt.Fprintln(os.Stderr, "bflow-payee: feed file:", err)
 			}
 		}
+	}
+}
+
+// reloadOwners reloads the subject owners on SIGHUP, and a URL source every
+// refresh. A failed reload keeps the last good table (Owners.Reload logs it).
+func reloadOwners(ctx context.Context, o *station.Owners, hup <-chan os.Signal, refresh time.Duration) {
+	var tick <-chan time.Time
+	if o.Remote() {
+		t := time.NewTicker(refresh)
+		defer t.Stop()
+		tick = t.C
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hup:
+		case <-tick:
+		}
+		_ = o.Reload(ctx)
 	}
 }
 

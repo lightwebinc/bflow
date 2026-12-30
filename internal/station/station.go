@@ -136,9 +136,12 @@ type Policy struct {
 	AcceptCounter func(proposal, counter *contract.Contract) bool
 	// SubjectAllowed decides, on a payee server, whether a proposal may name
 	// subject (the subject ownership seam: the broker's record of which
-	// identity may pay for which consumer, publisher or link). Nil: a gateway-v1
-	// subject must be the payer's identity key; other subjects are refused
-	// only while another payer's open channel holds them.
+	// identity may pay for which consumer, publisher or link; Owners.Allowed
+	// reads it from a file or service). False refuses the proposal as
+	// subject_not_owned. Nil: a gateway-v1 subject must be the payer's
+	// identity key; other subjects are refused only while another payer's
+	// open channel holds them. Either way a subject another payer's open
+	// channel holds is refused (subject_held).
 	SubjectAllowed func(c *contract.Contract, subject string) bool
 
 	// Both.

@@ -433,6 +433,14 @@ carries the payee's close key, so the agent verifies a close with public
 keys only. It checks every record against the two identity keys, so the tee
 needs no trust.
 
+The tee can be on the agent's host or on another. On the same host the
+agent reads it over plain HTTP on loopback. Off the host (the payee off the
+edge in channel mode) it reads it over HTTPS: TLS 1.3, the server verified
+against a CA, the agent authenticated by a client certificate, a bearer
+token, or both. The payee's listener stays on loopback behind a TLS reverse
+proxy. Signatures carry the integrity; TLS carries access control and
+confidentiality ([configuration.md](configuration.md#the-payees-tee-over-https)).
+
 The payee derives each key window (1024 keys by default) outside the
 channel's lock: when it acknowledges a leg, and again after each push. So
 deriving keys never holds up the gate.

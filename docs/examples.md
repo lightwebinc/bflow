@@ -234,7 +234,8 @@ cat state/funded.json state/agent-funded.json
 ```
 
 The tee the agent follows is plain HTTP too. The payer or the payee signs
-every record in it:
+every record in it. An agent on another host reads it over HTTPS instead
+([configuration.md](configuration.md#the-payees-tee-over-https)):
 
 ```sh
 curl -s "http://127.0.0.1:9601/v1/tee?channel=$CHANNEL&since=0" | head -c 400

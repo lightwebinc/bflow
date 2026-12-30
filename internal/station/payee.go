@@ -621,8 +621,8 @@ func (sv *Server) admit(conn *lane.Conn, c *contract.Contract) string {
 	case perConn >= sv.lim.MaxAcceptsPerConn:
 		return "too_many_contracts_on_connection"
 	}
-	if !sv.subjectAllowed(c) {
-		return "subject_not_payer"
+	if reason := sv.subjectAllowed(c); reason != "" {
+		return reason
 	}
 	sts := sv.Stations()
 	if len(sts) >= sv.lim.MaxChannels {
@@ -666,24 +666,26 @@ func (sv *Server) admit(conn *lane.Conn, c *contract.Contract) string {
 	return ""
 }
 
-// subjectAllowed is subject ownership at proposal time. Policy.SubjectAllowed
-// decides when set (the broker record seam); by default a gateway-v1 subject, a
-// publisher key, must be the payer's own identity key (a network paying on a
-// publisher's behalf needs that seam), and other schemas' subjects are first
-// come, first held (subjectHeld).
-func (sv *Server) subjectAllowed(c *contract.Contract) bool {
+// subjectAllowed is subject ownership at proposal time, returning a
+// CONTRACT_REJECT reason or "". Policy.SubjectAllowed decides when set (the
+// broker record seam, such as bflow-payee -subject-owners): a subject it
+// refuses is subject_not_owned. By default a gateway-v1 subject, a publisher
+// key, must be the payer's own identity key (subject_not_payer; a network
+// paying on a publisher's behalf needs that seam), and other schemas'
+// subjects are first come, first held (subject_held).
+func (sv *Server) subjectAllowed(c *contract.Contract) string {
 	for _, s := range c.Arrangement.Subjects {
 		if f := sv.cfg.Policy.SubjectAllowed; f != nil {
 			if !f(c, s) {
-				return false
+				return RefuseSubjectNotOwned
 			}
 			continue
 		}
 		if c.Arrangement.LeafSchema == contract.SchemaBgwV1 && s != c.Parties.Payer.IdentityKey {
-			return false
+			return "subject_not_payer"
 		}
 	}
-	return true
+	return ""
 }
 
 func mustHash(c *contract.Contract) [32]byte {
