@@ -288,3 +288,39 @@ func Feed(ctx context.Context, a meter.Adapter, ingest func(meter.Reading) error
 	}
 	return n, err
 }
+
+// PayeeTeeClient builds the agent's client for the payee's tee at addr (a
+// loopback host:port or http URL, or an https URL) from getenv:
+// BFLOW_PAYEE_TEE_TOKEN is a bearer token; BFLOW_PAYEE_TEE_CA verifies an
+// https tee (required for https); BFLOW_PAYEE_TEE_CERT and
+// BFLOW_PAYEE_TEE_KEY, together, are the client certificate (mutual TLS).
+// An https tee needs the certificate or the token or both.
+func PayeeTeeClient(addr string, getenv func(string) string) (*TeeClient, error) {
+	cert, key, ca := getenv("BFLOW_PAYEE_TEE_CERT"), getenv("BFLOW_PAYEE_TEE_KEY"), getenv("BFLOW_PAYEE_TEE_CA")
+	cfg := TeeClientConfig{Addr: addr, Token: getenv("BFLOW_PAYEE_TEE_TOKEN")}
+	if (cert == "") != (key == "") {
+		return nil, fmt.Errorf("%w: BFLOW_PAYEE_TEE_CERT and BFLOW_PAYEE_TEE_KEY go together", ErrTeeAddr)
+	}
+	if cert != "" && ca == "" {
+		return nil, fmt.Errorf("%w: BFLOW_PAYEE_TEE_CERT needs BFLOW_PAYEE_TEE_CA", ErrTeeAddr)
+	}
+	if ca != "" {
+		pem, err := readSmall(ca, 1<<20)
+		if err != nil {
+			return nil, err
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("%w: no certificate in BFLOW_PAYEE_TEE_CA", ErrTeeAddr)
+		}
+		cfg.TLS = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}
+		if cert != "" {
+			pair, err := tls.LoadX509KeyPair(cert, key)
+			if err != nil {
+				return nil, err
+			}
+			cfg.TLS.Certificates = []tls.Certificate{pair}
+		}
+	}
+	return NewTeeClientConfig(cfg)
+}

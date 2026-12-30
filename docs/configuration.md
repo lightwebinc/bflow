@@ -56,6 +56,9 @@ Two rules apply to every command:
   on other hosts:
   - a `usage-tee` URL over `https` ([Meter specs](#meter-specs)); plain
     `http` stays loopback only;
+  - the payee's tee read by `bflow-agent -tee` over `https`
+    ([The payee's tee over https](#the-payees-tee-over-https)); plain
+    `http` stays loopback only;
   - a real chain's broadcaster, chain view, and a header source whose
     headers are checked ([A real chain](#a-real-chain)).
 - **Exit codes.** `2`: a flag or input refused before the command runs.
@@ -337,7 +340,7 @@ The verify-only edge agent. No flag loads a private key.
 | `-channel` | none, **required** | a channel id, 64 hex; repeat once per channel, at most 256 |
 | `-meter` | none, **required** | the agent's own meter ([Meter specs](#meter-specs)) |
 | `-follow-timeout` | `5s` | time limit on one channel's tee read and meter poll per tick |
-| `-tee` | `127.0.0.1:9601` | the payee's `-http` address |
+| `-tee` | `127.0.0.1:9601` | the payee's tee: its `-http` address on loopback, or an `https` URL ([The payee's tee over https](#the-payees-tee-over-https)) |
 | `-http` | `127.0.0.1:9602` | the agent's own feed, `GET /v1/funded` |
 | `-feed-file` | none | also write the feed to this file every tick |
 | `-stale-after` | one contract period | tee silence before the gate holds |
@@ -371,6 +374,69 @@ feed answers 503 until every channel has done one of these:
 - been found unknown to the tee (404). It is asked again every tick.
 - been found missing records (`ErrTeeGap`). This is a fault on the payee's
   host, and the channel's gate holds.
+
+### The payee's tee over https
+
+In channel mode the payee often runs off the edge host. The agent then
+reads its tee over `https`. The payer or the payee signs every tee record,
+and the agent checks each one, so the transport adds no integrity. `https`
+adds access control and confidentiality.
+
+| `-tee` | Transport |
+| --- | --- |
+| `127.0.0.1:9601` or `http://127.0.0.1:9601` | plain `http`, loopback IP literal only (the default) |
+| `https://tee.example.com:8443` | TLS 1.3 to any host; an optional path prefix is kept (`https://host/edge` reads `/edge/v1/tee`) |
+
+| Variable | Use |
+| --- | --- |
+| `BFLOW_PAYEE_TEE_CA` | CA file that verifies the tee's server certificate; required for `https` |
+| `BFLOW_PAYEE_TEE_CERT`, `BFLOW_PAYEE_TEE_KEY` | the agent's client certificate and its key (mutual TLS); set both or neither |
+| `BFLOW_PAYEE_TEE_TOKEN` | sent as a bearer token on every read |
+
+- An `https` tee needs the client certificate, the token, or both.
+- The agent refuses at start: plain `http` to a host off loopback, `https`
+  with no CA, a certificate without its key, TLS variables with a plain
+  `http` tee, and a URL with credentials or a query.
+- A server below TLS 1.3, or one the CA does not verify, fails every read.
+  The gate then holds as for any tee it cannot read.
+- Keys and tokens come only from the environment, never from flags.
+- Reads keep the loopback limits: 10 s per read, a bounded response, no
+  redirects.
+
+The payee's `-http` listener stays on loopback. Put a TLS reverse proxy in
+front of it on the payee's host, and expose only `GET /v1/tee`. An NGINX
+example with mutual TLS and an optional token:
+
+```nginx
+server {
+    listen 8443 ssl;
+    server_name tee.example.com;
+    ssl_protocols TLSv1.3;
+    ssl_certificate        /etc/nginx/tee/server.pem;
+    ssl_certificate_key    /etc/nginx/tee/server.key;
+    ssl_client_certificate /etc/nginx/tee/agents-ca.pem;
+    ssl_verify_client      on;
+
+    location = /v1/tee {
+        limit_except GET { deny all; }
+        # Optional: also require the agent's BFLOW_PAYEE_TEE_TOKEN.
+        if ($http_authorization != "Bearer example-token") { return 401; }
+        proxy_pass http://127.0.0.1:9601;
+    }
+    location / { return 404; }
+}
+```
+
+The agent on the edge host:
+
+```sh
+export BFLOW_PAYEE_TEE_CA=/etc/bflow/tee-ca.pem
+export BFLOW_PAYEE_TEE_CERT=/etc/bflow/agent.pem
+export BFLOW_PAYEE_TEE_KEY=/etc/bflow/agent.key
+export BFLOW_PAYEE_TEE_TOKEN=example-token
+bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" \
+    -tee https://tee.example.com:8443 -meter usagerecord:records.jsonl
+```
 
 ## bflow-claim
 

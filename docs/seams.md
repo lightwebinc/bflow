@@ -218,6 +218,11 @@ every record from the two identity keys. The tee keeps every record from
 the first, with the payee's chain tip at each. `first` and `last` let a
 reader detect missing records (`station.Agent` reports `ErrTeeGap`).
 
+The payee serves the tee on loopback only. An agent on another host reads
+it through a TLS reverse proxy over HTTPS with mutual TLS or a bearer token
+(`station.PayeeTeeClient`,
+[configuration.md](configuration.md#the-payees-tee-over-https)).
+
 ### A real chain
 
 `internal/realchain` connects the chain interface to a real chain. A daemon
