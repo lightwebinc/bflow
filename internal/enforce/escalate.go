@@ -26,9 +26,9 @@ type Evidence struct {
 
 // Escalator is the durable path: notify, suspend through the broker's
 // reversible suspend primitive, and ultimately close. It returns the action
-// the gate applies while the channel is delinquent. The PoC implementation is
-// RecordEscalator; the broker, the notifier and channel close are the
-// commercial seam.
+// the gate applies while the channel is delinquent. bflow's implementation is
+// RecordEscalator; the broker, the notifier and channel close are extension
+// points.
 type Escalator interface {
 	Escalate(ev Evidence) (Action, error)
 }
@@ -45,7 +45,7 @@ func DelinquencyActionFor(delinquencyAction, lapseAction string) Action {
 }
 
 // RecordEscalator appends each escalation as one canonical JSON line to a
-// file (the PoC's "escalation record with the evidence") and applies
+// file (bflow's "escalation record with the evidence") and applies
 // DelinquencyActionFor. With no Path it only keeps the records in memory.
 type RecordEscalator struct {
 	Path string

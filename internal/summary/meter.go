@@ -13,8 +13,8 @@ import (
 	"github.com/lightwebinc/bflow/internal/leaf"
 )
 
-// MaxMeterLeaves bounds the leaves in one METER_SUMMARY (a PoC
-// bound, not frozen, so a full message fits the lane's 1 MiB frame with room
+// MaxMeterLeaves bounds the leaves in one METER_SUMMARY (a bound,
+// not frozen, so a full message fits the lane's 1 MiB frame with room
 // for the envelope). The largest leaf of the three schemas encodes in under
 // 700 bytes inside a summary (measured: flow5-v1 with a 128-character link
 // and full counters is 637), so MaxMeterLeaves of them stay under

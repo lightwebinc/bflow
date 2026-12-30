@@ -3,7 +3,7 @@ Copyright 2026 Lightweb Inc. (https://lightweb.net)
 
 =========================================================================
 
-This software is a proof of concept of pay-per-flow: bilateral payment
+This software implements Pay-Per-Flow: bilateral payment
 channels between a payer and a payee that each meter a service, reconcile
 their cumulative usage, and settle the agreed amount with signed
 commitments and an on-chain settlement whose payment output commits to an

@@ -28,7 +28,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// Labeled examples for the router run (not commercial terms).
+// Example values for the router run (not commercial terms).
 const (
 	bgwTopic       = "tm_bgw_lab"
 	bgwPeriod      = 2 * time.Second
@@ -226,11 +226,11 @@ func TestBgatewayChannelSeam(t *testing.T) { runBgwSeam(t, true) }
 // once the payer withholds commitments (lapse), dropped (stopped) once the
 // lapse lasts max_unsettled_periods (delinquent: the example contract's
 // delinquency action "suspend"), and forwarded again once the payer
-// resumes. The channel runs on the synthetic lab chain in this process;
+// resumes. The channel runs on the local test chain in this process;
 // the home's sheet is a real test-chain sheet, taken by the router under
 // -trust-any-root.
 //
-// PoC simplification: the payer meters by the same router tap (in
+// Simplification: the payer meters by the same router tap (in
 // production it is the publisher gateway's own count);
 // the run is two-sided in protocol, one-sided in measurement.
 func runBgwSeam(t *testing.T, byChannel bool) {
@@ -366,7 +366,7 @@ func runBgwSeam(t *testing.T, byChannel bool) {
 	waitFor(t, 30*time.Second, "the agent's feed to list the publisher funded", func() bool { return state() == enforce.ActionFunded })
 
 	// The publisher sends continuously from its home, as delivery records
-	// straight to the router (bgw-pub -deliver: no plane, lab only).
+	// straight to the router (bgw-pub -deliver: no plane, tests only).
 	start(t, ctx, "bgw-pub", pubBin, "-chain-home", home, "-addr", listen, "-deliver", "-topic", bgwTopic,
 		"-rate", strconv.Itoa(bgwRatePps), "-packet-size", strconv.Itoa(bgwPacketSize), "-batch-packets", strconv.Itoa(bgwBatch),
 		"-batch-wait", "100ms", "-count", "0", "-log", filepath.Join(dir, "send.log"))

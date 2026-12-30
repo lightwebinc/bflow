@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Replay defaults (PoC parameters, not frozen).
+// Replay defaults (not frozen).
 const (
 	// DefaultNonceWindow is the nonces remembered per (channel, sender).
 	DefaultNonceWindow = 1024

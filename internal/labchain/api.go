@@ -260,7 +260,7 @@ func (cl *Client) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error
 }
 
 // Mine mines n blocks and returns the new height. Coinbase: only on the
-// synthetic lab chain (development and tests).
+// local test chain (development and tests).
 func (cl *Client) Mine(ctx context.Context, n int) (uint32, error) {
 	var r struct {
 		Height uint32 `json:"height"`

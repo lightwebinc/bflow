@@ -132,7 +132,7 @@ func TestAcceptRefundWindow(t *testing.T) {
 	l := newLab(t, 1)
 	l.open(12)
 	lock := l.payerLegCopy(1).RefundLockTime
-	// PoC defaults: SafetyBlocks 1, so accepted while tip + 2 < lock.
+	// Defaults: SafetyBlocks 1, so accepted while tip + 2 < lock.
 	if h := l.chain.Height(); h+3 < lock {
 		_ = l.chain.MineEmpty(int(lock - 3 - h))
 	}

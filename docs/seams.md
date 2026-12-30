@@ -1,50 +1,97 @@
-# bflow seams
+# Extension points
 
-bflow is a proof of concept of Pay-Per-Flow: it proves the mechanism end
-to end on its synthetic lab chain over loopback, runs the same channel on a
-real chain through the chain seam, and leaves room for commercial
-implementations to compete on everything else. This page lists two kinds of
-seam: the commercial ones bflow names and does not build, and the
-integration seams through which other projects use it, which are built.
+bflow runs Pay-Per-Flow end to end, on a local test chain or a real chain.
+Some parts of a deployment are the operator's business, and bflow leaves
+them open behind interfaces. Other projects plug into bflow through
+interfaces it builds and documents. This page lists both.
 
-Every value in the PoC that a commercial implementation would choose (rates,
-deposits, fees, caps, throttle rates, windows) is a labeled example.
+Rates, deposits, fees, caps, throttle rates and windows in bflow are example
+defaults. An operator sets its own.
 
-## Commercial seams (named, not built)
+![Meters feed bflow; bflow serves the funded-state feed and the tee and settles on chain; an operator adds custody, pricing, admission, enforcement and operations](figures/integration.svg)
 
-| Seam | PoC stand-in | Interface left | What a commercial implementation adds |
+## What an operator adds
+
+| Area | bflow default | Interface | Operator adds |
 | --- | --- | --- | --- |
-| Treasury custody | `keys.LocalDeriver` from a key file or a lab key label; the payee daemon holds the payee key itself; `bflow-claim` claims one channel's open leg with that key from the payee's state file | `keys.Deriver` (derive and sign by key id), `lane.Signer` (sign a lane envelope; a claim service's sign API fits it), `Station.Claim` | a key hierarchy with hot caps, a claim service that signs for edges that hold no key, claims batched across channels, sweeps, governance through the operator's own BRC-100 wallets, authentication of edges to the signer |
-| Consumer wallet | `bflow-payer` with a lab key and the lab faucet; on a real chain, a key file and `realchain.Wallet`, which has the consumer's BRC-100 wallet pay each leg's coin to a key of the payer's own derivation, within a budget ([A real chain](#a-real-chain)) | `keys.Deriver`, `station.Wallet` | an SDK, a daemon or a BSV Browser app driving the consumer's own BRC-100 wallet for the keys too (`createSignature` over a digest fits `Deriver.SignDigest`), so that no identity key sits in a file; funding change, settlement change and refunds paid back to the wallet (today they stay at the payer's derived keys) |
-| Benford value shaping | fixed example deposit per leg; jitter on trigger thresholds only | `station.Policy` (DepositSat, fees), `station.Wallet`, `settle.Trigger` | deposit sizing, change splits and timing drawn from the treasury's shaping sampler so the operator's on-chain footprint is unremarkable |
-| Rating and invoicing | a local `bflow-rates-v1` schedule file pinned by hash | `summary.Schedule`, the contract's `rate_schedule_ref`, `station.Settlement` records (leg, seq, txid, cumulative, output 0, period, summary hash) | the catalog's resolved plan as the pinned snapshot, settlement posting against invoice periods, prepaid deposits and credit as unearned revenue, drift monitors between rated and committed volume |
-| Pricing and terms acceptance | example rates, deposit, fees, `prepay_cap_sat`, throttle rates; a payee accepts any valid contract pinning a schedule it holds unless its policy says otherwise; a payer takes a counter-proposal only when its pricing, segments and enforcement equal its own proposal (never one that changes the channel, the parties or the arrangement) unless its operator lists the schedules it agrees to (`AcceptScheduleCounter`, `bflow-payer -accept-counter-schedule`) | contract fields; `station.Policy` (`AcceptContract`, `AcceptCounter`); `enforce.Throttle` | per-tier rates and credit windows, whether `unattributed` volume is priced, minimums, `min_deposit`, `max_channels`, fee policy, which proposals to accept or counter, and which counters a payer takes |
-| Subject ownership | first come, first held: a payee refuses a proposal naming a subject another payer's open channel holds; a gateway-v1 subject must be the payer's own key; across payers the feed merges a subject most restrictive | `station.Policy.SubjectAllowed` | the broker's record of which identity may pay for which consumer id, publisher key or link, including a network paying on a publisher's behalf |
-| Admission control | per-server bounds on stations and unfunded contracts (per server, per payer, per connection) and expiry of contracts never funded (`station.Limits`, labeled values); an unfunded contract never reaches the feed or the durable path | `station.Limits`, `station.Policy.AcceptContract` | identity certificates or a proof of funds before a contract is accepted, rate limits by network origin, reputation |
-| Incentivization | none | the headroom and deposit policies (`Policy.HeadroomPeriods`, `DepositSat`), contract segments | discounts for prepayment depth, loyalty or volume segments, promotional free-egress states (an empty billed set), whatever the business designs |
-| Durable enforcement | `enforce.RecordEscalator` writes an evidence record and maps `delinquency_action` to an action | `enforce.Escalator` | notify through the operator notifier, suspend through the broker's reversible suspend primitive, close and revoke |
-| Dispute workflow | `reconcile.Dispute` records (both signed summaries, both usage roots, Merkle proofs of the most divergent leaves) kept by each station | `Station.Disputes()` | operator review, credit segments, escalation to close |
-| Operations | one process per role, a JSON state file rewritten atomically (an accepted commitment is answered only once written; a failing save holds the gate), the journal replayed on restart against the chain answers recorded with it; a channel that does not restore is kept on disk, held on its snapshot and retried (`Server.Failed`, `Server.Sweep`) | `station.Config.StatePath`; the station's journal and snapshot | HA and replicated channel state, journal compaction (the file is rewritten whole per step, so a busy channel costs O(n^2) writes toward its 256 MiB bound), metrics and alerts (gate states, time in lapse, refusals by reason, under-capped channels, failed restores, failing saves), DR drills, and bounding the payee's tee log, which keeps every record of a channel so a verify-only agent can always read it from the start |
-| Scale | one agent per channel; a payee server or a `station.Host` holds many channels in one process, each with its own lock, state file and gate | the funded-state feed, the tee, leg descriptors and key windows | operator-wide funded evaluation across edges, claim batching, channels sharded by id |
-| BRC-103/104 sessions | BRC-103 mutual authentication on the loopback lane by default (go-sdk `auth.Peer` over the lane's frames): the payer dials the contract's payee key and refuses any other, every identity key passes the strict gate, an envelope must come from the session's peer, and BRC-103 message nonces replace the envelope nonce window; the signed envelopes, `lane_seq` and freshness stay. Certificates are carried (answered when asked, kept when presented), never required. The plain lane stays as `-session plain` | `lane.Session`, `lane.Auth` (`Allow`, `Certificates`), `station.Config.Session`, `station.SessionWalleter` | which certificate types inter-domain peers require, a dialer allow list on the payee, a session wallet from a BRC-100 wallet or treasury signer instead of an in-process key, and links off the host |
-| Broadcast and receipts | built for a broadcaster with the ARC interface (BSV Broadcaster, formerly Arcade), a chain view and a header source such as the header daemon `bheaderd` (`realchain.Chain`, [A real chain](#a-real-chain)); the lab chain's loopback API, with mining on demand and BUMPs it mints, stays the default | `station.Chain` (`Submit`, `AtomicBEEF`, header source), `settle.Broadcaster` | mined-status callbacks in place of asking every step, the operator's fabric-native transaction ingress lane, the BRC-135 header lane as the SPV header source, and a payee that notices and replaces a settlement the network later drops |
-| Net-settle discipline | built for sovereign links on the lab chain (contract v4 `discipline: net-settle`, [protocol.md](protocol.md#net-settlement-sovereign)): one net transaction per period from the net payer's wallet to a fresh key of the net payee; a change below `minimum_settlement_sat` carried forward; the payee counts a period paid only on a Merkle proof that checks against its own headers, and its deadlines are in blocks of those headers; replacements spend the same coin, so at most one version mines; a close notice brings both stations to the same final period; the half-channels hold no deposit. `bflow-station` runs a `station.Host` from a JSON host file: every neighbor's channels, the funded-state feed, escalation records, and `bflow-station close` for one neighbor's link. `bflow-payer` and `bflow-payee` refuse a net-settle contract | `station.Sovereign` (`Step`, `Close`), `settle.BuildNetTx`, `settle.CheckNetTx`, `settle.NetPeriod`; `station.Host` (`Host.Run`, `Host.CloseNeighbor`) | net settlement on a real chain; replacing a neighbor's channel in place (today a station closes, waits until the old ledger is final, then starts the new channel); a deposit both ways as security; a durable escalation path that does more than the gate's lapse for an unpaid net |
+| Treasury custody | the payee daemon holds its key from a file; `bflow-claim` claims one channel | `keys.Deriver`, `lane.Signer`, `Station.Claim` | a key hierarchy and claim service |
+| Consumer wallet | a key file and a BRC-100 wallet that pays each leg ([A real chain](#a-real-chain)) | `keys.Deriver`, `station.Wallet` | an app that keeps keys in the consumer's own wallet |
+| Value shaping | a fixed deposit per leg; jitter on triggers only | `station.Policy`, `station.Wallet`, `settle.Trigger` | deposit sizes, change splits and timing drawn from a shaping sampler |
+| Rating and invoicing | a local `bflow-rates-v1` schedule pinned by hash | `summary.Schedule`, `rate_schedule_ref`, `station.Settlement` | catalog plans, invoicing, revenue accounting |
+| Pricing and terms | example rates; a payee accepts any valid contract with a known schedule | contract fields, `station.Policy`, `enforce.Throttle` | tiers, minimums, accept and counter rules |
+| Subject ownership | first come, first held | `station.Policy.SubjectAllowed` | a record of who may pay for which subject |
+| Admission | per-server limits and expiry (`station.Limits`) | `station.Limits`, `Policy.AcceptContract` | certificates, proof of funds, rate limits, reputation |
+| Incentives | none | `Policy.HeadroomPeriods`, `DepositSat`, contract segments | discounts, loyalty, promotions (free egress is an empty billed set) |
+| Durable enforcement | `enforce.RecordEscalator` writes evidence records | `enforce.Escalator` | notify, suspend, close and revoke |
+| Disputes | each station keeps `reconcile.Dispute` records | `Station.Disputes()` | review, credits, escalation to close |
+| Operations | one process per role and a JSON state file | `station.Config.StatePath`, the journal and snapshot | HA, compaction, metrics, alerts, DR |
+| Scale | one agent per channel; many channels per payee server or `station.Host` | the feed, the tee, descriptors, key windows | operator-wide evaluation, claim batching, sharding |
+| BRC-103/104 sessions | mutual authentication on the loopback lane | `lane.Session`, `lane.Auth`, `station.Config.Session`, `station.SessionWalleter` | certificate policy, allow lists, links off the host |
+| Broadcast and receipts | an ARC-interface broadcaster, a chain view and a header source ([A real chain](#a-real-chain)) | `station.Chain`, `settle.Broadcaster` | mined-status callbacks, a native ingress lane, the BRC-135 header lane |
+| Net-settle | built for sovereign links on the test chain | `station.Sovereign`, `settle.BuildNetTx`, `settle.CheckNetTx`, `station.Host` | net settlement on a real chain |
 
-## Integration seams (built)
+Details by area:
+
+- **Treasury custody.** Keys come from a key file or a `-lab-key` label
+  (`keys.LocalDeriver`). A claim service's sign API fits `lane.Signer`. An
+  operator adds hot caps, a claim service that signs for edges without keys,
+  claims batched across channels, sweeps, governance through its own BRC-100
+  wallets, and authentication of edges to the signer.
+- **Consumer wallet.** On the test chain the payer uses a `-lab-key` label
+  and the faucet. A BRC-100 wallet's `createSignature` over a digest fits
+  `Deriver.SignDigest`, so no identity key need sit in a file. Today change,
+  settlement change and refunds stay at the payer's derived keys, not in the
+  wallet.
+- **Rating and invoicing.** `station.Settlement` records leg, seq, txid,
+  cumulative, output 0, period and summary hash, ready to post against
+  invoice periods.
+- **Pricing and terms.** A payer takes a counter-proposal only when its
+  pricing, segments and enforcement equal its own proposal, unless its
+  operator lists the schedules it agrees to (`AcceptScheduleCounter`,
+  `-accept-counter-schedule`). Open choices include pricing of
+  `unattributed` volume, `min_deposit`, `max_channels` and fee policy.
+- **Subject ownership.** A payee refuses a subject that another payer's open
+  channel holds. A `gateway-v1` subject must be the payer's own key. The feed
+  merges a subject across payers at its most restrictive. An operator's
+  record can let a network pay on a publisher's behalf.
+- **Admission.** An unfunded contract never reaches the feed or the durable
+  enforcement path.
+- **Operations.** A channel that does not restore is held at its snapshot
+  and retried (`Server.Failed`, `Server.Sweep`). The state file is
+  rewritten whole each step, so a busy channel costs O(n^2) writes up to its
+  256 MiB limit. The payee's tee keeps every record of a channel and needs
+  a size policy. Useful alerts: gate states, time in lapse, refusals by
+  reason, under-capped channels, failed restores, failing saves.
+- **Sessions.** Certificates are carried when asked or presented, never
+  required. An operator can add a session wallet from a BRC-100 wallet or
+  treasury signer instead of an in-process key.
+- **Broadcast.** Any broadcaster with the ARC interface works, such as BSV
+  Broadcaster (formerly Arcade). The header source can be the header daemon
+  `bheaderd`. The test chain's API, with on-demand mining and its own BUMPs,
+  stays the default. An operator can add a payee that notices and replaces a
+  settlement the network later drops.
+- **Net-settle.** `bflow-station` runs a `station.Host` from a JSON host
+  file ([architecture.md](architecture.md#a-station-with-many-channels)).
+  Not built: net settlement on a real chain, replacing a neighbor's channel
+  in place, a deposit both ways as security, and a durable escalation path
+  for an unpaid net.
+
+
+## What bflow offers integrators
 
 ### The funded-state feed (for bgateway routers and a 1BSV listener)
 
 A payee (`bflow-payee`) and a verify-only agent (`bflow-agent`) both serve
-the gate as a read-only feed on loopback and write it atomically to a file:
+the gate as a read-only feed on loopback and write it to a file.
 
-```text
-GET /v1/funded                   the whole feed
-GET /v1/funded?payer=<33-byte hex>   one payer: action, gate state, channels (400 for a key the strict gate refuses, 404 when unknown)
-GET /v1/funded?subject=<id>      one subject's entry
--feed-file <path>                the same document, written atomically every tick
-```
+| Endpoint | Returns |
+| --- | --- |
+| `GET /v1/funded` | the whole feed |
+| `GET /v1/funded?payer=<33-byte hex>` | one payer: action, gate state, channels; 400 for a key the strict gate refuses, 404 when unknown |
+| `GET /v1/funded?subject=<id>` | one subject's entry |
+| `-feed-file <path>` | the same document, written atomically every tick |
 
-The document is canonical JSON, `v: 1`:
+The document is canonical JSON, `v: 1`. Values below are examples:
 
 ```json
 {"channels":{"<channel id>":{"gate":"funded","interval_sec":60,"payer":"<key>","schema":"gateway-v1","since":"...","stale_windows":1,"state":"funded","subjects":["<id>"]}},
@@ -55,427 +102,376 @@ The document is canonical JSON, `v: 1`:
  "throttle":{"bytes_per_second":8333,"packets_per_second":10},"v":1}
 ```
 
-(values above are labeled examples). `channels` carries each channel's
-own state, payer, leaf schema, subjects, `interval_sec` (the contract's
-period) and `stale_windows` (the contract's term, 1 for a version 3
-contract; a reader that ignores it holds one window), and on a net-settle
-half `settle_blocks`. These three are additive members. A consumer that
-admits a payer on one named channel (a door taking the channel id as its
-proof) reads that channel's entry, never the payer's aggregate in `payers`, which an open second channel lifts,
-and checks the schema is the one it meters (a router: `gateway-v1`). A closed
-channel stays listed for a grace (`-closed-grace` on `bflow-payee` and
-`bflow-agent`, `Board.SetClosedGrace`; default one hour, a labeled example;
-0 takes the default), then is left out of `channels`, of its payer's list
-and of `?payer=`, so a long-lived payer's list stays bounded; a consumer
-reads a channel the feed does not list as not funded.
+- `gateway-v1` subjects appear under `publishers`. Other schemas appear
+  under `subjects`.
+- `channels` carries each channel's state, payer, schema, subjects,
+  `interval_sec` (the contract period) and `stale_windows`. A net-settle
+  half also carries `settle_blocks`. These three members are additive. A
+  reader that ignores `stale_windows` holds one window. A v3 contract has
+  one.
+- A consumer that admits a payer on one channel reads that channel's entry,
+  never the payer's aggregate in `payers`. A second open channel would lift
+  the aggregate. It also checks the schema is the one it meters (a router:
+  `gateway-v1`).
+- A closed channel stays listed for a grace (`-closed-grace`,
+  `Board.SetClosedGrace`, default one hour; 0 means the default). Then it
+  leaves `channels`, its payer's list and `?payer=`. A consumer reads an
+  unlisted channel as not funded.
+- After a restart nothing is served or written until the process knows its
+  channels. `bflow-payee` first restores every state file. `bflow-agent`
+  first reads the tee to its end (`Agent.CaughtUp`). Until then
+  `GET /v1/funded` answers 503 and the file is not rewritten (`Board.Hold`,
+  `Board.Ready`). A consumer keeps its last feed meanwhile.
+- The golden file is `internal/enforce/testdata/feed-v1.json`. Decode with
+  the same limits and key gate as `enforce.DecodeFeed`.
 
-After a restart no feed is served or written until the process knows its
-channels: `bflow-payee` restores every state file first (a channel that
-does not restore is held on its snapshot), and `bflow-agent` reads the
-payee's tee to its end first (`Agent.CaughtUp`). Until then
-`GET /v1/funded` answers 503 and `-feed-file` is not rewritten
-(`Board.Hold`, `Board.Ready`), so a consumer holds its last feed rather
-than reading every channel as unfunded. The golden is
-`internal/enforce/testdata/feed-v1.json`; a consumer decodes it with the
-same bounds and key gate as `enforce.DecodeFeed`.
+**bgateway router.** bgateway builds against this golden file, with no Go
+import across the repositories (its `docs/bflow-seam.md`).
+`bgw-router -funded-feed <url or file>` polls the feed into the `funded`
+policy rule, which reads `publishers`.
 
-- **bgateway router.** Built in bgateway (its `docs/bflow-seam.md`),
-  against this golden with no Go import across the two repositories. `bgw-router -funded-feed <url or file>`
-  polls the feed into the policy's `funded` rule, which reads `publishers`.
-  `funded` passes. `throttled` applies the feed's token bucket per
-  publisher, and each packet over it is refused with reason
-  `unfunded_throttle`. `dropped` refuses the batch with reason `unfunded`.
-  A publisher the feed does not list takes the rule's `unknown` state
-  (`dropped` by default). A stale or unreachable feed keeps the last
-  applied state for the credit window (the rule's, else the feed's
-  `credit_window_ms`), then throttles every publisher. bgateway reads one
-  window today; a channel entry's `stale_windows` is there for its router
-  to hold that many windows for a registered channel. A document generated
-  longer ago than the window is not applied, so a file whose writer died
-  goes stale too.
-- **1BSV consumer edge.** `subjects` is keyed by consumer id, the shape a
-  per-consumer fan-out admission input would read. That input belongs to
-  the network side, not to bflow.
+| Feed state | Router action |
+| --- | --- |
+| `funded` | passes |
+| `throttled` | applies the feed's token bucket per publisher; packets over it are refused with `unfunded_throttle` |
+| `dropped` | refuses the batch with `unfunded` |
+| not listed | the rule's `unknown` state (`dropped` by default) |
+
+A stale or unreachable feed keeps the last state for one credit window (the
+rule's, else `credit_window_ms`), then throttles every publisher. A
+document older than the window is not applied, so a dead writer's file goes
+stale too. bgateway reads one window today. `stale_windows` is there for a
+router to hold more for a registered channel.
+
+**1BSV consumer edge.** `subjects` is keyed by consumer id, the shape a
+per-consumer admission input would read. That input belongs to the network
+side.
 
 ### Usage taps (into bflow)
 
-- **bgateway usage tap.** Built in bgateway: `bgw-router -usage-listen
-  <loopback> -usage-period <contract interval>` serves the forwarded
-  traffic of each closed period, as canonical gateway-v1 leaves per
-  (publisher, topic, destination class) with the policy id. The same ring
-  is served twice: `GET /v1/bflow/usage`, the tap document `meter.BgwTap`
-  reads, and `GET /v1/usage`, the same leaves as JSON lines. Daemons
-  select it with `-meter bgw-tap:http://<loopback>:<port>`.
-- **The bgateway proof.** `internal/seam` runs bgateway's `bgw-router` and
-  `bgw-pub` binaries (their directory named by `BGW_SEAM_BIN`, and a
-  `bgw-pub` home with a proven sheet by `BGW_SEAM_HOME`; skipped without
-  them) against a payee server, a payer station and a verify-only agent on
-  a bound gateway-v1 channel whose payer is the publisher key, the home's
-  identity key. The router's tap feeds the payee and the agent, and the
-  agent's feed gates the router: by its `publishers` member, or, with the
-  channel registered in the router's `funded.channels`, by the router's
-  door on the channel's own entry in `channels`. A publisher that withholds
-  commitments is throttled (slowed) at the router (lapse), then dropped
-  (stopped: delinquent, `suspend`), and it is forwarded again once it
-  commits. PoC simplification: the payer meters by the same
-  tap. In production it counts at the publisher's own gateway.
-  While a delinquent publisher is dropped, the payee's expected spend
-  decays with no traffic (three periods), and the lookahead decays with
-  it, so the predicate `best >= owed + lookahead` can hold again on the
-  prepaid credit left. The gate does not lift on that: a commitment-backed
-  delinquent gate returns to funded only on a commitment above the one it
-  held at the escalation ([architecture.md](architecture.md)).
-- **1BSV listener records.** `meter.UsageRecordConfig` maps the listener's
-  metering record shape (egress per class, the aggregate as class `all`,
-  ingress at rate zero). Daemons read recorded files with
-  `-meter usagerecord:<file>`.
-- **1BSV usage tee.** `meter.UsageTee` reads the same records live from a
-  usage tee (`GET /v1/usage/tee`): the site aggregator's read-only tee for
-  the payee or a verify-only agent, or the consumer's own receive counter,
-  [`rxmeter`](../rxmeter/README.md), for the payer. Daemons select it with
-  `-meter usage-tee:<url>[:<edge>]`. Only records stamped with the
-  contract's `channel_id` are billed; an unstamped or other-channel record
-  marks its subject off the channel for that period
-  ([configuration.md](configuration.md#meter-specs)).
-- **bgateway link meter.** Built in bgateway: a site gateway
-  (`bgw-site`, `"meter": {"listen": "<loopback>"}`) counts what each
-  sealed link carried, one flow5-v1 leaf per directed link, whose `link`
-  is the subject a contract names. It serves the same tap document as the
-  router, and `meter.BgwTap` reads it for a flow5-v1 contract
-  (`-meter flow5-tap:http://<loopback>:<port>`). The record gives the
-  period (a flow5-v1 leaf has none); periods are unix aligned, so the
+| Source | Built in | Daemon flag |
+| --- | --- | --- |
+| bgateway router usage tap | bgateway (`bgw-router -usage-listen <loopback> -usage-period <interval>`) | `-meter bgw-tap:http://<loopback>:<port>` |
+| bgateway link meter | bgateway (`bgw-site`, `"meter": {"listen": "<loopback>"}`) | `-meter flow5-tap:http://<loopback>:<port>` |
+| 1BSV listener records | bflow (`meter.UsageRecordConfig`) | `-meter usagerecord:<file>` |
+| 1BSV usage tee | bflow (`meter.UsageTee`) | `-meter usage-tee:<url>[:<edge>]` |
+| synthetic link flows | bflow (`meter.Flow5Synth`) | `-meter flow5:<link>:<seed>` |
+
+- **Router tap.** It serves each closed period's forwarded traffic as
+  canonical `gateway-v1` leaves per (publisher, topic, destination class),
+  with the policy id. The same data is served as `GET /v1/bflow/usage`
+  (read by `meter.BgwTap`) and `GET /v1/usage` (JSON lines).
+- **Link meter.** A site gateway counts what each sealed link carried, one
+  `flow5-v1` leaf per directed link. The leaf's `link` is the contract
+  subject. The record gives the period, and periods are unix aligned. So the
   contract's `effective_from` should fall on a period boundary. The epoch is
-  unix nanoseconds, compared only for equality. The tap's `/v1/usage` lines
-  carry no period bounds, so bflow does not read them.
-- **Sovereign links.** `meter.Flow5Synth` (synthetic flow5-v1) with
-  `-meter flow5:<link>:<seed>`; an eBPF/XDP meter would implement the same
+  unix nanoseconds, compared only for equality. bflow does not read the
+  tap's `/v1/usage` lines, which carry no period bounds.
+- **Listener records.** The mapping covers egress per class, the aggregate
+  as class `all`, and ingress at rate zero.
+- **Usage tee.** `GET /v1/usage/tee` is the site aggregator's read-only tee
+  for the payee or agent, or the consumer's own counter,
+  [`rxmeter`](../rxmeter/README.md), for the payer. Only records stamped
+  with the contract's `channel_id` are billed
+  ([configuration.md](configuration.md#meter-specs)).
+- **Other meters.** An eBPF/XDP meter would implement the same
   `meter.Adapter`.
+
+**The bgateway test.** `internal/seam` runs bgateway's `bgw-router` and
+`bgw-pub` binaries against a payee server, a payer and a verify-only agent
+on a `gateway-v1` channel. `BGW_SEAM_BIN` names the binaries and
+`BGW_SEAM_HOME` a `bgw-pub` home with a proven sheet. The test skips
+without them.
+
+- The router's tap feeds the payee and the agent. The agent's feed gates the
+  router, by `publishers` or, for a channel registered in
+  `funded.channels`, by that channel's entry.
+- A publisher that withholds commitments is throttled (lapse), then dropped
+  (delinquent, `suspend`). It is forwarded again once it commits.
+- In the test the payer meters by the same tap. In production it counts at
+  the publisher's own gateway.
+- While a delinquent publisher is dropped, its expected spend decays, and
+  the predicate can hold again on leftover credit. The gate does not lift
+  on that. It returns to funded only on a commitment above the one it held
+  at escalation ([architecture.md](architecture.md#enforcement)).
 
 ### The payment lane
 
-TCP on loopback, signed canonical envelopes, replay window, bounded frames
-(`internal/lane`). A payer in another project speaks it by using
-`station.NewPayer` and `Station.Connect`, or by implementing the message set
-in `docs/protocol.md` with the frozen signature triple of `core/keys`.
+TCP on loopback with signed canonical envelopes, a replay window and
+bounded frames (`internal/lane`). A payer in another project can use
+`station.NewPayer` and `Station.Connect`. Or it can implement the messages
+in [protocol.md](protocol.md) with the fixed signature triple of
+`core/keys`.
 
 ### The tee (for verify-only agents)
 
 `GET /v1/tee?channel=<id>&since=<n>` on the payee's loopback HTTP address
-returns the payer's and payee's signed envelopes the channel needs (contract
-exchange, both `METER_SUMMARY` streams, accepted commitments, `LEG_SETTLED`)
-and the payee-signed leg descriptors and settlement key windows (each
-carrying the payee's close key too), in order.
-`station.NewAgent` follows it with public keys only; any other agent can
-verify every record from the two identity keys. The tee keeps every record
-of the channel from the first, with the payee's chain tip at each,
-so any reader can start from record 1; `first` and `last` let it see a tee
-missing records (`station.Agent` reports `ErrTeeGap`).
+returns, in order:
+
+- both parties' signed envelopes the channel needs: the contract exchange,
+  both `METER_SUMMARY` streams, accepted commitments and `LEG_SETTLED`,
+- payee-signed leg descriptors and settlement key windows, each with the
+  payee's close key.
+
+`station.NewAgent` follows it with public keys only. Any agent can verify
+every record from the two identity keys. The tee keeps every record from
+the first, with the payee's chain tip at each. `first` and `last` let a
+reader detect missing records (`station.Agent` reports `ErrTeeGap`).
 
 ### A real chain
 
-`internal/realchain` fits the chain seam to a real chain. A daemon selects
-it with `-header-source`; the lab chain stays the default
+`internal/realchain` connects the chain interface to a real chain. A daemon
+selects it with `-header-source`. The test chain stays the default
 ([configuration.md](configuration.md#a-real-chain)).
 
-| Part | Flag | What it is | Who checks what |
-| --- | --- | --- | --- |
-| Header source | `-header-source` | this host's own header daemon by its bare loopback URL, or a service on any host that serves header fields (chaintracks, a block-headers-service, an arcade installation) | every proof's root is held to it by SPV (`settle.VerifyTx`). The host's own header daemon is trusted: it serves nothing that can be checked, which is why it must be on loopback. A source that serves header fields has each header hashed and its work checked, at mainnet's floor unless `-regtest` says the chain is a test chain, and has to show the linked headers of every block counted toward `confirmation_depth` |
-| Broadcaster | `-settle` | `arcade:URL` or `arc:URL` | a transaction counts as sent only once the network took it; a refusal, or no verdict yet, is an error and the station gives the transaction to the broadcaster again at each step, asking it first what became of it: a settlement until it is taken, a leg's funding until it is taken or the leg's refund lock time is reached, a refund from its lock time on. A funding that was given to the broadcaster even once may be on chain whatever the answer was, so that leg keeps its contract alive and its refund is sent at the lock time. One the broadcaster holds as taken is still refused when the chain view shows an input of it spent by another transaction |
-| Chain view | `-chain-view` | `asset:URL` for a node's asset API, `woc:main` for a public one | supplies the parents a transaction needs to go out in Extended Format, the counterparty's settlement by txid, and proofs the broadcaster does not hold; every transaction it answers must hash to the txid asked for, and every proof is checked against the header source |
-| Wallet | `-wallet`, `-wallet-budget` | a BRC-100 wallet on the same host (a loopback IP literal; any other is refused) | pays each leg's coin (deposit, funding fee and 1,000 satoshis) to a fresh key of the payer; the payment must be the transaction, output, script and amount asked for |
+| Part | Flag | What it is |
+| --- | --- | --- |
+| Header source | `-header-source` | the host's own header daemon by bare loopback URL, or a remote service that serves header fields (chaintracks, a block-headers-service, an Arcade installation) |
+| Broadcaster | `-settle` | `arcade:URL` or `arc:URL` |
+| Chain view | `-chain-view` | `asset:URL` for a node's asset API, or `woc:main` for a public one |
+| Wallet | `-wallet`, `-wallet-budget` | a BRC-100 wallet on the same host, by loopback IP literal |
 
 Rules of this path:
 
-- **Evidence waits for the headers.** A proof is handed to the SPV check
-  only once the header source has reached its block. A verifier whose own
-  header source is a block or two behind the block
-  (`settle.MaxProofAhead`, 2) treats the evidence as not deep enough yet and
-  asks again; it does not refuse the leg or the settlement. Evidence naming a
-  block further above the verifier's tip is refused for good, and funding
-  evidence still waiting at its leg's refund lock time is dropped.
-- **A tip is a word, headers are the proof.** The host's own header daemon
-  (a bare loopback URL) is trusted for roots and for the tip. Any other
-  header source must show, for a transaction to count as
-  `confirmation_depth` deep, the header of its block and of each block
-  counted on top, each with its work and each naming the one below as its
-  parent (`realchain.Headers.ProveDepth`, asked by `settle.VerifyTx`). A
-  header it cannot show yet delays the check; one that does not link, or
-  fails its work, refuses the evidence. On a `-regtest` chain the work asked
-  is each header's own target, so depth there is no defense against someone
-  who mines.
-- **Nothing is mined on demand.** `-lab-mine` is refused; the stations wait
-  for the chain's own blocks.
-- **The wallet is bounded.** The payer takes at most `-wallet-budget`
-  satoshis from the wallet over the channel's life, counted when the wallet
-  is asked and given back only when the wallet's answer says its user denied
-  the payment or it lacks the funds. A denying user is asked again after 30
-  seconds, then at twice the wait each time, up to 10 minutes. After any
-  other failure the wallet may have paid (a broken connection, another
-  error, a payment it could not finish sending, an answer that was not the
-  payment asked for, or the wait for it ending): the payer holds, asks the
-  wallet for nothing more, and logs the key id the coin is at.
-- **The hold and the count are on file.** Both live in the station's state
-  file (`station.WalletRecord`). The hold is written before the wallet is
-  asked, so a payer that dies while the wallet answers comes back held, and
-  a restart keeps hold and count. Only an operator lifts a hold, with
-  `-wallet-clear-hold <key id>` for one start, after looking into the
-  payment. The key id must be the one of the hold on file.
-- **The first leg has a window.** It is tried at each step until it opens,
-  with the wallet asked only over a live connection to the payee and only
-  within `Policy.FirstLegWindow` of the acceptance (30 minutes: half of
-  `station.DefaultUnfundedTTL`, after which a payee drops a contract with
-  no funded leg). Past it the contract is dead and a coin already paid for
-  it is named in the log. A later leg's `CHANNEL_FUNDED` is sent again every
-  `station.FundedResend` (30 seconds) until the payee settles the leg
+- **Header source.** Every proof's root is checked against it by SPV
+  (`settle.VerifyTx`). The host's own header daemon serves nothing that can
+  be checked. It is trusted, which is why it must be on loopback. Any other
+  source has each header hashed and its work checked, at mainnet's floor
+  unless `-regtest` marks a test chain.
+- **Headers prove depth.** Any other source must show the header of the
+  transaction's block and each block counted on top
+  (`realchain.Headers.ProveDepth`). Each must carry its work and name the
+  one below. A missing header delays the check. One that does not link, or
+  fails its work, refuses the evidence. On `-regtest` the work is each
+  header's own target, so depth there is no defense against a miner.
+- **Evidence waits for headers.** A proof is checked only once the header
+  source reaches its block. A verifier up to two blocks behind
+  (`settle.MaxProofAhead`) asks again later. A proof further ahead is
+  refused. Funding evidence still waiting at the refund lock time is
+  dropped.
+- **Broadcaster.** A transaction counts as sent only once the network took
+  it. Otherwise the station asks what became of it and resends at each
+  step: a settlement until taken, a funding until taken or its refund lock
+  time, a refund from its lock time on. One the broadcaster holds as taken
+  is still refused if the chain view shows an input spent elsewhere. A
+  funding sent even once may be on chain, so its leg keeps the contract
+  alive and its refund goes out at the lock time.
+- **Chain view.** It supplies parents for Extended Format, the
+  counterparty's settlement by txid, and proofs the broadcaster lacks. Every
+  transaction must hash to the txid asked for.
+- **Nothing is mined on demand.** `-lab-mine` is refused. Stations wait for
+  the chain's own blocks.
+- **The wallet pays exactly.** It pays each leg's coin (deposit, funding
+  fee and 1,000 satoshis) to a fresh key of the payer. The payment must be
+  the transaction, output, script and amount asked for.
+- **The wallet has a budget.** The payer takes at most `-wallet-budget`
+  satoshis over the channel's life. The amount counts when asked. It comes
+  back only when the wallet says its user denied the payment or it lacks
+  funds. After a denial the payer asks again after 30 seconds, then doubles
+  the wait up to 10 minutes.
+- **Uncertain payments hold.** After any other failure the wallet may have
+  paid: a broken connection, another error, an unfinished send, a wrong
+  answer, or a timeout. The payer then holds, asks for nothing more, and
+  logs the key id the coin is at.
+- **The hold and count are on file** (`station.WalletRecord`). The hold is
+  written before the wallet is asked, so it survives a crash or restart.
+  Only an operator lifts it, with `-wallet-clear-hold <key id>` for one
+  start. The key id must match the hold on file.
+- **The first leg has a window.** It is tried at each step. The wallet is
+  asked only over a live connection to the payee, and only within
+  `Policy.FirstLegWindow` of acceptance (30 minutes, half of
+  `station.DefaultUnfundedTTL`). After that the contract is dead, and a coin
+  already paid is named in the log. A later leg's `CHANNEL_FUNDED` is resent
+  every 30 seconds (`station.FundedResend`) until the payee settles the leg
   before it.
-- **One payment per leg.** The wallet is asked only after the chain tip is
-  read and the leg's numbers pass their checks. The coin it hands over is
-  written to the state file before a leg is built from it and is used again
-  after a failed attempt or a restart. The leg itself is on file before
-  `CHANNEL_OPEN` is sent, and the payee's counter-signature on the leg's
-  refund, with the fact that the funding is about to be sent, is on file
-  before the funding is given to the broadcaster. A coin on file that can never build a leg (the
-  policy changed under it) is logged at every start, and when building from it
-  fails, with its transaction, output, key id and amount, and needs the
-  operator: nothing in bflow spends it.
-- **Lab keys stay in the lab.** `-lab-key` is refused on a real chain unless
-  `-regtest` is given.
+- **One payment per leg.** The wallet is asked only after the tip is read
+  and the leg's numbers pass. The coin is on file before a leg is built from
+  it, and is reused after a failure or restart. The leg is on file before
+  `CHANNEL_OPEN`. The payee's refund signature is on file before the funding
+  goes out. A coin on file that can never build a leg (the policy changed)
+  is logged with its transaction, output, key id and amount. It needs the
+  operator.
+- **Test keys stay off real chains.** `-lab-key` is refused on a real chain
+  unless `-regtest` is given.
 
-What it does not do: it does not sweep coin back to the wallet. Funding
-change goes to the key id `bflow wallet <random> change`, settlement change
-to `<channel_id> change <leg>`, a refund to `<channel_id> refund <leg>`,
-returned prepaid credit to `<channel_id> credit-refund <leg>`, and
-the payee's income to its settlement and close keys, all derived from the
-party's identity key (counterparty anyone for the wallet keys). The coin is
-spendable with that identity key and nothing in bflow spends it yet.
+Coin is not swept back to the wallet. It stays at keys derived from the
+party's identity key:
 
-Also not built on this path:
+| Coin | Key id |
+| --- | --- |
+| funding change | `bflow wallet <random> change` (counterparty anyone) |
+| settlement change | `<channel_id> change <leg>` |
+| refund | `<channel_id> refund <leg>` |
+| returned prepaid credit | `<channel_id> credit-refund <leg>` |
+| payee income | its settlement and close keys |
 
-- **Waiting outside the station's lock.** A station holds its lock while it
-  asks the wallet, the broadcaster, the chain view or the header source.
-  While a wallet's user takes up to two minutes to approve a payment, that
-  channel's station answers nothing else.
-- **A broadcaster that asks for a key.** `-settle` carries no bearer token,
-  so a broadcaster that requires one cannot be used.
-- **Sweeping a stranded coin.** A coin named `wallet_coin_stranded` (a
-  contract that died or a channel that closed with the coin on file), a coin
-  on file that cannot build a leg, and the coin behind a hold stay at the
-  payer's derived keys. bflow names them and does not move them.
-- **A hold that clears itself.** The payer does not ask the wallet whether a
-  held payment exists; an operator does, and clears the hold.
+Not built on this path:
 
-Known limits of this path:
-
-- After a restart the payer no longer holds copies of the transactions it
-  sent, so until one is sent again an unmined transaction is not held to the
-  chain view's word on its inputs, and one whose input another transaction
-  spent shows as not mined, not as refused.
-- A payer that restarts with a leg's funding attempted and not known to be
-  taken sends it again at each step. If the payee has dropped the contract
-  in the meantime, the deposit comes back by the refund at its lock time,
-  not sooner.
-- The first leg's window covers asking the wallet and a leg whose funding
-  was never given to the broadcaster.
-- The window is counted from the payer's own record of the acceptance and
-  assumes the payee's default of one hour. A payee run with a shorter
-  unfunded TTL needs a shorter `Policy.FirstLegWindow`, which has no flag.
-- A wallet denial is told by the text of its error, because the wallet's
-  transports carry no error code. A wallet that words a denial another way
-  is treated as one that may have paid, and holds.
-- The wait after denials starts over at a restart.
-- The payer's wait for a settlement's depth has no expiry of its own; the
-  two-block margin above the tip applies to it.
-- The tip a refund lock time is counted from, and the tip a payee
-  counter-signs against, are the header source's word.
-
-It has been run on a private test chain with real proof of work, not on
-mainnet or the public testnet.
-
-### Cooperative re-anchor, claim and audit
-
-Built in `internal/channel` and `internal/station`, on the lab chain and on
-a real chain ([protocol.md](protocol.md#cooperative-re-anchor)).
-
-| Part | Where | What it does |
-| --- | --- | --- |
-| Cooperative re-anchor | `bflow-payer -reanchor`; `bflow-payee -no-reanchor` refuses it | continues a channel across settlements with no new funding transaction: the settlement's output 1 is the next leg. The rolling leg stays the default and the fallback |
-| Claim | `bflow-claim`, `Station.Claim` | settles the open leg now, from the payee's state file, with the smallest commitment held that covers the settled floor, and returns the credit above the floor to the payer |
-| Audit | `bflow-audit`, `station.Audit`, `station.AuditLeaf` | with no key: every settlement by SPV, each leg followed to what it spends, amounts against the periods rebuilt from the signed summaries; single-leaf proofs against a mined usage root |
+- **Waiting outside the lock.** A station holds its lock while it calls the
+  wallet, broadcaster, chain view or header source. While a user takes up
+  to two minutes to approve a payment, that channel answers nothing else.
+- **Broadcaster auth.** `-settle` carries no bearer token.
+- **Sweeping stranded coin.** A coin marked `wallet_coin_stranded`, a coin
+  that cannot build a leg, and the coin behind a hold stay at derived keys.
+- **Self-clearing holds.** The payer does not ask the wallet whether a held
+  payment exists. An operator checks and clears the hold.
 
 Known limits:
 
-- **A re-anchor the payee signs twice: a hostage position, not closed.** A
-  payee that holds the payer's signature can sign its half of the
-  settlement again and broadcast a copy with another txid. If that copy is
-  mined, the payer's refund of the next leg names an output that does not
-  exist, and the rest of the deposit moves only with the payee's signature.
-  The payee cannot take it; the payer cannot get it back alone. What limits
-  it: the payer broadcasts its own copy before it releases its signature,
-  so the second copy is a double spend unless a miner or a reorganization
-  prefers it; the payer carries at most its cap into a re-anchor (10% of the
-  deposit by default, `-reanchor-cap`); the payer keeps the payee's signed
-  `REANCHOR_SIGNED` in its journal as proof of the second signature; and it
-  stops signing on the leg. A cooperative re-anchor stays opt-in for this
-  reason.
-- **A payer that broadcasts early risks its own remainder.** The payer can
-  broadcast the settlement from the moment it has the payee's signature.
-  Before the refund of output 1 is counter-signed it holds no way to take
-  that output back alone. The payee is paid the same either way. It takes
-  the transaction as the leg's settlement once the leg's two signatures
-  verify on it, sends it to the chain itself and follows it to depth.
-- **A chain view that shows no spender can stall a re-anchor.** The payee
-  learns of a re-anchor the payer broadcast without a word only from its
-  chain view. If the view does not show the spender (or names one whose
-  signatures do not verify, which the payee ignores) while the chain
-  refuses the payee's commitment as a double spend, the payee keeps both
-  the re-anchor and the commitment and tries again at each step. Nothing
-  moves until the view shows the spender or the payer's release arrives. No
-  coin is lost: the re-anchor pays the payee the same, and the payer holds
-  its refunds. The channel is stalled, and the gate acts as it does for any
-  payer whose commitments stop. The same holds for a re-anchor mined
-  with an unlocking script a miner changed (another dummy item, say): the
-  payee does not recognize it, since it takes a spender only in the exact
-  two-signature form, and the leg stalls with no coin lost.
-- **Two settlements of one leg on the network at once.** When the payee's
-  wait runs out it offers the chain its commitment, and gives the re-anchor
-  up as soon as a broadcaster takes it. If the payer's re-anchor reached
-  other miners at the same moment, either can be mined. If the re-anchor
-  wins, the payee has recorded a commitment that never confirms and has
-  dropped the leg the re-anchor made; the payer waits for a settlement
-  notice it can verify and does not get one. Both are paid what they are
-  owed: the payee by output 0 of the re-anchor, the payer by its refund of
-  output 1 at that leg's lock time. The channel does not continue, the
-  payee's record names a transaction that is not on chain, and the audit
-  reports it. An operator opens a new channel.
-- **A rolled leg can still cost the sender its credit, in two cases.** The
-  payer moves to the next leg on the payee's `LEG_SETTLED` only when that
-  names the last commitment it signed on the old leg
-  ([protocol.md](protocol.md#legs)). If the payee's message comes
-  later than the payer's hold (5 seconds, `Policy.RollHold`, no flag) and
-  the payer has signed on the old leg meanwhile, the payer waits for the
-  settlement to be mined, and the sender is without new credit until then.
-  And a re-anchor that is given up leaves no funded next leg: the payer
-  funds one with new coin, which takes a block.
-  The hold is counted from a time kept in memory: a payer that restarts
-  just after its next leg was funded holds nothing, and can sign once more
-  on the old leg.
-- **One re-anchor at a time.** The next re-anchor waits until both sides
-  have verified the one before to `confirmation_depth`. A settle request
-  that comes sooner is answered then. Commitments are not held up by it.
-- **An unmined re-anchor stops the new leg at the old refund window.** The
-  payee sends a completed settlement again until it is on chain to depth.
-  If it is not there when the old leg's refund window opens, the payee
-  counts nothing more on the new leg until it is. The gate then acts as it
-  does for any payer whose commitments stop.
-- **Timeouts are local clocks.** Each side gives an unfinished re-anchor up
-  30 seconds after it began on that side (`Policy.ReanchorWait`, no flag):
-  the payer counts from its proposal, the payee from its signature. Later
-  steps do not restart the count. A payee whose clock runs fast falls back
-  early, which costs the payer one funded leg and no coin. The clock only
-  starts the fallback; the chain decides it: the payee gives the re-anchor
-  up only when the chain has taken its commitment, and takes the re-anchor
-  if the chain has that one.
-- **One writer per state file, by lock.** `bflow-payee` locks its state
-  directory, `bflow-payer` and `bflow-claim` lock their state file (flock,
-  on `<dir>/.bflow.lock` and `<state>.lock`). A claim is refused while the
-  payee daemon runs. The locks are advisory and local: a state directory
-  shared between hosts is not protected by them.
-- **The audit trusts the list of settlements to be complete at its end.** It
-  does not ask the chain whether the last leg on file was spent.
-- **The audit does not check who owns output 0.** It checks how much each
-  settlement's commitment token holds, not that the token's key is the
-  payee's: those keys can be derived only by the two parties.
-- **The audit reads a whole state file.** There is no smaller evidence
-  bundle to hand to a third party.
-- **The payer's leftover coin is not swept.** A claimed or closed channel
-  leaves the payer's change at its derived keys (the payee's tokens are
-  `bflow-sweep`'s).
-- **Collecting a commitment token: lab chain only.** `bflow-sweep` spends
-  the tokens a station's state files record as paid to it (a payee's
-  settlements and close, a net-settle payer half's periods the neighbor
-  paid) into one P2PKH output of the station's, checking each is mined,
-  unspent and locked to its key first. It spends output 0 of the
-  settlement with the PushDrop unlock, one signature `<DER || 0x41>`
-  (SIGHASH_ALL | FORKID) and no key, under protocol `[2, "metered channel"]`
-  with the payer as counterparty and the key id of the settlement:
-  `"<channel_id> <seq>"` for a commitment or a re-anchor,
+- After a restart the payer no longer holds copies of what it sent. Until
+  it resends, an unmined transaction whose input was spent elsewhere shows
+  as not mined rather than refused.
+- If the payee dropped the contract while the payer was down, a resent
+  funding comes back by its refund at the lock time.
+- The first-leg window assumes the payee's default one-hour TTL. A payee
+  with a shorter TTL needs a shorter `Policy.FirstLegWindow`, which has no
+  flag.
+- A wallet denial is recognized by its error text, because wallet transports
+  carry no error code. A denial worded differently counts as a possible
+  payment and holds.
+- The denial backoff restarts after a restart.
+- The wait for a settlement's depth has no expiry of its own.
+- Refund lock times and the payee's counter-signing tip are the header
+  source's word.
+
+This path has been tested on a private test chain with real proof of work.
+It has not run on mainnet or the public testnet.
+
+### Cooperative re-anchor, claim and audit
+
+Built in `internal/channel` and `internal/station`, on both the test chain
+and a real chain ([protocol.md](protocol.md#cooperative-re-anchor)).
+
+| Part | Where | What it does |
+| --- | --- | --- |
+| Cooperative re-anchor | `bflow-payer -reanchor`; `bflow-payee -no-reanchor` refuses it | continues a channel across settlements with no new funding; rolling legs stay the default and fallback |
+| Claim | `bflow-claim`, `Station.Claim` | settles the open leg now with the smallest commitment covering the floor, and returns the credit above it |
+| Audit | `bflow-audit`, `station.Audit`, `station.AuditLeaf` | keyless: checks settlements by SPV, follows legs, checks amounts against the signed summaries, proves single leaves |
+
+Known limits of re-anchor:
+
+- **A payee that signs twice.** It can broadcast a second copy with another
+  txid. If that copy mines, the rest of the deposit moves only with the
+  payee's signature. The payee cannot take it, and the payer cannot recover
+  it alone. Limits: the payer broadcasts first, carries at most its cap
+  (10% of the deposit, `-reanchor-cap`), keeps `REANCHOR_SIGNED` as proof,
+  and stops signing on the leg. This is why re-anchor is opt-in
+  ([protocol.md](protocol.md#what-a-re-anchor-puts-at-risk)).
+- **A payer that broadcasts early** risks its own remainder until the
+  refund of output 1 is counter-signed. The payee is paid either way.
+- **A chain view that misses the spender** can stall a re-anchor. No coin is
+  lost, but the channel stalls and the gate acts as for a payer that stopped
+  committing. The same happens if a miner alters the unlocking script,
+  because the payee accepts only the exact two-signature form.
+- **Two settlements of one leg at once.** If the payee's commitment and the
+  payer's re-anchor race and the re-anchor mines, both are still paid. The
+  channel ends, the payee's record names a transaction not on chain, and the
+  audit reports it. An operator opens a new channel.
+- **A rolled leg can delay credit.** If `LEG_SETTLED` arrives after the
+  payer's 5-second hold (`Policy.RollHold`, no flag) and the payer signed on
+  the old leg meanwhile, it waits for the settlement to mine
+  ([protocol.md](protocol.md#legs)). The hold is in memory, so a payer that
+  restarts right after funding can sign once more on the old leg. A
+  re-anchor that is given up needs new funding, which takes a block.
+- **One re-anchor at a time.** The next waits until both sides verify the
+  last to `confirmation_depth`. Commitments are not held up.
+- **An unmined re-anchor stops the new leg** at the old leg's refund window,
+  until it is on chain.
+- **Timeouts use local clocks.** Each side gives up 30 seconds after it
+  began (`Policy.ReanchorWait`, no flag). The chain decides the outcome: the
+  payee gives up only when the chain took its commitment. A fast payee clock
+  costs the payer one funded leg and no coin.
+
+Other known limits:
+
+- **One writer per state file.** `bflow-payee` locks its state directory
+  (`<dir>/.bflow.lock`). `bflow-payer` and `bflow-claim` lock their state
+  file (`<state>.lock`). The locks are advisory and local, so they do not
+  protect a directory shared between hosts.
+- **The audit** assumes the settlement list is complete at its end. It
+  checks each commitment token's amount, not that its key is the payee's,
+  because only the two parties can derive those keys. It reads a whole state
+  file. There is no smaller evidence bundle yet.
+- **The payer's leftover coin is not swept.** The payee's tokens are swept
+  by `bflow-sweep`.
+
+**Collecting commitment tokens (test chain only).** `bflow-sweep` spends the
+tokens a station's state files record as paid to it into one P2PKH output
+of the station's. These are a payee's settlements and close, and the
+periods a neighbor paid a net-settle payer half. It checks that each token
+is mined, unspent and locked to its key first.
+
+- The spend uses the PushDrop unlock: one signature `<DER || 0x41>`
+  (SIGHASH_ALL | FORKID), under `[2, "metered channel"]`, counterparty the
+  payer (`settle.AddTokenInput`, `settle.SignTokenInput`).
+- Key ids: `"<channel_id> <seq>"` for a commitment or re-anchor,
   `"<channel_id> close"` for the close, `"<channel_id> net <period>"` for a
-  net payment (the channel is the net payer's half-channel), through
-  `settle.AddTokenInput` and `settle.SignTokenInput` (`internal/sweep`).
-  That spend retires the token. Not built: the sweep on a real chain
-  (broadcaster and SPV, as `bflow-claim` takes them), handing the output to
-  a BRC-100 wallet (internalizeAction) rather than a derived key, and
-  pruning a payer half's kept tokens once swept (the station cannot see
-  the spend; the sweeper skips spent ones, and the list is capped at 4096).
-  Each token dropped from the cap is logged once (`net_token_dropped`,
-  naming its period and transaction). A state file written before v0.5.0
-  kept no `net_tokens`: a period the neighbor paid that had already left
-  `NetDone` (the last 64 final periods) is not in the file, and is swept
-  only by naming it with `bflow-sweep -periods`, as is a token dropped from
-  the cap.
+  net payment (on the net payer's half-channel).
+- A payer half keeps at most 4,096 tokens. Each one dropped from the cap is
+  logged once (`net_token_dropped`). A state file from before v0.5.0 has no
+  `net_tokens`. Sweep such periods, and dropped tokens, by naming them with
+  `bflow-sweep -periods`.
+- Not built: the sweep on a real chain, handing the output to a BRC-100
+  wallet (internalizeAction), and pruning swept tokens from a payer half.
 
-### The lab chain
+### The local test chain
 
-`bflow-sim chain -listen 127.0.0.1:<port>` serves a synthetic chain (UTXO
-set, script checks, lock-time finality, blocks, BUMPs, a header tracker) and
-a faucet (`POST /v1/faucet`) on loopback, for other projects' tests. The
-faucet mints lab faucet transactions and `POST /v1/mine` mines lab
-coinbases (faucet and coinbase: only on the synthetic lab chain, for
-development and tests).
-`station.LabChainHandler` mounts the same in process.
+`bflow-sim chain -listen 127.0.0.1:<port>` serves a local test chain and
+its faucet on loopback, for other projects' tests. Flags and logs call it
+the lab chain. It has UTXOs, script checks, lock-time finality, blocks,
+BUMPs and a header tracker. `POST /v1/faucet` mints coins and
+`POST /v1/mine` mines blocks. `station.LabChainHandler` mounts the same in
+process ([architecture.md](architecture.md#the-local-test-chain)).
 
 ### Escalation records
 
-`enforce.RecordEscalator` appends one canonical JSON line per escalation
-(channel, payer, subjects, predicate inputs, last summary hashes, lapse and
-delinquency actions): the input a notifier or the broker's suspend path would
-consume.
+`enforce.RecordEscalator` appends one canonical JSON line per escalation:
+channel, payer, subjects, predicate inputs, last summary hashes, and the
+lapse and delinquency actions. A notifier or a suspend path can consume it.
 
-## Seams to other applications (named only)
+## Other applications
 
-| Application | Shape | Why |
+| Application | Fit | Why |
 | --- | --- | --- |
-| bstore provider egress to a heavy reader | channel-shaped | continuous, metered on both sides; a future leaf schema over read bytes per root |
-| bgateway forwarding | channel-shaped | the feed and the tap above |
-| bstore renewals and challenges, bbox tolls, bchat channel fees | one-shot payments | each is a discrete purchase or must stay atomic per item; a channel does not fit |
+| bstore provider egress to a heavy reader | channel | continuous and metered on both sides; would need a leaf schema over read bytes per root |
+| bgateway forwarding | channel | the feed and the tap above |
+| bstore renewals and challenges, bbox tolls, bchat channel fees | one-shot payments | each is a discrete purchase or must stay atomic per item |
 
 ## bcommon
 
-bflow requires bcommon v0.69.0 and uses it where it would otherwise
-duplicate it; bflow's wire formats are its own:
+bflow requires bcommon v0.69.0 and uses it instead of duplicating code.
+bflow's wire formats are its own.
 
 | bcommon package | bflow uses it for |
 | --- | --- |
-| `commit` | the usage-root trees: RFC 6962 roots and inclusion paths (`internal/leaf`) |
-| `pushdrop` | the reader-side derivation under counterparty anyone (`keys.AnyonePublicKey`, the lane and descriptor verifying key) and its BRC-43 check in tests |
-| `guard` | the strict public-key gate (`keys.ParsePubKey`); on a real chain, the walk of a transaction a service answered and of the BEEF a wallet answered, before go-sdk parses them |
-| `sigbackend` | the native and pure-Go signature backends |
-| `headerwork` | the small proof of work the lab chain grinds into each header (`internal/labchain`) |
-| `headers` | a real chain's header source: the dialects, the proof-of-work check of every header a source serves (`HeaderAt`, which `realchain.Headers` reads the linked headers of a depth with), and `Reached`, which tells a source that is behind a block from one that denies it (`realchain`) |
-| `publish` | the broadcaster with the ARC interface: Extended Format submission, the network's verdict, the status of a transaction it was sent |
-| `nodeapi` | the chain view: transactions and proofs by txid, each proof checked against the headers, and the spend view a broadcaster's verdict is held to |
-| `producer` | `Proofs`: who is asked whether a transaction mined, the broadcaster first and then the chain view |
-| `walletfund`, `jsonwallet` | the payment a BRC-100 wallet makes to a script (`Pay`) and the wallet client, loopback only |
+| `commit` | usage-root trees: RFC 6962 roots and inclusion paths (`internal/leaf`) |
+| `pushdrop` | the reader-side derivation under counterparty anyone (`keys.AnyonePublicKey`), and its BRC-43 check in tests |
+| `guard` | the strict public-key gate (`keys.ParsePubKey`); on a real chain, a first pass over transactions and BEEF from services and wallets before go-sdk parses them |
+| `sigbackend` | native and pure-Go signature backends |
+| `headerwork` | the small proof of work the test chain puts in each header (`internal/labchain`) |
+| `headers` | a real chain's header source: dialects, proof-of-work checks (`HeaderAt`, used by `realchain.Headers` for depth), and `Reached`, which tells a lagging source from one that denies a block |
+| `publish` | the ARC-interface broadcaster: Extended Format submission, verdicts, status |
+| `nodeapi` | the chain view: transactions and proofs by txid, and the spend view |
+| `producer` | `Proofs`: asks the broadcaster, then the chain view, whether a transaction mined |
+| `walletfund`, `jsonwallet` | a BRC-100 wallet payment to a script (`Pay`) and the wallet client, loopback only |
 
-Not used, because bflow has no such input or its formats differ: `verify`
-(its `Check` is the carrier SPV, with no finality rule; funding and
-settlement are payments, so `settle.VerifyTx` calls go-sdk's `spv.Verify`
-and keeps its own typed-nil tracker refusal, Atomic BEEF subject and size
-checks, and the depth check), `cbor` (bflow's wire formats
-are canonical JSON), `goldentest` (bflow's goldens use its
-own lab keys and chain), `bwallet` and `walletfund.Import` (a pool of coin
-an application keeps: bflow hands a wallet's payment straight to one leg and
-keeps no pool), and the carrier, minting, funding, lookup and resolution
-packages (bflow builds 2-of-2 legs and commitments, not committed records).
-Evidence that crosses the payment lane is still parsed by go-sdk v1.7.11's
-bounded parser under `settle.MaxBEEFBytes`.
+Not used:
 
-The strict public-key gate is bcommon's: `keys.ParsePubKey` checks length
-and prefix, then calls `guard.ParsePubKey`. Still candidates for bcommon,
-each in its own change set, never copied: the fit of a broadcaster, a chain
-view and a header source to one submit-and-prove interface
-(`realchain.Chain`), a BRC-100 wallet payment bounded by a budget
-(`realchain.Wallet`), the synthetic lab chain, canonical JSON (if a second
-application needs it), a compact Merkle proof serialization, and the atomic
-file writer. The `MCH` payload, the schemas and the key-id triples are
-bflow's protocol and stay here.
+| Package | Why |
+| --- | --- |
+| `verify` | its `Check` is the carrier SPV with no finality rule; funding and settlement are payments, so `settle.VerifyTx` calls go-sdk's `spv.Verify` and adds its own checks (typed-nil tracker, Atomic BEEF subject and size, depth) |
+| `cbor` | bflow's wire formats are canonical JSON |
+| `goldentest` | bflow's golden files use its own test keys and chain |
+| `bwallet`, `walletfund.Import` | bflow hands a wallet payment straight to one leg and keeps no coin pool |
+| carrier, minting, funding, lookup and resolution packages | bflow builds 2-of-2 legs and commitments, not committed records |
+
+Evidence on the payment lane is still parsed by go-sdk v1.7.11's bounded
+parser under `settle.MaxBEEFBytes`. `keys.ParsePubKey` checks length and
+prefix, then calls `guard.ParsePubKey`.
+
+Candidates to move into bcommon later, each in its own change: the
+submit-and-prove interface over a broadcaster, chain view and header source
+(`realchain.Chain`), a budgeted BRC-100 wallet payment (`realchain.Wallet`),
+the test chain, canonical JSON (if a second application needs it), a
+compact Merkle proof format, and the atomic file writer. The `MCH` payload,
+the schemas and the key-id triples are bflow's protocol and stay here.

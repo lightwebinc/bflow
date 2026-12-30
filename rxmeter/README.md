@@ -1,29 +1,33 @@
 # rxmeter
 
-The payer's own meter for a channel-mode consumer. Pay-Per-Flow settles what
-two independent meters agree on, so the consumer counts what it received
-itself and never copies the edge's records. `rxmeter` counts what reached
-the consumer per contract period (aligned to the Unix epoch) and serves the
-records on the usage tee wire (`GET /v1/usage/tee`) that
-`bflow-payer -meter usage-tee:` reads.
+The payer's own meter for a channel-mode consumer. Pay-Per-Flow settles
+what two independent meters agree on. So the consumer counts what it
+received itself, and never copies the edge's records.
+
+`rxmeter` counts what reached the consumer in each contract period, aligned
+to the Unix epoch. It serves the records on the usage tee wire
+(`GET /v1/usage/tee`), which `bflow-payer -meter usage-tee:` reads.
 
 There are three ways to use it:
 
 | Way in | Counts |
 | --- | --- |
-| `bflow-rxmeter -proto udp` (the default): a datagram relay in front of the receiver | bytes and packets (one datagram is one packet), as one aggregate: no txs, no classes |
-| `bflow-rxmeter -proto tcp`: an accept-and-forward byte relay | bytes from the edge only (`["bytes"]`), so `bflow-payer` refuses a contract that prices packets. The receiver's replies are relayed, not counted |
-| this library, imported by the receiver (`Add`, `AddClass`) | bytes and packets by default. Txs and classes only when `Config.Counts` opts in and the receiver counts them. Bytes are always counted |
+| `bflow-rxmeter -proto udp` (default): a datagram relay in front of the receiver | bytes and packets, as one aggregate; one datagram is one packet; no txs, no classes |
+| `bflow-rxmeter -proto tcp`: an accept-and-forward byte relay | bytes from the edge only (`["bytes"]`) |
+| this library, imported by the receiver (`Add`, `AddClass`) | bytes and packets by default; txs and classes when `Config.Counts` opts in |
 
-The relay prices bytes. For tx or class pricing, import the library and
-count members yourself.
+- With `-proto tcp`, `bflow-payer` refuses a contract that prices packets.
+  The receiver's replies are relayed, not counted.
+- The library always counts bytes. It counts txs and classes only when
+  `Config.Counts` opts in and the receiver counts them.
+- For tx or class pricing, import the library and count members yourself.
 
 Every tee response declares what the counter counts (`"counts"`).
-`bflow-payer` reads it before it reaches the payee and stops, before any
-commitment, when the contract prices a dimension the counter does not count.
-Ingress dimensions are always refused: a receive counter never counts
-ingress. The check repeats on every read, so a counter that later declares
-less stalls the meter (its reads are refused).
+`bflow-payer` reads it before it contacts the payee. If the contract prices
+something the counter does not count, the payer stops before any
+commitment. Ingress dimensions are always refused, since a receive counter
+never counts ingress. The check repeats on every read. A counter that later
+declares less stalls the meter, because its reads are refused.
 
 ## Example
 
@@ -48,28 +52,36 @@ The payer then reads it with
 | `-forward` | none, **required** | address of the real receiver (`host:port`) |
 | `-consumer` | none, **required** | consumer id (the contract subject) |
 | `-edge` | none, **required** | edge id |
-| `-interval` | none, **required** | the contract's `interval_sec` as a duration (for example `5s`): whole seconds, at least one |
+| `-interval` | none, **required** | the contract's `interval_sec` as a duration, for example `5s`; whole seconds, at least one |
 | `-channel` | none | the consumer's contract `channel_id` (64 hex) |
 | `-proto` | `udp` | `udp` (datagram relay) or `tcp` (accept-and-forward byte relay) |
-| `-tee` | `127.0.0.1:9710` | HTTP address of the usage tee, `/healthz` and `/metrics` (loopback) |
-| `-from` | none | source address or prefix that is counted and forwarded; repeatable (see [Relay sources](#relay-sources)) |
-| `-max-conns` | `64` | tcp: live connections at most; more are closed unread (`bflow_rxmeter_refused_total`) |
-| `-idle` | `0` (never) | tcp: close a connection with no bytes either way for this long and free its slot. Bytes already read are forwarded first; a write stalled that long (a peer not reading) counts as idle too (`bflow_rxmeter_idle_closed_total`). The default never closes, so a quiet feed is not cut |
+| `-tee` | `127.0.0.1:9710` | loopback HTTP address of the usage tee, `/healthz` and `/metrics` |
+| `-from` | none | a source address or prefix to count and forward; repeatable ([Relay sources](#relay-sources)) |
+| `-max-conns` | `64` | tcp: the most live connections; more are closed unread |
+| `-idle` | `0` (never) | tcp: close a connection idle this long and free its slot |
 | `-grace` | twice `-interval` | how long the tee keeps serving after the shutdown flush |
-| `-scale-bp` | `10000` | LAB ONLY: scale counted bytes in basis points, to reproduce a meter disagreement |
+| `-scale-bp` | `10000` | for tests: scale counted bytes in basis points, to reproduce a meter disagreement |
+
+- Connections over `-max-conns` count in `bflow_rxmeter_refused_total`.
+- `-idle` means no bytes in either direction. Bytes already read are
+  forwarded first. A write stalled that long, by a peer not reading, also
+  counts as idle. Idle closes count in `bflow_rxmeter_idle_closed_total`.
+  The default never closes, so a quiet feed is not cut.
 
 ## Shutdown and crashes
 
-On shutdown the open period is flushed as a final partial record, and the
-tee keeps serving for `-grace` so the payer reads it. Records live in memory
-only: a crash loses the records the payer has not yet read. The payer then
-pays for less than was received, so the payee is underpaid, never
-overpaid, and the payee's reconciliation flags the gap.
+On shutdown, the open period is flushed as a final partial record. The tee
+keeps serving for `-grace` so the payer can read it.
+
+Records live in memory only. A crash loses the records the payer has not
+yet read. The payer then pays for less than was received. So the payee is
+underpaid, never overpaid, and the payee's reconciliation flags the gap.
 
 ## Relay sources
 
 When `-listen` is not loopback, `-from` is required. Datagrams (udp) or
-connections (tcp) from other sources are dropped, neither counted nor
-forwarded, and counted in `bflow_rxmeter_dropped_total` on `/metrics`. A tcp
-connection whose receiver cannot be reached is closed unread and counted in
-`bflow_rxmeter_forward_errors_total`.
+connections (tcp) from other sources are dropped. They are not counted or
+forwarded, and they show in `bflow_rxmeter_dropped_total` on `/metrics`.
+
+A tcp connection whose receiver cannot be reached is closed unread. It
+shows in `bflow_rxmeter_forward_errors_total`.

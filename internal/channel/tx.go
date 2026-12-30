@@ -61,7 +61,7 @@ func TermsOf(c *contract.Contract) (Terms, error) {
 
 // Registry enforces channel id uniqueness per counterparty:
 // every key id and lane counter is scoped by the channel id, so a reused id
-// with the same counterparty would reuse keys. PoC: in memory.
+// with the same counterparty would reuse keys. Held in memory.
 type Registry struct {
 	mu   sync.Mutex
 	seen map[[keys.PubKeyLen]byte]map[keys.ChannelID]struct{}

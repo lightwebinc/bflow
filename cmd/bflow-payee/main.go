@@ -13,7 +13,7 @@
 //	    -http 127.0.0.1:9601 -state-dir /var/lib/bflow/payee -meter usagerecord:records.jsonl
 //
 // Every listener binds to loopback only. By default the chain is the
-// synthetic lab chain (bflow-sim chain). With -header-source the payee runs
+// local test chain (bflow-sim chain). With -header-source the payee runs
 // on a real chain instead: it submits settlements through a broadcaster with
 // the ARC interface (-settle), reads transactions and proofs from a chain
 // view (-chain-view), and checks funding against the header source:
@@ -55,8 +55,8 @@ func main() { os.Exit(run(os.Args[1:])) }
 func run(args []string) int {
 	fs := flag.NewFlagSet("bflow-payee", flag.ExitOnError)
 	keyFile := fs.String("key-file", "", "identity private key, 32 bytes as hex")
-	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
-	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API (loopback). Not with -header-source")
+	labKey := fs.String("lab-key", "", "test chain only: a fixed test identity, by label")
+	chainAddr := fs.String("chain", "127.0.0.1:18332", "local test chain API (loopback). Not with -header-source")
 	listen := fs.String("listen", "127.0.0.1:9600", "payment lane (loopback)")
 	session := fs.String("session", lane.SessionBRC103, "payment lane session: brc103 (BRC-103 mutual authentication, the peer key must be the contract's counterparty) or plain")
 	httpAddr := fs.String("http", "127.0.0.1:9601", "funded-state feed and tee, GET /v1/funded and /v1/tee (loopback; empty disables)")
@@ -64,16 +64,16 @@ func run(args []string) int {
 	stateDir := fs.String("state-dir", "", "one state file per channel; resumed on restart (empty: memory only)")
 	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | usage-tee:<url>[:<edge>] | bgw-tap:<url> | flow5-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
 	var schedules station.Strings
-	fs.Var(&schedules, "schedule", "rate schedule file (canonical bflow-rates-v1; repeatable; default: the labeled example)")
+	fs.Var(&schedules, "schedule", "rate schedule file (canonical bflow-rates-v1; repeatable; default: the example schedule)")
 	tick := fs.Duration("tick", time.Second, "step interval")
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
-	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast; coinbase: only on the synthetic lab chain (development and tests)")
-	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELED EXAMPLE: the feed's throttle bytes per second")
+	mine := fs.Bool("lab-mine", true, "test chain only: mine confirmation_depth blocks after each broadcast")
+	throttleBps := fs.Uint64("throttle-bps", 8_333, "the feed's throttle, bytes per second (an example default)")
 	noReanchor := fs.Bool("no-reanchor", false, "sign no cooperative re-anchor: every leg is settled once the payer funds the next one with new coin")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
 	settleDelay := fs.Duration("settle-delay", 30*time.Second, "how long after its end (plus -meter-lag periods) a period waits for the meter's record before it closes without it; above the meter path's delay (an aggregator tee scraped every 15 s). With the record in, the period closes 2 s after its end. The gate is not delayed. Must be under the contract's period (settlement.interval_sec); a channel whose period is not longer is refused")
 	meterLag := fs.Int("meter-lag", -1, "whole periods after its end the meter's source ships a period's record; a period waits this many periods plus -settle-delay for it. -1: 1 for usage-tee, else 0. The 1BSV listener in channel mode ships each period's record at its end plus its -meter-grace (10 s); releases before that ship it at the next period's end. 1 is safe for both: the wait ends as soon as the record is in")
-	closedGrace := fs.Duration("closed-grace", enforce.DefaultClosedGrace, "LABELED EXAMPLE: how long a closed channel stays listed in the feed (0: the default)")
+	closedGrace := fs.Duration("closed-grace", enforce.DefaultClosedGrace, "how long a closed channel stays listed in the feed (0: the default)")
 	var real realchain.Flags
 	real.Register(fs, true, false)
 	fs.StringVar(&real.WalletURL, "wallet", "", "with -header-source, optional: the BRC-100 wallet that funds an owed credit return the channel's tokens do not cover, json+http://127.0.0.1:3321 or http://127.0.0.1:PORT (this host only)")

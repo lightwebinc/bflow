@@ -36,7 +36,7 @@ const (
 // parsed.
 var Limits = canon.Limits{MaxBytes: 32 << 10, MaxDepth: canon.DefaultDepth, MaxMembers: 1024}
 
-// Enumerations and bounds. The bounds are PoC bounds, not frozen; they keep
+// Enumerations and bounds. The bounds are not frozen; they keep
 // later arithmetic (periods times rates) inside uint64.
 const (
 	ModeBound     = "bound"
@@ -102,7 +102,7 @@ type Contract struct {
 }
 
 // Arrangement declares who meters and pays for what (pay-per-flow
-// docs/arrangements.md), plus the PoC's subjects.
+// docs/arrangements.md), plus bflow's subjects.
 type Arrangement struct {
 	BilledDirections  []string `json:"billed_directions"`
 	Discipline        string   `json:"discipline"`
@@ -111,7 +111,7 @@ type Arrangement struct {
 	Mode              string   `json:"mode"`
 	// Subjects are the meter subjects the channel pays for: consumer ids
 	// (usage-v1), publisher identity keys (gateway-v1) or link ids (flow5-v1).
-	// PoC addition.
+	// bflow addition.
 	Subjects []string `json:"subjects"`
 }
 

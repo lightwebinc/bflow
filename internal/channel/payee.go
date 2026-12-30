@@ -48,8 +48,7 @@ func (k DeriverKeys) CloseKey() (*ec.PublicKey, error) {
 	return keys.PayeeCloseKey(k.Payee, k.Payer, k.Channel)
 }
 
-// PayeePolicy holds the payee's PoC parameters (policy,
-// not terms).
+// PayeePolicy holds the payee's parameters (policy, not terms).
 type PayeePolicy struct {
 	// MinRefundBlocks: a leg's refund lock time must be at least this many
 	// blocks above the tip when the payee counter-signs, so the payee has
@@ -295,7 +294,7 @@ func (p *Payee) AckOpen(o *Open, height uint32) (*OpenAck, error) {
 		// At most one acked, unfunded leg at a time: each open costs an
 		// ECDSA verify, a signature and state, and a funded leg k+2 beside
 		// an unfunded k+1 would wedge Freeze(k). A payer that never funds
-		// its pending leg cannot open another on this channel (PoC; a
+		// its pending leg cannot open another on this channel (bflow; a
 		// commercial build may expire and replace it).
 		return nil, fmt.Errorf("%w: leg %d is awaiting funding", ErrOpen, p.next-1)
 	case o.DepositSat < 1 || o.DepositSat > contract.MaxMoneySat || o.SettleFeeSat >= o.DepositSat:

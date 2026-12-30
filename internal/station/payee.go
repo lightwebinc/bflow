@@ -28,8 +28,8 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// Server is a payee: it listens on the payment lane (loopback only in the
-// PoC), accepts contracts, and runs one Station per channel. In bound mode it
+// Server is a payee: it listens on the payment lane (loopback only in
+// bflow), accepts contracts, and runs one Station per channel. In bound mode it
 // is the operator's channel service and key holder (the claim and treasury
 // stand-in: it counter-signs refunds and completes settlements); in
 // sovereign mode it is the station's payee half.
@@ -53,7 +53,7 @@ type Server struct {
 }
 
 // Limits bound what unauthenticated proposers can make a payee server hold
-// (PoC bounds, labeled; admission control proper, such as identity
+// (example bounds; admission control proper, such as identity
 // certificates, a proof of funds before acceptance or the broker's subject
 // records, is the operations seam, docs/seams.md).
 type Limits struct {

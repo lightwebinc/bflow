@@ -11,9 +11,9 @@
 //
 // The state file is written atomically after every step and message; with
 // an existing state file the payer resumes (the -contract flag is then
-// ignored). By default the chain is the synthetic lab chain and the wallet
+// ignored). By default the chain is the local test chain and the wallet
 // is its faucet, which mints each deposit in a lab faucet transaction.
-// Faucet: only on the synthetic lab chain (development and tests).
+// Faucet: only on the local test chain (development and tests).
 //
 // With -header-source the payer runs on a real chain instead: it submits
 // through a broadcaster with the ARC interface (-settle), reads transactions
@@ -26,7 +26,7 @@
 //	    -chain-view asset:http://192.0.2.11:8090 \
 //	    -wallet json+http://127.0.0.1:3321 -wallet-budget 500000
 //
-// Every deposit and fee default is a LABELED EXAMPLE. The payment lane is
+// Every deposit and fee default is an example. The payment lane is
 // loopback only.
 package main
 
@@ -54,25 +54,25 @@ func main() { os.Exit(run(os.Args[1:])) }
 func run(args []string) int {
 	fs := flag.NewFlagSet("bflow-payer", flag.ExitOnError)
 	keyFile := fs.String("key-file", "", "identity private key, 32 bytes as hex")
-	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
+	labKey := fs.String("lab-key", "", "test chain only: a fixed test identity, by label")
 	contractFile := fs.String("contract", "", "the proposal: a canonical contract v3 file (channel_id of 64 zeros draws a fresh one)")
 	payeeAddr := fs.String("payee", "127.0.0.1:9600", "the payee's payment lane (loopback)")
 	session := fs.String("session", lane.SessionBRC103, "payment lane session: brc103 (BRC-103 mutual authentication, the peer key must be the contract's counterparty) or plain")
-	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API and faucet (loopback); the faucet mints each deposit; coinbase: only on the synthetic lab chain (development and tests). Not with -header-source")
+	chainAddr := fs.String("chain", "127.0.0.1:18332", "local test chain API and faucet (loopback); the faucet funds each deposit. Not with -header-source")
 	statePath := fs.String("state", "", "state file (required: the payer's deposits depend on it)")
 	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | usage-tee:<loopback url>[:<edge>] (its own receive counter) | bgw-tap:<url> | flow5-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
 	var schedules station.Strings
-	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labeled example)")
+	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the example schedule)")
 	tick := fs.Duration("tick", time.Second, "step interval")
-	deposit := fs.Uint64("deposit", 100_000, "LABELED EXAMPLE: deposit per leg (value shaping is a commercial seam)")
-	refundBlocks := fs.Uint("refund-blocks", 144, "LABELED EXAMPLE: refund lock time above the tip, in blocks")
+	deposit := fs.Uint64("deposit", 100_000, "deposit per leg, in satoshis (an example default)")
+	refundBlocks := fs.Uint("refund-blocks", 144, "refund lock time above the tip, in blocks")
 	reanchor := fs.Bool("reanchor", false, "settle by cooperative re-anchor: when the payee asks to settle, the rest of the leg's deposit becomes the next leg in the settlement itself, with no new coin; a re-anchor the payee does not take falls back to a newly funded leg")
 	reanchorCap := fs.Uint64("reanchor-cap", station.DefaultReanchorCapPct, "with -reanchor: the most a re-anchor may carry into the next leg, as a percentage of -deposit (1 to 100). What is carried can be held up by a payee that signs the settlement twice; above the cap the leg is settled and a new leg is funded")
 	payeeLag := fs.Int("payee-lag", -1, "whole periods after its end the payee's summary for a period is expected (its -meter-lag): until then an own summary waiting for it holds no commitment and is not sent again. -1: 1 with a usage-tee meter (a 1BSV channel, whose payee reads the edge's lagged records), else 0")
 	payeeSettle := fs.Duration("payee-settle-delay", 30*time.Second, "the payee's -settle-delay: its summary of a period whose record is late comes that much later, so this side waits that much longer for it")
 	closeAfter := fs.Duration("close-after", 0, "close the channel after this long (0: run until interrupted)")
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
-	mine := fs.Bool("lab-mine", true, "LAB ONLY: mine confirmation_depth blocks after each broadcast; coinbase: only on the synthetic lab chain (development and tests)")
+	mine := fs.Bool("lab-mine", true, "test chain only: mine confirmation_depth blocks after each broadcast")
 	var counterRefs station.Strings
 	fs.Var(&counterRefs, "accept-counter-schedule", "take a counter-proposal that only switches to this rate schedule ref (repeatable; default: refuse counters that change pricing, segments or enforcement)")
 	var real realchain.Flags

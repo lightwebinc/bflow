@@ -20,15 +20,15 @@ import (
 
 // OpenParams are the payer's numbers for one funding leg. Choosing them
 // (deposit sizing through the treasury's value-shaping sampler, the fee
-// policy, which wallet UTXOs to spend) is commercial; the
-// PoC passes labeled lab values.
+// policy, which wallet UTXOs to spend) is left to the operator; bflow
+// passes example values.
 type OpenParams struct {
 	DepositSat uint64
 	// SettleFeeSat is the miner fee every commitment on the leg leaves
 	// unassigned, out of the payer's change.
 	SettleFeeSat uint64
 	// RefundFeeSat is the refund's miner fee, at most SettleFeeSat (the
-	// payee refuses more: PoC reading of "checks ... fee").
+	// payee refuses more: bflow's reading of "checks ... fee").
 	RefundFeeSat uint64
 	// FundingFeeSat is the funding transaction's miner fee.
 	FundingFeeSat uint64

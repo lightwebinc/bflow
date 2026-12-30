@@ -8,7 +8,7 @@ import (
 )
 
 // DefaultSpendPeriods is how many periods expected_period_spend looks back
-// (PoC parameter; the protocol leaves it open).
+// (policy parameter; the protocol leaves it open).
 const DefaultSpendPeriods = 3
 
 // Inputs are what the predicate reads.

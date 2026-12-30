@@ -14,7 +14,7 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 )
 
-// MaxWalletInputs bounds the wallet inputs of one transaction (PoC bound).
+// MaxWalletInputs bounds the wallet inputs of one transaction (not frozen).
 const MaxWalletInputs = 64
 
 // ErrWalletInput refuses a wallet input that is missing, overflows, or is not
@@ -24,8 +24,8 @@ var ErrWalletInput = errors.New("settle: invalid wallet input")
 // WalletInput is one of a party's own P2PKH outputs, locked to its key
 // derived under KeyID and Counterparty: a wallet UTXO spent into a funding
 // transaction or a net settlement. Which UTXOs to spend, and under which key
-// ids, is the treasury or station wallet's business; the
-// PoC's lab wallets mint them from the lab chain.
+// ids, is the treasury or station wallet's business; bflow's lab wallets
+// mint them from the local test chain.
 type WalletInput struct {
 	Tx           *transaction.Transaction
 	Vout         uint32

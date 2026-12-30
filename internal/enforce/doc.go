@@ -7,7 +7,7 @@
 //
 //	funded := best_commitment.cumulative_sat >= owed(delivered_cumulative) + lookahead_sat
 //	lookahead_sat := lookahead_periods * expected_period_spend
-//	expected_period_spend := max owed delta over the last 3 periods (PoC parameter)
+//	expected_period_spend := max owed delta over the last 3 periods (policy parameter)
 //	credit_window := max(lookahead_periods, 1) * interval_sec
 //
 // owed is the payee's rating of its OWN meter, the period in progress
@@ -24,10 +24,10 @@
 //
 // The gate never escalates a throttle contract to a drop by itself: that is
 // the durable path's decision, taken by the Escalator from the contract's
-// delinquency_action. The PoC Escalator writes an evidence record and maps
+// delinquency_action. bflow's Escalator writes an evidence record and maps
 // "notify" to the lapse action and "suspend" and "close" to dropped; the
-// broker's suspend primitive, the notifier and channel close are the
-// commercial seam.
+// broker's suspend primitive, the notifier and channel close are extension
+// points.
 //
 // Fail functional: a silent meter means no new delivery, so owed freezes and
 // nothing tightens. A stale control input (the source of the gate's

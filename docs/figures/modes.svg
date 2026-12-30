@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif">
+  <title id="t">Pay-Per-Flow in its two modes</title>
+  <desc id="d">Bound mode: a payer, the consumer or publisher, pays the operator over one channel; the payee settles on chain, an edge agent checks every signed record with public keys only and serves the funded state a router or listener reads. Sovereign mode: two equal stations on one link each pay for the carriage they receive, by one net payment per period or by prepaid channels both ways.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#9aa3b5"/>
+    </marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#5b93f5"/>
+    </marker>
+    <style>
+      .box { fill: #14171e; stroke: #4a5366; stroke-width: 1.5; }
+      .dash { fill: none; stroke: #4a5366; stroke-width: 1.5; stroke-dasharray: 6 5; }
+      .node { fill: #0b1426; stroke: #5b93f5; stroke-width: 1.5; }
+      .key { fill: #2f6fde; }
+      .h { font-size: 15px; font-weight: 650; fill: #eef1f7; }
+      .s { font-size: 12.5px; fill: #b4bccb; }
+      .w { font-size: 15px; font-weight: 650; fill: #ffffff; }
+      .wb { font-size: 12px; font-weight: 500; fill: #ffffff; }
+      .lab { font-size: 12px; fill: #b4bccb; }
+      .mono { font-size: 12px; fill: #eef1f7; font-family: 'JetBrains Mono', 'DejaVu Sans Mono', monospace; }
+      .num { font-size: 11px; fill: #8b93a5; font-family: 'JetBrains Mono', 'DejaVu Sans Mono', monospace; }
+      .mid { text-anchor: middle; }
+      .line { stroke: #9aa3b5; stroke-width: 1.6; fill: none; }
+      .plane { stroke: #5b93f5; stroke-width: 2.4; fill: none; }
+      .rule { stroke: #2a3140; stroke-width: 1.5; }
+    </style>
+  </defs>
+  <rect width="960" height="400" fill="#000000"/>
+  <text class="h" x="24" y="40">Bound mode</text>
+  <text class="s" x="24" y="60">one channel: a customer pays the operator</text>
+  <rect class="key" x="24" y="104" width="170" height="96" rx="12"/>
+  <text class="w" x="40" y="132">Payer</text>
+  <text class="wb" x="40" y="154">consumer or publisher;</text>
+  <text class="wb" x="40" y="171">funds and commits</text>
+  <rect class="key" x="290" y="104" width="170" height="96" rx="12"/>
+  <text class="w" x="306" y="132">Payee</text>
+  <text class="wb" x="306" y="154">the operator;</text>
+  <text class="wb" x="306" y="171">gates and settles</text>
+  <text class="lab" x="204" y="128">commitments</text>
+  <path class="plane" d="M194 140H286" marker-end="url(#b)"/>
+  <path class="line" d="M290 170H198" marker-end="url(#a)"/>
+  <text class="lab" x="208" y="192">settlement</text>
+  <path class="line" d="M375 200V262" marker-end="url(#a)"/>
+  <text class="lab" x="384" y="236">tee: every</text>
+  <text class="lab" x="384" y="251">signed record</text>
+  <rect class="box" x="290" y="266" width="170" height="84" rx="12"/>
+  <text class="h" x="306" y="294">Edge agent</text>
+  <text class="s" x="306" y="316">checks every record,</text>
+  <text class="s" x="306" y="333">holds no key</text>
+  <rect class="box" x="24" y="266" width="190" height="84" rx="12"/>
+  <text class="h" x="40" y="294">Router or listener</text>
+  <text class="s" x="40" y="316">admits, throttles or</text>
+  <text class="s" x="40" y="333">drops each flow</text>
+  <path class="line" d="M290 308H218" marker-end="url(#a)"/>
+  <text class="lab" x="232" y="298">funded</text>
+  <path class="rule" d="M480 24V376"/>
+  <text class="h" x="504" y="40">Sovereign mode</text>
+  <text class="s" x="504" y="60">two equal stations on one link</text>
+  <rect class="key" x="504" y="132" width="160" height="104" rx="12"/>
+  <text class="w" x="520" y="160">Station A</text>
+  <text class="wb" x="520" y="182">paid for what it sends,</text>
+  <text class="wb" x="520" y="199">pays for what</text>
+  <text class="wb" x="520" y="216">it receives</text>
+  <rect class="key" x="776" y="132" width="160" height="104" rx="12"/>
+  <text class="w" x="792" y="160">Station B</text>
+  <text class="wb" x="792" y="182">paid for what it sends,</text>
+  <text class="wb" x="792" y="199">pays for what</text>
+  <text class="wb" x="792" y="216">it receives</text>
+  <path class="plane" d="M664 164H772" marker-end="url(#b)"/>
+  <text class="lab" x="672" y="154">carriage A to B</text>
+  <path class="plane" d="M776 206H668" marker-end="url(#b)"/>
+  <text class="lab" x="672" y="226">carriage B to A</text>
+  <path class="line" d="M584 236V282" marker-end="url(#a)"/>
+  <path class="line" d="M856 236V282" marker-end="url(#a)"/>
+  <rect class="box" x="504" y="286" width="432" height="70" rx="12"/>
+  <text class="h" x="520" y="314">Settlement</text>
+  <text class="s" x="520" y="336">one net payment per period, or prepaid channels both ways</text>
+  <text class="lab" x="24" y="388">Both modes run the same stations, the same contract format and the same settlement token.</text>
+</svg>

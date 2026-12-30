@@ -12,7 +12,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/labchain"
 )
 
-// Per-connection defaults (PoC parameters, not frozen).
+// Per-connection defaults (not frozen).
 const (
 	DefaultIdle      = 10 * time.Minute
 	DefaultOutbox    = 256
@@ -284,7 +284,7 @@ type Listener struct {
 }
 
 // Listen opens a lane listener. Anything but a loopback IP literal is
-// refused: the PoC lane never leaves the host.
+// refused: the lane never leaves the host.
 func Listen(addr string, lim Limits, maxConns int) (*Listener, error) {
 	ln, err := labchain.Listen(addr)
 	if err != nil {

@@ -33,7 +33,7 @@ func P2PKH(pub *ec.PublicKey) (*script.Script, error) {
 }
 
 // Side names a station in a sovereign link: A and B are the two parties of
-// the pair of half-channels, in an order both stations agree (the PoC uses
+// the pair of half-channels, in an order both stations agree (bflow uses
 // the byte order of their identity keys).
 type Side uint8
 

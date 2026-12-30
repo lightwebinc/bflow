@@ -1,5 +1,5 @@
 // Package seam holds bflow's integration proofs against other projects'
-// seams, run over loopback on the synthetic lab chain (docs/seams.md):
+// extension points, run over loopback on the local test chain (docs/seams.md):
 //
 //   - bgateway: the bgw-router binary's usage tap (GET /v1/bflow/usage)
 //     feeds a payee station and a verify-only agent, and the agent's

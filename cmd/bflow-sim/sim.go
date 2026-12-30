@@ -106,7 +106,7 @@ func (r *Report) Print(w io.Writer) {
 	}
 	if len(r.Rows) > 0 {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, "main channel, per period (bytes are delivered egress; sat at the LABELED EXAMPLE rate of 1 sat per 1,000 egress bytes)")
+		fmt.Fprintln(w, "main channel, per period (bytes are delivered egress; sat at the example rate of 1 sat per 1,000 egress bytes)")
 		fmt.Fprintf(w, "%3s %10s %10s %6s %4s %8s %8s %8s %-10s %-10s %3s %3s\n", "n", "payee", "payer", "div bp", "flag", "floor", "best", "owed", "gate@end", "gate@after", "leg", "stl")
 		for _, x := range r.Rows {
 			flag := ""
@@ -305,8 +305,8 @@ func (s *sim) setup() error {
 	// changes anything else is refused).
 	s.payerCfg.Policy.AcceptCounter = station.AcceptScheduleCounter(s.exRef)
 	s.payerCfg.StatePath = filepath.Join(s.opt.Dir, "payer-main.json")
-	s.rep.line("bflow-sim: Pay-Per-Flow proof of concept, end to end over loopback on a synthetic lab chain")
-	s.rep.line("  signature backend %s; state in %s; every rate, deposit, fee, cap and throttle is a LABELED EXAMPLE", sigbackend.Name(), s.opt.Dir)
+	s.rep.line("bflow-sim: Pay-Per-Flow end to end on a local test chain")
+	s.rep.line("  signature backend %s; state in %s; rates, deposits, fees, caps and throttles are examples", sigbackend.Name(), s.opt.Dir)
 	return nil
 }
 

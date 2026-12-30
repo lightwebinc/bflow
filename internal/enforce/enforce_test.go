@@ -263,7 +263,7 @@ func TestSnapshotRestoreAndClose(t *testing.T) {
 
 func boardFixture() (*Board, *clock) {
 	c := &clock{t0}
-	b := NewBoard(Throttle{BytesPerSecond: 125_000, PacketsPerSecond: 100}, c.now) // labeled example rates
+	b := NewBoard(Throttle{BytesPerSecond: 125_000, PacketsPerSecond: 100}, c.now) // example rates
 	g1 := newGate(c, terms(contract.LapseThrottle, "suspend"), nil)
 	g1.Evaluate(c.t, Inputs{BestSat: 10, OwedSat: 5})
 	b.Add(g1)

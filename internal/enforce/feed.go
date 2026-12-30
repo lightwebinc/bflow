@@ -18,7 +18,7 @@ import (
 const FeedVersion = 1
 
 // Throttle is the token bucket a throttled subject gets. Its numbers are an
-// operator or tier choice; the PoC passes labeled example values.
+// operator or tier choice; bflow passes example values.
 type Throttle struct {
 	BytesPerSecond   uint64 `json:"bytes_per_second"`
 	PacketsPerSecond uint64 `json:"packets_per_second"`

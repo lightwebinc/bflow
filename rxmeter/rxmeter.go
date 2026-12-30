@@ -106,7 +106,7 @@ type Config struct {
 	ChannelID string
 	// Interval is the contract's interval_sec. Whole seconds, at least 1 s.
 	Interval time.Duration
-	// ScaleBP scales counted bytes, 10000 (the default) = exact. Lab only:
+	// ScaleBP scales counted bytes, 10000 (the default) = exact. Tests only:
 	// it reproduces a consumer whose meter disagrees with the edge's.
 	ScaleBP uint64
 	// Retain bounds the records kept for the tee (default DefaultRetain).

@@ -131,8 +131,8 @@ func verifyWithKey(k *ec.PublicKey, domain string, doc, sigDER []byte) error {
 	return nil
 }
 
-// LabKey is a deterministic private key for a label, for tests, goldens and
-// the lab only: SHA-256("bflow-lab-key-v1" || label || counter), taking the
+// LabKey is a deterministic private key for a label, for tests and goldens
+// only: SHA-256("bflow-lab-key-v1" || label || counter), taking the
 // first digest that is a valid nonzero scalar. Never use it for value.
 func LabKey(label string) *ec.PrivateKey {
 	for ctr := uint32(0); ; ctr++ {

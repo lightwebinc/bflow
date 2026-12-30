@@ -161,7 +161,7 @@ func (s *Station) refundLocked(ctx context.Context, leg uint32) (chainhash.Hash,
 // (mode, schema, directions, subjects) must be the proposal's, and every
 // rate schedule it pins must be held. Beyond that a counter that changes
 // pricing, segments or enforcement terms is refused unless
-// Policy.AcceptCounter accepts it: the PoC never takes a commercial term it
+// Policy.AcceptCounter accepts it: bflow never takes a commercial term it
 // did not propose on its own.
 func (s *Station) counterRefusal(c *contract.Contract) string {
 	p := s.c

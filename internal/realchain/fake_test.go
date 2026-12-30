@@ -32,7 +32,7 @@ var _ station.Wallet = (*Wallet)(nil)
 var _ ProofSource = producer.Proofs{}
 var _ StatusSource = (*publish.Arcade)(nil)
 
-// network is the services of a real chain, faked over a synthetic lab chain
+// network is the services of a real chain, faked over a local test chain
 // so that scripts, lock times, blocks and merkle paths are real: the
 // broadcaster (Submit, Status), who is asked for a proof (Of) and the chain
 // view's transactions (TxRaw). Each can be made to fail.
@@ -234,7 +234,7 @@ func chainOver(n *network, hs *lagging) *Chain {
 }
 
 // fakeWallet is a BRC-100 wallet that pays from the lab chain's faucet
-// (faucet: only on the synthetic lab chain, for development and tests).
+// (faucet: only on the local test chain, for development and tests).
 // Only CreateAction is implemented; any other call panics on the nil
 // embedded interface.
 type fakeWallet struct {

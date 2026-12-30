@@ -389,7 +389,7 @@ func TestBanBudget(t *testing.T) {
 	if _, err := l.payee.Accept(good, emptySummary(), forged); err != nil {
 		t.Fatalf("channel banned by unattributable refusals: %v", err)
 	}
-	// Attributable refusals exhaust the budget (PoC default 3).
+	// Attributable refusals exhaust the budget (default 3).
 	for i := 0; i < 3; i++ {
 		if attr, err := l.payee.Accept(stale, emptySummary(), verifies); !errors.Is(err, ErrSeq) || attr != AttrChannel {
 			t.Fatalf("attributable %d: %v %v", i, err, attr)

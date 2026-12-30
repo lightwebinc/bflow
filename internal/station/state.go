@@ -24,7 +24,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
-// State file bounds (PoC bounds, not frozen). The file is checked against
+// State file bounds (not frozen). The file is checked against
 // MaxStateBytes before it is read, and parsed under stateLimits before it is
 // decoded.
 //

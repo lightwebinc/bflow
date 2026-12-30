@@ -338,7 +338,7 @@ func (r *rig) audit(c *Chain, funding, settlement chainhash.Hash) (fund, set *se
 }
 
 // TestChannelOverRealChain runs a whole channel through the real-chain seam
-// with every service faked over a synthetic lab chain: a wallet payment
+// with every service faked over a local test chain: a wallet payment
 // funds the leg, the funding and the settlement go out through the
 // broadcaster in Extended Format, each side waits for blocks it does not
 // mine, and each proof is checked against a header source.

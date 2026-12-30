@@ -56,7 +56,7 @@ func invalid(format string, a ...any) error {
 //	  directions: { <dir>: { units_cumulative, units_delta, leaf_count, leaf_root,
 //	                         dims: { <dim>: cumulative units } } } }
 //
-// dims and segment_base are PoC additions: dims make
+// dims and segment_base are bflow additions: dims make
 // rate(summary) a function of the summary alone, and segment_base makes it
 // forward-only across segments. leaf_root is the direction's RFC 6962 tree
 // root (leaf.EmptyRoot with no leaves); leaf_count is a field under

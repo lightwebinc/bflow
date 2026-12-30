@@ -14,7 +14,7 @@
 //
 // Every numeric unit field f is paired with f_cumulative, the channel-local
 // cumulative through the period's end (the protocol's usage-v1 already
-// has bytes_cumulative, the PoC extends the pattern to every unit field so
+// has bytes_cumulative; bflow extends the pattern to every unit field so
 // reconciliation runs on cumulatives). A new field is a new schema id: the
 // decoder refuses unknown keys, so an adapter upgrade never changes the
 // schema a channel settles under.
@@ -38,8 +38,8 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 )
 
-// Schema ids (the protocol's; none has been published, so the PoC additions are
-// part of v1 at first publish).
+// Schema ids (the protocol's; none has been published, so bflow's additions
+// are part of v1 at first publish).
 const (
 	SchemaUsageV1 = contract.SchemaUsageV1
 	SchemaFlow5V1 = contract.SchemaFlow5V1
@@ -78,7 +78,7 @@ var coarseClasses = map[string]bool{
 	"unparsed": true,
 }
 
-// Bounds. PoC bounds, not frozen.
+// Bounds, not frozen.
 const (
 	// MaxLeafBytes bounds one leaf document; checked before it is parsed.
 	MaxLeafBytes = 2048
@@ -472,8 +472,8 @@ func (u UsageV1) With(_ Leaf, start, end string, units []Unit) (Leaf, error) {
 // Flow5V1 is a flow5-v1 leaf (the protocol's, sovereign mode): its
 // fields plus link (the subject) and the _cumulative pairs.
 //
-// PoC reading: a flow5-v1 leaf has no direction field (one leaf carries both
-// a-to-b and b-to-a), so every flow5-v1 leaf sits in the "egress" tree: the
+// A flow5-v1 leaf has no direction field (one leaf carries both a-to-b and
+// b-to-a), so bflow puts every flow5-v1 leaf in the "egress" tree: the
 // carriage the payee provides on the link, both ways of each flow. Its
 // dimensions are egress.bytes (bytes_ab + bytes_ba) and egress.packets.
 // first_seen and last_seen are unix seconds.

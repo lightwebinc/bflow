@@ -33,7 +33,7 @@ import (
 // field under summary_hash. The usage root's 0x02 prefix keeps it apart from
 // both node kinds.
 
-// MaxTreeLeaves bounds one tree (a PoC bound). A summary message carries at
+// MaxTreeLeaves bounds one tree (not frozen). A summary message carries at
 // most 2,048 leaves; a reconciled tree adds derived leaves.
 const MaxTreeLeaves = 1 << 16
 

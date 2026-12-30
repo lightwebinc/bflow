@@ -28,7 +28,7 @@
 // can never move back into a class: a class's settled increase is capped at
 // the aggregate's headroom, settled(all) - (sum of settled classes(n-1) +
 // unattributed(n-1)), allotted to the period's class keys in key order (a
-// PoC simplification; a proportional split is a rating seam). Late class
+// simplification; a proportional split is a rating extension point). Late class
 // detail therefore never bills bytes twice.
 //
 // When the two sides' per-direction primary cumulative deltas, or their
@@ -38,10 +38,10 @@
 // is flagged and the lower value still settles. A key one side omits counts
 // zero on that side, so omitting or zeroing a priced class or field is
 // flagged like any other divergence. Consecutive flagged periods reaching a local
-// threshold (default 3, a PoC parameter) raise a Dispute
+// threshold (default 3, a policy parameter) raise a Dispute
 // carrying both signed summaries, both parties' own usage roots and Merkle
 // disclosure proofs of the most divergent leaves from each party's own
-// tree. The dispute workflow beyond the record is a commercial seam.
+// tree. The dispute workflow beyond the record is an extension point.
 package reconcile
 
 import (
@@ -60,7 +60,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// PoC parameters (not frozen, not commercial terms).
+// Policy parameters (not frozen, not commercial terms).
 const (
 	DefaultDisputeThreshold = 3
 	DefaultMaxDisputeProofs = 8

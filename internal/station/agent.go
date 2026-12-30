@@ -128,7 +128,7 @@ type AgentConfig struct {
 	StepInterval time.Duration
 	// Tracker is the agent's header source (the BRC-135 header lane in
 	// bound mode); its tip keeps the verify-only payee's refund window
-	// current. Optional in the PoC.
+	// current. Optional.
 	Tracker chaintracker.ChainTracker
 	Now     func() time.Time
 	Log     func(e Event)

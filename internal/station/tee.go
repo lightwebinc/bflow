@@ -20,7 +20,7 @@ const (
 	teeDesc = "desc" // a signed LegDescriptor or KeyWindow (lane.SignedDoc)
 )
 
-// Tee bounds (PoC bounds).
+// Tee bounds (not frozen).
 const (
 	defaultTeeMax = 256
 	// MaxTeeBytes bounds one tee response.
@@ -43,9 +43,9 @@ const (
 // which every old leg's window has run out; once it has read the tee to
 // its end it judges new ones at its own tracker's tip.
 //
-// PoC reading: the protocol puts the agent on the payment lane itself,
-// signing the payee's messages through claim's sign API. claim is not built
-// yet; until then the lane terminates at the key holder (bflow-payee) and the
+// The protocol puts the agent on the payment lane itself, signing the
+// payee's messages through claim's sign API. claim is not built yet; until
+// then the lane terminates at the key holder (bflow-payee) and the
 // agent follows it through this tee. Only the transport of the agent's input
 // differs: what the agent verifies, and with which keys, is the same.
 type TeeRecord struct {

@@ -54,9 +54,9 @@ func readSmall(path string, max int64) ([]byte, error) {
 
 // LoadDeriver returns the daemon's identity: a 32-byte private key as
 // lowercase hex in keyFile (refused when group or others may read or write
-// it), or, lab only, a deterministic lab key by label.
+// it), or, for tests only, a deterministic lab key by label.
 // Custody of real keys (hardware, the treasury, a BRC-100 wallet behind
-// keys.Deriver) is the commercial seam.
+// keys.Deriver) is an extension point.
 func LoadDeriver(keyFile, labLabel string) (*keys.LocalDeriver, error) {
 	switch {
 	case keyFile != "" && labLabel != "":
@@ -87,7 +87,7 @@ func LoadDeriver(keyFile, labLabel string) (*keys.LocalDeriver, error) {
 
 // LoadSchedules reads canonical bflow-rates-v1 schedule files (the lab
 // stand-in for the rating catalog's snapshot). With none, it holds the
-// labeled example schedule.
+// example schedule.
 func LoadSchedules(paths []string) (map[string]*summary.Schedule, error) {
 	out := map[string]*summary.Schedule{}
 	if len(paths) == 0 {

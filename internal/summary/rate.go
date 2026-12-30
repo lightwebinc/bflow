@@ -19,11 +19,11 @@ import (
 //	                ceil((units_cum[d] - segment_base.units[d]) * sat[d] / per[d])
 //
 // The schedule is pinned by rate_schedule_ref = SHA-256 of its canonical
-// bytes. The schedule file is bflow-rates-v1, a LAB STAND-IN for the rating
+// bytes. The schedule file is bflow-rates-v1, a local stand-in for the rating
 // catalog's resolved plan snapshot (the protocol's rate_schedule_ref in bound
-// mode); it is not frozen. Rating and invoicing integration is a commercial
-// seam. bflow picks no prices: every schedule in tests and fixtures is a
-// labeled example.
+// mode); it is not frozen. Rating and invoicing integration is an extension
+// point. bflow picks no prices: every schedule in tests and fixtures is an
+// example.
 
 // SchemaRates is the lab schedule's schema id.
 const SchemaRates = "bflow-rates-v1"
@@ -258,7 +258,7 @@ func ceilMulDiv(a, b, d uint64) (uint64, error) {
 	return q, nil
 }
 
-// ExampleSchedule is a LABELED EXAMPLE for tests and lab fixtures, not a
+// ExampleSchedule is an example for tests and fixtures, not a
 // commercial term: one satoshi per 1,000 egress bytes and nothing else.
 func ExampleSchedule() *Schedule {
 	return &Schedule{

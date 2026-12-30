@@ -18,14 +18,14 @@ import (
 	"github.com/lightwebinc/bflow/internal/labchain"
 )
 
-// Descriptor document types (PoC names, not frozen: the
-// descriptor signature triple is frozen).
+// Descriptor document types (names not frozen; the descriptor signature
+// triple is frozen).
 const (
 	TypeLegDescriptor = "LEG_DESCRIPTOR"
 	TypeKeyWindow     = "KEY_WINDOW"
 )
 
-// Descriptor bounds (PoC parameters).
+// Descriptor bounds (not frozen).
 const (
 	// DefaultKeyWindow is how many settlement keys one window carries.
 	DefaultKeyWindow = 1024

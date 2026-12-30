@@ -11,7 +11,7 @@ import (
 // ExampleContract is a LAB EXAMPLE version 3 contract for tests and lab
 // fixtures (ExampleContractV4 is its version 4 form): the
 // lab payer and payee keys, a 60-second period, 1 percent tolerance
-// (100 bp), ExampleSchedule pinned, and every number a labeled example,
+// (100 bp), ExampleSchedule pinned, and every number an example,
 // never a commercial term. label seeds the channel id.
 func ExampleContract(label, schema string, subjects, metered []string) *contract.Contract {
 	ch := sha256.Sum256([]byte("bflow lab channel " + label))

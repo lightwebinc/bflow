@@ -32,7 +32,7 @@ func exampleScheduleRef(example string) string {
 }
 
 // exampleContract is a bound-mode usage-v1 contract between the lab payer and
-// the lab payee. Every number in it is a labeled example, not a term.
+// the lab payee. Every number in it is an example, not a term.
 func exampleContract() *Contract {
 	c := sha256.Sum256([]byte("bflow lab channel 1"))
 	return &Contract{

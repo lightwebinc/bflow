@@ -141,7 +141,7 @@ func (r *rig) claim(chain station.Chain, wait time.Duration, block func()) (*sta
 
 // TestReanchorOverRealChain runs a channel through two cooperative
 // re-anchors and a close on the real-chain seam, every service faked over a
-// synthetic lab chain: the wallet pays once, each re-anchor goes out through
+// local test chain: the wallet pays once, each re-anchor goes out through
 // the broadcaster in Extended Format and its leg serves before it is mined,
 // the claim finds nothing left to do, and the audit follows the legs on a
 // chain that only reads.

@@ -58,19 +58,19 @@ func run(args []string) int {
 	var channelIDs station.Strings
 	fs.Var(&channelIDs, "channel", "channel id, 64 hex (repeatable: one per channel consumer on this edge)")
 	teeAddr := fs.String("tee", "127.0.0.1:9601", "the payee's tee (loopback)")
-	chainAddr := fs.String("chain", "", "header source for the refund window (lab chain, loopback; optional). Not with -header-source")
+	chainAddr := fs.String("chain", "", "header source for the refund window (a local test chain, loopback; optional). Not with -header-source")
 	httpAddr := fs.String("http", "127.0.0.1:9602", "funded-state feed (loopback)")
 	feedFile := fs.String("feed-file", "", "also write the funded-state feed atomically to this file every tick")
 	meterSpec := fs.String("meter", "", "REQUIRED meter adapter (none: no meter, nothing owed is verified): usagerecord:<file>[:<edge>] | usage-tee:<url>[:<edge>] | bgw-tap:<url> | flow5-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
 	var schedules station.Strings
-	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labeled example)")
+	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the example schedule)")
 	tick := fs.Duration("tick", time.Second, "follow interval")
 	followTimeout := fs.Duration("follow-timeout", 5*time.Second, "bound on one channel's tee read and meter poll per tick, so a slow one cannot stall the others")
 	staleAfter := fs.Duration("stale-after", 0, "tee silence before the gate holds (default: one period)")
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
-	throttleBps := fs.Uint64("throttle-bps", 8_333, "LABELED EXAMPLE: the feed's throttle bytes per second")
+	throttleBps := fs.Uint64("throttle-bps", 8_333, "the feed's throttle, bytes per second (an example default)")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
-	closedGrace := fs.Duration("closed-grace", enforce.DefaultClosedGrace, "LABELED EXAMPLE: how long a closed channel stays listed in the feed (0: the default)")
+	closedGrace := fs.Duration("closed-grace", enforce.DefaultClosedGrace, "how long a closed channel stays listed in the feed (0: the default)")
 	var real realchain.Flags
 	real.Register(fs, false, false)
 	_ = fs.Parse(args)

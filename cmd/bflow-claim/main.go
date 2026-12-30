@@ -54,14 +54,14 @@ func main() { os.Exit(run(os.Args[1:])) }
 func run(args []string) int {
 	fs := flag.NewFlagSet("bflow-claim", flag.ExitOnError)
 	keyFile := fs.String("key-file", "", "the payee's identity private key, 32 bytes as hex")
-	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
+	labKey := fs.String("lab-key", "", "test chain only: a fixed test identity, by label")
 	statePath := fs.String("state", "", "the payee's state file of the channel (required); refused while bflow-payee is running on its directory")
-	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API (loopback). Not with -header-source")
+	chainAddr := fs.String("chain", "127.0.0.1:18332", "local test chain API (loopback). Not with -header-source")
 	var schedules station.Strings
-	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the labeled example)")
+	fs.Var(&schedules, "schedule", "rate schedule file (repeatable; default: the example schedule)")
 	wait := fs.Duration("wait", 0, "how long to wait for the claim to be proven to the contract's confirmation depth (0: do not wait)")
 	poll := fs.Duration("poll", 5*time.Second, "how often to ask the chain while waiting")
-	mine := fs.Bool("lab-mine", false, "LAB ONLY: mine confirmation_depth blocks after the broadcast; coinbase: only on the synthetic lab chain (development and tests)")
+	mine := fs.Bool("lab-mine", false, "test chain only: mine confirmation_depth blocks after the broadcast")
 	writeOff := fs.Uint("write-off-owed", 0, "write off the credit owed back on this leg (not returned; an audit finding) instead of claiming")
 	why := fs.String("why", "", "with -write-off-owed: the reason, kept in the state file (required)")
 	var real realchain.Flags

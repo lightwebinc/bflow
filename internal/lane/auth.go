@@ -25,7 +25,7 @@ const (
 	// general message on a mutually authenticated session (go-sdk's
 	// auth.Peer). The default between stations.
 	SessionBRC103 = "brc103"
-	// SessionPlain carries the envelopes bare, as the PoC lane always did.
+	// SessionPlain carries the envelopes bare, as the lane first did.
 	SessionPlain = "plain"
 )
 

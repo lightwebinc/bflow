@@ -77,7 +77,7 @@ type Adapter interface {
 	Poll(ctx context.Context) ([]Reading, error)
 }
 
-// Bounds and PoC defaults (not frozen; policy parameters).
+// Bounds and defaults (not frozen; policy parameters).
 const (
 	// DefaultMaxKeys is also the most a Meter takes: a period's leaves are
 	// its touched keys, and a METER_SUMMARY carries no more than this.

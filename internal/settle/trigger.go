@@ -44,7 +44,7 @@ const (
 	ReasonDeposit      Reason = "deposit"
 )
 
-// Params are one leg's trigger terms: the contract's, plus two PoC policy
+// Params are one leg's trigger terms: the contract's, plus two policy
 // parameters (not terms).
 type Params struct {
 	PeriodSec            uint64 // settlement.interval_sec
@@ -63,10 +63,10 @@ type Params struct {
 	// channel.PayeePolicy.SafetyBlocks, which stops accepting commitments on
 	// the leg at the same height, and keep the payee's MinRefundBlocks at
 	// least confirmation_depth + SafetyBlocks + 2 (the payee enforces that)
-	// so a leg funded to depth has blocks left to serve in. PoC parameter.
+	// so a leg funded to depth has blocks left to serve in. Policy parameter.
 	SafetyBlocks uint32
 	// RollMarginSat: settle once the leg's remaining deposit falls below it.
-	// PoC parameter (two periods of headroom).
+	// Policy parameter (two periods of headroom).
 	RollMarginSat uint64
 }
 

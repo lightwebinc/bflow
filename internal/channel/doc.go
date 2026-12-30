@@ -21,12 +21,11 @@
 // (PayeePolicy.SafetyBlocks, leg_refund_window), so nothing the payer can
 // reclaim is counted as funding. A bare "nothing settled" (LEG_SETTLED seq
 // 0) on a leg the payer signed on is taken provisionally and resolved by
-// ResolveLeg against what actually spent the funding output (PoC reading;
-// the payer's exposure meanwhile is Provisional's).
+// ResolveLeg against what actually spent the funding output (bflow's
+// reading; the payer's exposure meanwhile is Provisional's).
 //
-// Proof of concept. What this package does not decide, and where a
-// commercial implementation adds value: deposit sizing and
-// Benford value shaping (OpenParams takes the numbers), fee policy
+// What this package leaves to the operator: deposit sizing and Benford
+// value shaping (OpenParams takes the numbers), fee policy
 // (settle_fee_sat and the refund fee are inputs), custody of the keys
 // (keys.Deriver), persistence and replication of channel state (in memory
 // here), and the return of prepaid headroom left at close.

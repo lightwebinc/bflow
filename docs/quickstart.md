@@ -1,11 +1,9 @@
 # Quickstart
 
 A Pay-Per-Flow channel end to end on one Linux or macOS machine, in about
-five minutes: first the simulation, then a payee, a payer and a verify-only
-agent as separate processes. Everything runs on loopback against bflow's
-synthetic lab chain. Its coins come from the lab chain's faucet (faucet and
-coinbase exist only on the synthetic lab chain, for development and tests),
-so no real coin is involved.
+five minutes: first the simulation, then a payee, a payer and an edge agent
+as separate processes. Everything runs on one machine against a local test
+chain. Its coins come from its own faucet, so no real coin is involved.
 
 You need Go 1.27 and `curl`. Run every command from a checkout of this
 repository:
@@ -24,7 +22,7 @@ Channel ids, keys, txids and times differ on every run.
 bin/bflow-sim
 ```
 
-One process runs the lab chain, a payee, a payer, a verify-only agent and
+One process runs a local test chain, a payee, a payer, an edge agent and
 the funded-state feed on a virtual clock: a bound channel, a channel whose
 payee vanishes (the payer takes its refund), a channel settled by
 cooperative re-anchor and then claimed and audited, and a sovereign link
@@ -46,15 +44,15 @@ station event as it happens.
 
 ## 2. A channel between processes
 
-The same code, one process per role. The contract uses the `flow5-v1` leaf
-schema, whose synthetic meter needs no input: both sides meter the same
-synthetic link from the same seed. Periods are 5 seconds long so the channel
-settles and closes within a minute.
+The same code, one process per role. The contract meters a test link
+(`flow5-v1`) that both sides generate from the same seed, so no traffic is
+needed. Periods are 5 seconds long, so the channel settles and closes within
+a minute. `-lab-key` gives each side a fixed test key.
 
 ```sh
 mkdir -p state
 
-# The lab chain and its faucet, on 127.0.0.1:18332.
+# A local test chain and its faucet, on 127.0.0.1:18332.
 bin/bflow-sim chain 2> state/chain.log &
 
 # The payee: payment lane on 127.0.0.1:9600, feed and tee on 127.0.0.1:9601.
@@ -67,16 +65,16 @@ bin/bflow-sim contract -schema flow5-v1 -subject link-a-b -interval 5 -in 15s > 
 bin/bflow-payer -lab-key payer -contract state/proposal.json -state state/payer.json \
     -meter flow5:link-a-b:7 -payee-settle-delay 2s -close-after 45s 2> state/payer.log &
 
-# The verify-only agent, with public keys only; its feed on 127.0.0.1:9602.
+# The edge agent, with public keys only; its feed on 127.0.0.1:9602.
 CHANNEL=$(sed -n 's/.*"channel_id":"\([0-9a-f]*\)".*/\1/p' state/proposal.json)
 PAYEE_KEY=$(sed -n 's/.*identity \([0-9a-f]*\),.*/\1/p' state/payee.log)
 bin/bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" -chain 127.0.0.1:18332 \
     -meter flow5:link-a-b:7 -feed-file state/agent-funded.json 2> state/agent.log &
 ```
 
-The payee counter-signs a refund, the payer funds the leg, and from then on
-both sides send signed meter summaries and the payer signs a commitment
-every period.
+The payee signs a refund and the payer funds the channel. From then on both
+sides send signed meter summaries, and the payer signs a commitment every
+period.
 
 ## 3. Watch it
 

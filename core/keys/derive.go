@@ -166,8 +166,8 @@ func Other(pub *ec.PublicKey) wallet.Counterparty {
 // defaulted differently by go-sdk).
 func Anyone() wallet.Counterparty { return pushdrop.Anyone() }
 
-// Deriver is the seam where private keys live: a lab key in the PoC, a
-// treasury signer or a BRC-100 wallet in a commercial implementation (its
+// Deriver is the extension point where private keys live: a lab key in
+// tests, a treasury signer or a BRC-100 wallet in production (its
 // createSignature with hashToDirectlySign fits SignDigest). Every derivation
 // is under Protocol.
 type Deriver interface {
@@ -182,7 +182,7 @@ type Deriver interface {
 	SignDigest(keyID string, counterparty wallet.Counterparty, digest []byte) (*ec.Signature, error)
 }
 
-// LocalDeriver holds a root private key in process: the PoC's lab key
+// LocalDeriver holds a root private key in process: the test lab key
 // holder and the station's own key in sovereign mode.
 type LocalDeriver struct {
 	root *ec.PrivateKey

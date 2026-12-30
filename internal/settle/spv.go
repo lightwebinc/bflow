@@ -15,7 +15,7 @@ import (
 )
 
 // MaxBEEFBytes bounds settlement or funding evidence, checked before it is
-// parsed (PoC bound; a lane frame is at most 1 MiB).
+// parsed (not frozen; a lane frame is at most 1 MiB).
 const MaxBEEFBytes = 512 << 10
 
 // atomicBEEFMagic is BRC-95's version word, little-endian 0x01010101.

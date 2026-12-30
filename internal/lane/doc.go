@@ -45,10 +45,10 @@
 // envelope bound plus 4 KiB (go-sdk writes a payload as a JSON array of
 // numbers). Certificates are carried, not required: a peer that asks gets
 // Auth.Certificates, and what a peer presents is kept (PeerCertificates).
-// The framing, the ts member and the message names are PoC choices and are
-// not frozen; the signature triple is.
+// The framing, the ts member and the message names are not frozen; the
+// signature triple is.
 //
-// PoC additions to the protocol, each named in docs/protocol.md: the ts member
+// Additions to the protocol, each named in docs/protocol.md: the ts member
 // and its freshness window (the task asks for replay protection by seq, nonce
 // and freshness), and the METER_SUMMARY and descriptor document types defined
 // here.

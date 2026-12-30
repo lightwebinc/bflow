@@ -64,8 +64,8 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 	fs := flag.NewFlagSet("bflow-sweep", flag.ContinueOnError)
 	fs.SetOutput(log)
 	keyFile := fs.String("key-file", "", "the station's identity private key, 32 bytes as hex")
-	labKey := fs.String("lab-key", "", "LAB ONLY: a deterministic lab identity by label")
-	chainAddr := fs.String("chain", "127.0.0.1:18332", "lab chain API (loopback)")
+	labKey := fs.String("lab-key", "", "test chain only: a fixed test identity, by label")
+	chainAddr := fs.String("chain", "127.0.0.1:18332", "local test chain API (loopback)")
 	var states, txids station.Strings
 	fs.Var(&states, "state", "a state file of the station's (repeatable): a payee's channel or a net-settle payer half")
 	fs.Var(&txids, "txid", "with -periods: a transaction whose output 0 may be a net token of those periods (repeatable)")
@@ -76,7 +76,7 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 	logPath := fs.String("log", "", "the sweep log, appended and synced before each submit (default: bflow-sweep.log beside the first -state)")
 	dry := fs.Bool("dry-run", false, "build and sign, print, do not submit")
 	every := fs.Duration("every", 0, "sweep again at this interval until stopped (0: once)")
-	mine := fs.Bool("lab-mine", false, "LAB ONLY: mine a block after the sweep (synthetic lab chain only)")
+	mine := fs.Bool("lab-mine", false, "test chain only: mine a block after the sweep")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}

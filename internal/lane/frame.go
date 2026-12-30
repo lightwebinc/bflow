@@ -7,7 +7,7 @@ import (
 	"io"
 )
 
-// Frame bounds (PoC bounds, not frozen).
+// Frame bounds (not frozen).
 const (
 	// DefaultMaxFrame is the default frame bound: 1 MiB.
 	DefaultMaxFrame = 1 << 20

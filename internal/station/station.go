@@ -58,10 +58,9 @@ const (
 	StatusDead = "dead"
 )
 
-// Policy holds a station's PoC parameters. None is a commercial term: the
-// deposit, fees, headroom and roll margin are where a commercial
-// implementation's treasury, value shaping and pricing plug in; the defaults
-// are labeled lab values.
+// Policy holds a station's parameters. None is a commercial term: the
+// deposit, fees, headroom and roll margin are where an operator's treasury,
+// value shaping and pricing plug in; the defaults are example values.
 type Policy struct {
 	// Payer: one leg's numbers (the DepositPolicy seam).
 	DepositSat, SettleFeeSat, RefundFeeSat, FundingFeeSat uint64
@@ -2193,8 +2192,8 @@ func (s *Station) latestLocked() (*summary.Summary, uint64) {
 }
 
 // owedLocked is owed(c): the payee's rating of its own meter, the period in
-// progress included. PoC: across a segment boundary the base
-// is the latest reconciled summary's.
+// progress included. Across a segment boundary bflow takes the base from
+// the latest reconciled summary.
 func (s *Station) owedLocked() (uint64, error) { return s.owedOfLocked(s.m.Units()) }
 
 // owedOfLocked rates cumulative units of the payee's own meter.
