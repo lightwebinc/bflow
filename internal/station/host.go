@@ -644,6 +644,25 @@ type NetState struct {
 	NetPaid string // a payer half's paired paid half ("" for none)
 }
 
+// ErrChannelClosed refuses a new contract with the state file of a
+// closed channel: that file only resumes the closed channel.
+var ErrChannelClosed = errors.New("station: channel closed")
+
+// RefuseClosedState refuses a state file whose channel is closed, for a
+// payer given a contract to propose: resuming it would only see the
+// closed channel and exit, the new contract unused. Other read errors are
+// returned as they are (Restore reports them in full).
+func RefuseClosedState(path string) error {
+	ns, err := StateNet(path)
+	if err != nil {
+		return err
+	}
+	if ns.Closed {
+		return fmt.Errorf("%w: state file %s holds channel %s, which is closed, and a closed channel takes no new contract; give a new -state path to open a channel on the contract, or drop -contract to resume the closed one", ErrChannelClosed, path, ns.Channel)
+	}
+	return nil
+}
+
 // StateNet reads a station's state file without restoring it (a daemon
 // checks that no payer half to a neighbor is left behind with a period
 // still open, or with its paid half still open).
