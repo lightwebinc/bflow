@@ -123,6 +123,8 @@ key, which also stands in for the claim and treasury keys.
 | `-settle-delay` | `30s` | how long a period waits for its meter record |
 | `-meter-lag` | `-1` (auto) | whole periods the meter's records arrive late |
 | `-no-reanchor` | off | sign no cooperative re-anchor |
+| `-subject-owners` | none | the subject owners document, a file or an `https` URL ([Subject owners](#subject-owners)) |
+| `-subject-owners-refresh` | `1m` | with a URL: how often it is fetched again |
 | `-settle`, `-chain-view` | none | real chain only ([A real chain](#a-real-chain)) |
 | `-wallet`, `-wallet-budget`, `-wallet-clear-hold` | none | real chain only, optional: a wallet for owed credit returns |
 
@@ -211,6 +213,62 @@ The admission limits (`station.Limits`) are fixed in code:
 - 64 unfunded contracts, at most 2 per payer;
 - 4 accepted contracts per connection;
 - a contract never funded expires after one hour.
+
+### Subject owners
+
+A subject is a consumer id, a publisher key or a link id. By default a
+payee holds a subject for the first payer whose open channel names it
+(`subject_held`). A `gateway-v1` subject must be the payer's own key
+(`subject_not_payer`).
+
+With `-subject-owners`, the operator's records decide. A broker or portal
+writes a document that lists, for each payer identity key, the subjects it
+may name. A proposal that names any subject not listed for its payer is
+rejected with `subject_not_owned`. A payer the document does not list owns
+nothing. The `subject_held` rule still applies on top.
+
+```json
+{"v":1,"owners":{
+  "02<64 hex>":["consumer-7","consumer-9"],
+  "03<64 hex>":["link-12"]
+}}
+```
+
+| Member | Rule |
+| --- | --- |
+| `v` | `1` |
+| `owners` | payer identity key to its subjects |
+| key | 33-byte compressed key, 66 lowercase hex characters, through the strict key gate |
+| subjects | a list; each 1 to 128 bytes of printable ASCII without spaces; no duplicates |
+
+- Canonical or plain JSON. Duplicate keys, unknown members and other
+  versions are refused. At most 16 MiB.
+- With this flag set, a `gateway-v1` publisher that pays for itself must
+  list its own key.
+- A bad document at start exits 2.
+
+**Reload.** SIGHUP reloads the document. A file is also reloaded on a
+proposal after its modification time or size changes; proposals check it
+at most once a second. A URL is
+fetched again every `-subject-owners-refresh`. A reload swaps the whole
+table at once. A reload that fails is logged and keeps the last good
+table. Write the file to a temporary name and rename it into place.
+
+**From a service.** `-subject-owners https://...` fetches the same
+document with `GET`. Plain `http` is allowed on a loopback address only. A
+URL may not carry credentials or a query.
+
+| Variable | Meaning |
+| --- | --- |
+| `BFLOW_OWNERS_TOKEN` | sent as a bearer token on every fetch |
+| `BFLOW_OWNERS_CA` | the CA that signs the owners server's certificate; unset: the system roots |
+| `BFLOW_OWNERS_CERT`, `BFLOW_OWNERS_KEY` | a client certificate and its key, for mutual TLS; set both or neither |
+
+The fetch uses TLS 1.3, ignores proxy settings and does not follow
+redirects. It must answer `200` within 10 seconds.
+
+`bflow-station` does not take this flag. It admits only its configured
+neighbors, each pinned by key (`not_a_neighbor`).
 
 ## bflow-payer
 
@@ -1214,6 +1272,7 @@ sha256sum rates.json
 | payer `-state`, payee `-state-dir/<channel id>.json` | the stations | JSON state, rewritten atomically after every step and message; at most 256 MiB |
 | `-feed-file` | payee, agent | the funded-state feed, canonical JSON `v: 1`, rewritten atomically every tick ([seams.md](seams.md#the-funded-state-feed-for-bgateway-routers-and-a-1bsv-listener)) |
 | `-escalations` | payee, agent | one canonical JSON line per escalation: channel, payer, subjects, predicate inputs, last summary hashes, lapse and delinquency actions |
+| `-subject-owners` | the operator (a broker or portal) | JSON `v: 1`, payer key to its subjects ([Subject owners](#subject-owners)); read by the payee |
 
 A state file is the journal and snapshot a station replays on restart.
 Never delete a payee's state file: it holds the best commitment, which

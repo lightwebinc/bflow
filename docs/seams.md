@@ -19,7 +19,7 @@ defaults. An operator sets its own.
 | Value shaping | a fixed deposit per leg; jitter on triggers only | `station.Policy`, `station.Wallet`, `settle.Trigger` | deposit sizes, change splits and timing drawn from a shaping sampler |
 | Rating and invoicing | a local `bflow-rates-v1` schedule pinned by hash | `summary.Schedule`, `rate_schedule_ref`, `station.Settlement` | catalog plans, invoicing, revenue accounting |
 | Pricing and terms | example rates; a payee accepts any valid contract with a known schedule | contract fields, `station.Policy`, `enforce.Throttle` | tiers, minimums, accept and counter rules |
-| Subject ownership | first come, first held | `station.Policy.SubjectAllowed` | a record of who may pay for which subject |
+| Subject ownership | first come, first held; or an owners file or service (`bflow-payee -subject-owners`) | `station.Policy.SubjectAllowed`, `station.Owners` | a broker that writes the owners document |
 | Admission | per-server limits and expiry (`station.Limits`) | `station.Limits`, `Policy.AcceptContract` | certificates, proof of funds, rate limits, reputation |
 | Incentives | none | `Policy.HeadroomPeriods`, `DepositSat`, contract segments | discounts, loyalty, promotions (free egress is an empty billed set) |
 | Durable enforcement | `enforce.RecordEscalator` writes evidence records | `enforce.Escalator` | notify, suspend, close and revoke |
@@ -52,8 +52,13 @@ Details by area:
   `unattributed` volume, `min_deposit`, `max_channels` and fee policy.
 - **Subject ownership.** A payee refuses a subject that another payer's open
   channel holds. A `gateway-v1` subject must be the payer's own key. The feed
-  merges a subject across payers at its most restrictive. An operator's
-  record can let a network pay on a publisher's behalf.
+  merges a subject across payers at its most restrictive. With
+  `-subject-owners` the payee reads the operator's record instead: a file
+  or an `https` service that lists each payer's subjects. A subject not
+  listed for its payer is refused (`subject_not_owned`). The operator's
+  broker or portal writes it, and the payee reloads it on SIGHUP or when
+  it changes ([configuration.md](configuration.md#subject-owners)). That
+  record can also let a network pay on a publisher's behalf.
 - **Admission.** An unfunded contract never reaches the feed or the durable
   enforcement path.
 - **Operations.** A channel that does not restore is held at its snapshot

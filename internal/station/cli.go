@@ -218,12 +218,22 @@ func MeterSpec(spec string, c *contract.Contract, now func() time.Time) (meter.A
 // teeClient builds the usage tee's mTLS client from BFLOW_TEE_CERT,
 // BFLOW_TEE_KEY and BFLOW_TEE_CA; none set is no client (plain loopback).
 func teeClient() (*http.Client, error) {
-	cert, key, ca := os.Getenv("BFLOW_TEE_CERT"), os.Getenv("BFLOW_TEE_KEY"), os.Getenv("BFLOW_TEE_CA")
+	cl, err := tlsClient("BFLOW_TEE", meter.DefaultTapTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("usage-tee: %w", err)
+	}
+	return cl, nil
+}
+
+// tlsClient builds an mTLS client from <prefix>_CERT, <prefix>_KEY and
+// <prefix>_CA; none set is no client.
+func tlsClient(prefix string, timeout time.Duration) (*http.Client, error) {
+	cert, key, ca := os.Getenv(prefix+"_CERT"), os.Getenv(prefix+"_KEY"), os.Getenv(prefix+"_CA")
 	if cert == "" && key == "" && ca == "" {
 		return nil, nil
 	}
 	if cert == "" || key == "" || ca == "" {
-		return nil, errors.New("usage-tee: BFLOW_TEE_CERT, BFLOW_TEE_KEY and BFLOW_TEE_CA go together")
+		return nil, fmt.Errorf("%s_CERT, %s_KEY and %s_CA go together", prefix, prefix, prefix)
 	}
 	pair, err := tls.LoadX509KeyPair(cert, key)
 	if err != nil {
@@ -235,9 +245,9 @@ func teeClient() (*http.Client, error) {
 	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(pem) {
-		return nil, errors.New("usage-tee: no certificate in BFLOW_TEE_CA")
+		return nil, fmt.Errorf("no certificate in %s_CA", prefix)
 	}
-	return &http.Client{Timeout: meter.DefaultTapTimeout, Transport: &http.Transport{
+	return &http.Client{Timeout: timeout, Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{Certificates: []tls.Certificate{pair}, RootCAs: pool, MinVersion: tls.VersionTLS13},
 	}}, nil
 }
