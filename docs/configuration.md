@@ -117,7 +117,7 @@ key, which also stands in for the claim and treasury keys.
 | `-throttle-bps` | `8333` | the feed's throttle, bytes per second |
 | `-closed-grace` | `1h` | how long a closed channel stays listed in the feed |
 | `-lab-mine` | `true` | mine blocks after each broadcast (local test chain) |
-| `-settle-delay` | `30s` | how long a period waits for its meter record |
+| `-settle-delay` | `30s`, at most half the period | how long a period waits for its meter record |
 | `-meter-lag` | `-1` (auto) | whole periods the meter's records arrive late |
 | `-no-reanchor` | off | sign no cooperative re-anchor |
 | `-settle`, `-chain-view` | none | real chain only ([A real chain](#a-real-chain)) |
@@ -155,9 +155,12 @@ close and the summary wait. The feed follows the live meter.
   arrives, that use moves into the next period. The station logs
   `late_record` once per late period. Reconciliation flags the period where
   the gap opens.
-- `-settle-delay` must be at least 0 and under the contract's period
-  (`settlement.interval_sec`). A negative value stops the command. A
-  channel whose period is not longer is refused.
+- Left unset, `-settle-delay` is 30 s or half the contract's period
+  (`settlement.interval_sec`), whichever is shorter. A channel with
+  5-second periods waits 2.5 s. A period of 60 s or more keeps 30 s.
+- Set by hand, `-settle-delay` must be at least 0 and under the contract's
+  period. A negative value stops the command. A channel whose period is not
+  longer is refused.
 - `-meter-lag` is how many whole periods after a period's end the meter's
   source ships that period's record. `-1` means `1` for `usage-tee` and `0`
   otherwise. The most is `3`.
@@ -229,11 +232,15 @@ refunds, and closes.
 | `-accept-counter-schedule` | none | accept a counter-proposal that only switches to this rate-schedule ref; repeatable |
 | `-lab-mine` | `true` | as on the payee |
 | `-payee-lag` | `-1` (auto) | whole periods the payee's summaries lag (its `-meter-lag`) |
-| `-payee-settle-delay` | `30s` | the payee's `-settle-delay`; must be under the contract's period |
+| `-payee-settle-delay` | `30s`, at most half the period | the payee's `-settle-delay`; set by hand, it must be under the contract's period |
 | `-settle`, `-chain-view`, `-wallet`, `-wallet-budget`, `-wallet-clear-hold` | none | real chain only ([A real chain](#a-real-chain)) |
 
 - A `-contract` with a `channel_id` of 64 zeros draws a fresh one. The flag
   is ignored once the state file exists.
+- A state file whose channel is closed takes no new contract. Given
+  `-contract`, the payer stops with `channel closed` and names the file.
+  Give a new `-state` path to open a channel on the new contract. Without
+  `-contract`, the payer resumes, sees the channel closed and exits `0`.
 - The state file is written atomically after every step and message. If it
   exists, the payer resumes.
 - For `-deposit` and `-refund-blocks`, `0` means the default. Value shaping
@@ -303,7 +310,8 @@ off the channel ([architecture.md](architecture.md)).
 
 `-payee-settle-delay` matters because a payee's summary of a period with a
 late record comes that much later. The payer waits that much longer before
-it treats the summary as overdue.
+it treats the summary as overdue. Left unset on both sides, it follows the
+payee's own default: 30 s or half the period, whichever is shorter.
 
 ### Fixed in code
 
@@ -441,6 +449,13 @@ submits a transaction ([protocol.md](protocol.md#audit)).
 | `-prove` | none | with `-state`: write the proof of one leaf, `<period>:<egress\|ingress>`, and stop; no chain is asked |
 | `-out` | standard output | with `-prove`: the file to write |
 | `-contract`, `-txid`, `-proof` | none | verify a leaf proof against the usage root of the mined settlement `-txid`, with the contract and no state file |
+
+A settlement can carry prepaid credit above the settled floor, for example
+a claim of the newest commitment. The payee returns that credit to the
+payer in a credit refund. The audit line of that settlement names the
+credit returned. The pass line shows the settlements' total, the credit
+returned and the net. The net is what was metered, so it can be below the
+claim's cumulative.
 
 Exit status:
 

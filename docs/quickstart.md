@@ -57,13 +57,13 @@ bin/bflow-sim chain 2> state/chain.log &
 
 # The payee: payment lane on 127.0.0.1:9600, feed and tee on 127.0.0.1:9601.
 bin/bflow-payee -lab-key payee -state-dir state/payee -meter flow5:link-a-b:7 \
-    -settle-delay 2s -feed-file state/funded.json 2> state/payee.log &
+    -feed-file state/funded.json 2> state/payee.log &
 
 # A contract proposal effective in 15 seconds; the payer starts at once,
 # proposes, funds the first leg and closes after 45 seconds.
 bin/bflow-sim contract -schema flow5-v1 -subject link-a-b -interval 5 -in 15s > state/proposal.json
 bin/bflow-payer -lab-key payer -contract state/proposal.json -state state/payer.json \
-    -meter flow5:link-a-b:7 -payee-settle-delay 2s -close-after 45s 2> state/payer.log &
+    -meter flow5:link-a-b:7 -close-after 45s 2> state/payer.log &
 
 # The edge agent, with public keys only; its feed on 127.0.0.1:9602.
 CHANNEL=$(sed -n 's/.*"channel_id":"\([0-9a-f]*\)".*/\1/p' state/proposal.json)
