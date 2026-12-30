@@ -201,6 +201,16 @@ func (h *Host) admit(c *contract.Contract) string {
 	if c.NetSettle() && pays != nil && !pays.Info().Closed && periodTermsDiffer(pays.Contract(), c) != "" {
 		return RefuseTermsNotMirror
 	}
+	if pays != nil && !pays.Info().Closed {
+		// Both halves of a link carry one contract version, and under
+		// version 5 one set of party limits.
+		pc := pays.Contract()
+		la, _ := contract.PartyLimitsOf(pc)
+		lb, _ := contract.PartyLimitsOf(c)
+		if pc.Version != c.Version || la != lb {
+			return RefuseTermsNotMirror
+		}
+	}
 	return ""
 }
 

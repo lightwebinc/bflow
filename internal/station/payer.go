@@ -340,6 +340,8 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		}
 	case channel.TypeReanchorSigned:
 		s.onReanchorSignedLocked(ctx, e.Body, raw)
+	case channel.TypeReanchorRefused:
+		s.onReanchorRefusedLocked(ctx, e.Body)
 	case channel.TypeCreditReturned:
 		s.onCreditReturnedLocked(ctx, e.Body)
 	case channel.TypeLegSettled:

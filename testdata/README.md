@@ -15,3 +15,13 @@ triples and the contract.
 - Rates, caps, thresholds and terms are examples, not commercial terms.
 - A diff here is a protocol change. Review it as one.
 - `make golden` rewrites the files from the code.
+
+## Specification vectors
+
+| Path | What | Source |
+| --- | --- | --- |
+| `vectors/d-contract-v4.json` | BRC-287 version 4 contracts and their hashes, and contracts a reader refuses | the BRC-287 specification's test vectors, copied unchanged |
+| `vectors/d-contract-v5.json` | BRC-287 version 5 contracts (agreement documents and party limits), their hashes, two agreement documents with their bytes, and contracts a reader refuses | the BRC-287 specification's test vectors, copied unchanged |
+
+`go test ./core/contract` runs every one. Copy a newer set over these
+files unchanged; never edit them here.

@@ -6,10 +6,12 @@
 // arrangement.subjects, settlement.reconciliation_tolerance_bp,
 // settlement.amount_threshold_sat, settlement.units_threshold and
 // settlement.prepay_cap_sat, or version 4: version
-// 3's document plus enforcement.stale_windows. A parser that
-// refuses unknown keys must not share a version number with one that does
-// not know them, so version 2 is not accepted, and a version 3 document that
-// carries a version 4 key is refused.
+// 3's document plus enforcement.stale_windows, or version 5: version 4's
+// document plus terms (agreement documents by SHA-256) and the seven party
+// limits (PartyLimits). A parser that refuses unknown keys must not share a
+// version number with one that does not know them, so version 2 is not
+// accepted, a version 3 document that carries a version 4 key is refused,
+// and a version 3 or 4 document that carries a version 5 key is refused.
 package contract
 
 import (
@@ -29,7 +31,8 @@ import (
 const (
 	Version3 = 3
 	Version4 = 4
-	Version  = Version4
+	Version5 = 5
+	Version  = Version5
 )
 
 // Limits bounds a contract document (and a body carrying one) before it is
@@ -84,6 +87,18 @@ const (
 	delinquencyNotify   = "notify"
 	delinquencySuspend  = "suspend"
 	delinquencyClose    = "close"
+
+	// Version 5: agreement documents (terms) and the party limits.
+	MaxTerms          = 16
+	MaxTermKindLen    = 32
+	MaxSafetyBlocks   = 144
+	MaxRefundBlocks   = 52_560 // settlement.min_refund_blocks
+	MaxReanchorCapBp  = 10_000
+	MaxRefusalBudget  = 1_000
+	MaxFreshnessSec   = 3_600
+	MaxDisputeFlags   = 1_000 // enforcement.dispute_after_flags
+	MinHeaderStaleSec = 7_200
+	MaxHeaderStaleSec = 604_800
 )
 
 // Contract is the canonical contract document. Field order here is the
@@ -98,7 +113,19 @@ type Contract struct {
 	Pricing       Pricing     `json:"pricing"`
 	Segments      []Segment   `json:"segments"`
 	Settlement    Settlement  `json:"settlement"`
-	Version       uint64      `json:"version"`
+	// Terms names the parties' agreement documents by SHA-256: version 5
+	// only, required there (an empty list names none). No step of the
+	// channel reads a document; a party holds each one it names before it
+	// proposes or accepts.
+	Terms   *[]Term `json:"terms,omitempty"`
+	Version uint64  `json:"version"`
+}
+
+// Term is one agreement document: what it is for (Kind) and the SHA-256 of
+// its bytes (Ref, lowercase hex).
+type Term struct {
+	Kind string `json:"kind"`
+	Ref  string `json:"ref"`
 }
 
 // Arrangement declares who meters and pays for what (pay-per-flow
@@ -141,16 +168,21 @@ type Pricing struct {
 }
 
 // Settlement holds the period and trigger terms. interval_sec is the period.
+// MinRefundBlocks, ReanchorCapBp and SafetyBlocks are version 5 party
+// limits, required there and absent before (PartyLimitsOf).
 type Settlement struct {
-	AmountThresholdSat        uint64 `json:"amount_threshold_sat"`
-	ConfirmationDepth         uint64 `json:"confirmation_depth"`
-	IntervalJitterPct         uint64 `json:"interval_jitter_pct"`
-	IntervalSec               uint64 `json:"interval_sec"`
-	LookaheadPeriods          uint64 `json:"lookahead_periods"`
-	MaxUnsettledPeriods       uint64 `json:"max_unsettled_periods"`
-	PrepayCapSat              uint64 `json:"prepay_cap_sat"`
-	ReconciliationToleranceBp uint64 `json:"reconciliation_tolerance_bp"`
-	UnitsThreshold            uint64 `json:"units_threshold"`
+	AmountThresholdSat        uint64  `json:"amount_threshold_sat"`
+	ConfirmationDepth         uint64  `json:"confirmation_depth"`
+	IntervalJitterPct         uint64  `json:"interval_jitter_pct"`
+	IntervalSec               uint64  `json:"interval_sec"`
+	LookaheadPeriods          uint64  `json:"lookahead_periods"`
+	MaxUnsettledPeriods       uint64  `json:"max_unsettled_periods"`
+	MinRefundBlocks           uint64  `json:"min_refund_blocks,omitempty"`
+	PrepayCapSat              uint64  `json:"prepay_cap_sat"`
+	ReanchorCapBp             *uint64 `json:"reanchor_cap_bp,omitempty"`
+	ReconciliationToleranceBp uint64  `json:"reconciliation_tolerance_bp"`
+	SafetyBlocks              uint64  `json:"safety_blocks,omitempty"`
+	UnitsThreshold            uint64  `json:"units_threshold"`
 }
 
 // Enforcement holds the lapse and delinquency terms. StaleWindows is a
@@ -159,12 +191,85 @@ type Settlement struct {
 // SettleBlocks is a version 4 key, optional (1 to MaxSettleBlocks, default
 // DefaultSettleBlocks, SettleBlocksOf): under net-settle, the blocks past a
 // period's end its payment's proof may take before the payee throttles.
+// DisputeAfterFlags, FreshnessSec, HeaderStaleSec and RefusalBudget are
+// version 5 party limits, required there and absent before (PartyLimitsOf).
 type Enforcement struct {
 	DelinquencyAction string `json:"delinquency_action"`
+	DisputeAfterFlags uint64 `json:"dispute_after_flags,omitempty"`
 	DisputeWindowSec  uint64 `json:"dispute_window_sec"`
+	FreshnessSec      uint64 `json:"freshness_sec,omitempty"`
+	HeaderStaleSec    uint64 `json:"header_stale_sec,omitempty"`
 	LapseAction       string `json:"lapse_action"`
+	RefusalBudget     uint64 `json:"refusal_budget,omitempty"`
 	SettleBlocks      uint64 `json:"settle_blocks,omitempty"`
 	StaleWindows      uint64 `json:"stale_windows,omitempty"`
+}
+
+// PartyLimits are the seven limits a version 5 contract fixes for both
+// parties. In versions 3 and 4 each is the party's own setting.
+type PartyLimits struct {
+	SafetyBlocks      uint64 // settlement.safety_blocks
+	MinRefundBlocks   uint64 // settlement.min_refund_blocks
+	ReanchorCapBp     uint64 // settlement.reanchor_cap_bp, of the leg's deposit
+	RefusalBudget     uint64 // enforcement.refusal_budget
+	FreshnessSec      uint64 // enforcement.freshness_sec
+	DisputeAfterFlags uint64 // enforcement.dispute_after_flags
+	HeaderStaleSec    uint64 // enforcement.header_stale_sec
+}
+
+// PartyLimitsOf returns c's party limits and true for a version 5
+// contract; for an earlier version (or nil) it returns false, and each limit
+// is the party's own setting.
+func PartyLimitsOf(c *Contract) (PartyLimits, bool) {
+	if c == nil || c.Version < Version5 {
+		return PartyLimits{}, false
+	}
+	l := PartyLimits{
+		SafetyBlocks: c.Settlement.SafetyBlocks, MinRefundBlocks: c.Settlement.MinRefundBlocks,
+		RefusalBudget: c.Enforcement.RefusalBudget, FreshnessSec: c.Enforcement.FreshnessSec,
+		DisputeAfterFlags: c.Enforcement.DisputeAfterFlags, HeaderStaleSec: c.Enforcement.HeaderStaleSec,
+	}
+	if c.Settlement.ReanchorCapBp != nil {
+		l.ReanchorCapBp = *c.Settlement.ReanchorCapBp
+	}
+	return l, true
+}
+
+// RecommendedPartyLimits are the values the protocol recommends for a
+// party's own limits under versions 3 and 4, for a contract with
+// confirmation depth depth: min_refund_blocks is the larger of 6 and depth
+// + safety_blocks + 2.
+func RecommendedPartyLimits(depth uint64) PartyLimits {
+	return PartyLimits{
+		SafetyBlocks: 1, MinRefundBlocks: max(6, depth+1+2), ReanchorCapBp: 1_000,
+		RefusalBudget: 3, FreshnessSec: 300, DisputeAfterFlags: 3, HeaderStaleSec: 10_800,
+	}
+}
+
+// SetPartyLimits writes l into c's version 5 keys, and an empty terms list
+// when c names none.
+func SetPartyLimits(c *Contract, l PartyLimits) {
+	c.Settlement.SafetyBlocks, c.Settlement.MinRefundBlocks = l.SafetyBlocks, l.MinRefundBlocks
+	bp := l.ReanchorCapBp
+	c.Settlement.ReanchorCapBp = &bp
+	c.Enforcement.RefusalBudget, c.Enforcement.FreshnessSec = l.RefusalBudget, l.FreshnessSec
+	c.Enforcement.DisputeAfterFlags, c.Enforcement.HeaderStaleSec = l.DisputeAfterFlags, l.HeaderStaleSec
+	if c.Terms == nil {
+		c.Terms = &[]Term{}
+	}
+}
+
+// SetDefaultPartyLimits is SetPartyLimits with RecommendedPartyLimits.
+func SetDefaultPartyLimits(c *Contract) {
+	SetPartyLimits(c, RecommendedPartyLimits(c.Settlement.ConfirmationDepth))
+}
+
+// TermsOf returns c's agreement documents (none before version 5).
+func TermsOf(c *Contract) []Term {
+	if c == nil || c.Terms == nil {
+		return nil
+	}
+	return *c.Terms
 }
 
 // Segment is a forward-only price change: from EffectiveFrom, usage rates
@@ -342,14 +447,17 @@ func SettleBlocksOf(c *Contract) uint64 {
 
 // Validate checks every term against the rules above.
 func (c *Contract) Validate() error {
-	if c.Version != Version3 && c.Version != Version4 {
-		return fmt.Errorf("%w: %d (bflow accepts %d and %d)", ErrVersion, c.Version, Version3, Version4)
+	if c.Version != Version3 && c.Version != Version4 && c.Version != Version5 {
+		return fmt.Errorf("%w: %d (bflow accepts %d, %d and %d)", ErrVersion, c.Version, Version3, Version4, Version5)
+	}
+	if err := c.validateV5(); err != nil {
+		return err
 	}
 	switch {
 	case c.Version == Version3 && c.Enforcement.StaleWindows != 0:
 		return invalid("enforcement.stale_windows is not a version 3 key")
-	case c.Version == Version4 && (c.Enforcement.StaleWindows < 1 || c.Enforcement.StaleWindows > MaxStaleWindows):
-		return invalid("enforcement.stale_windows %d outside [1, %d] (required in version 4)", c.Enforcement.StaleWindows, MaxStaleWindows)
+	case c.Version >= Version4 && (c.Enforcement.StaleWindows < 1 || c.Enforcement.StaleWindows > MaxStaleWindows):
+		return invalid("enforcement.stale_windows %d outside [1, %d] (required in version %d)", c.Enforcement.StaleWindows, MaxStaleWindows, c.Version)
 	case c.Version == Version3 && c.Enforcement.SettleBlocks != 0:
 		return invalid("enforcement.settle_blocks is not a version 3 key")
 	case c.Enforcement.SettleBlocks > MaxSettleBlocks:
@@ -594,6 +702,68 @@ func (e *Enforcement) validate() error {
 	}
 	if e.DisputeWindowSec > MaxDisputeWindow {
 		return invalid("enforcement.dispute_window_sec above %d", MaxDisputeWindow)
+	}
+	return nil
+}
+
+// validateV5 checks the version 5 keys: absent from versions 3 and 4,
+// every one present and in range in version 5.
+func (c *Contract) validateV5() error {
+	s, e := &c.Settlement, &c.Enforcement
+	has := c.Terms != nil || s.SafetyBlocks != 0 || s.MinRefundBlocks != 0 || s.ReanchorCapBp != nil ||
+		e.RefusalBudget != 0 || e.FreshnessSec != 0 || e.DisputeAfterFlags != 0 || e.HeaderStaleSec != 0
+	if c.Version < Version5 {
+		if has {
+			return invalid("terms and the party limits are version 5 keys, not version %d", c.Version)
+		}
+		return nil
+	}
+	switch {
+	case c.Terms == nil:
+		return invalid("terms is required in version 5 (an empty list names no document)")
+	case s.ReanchorCapBp == nil:
+		return invalid("settlement.reanchor_cap_bp is required in version 5")
+	case s.SafetyBlocks < 1 || s.SafetyBlocks > MaxSafetyBlocks:
+		return invalid("settlement.safety_blocks %d outside [1, %d] (required in version 5)", s.SafetyBlocks, MaxSafetyBlocks)
+	case *s.ReanchorCapBp > MaxReanchorCapBp:
+		return invalid("settlement.reanchor_cap_bp %d above %d", *s.ReanchorCapBp, MaxReanchorCapBp)
+	case e.RefusalBudget < 1 || e.RefusalBudget > MaxRefusalBudget:
+		return invalid("enforcement.refusal_budget %d outside [1, %d] (required in version 5)", e.RefusalBudget, MaxRefusalBudget)
+	case e.FreshnessSec < 1 || e.FreshnessSec > MaxFreshnessSec:
+		return invalid("enforcement.freshness_sec %d outside [1, %d] (required in version 5)", e.FreshnessSec, MaxFreshnessSec)
+	case e.DisputeAfterFlags < 1 || e.DisputeAfterFlags > MaxDisputeFlags:
+		return invalid("enforcement.dispute_after_flags %d outside [1, %d] (required in version 5)", e.DisputeAfterFlags, MaxDisputeFlags)
+	case e.HeaderStaleSec < MinHeaderStaleSec || e.HeaderStaleSec > MaxHeaderStaleSec:
+		return invalid("enforcement.header_stale_sec %d outside [%d, %d] (required in version 5)", e.HeaderStaleSec, MinHeaderStaleSec, MaxHeaderStaleSec)
+	}
+	// The refund must leave a commitment funded to depth some blocks before
+	// the refund-safety trigger fires.
+	if floor := s.ConfirmationDepth + s.SafetyBlocks + 2; s.MinRefundBlocks < floor || s.MinRefundBlocks > MaxRefundBlocks {
+		return invalid("settlement.min_refund_blocks %d outside [%d, %d] (confirmation_depth + safety_blocks + 2 at least)", s.MinRefundBlocks, floor, MaxRefundBlocks)
+	}
+	return validTerms(*c.Terms)
+}
+
+// validTerms: at most MaxTerms entries, each a kind token and a 32-byte
+// hex ref, sorted by kind then ref, no entry twice. A kind the reader does
+// not know is not refused.
+func validTerms(ts []Term) error {
+	if len(ts) > MaxTerms {
+		return invalid("%d terms entries, at most %d", len(ts), MaxTerms)
+	}
+	for i, t := range ts {
+		if !validToken(t.Kind, MaxTermKindLen) {
+			return invalid("terms[%d].kind %q is not 1 to %d bytes of a-z0-9_- starting with a letter", i, t.Kind, MaxTermKindLen)
+		}
+		if err := canon.ValidHex(t.Ref, 32); err != nil {
+			return invalid("terms[%d].ref: %v", i, err)
+		}
+		if i > 0 {
+			p := ts[i-1]
+			if p.Kind > t.Kind || p.Kind == t.Kind && p.Ref >= t.Ref {
+				return invalid("terms[%d] is not after terms[%d] (sorted by kind then ref, no entry twice)", i, i-1)
+			}
+		}
 	}
 	return nil
 }

@@ -98,13 +98,21 @@ func replayKey(e *Envelope) string { return e.ChannelID + "/" + e.Sender }
 // Check refuses a lane_seq at or below the sender's last or more than
 // MaxSeqStep above it, a remembered nonce, and a ts outside the freshness
 // window. It changes nothing.
-func (r *Replay) Check(e *Envelope) error {
+func (r *Replay) Check(e *Envelope) error { return r.CheckWithin(e, r.freshness) }
+
+// CheckWithin is Check with a freshness window of its own (a version 5
+// contract's freshness_sec, for the messages from CHANNEL_OPEN on); 0 or
+// less uses the window the Replay was made with.
+func (r *Replay) CheckWithin(e *Envelope, freshness time.Duration) error {
+	if freshness <= 0 {
+		freshness = r.freshness
+	}
 	ts, err := e.Time()
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrEnvelope, err)
 	}
 	now := r.now()
-	if d := now.Sub(ts); d > r.freshness || -d > r.freshness {
+	if d := now.Sub(ts); d > freshness || -d > freshness {
 		return fmt.Errorf("%w: ts %s, now %s", ErrStale, e.TS, now.UTC().Format(time.RFC3339))
 	}
 	r.mu.Lock()

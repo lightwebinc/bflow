@@ -62,6 +62,7 @@ func run(args []string) int {
 	httpAddr := fs.String("http", "127.0.0.1:9601", "funded-state feed and tee, GET /v1/funded and /v1/tee (loopback; empty disables)")
 	feedFile := fs.String("feed-file", "", "also write the funded-state feed atomically to this file every tick")
 	stateDir := fs.String("state-dir", "", "one state file per channel; resumed on restart (empty: memory only)")
+	termsDir := fs.String("terms-dir", "", "directory of the agreement documents this payee holds (any file names; each is named by the SHA-256 of its bytes). A version 5 proposal naming a document not held is rejected (terms_not_held)")
 	meterSpec := fs.String("meter", "none", "meter adapter: none | usagerecord:<file>[:<edge>] | usage-tee:<url>[:<edge>] | bgw-tap:<url> | flow5-tap:<url> | flow5:<link>:<seed>[:<scale_bp>]")
 	var schedules station.Strings
 	fs.Var(&schedules, "schedule", "rate schedule file (canonical bflow-rates-v1; repeatable; default: the example schedule)")
@@ -162,8 +163,13 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payee: -wallet-clear-hold names a hold in a channel's state file: it needs -wallet and -state-dir")
 		return 2
 	}
+	terms, err := station.LoadTerms(*termsDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+		return 2
+	}
 	cfg := station.Config{
-		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board, Session: *session, Wallet: labWallet, NewWallet: newWallet,
+		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board, Session: *session, Wallet: labWallet, NewWallet: newWallet, Terms: terms,
 		ClearWalletHold: real.WalletClearHold,
 		Escalator:       &enforce.RecordEscalator{Path: *escalations},
 		Policy:          station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, MeterLagPeriods: lag},

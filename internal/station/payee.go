@@ -559,7 +559,10 @@ func (sv *Server) onPropose(conn *lane.Conn, e *lane.Envelope, raw []byte) {
 	st, err := newStation(scfg, c)
 	if err != nil {
 		reason := "invalid"
-		if errors.Is(err, ErrPolicy) {
+		switch {
+		case errors.Is(err, ErrTermsNotHeld):
+			reason = "terms_not_held"
+		case errors.Is(err, ErrPolicy):
 			reason = "rate_schedule_not_held"
 		}
 		var counter *contract.Contract
@@ -1196,6 +1199,7 @@ func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 		return
 	}
 	s.gate.ControlSeen(now) // the station is its own control plane
+	s.headerStaleLocked(now)
 	after := s.gate.Evaluate(now, in)
 	if before.State != after.State || before.Action != after.Action {
 		s.logLocked("gate", "%s/%s -> %s/%s (best %d, owed %d, lookahead %d)", before.State, before.Action, after.State, after.Action, in.BestSat, in.OwedSat, in.LookaheadSat)
