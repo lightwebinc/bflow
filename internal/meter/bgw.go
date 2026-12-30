@@ -19,7 +19,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/leaf"
 )
 
-// The bgateway router's usage tap (bflow design 5.1). The router keeps exact
+// The bgateway router's usage tap. The router keeps exact
 // per-period counters for every publisher with a channel, keyed (publisher,
 // topic, dst_class, policy) with bytes, packets and batches and their
 // cumulatives, and serves them read-only on its own loopback-only listener:
@@ -32,8 +32,8 @@ import (
 // heals from the next record through the cumulatives. The leaves are
 // canonical gateway-v1 leaves whose _cumulative fields are the router's own
 // counters within the epoch; the Meter turns them into channel-local
-// cumulatives. An optional "v" member, when present, must be 1 (design
-// section 10 item 12 freezes the tap as format v 1).
+// cumulatives. An optional "v" member, when present, must be 1 (the tap
+// is frozen as format v 1).
 //
 // bgateway's site gateway serves the same document from its link meter
 // (bgateway internal/flowtap), with flow5-v1 leaves in place of gateway-v1

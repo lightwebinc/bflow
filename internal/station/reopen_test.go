@@ -7,7 +7,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/enforce"
 )
 
-// TestStaleOpenReplaced (R318): the payee cannot counter-sign the first
+// TestStaleOpenReplaced: the payee cannot counter-sign the first
 // leg's open (its chain tip is unreadable) until it would refuse the open
 // as too near its refund lock time. The payer replaces the open from the same wallet coin
 // with a fresh refund lock time, the payee counter-signs the replacement
@@ -57,7 +57,7 @@ func TestStaleOpenReplaced(t *testing.T) {
 	r.replayAgree()
 }
 
-// TestLostAckReplacedAtLeg2 (R318): the payee counter-signs leg 2's open
+// TestLostAckReplacedAtLeg2: the payee counter-signs leg 2's open
 // and its answer is lost, again on every resend, until the open's refund
 // lock time is within the payee's minimum refund window of the tip. The
 // payer then replaces the open (same coin, another funding output); the
@@ -124,7 +124,7 @@ func TestLostAckReplacedAtLeg2(t *testing.T) {
 	r.replayAgree()
 }
 
-// TestReplacementNotDeferredForOwedReturn (R318 with R308): an owed return
+// TestReplacementNotDeferredForOwedReturn: an owed return
 // of leg 2 is in flight and never mined, so the payee holds leg 3's open
 // back until it is near its refund lock time, then counter-signs it; that
 // answer is lost. The payer replaces the open at the payee's bound, and the

@@ -21,7 +21,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// The audit (design 3.5 and 3.12): a reader that holds no key checks, from
+// The audit: a reader that holds no key checks, from
 // the chain and from the summaries both parties signed, that what a channel
 // settled is what it metered. It reads a station's state file and never
 // writes it, and it asks the chain only for transactions and proofs.
@@ -82,7 +82,7 @@ type AuditLine struct {
 	// settled carries.
 	PaidSat uint64 `json:"paid_sat"`
 	// ReturnedSat is the unused prepaid credit returned with this
-	// settlement (R308): a credit refund proven on chain that spends its
+	// settlement: a credit refund proven on chain that spends its
 	// output 0.
 	ReturnedSat uint64 `json:"returned_sat,omitempty"`
 	// Period is the reconciled period whose summary the payload hashes (0:
@@ -301,7 +301,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	)
 	// Credit refunds of legs that ended with nothing settled (seq 0): the
 	// credit an earlier roll carried, returned before the next leg's
-	// settlements count on the lower base (R308).
+	// settlements count on the lower base.
 	applied := map[int]bool{}
 	nothing := func(before uint32) {
 		for k, cr := range a.sf.Snap.Credits {
@@ -316,8 +316,8 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	}
 	for _, cr := range a.sf.Snap.Credits {
 		if cr.OwedSat > 0 {
-			// Prepaid credit the payee could not return when it settled
-			// (R308): the channel paid that much above the settled floor.
+			// Prepaid credit the payee could not return when it settled:
+			// the channel paid that much above the settled floor.
 			r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, cr.OwedSat)
 		}
 		if cr.UnreturnedSat > 0 {
@@ -480,7 +480,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		prevLeg, prevSeq = st.Leg, st.Seq
 	}
 	nothing(math.MaxUint32)
-	// Credit owed back and returned later (CREDIT_RETURNED, R308): proven
+	// Credit owed back and returned later (CREDIT_RETURNED): proven
 	// to depth and paying its refund in output 0. Its inputs may be any
 	// coin of the payee's (the payer's key it pays has no other payment).
 	for _, o := range a.sf.Snap.Owed {
@@ -495,7 +495,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	return r, nil
 }
 
-// lateBefore is the total of late owed returns (R308) of legs before leg:
+// lateBefore is the total of late owed returns of legs before leg:
 // mined after the next leg opened, they are paid back while the cumulative
 // still counts them, so a settlement of a later leg carries them above the
 // floor. Each is checked on chain with the other owed returns.
@@ -510,7 +510,7 @@ func (a *auditState) lateBefore(leg uint32) uint64 {
 }
 
 // creditOfNothing is the credit refund of a leg that ended with nothing
-// settled (seq 0, R308), checked on chain: proven to depth, spending output
+// settled (seq 0), checked on chain: proven to depth, spending output
 // 0 of a settlement on file, paying the refund recorded in its output 0.
 // 0 when it does not check (a finding).
 func (a *auditState) creditOfNothing(r *AuditReport, cr CreditRec, verified func(chainhash.Hash) (*settle.Proof, error)) uint64 {
@@ -562,8 +562,8 @@ func (a *auditState) owedReturned(r *AuditReport, o OwedReturn, verified func(ch
 	return o.RefundSat
 }
 
-// creditReturned is the credit refund the state file records with st
-// (R308), checked on chain: proven to depth, spending st's output 0, paying
+// creditReturned is the credit refund the state file records with st,
+// checked on chain: proven to depth, spending st's output 0, paying
 // the refund recorded in its output 0. 0 when there is none, or it does not
 // check (a finding).
 func (a *auditState) creditReturned(r *AuditReport, name string, st Settlement, verified func(chainhash.Hash) (*settle.Proof, error)) uint64 {
@@ -642,7 +642,7 @@ type LeafAudit struct {
 }
 
 // AuditLeaf verifies a disclosure proof against the usage root of a mined
-// settlement alone (design 3.5): the settlement is read from the chain and
+// settlement alone: the settlement is read from the chain and
 // SPV-verified to depth, its payload must name the contract, and the proof
 // must reach the payload's usage root. It needs the contract only for its
 // hash and its leaf schema.
@@ -691,7 +691,7 @@ func AuditLeaf(ctx context.Context, chain AuditChain, c *contract.Contract, txid
 }
 
 // zeroOwedCloseLine reports whether a settlement paying out0 and bringing
-// the total paid to paid is the zero-owed close (R277): nothing metered
+// the total paid to paid is the zero-owed close: nothing metered
 // above what was paid before it, and output 0 the close token alone. It
 // may exceed the prepay cap by that token, and only it.
 func zeroOwedCloseLine(seq uint32, paid, out0, floor uint64) bool {

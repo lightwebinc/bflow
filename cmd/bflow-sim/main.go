@@ -1,7 +1,7 @@
 // Command bflow-sim runs pay-per-flow end to end in one process over
 // loopback, on a synthetic lab chain, and checks every invariant it can see
-// (bflow design 9, F1.7). It prints a report and exits non-zero on any
-// failed invariant.
+// (docs/protocol.md "The simulation's invariants"). It prints a report and
+// exits non-zero on any failed invariant.
 //
 //	bflow-sim [-periods 14] [-state-dir DIR] [-sig-backend native|go] [-v]
 //	bflow-sim chain -listen 127.0.0.1:18332   serve a lab chain and faucet for the daemons

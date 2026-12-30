@@ -307,7 +307,7 @@ func TestCounts(t *testing.T) {
 	}
 }
 
-// TestChannelTotals (R312): a stamped record carries the cumulatives over
+// TestChannelTotals: a stamped record carries the cumulatives over
 // this epoch's records stamped with its channel; unstamped periods are in
 // the lifetime totals only, and a new channel starts its own from zero.
 func TestChannelTotals(t *testing.T) {

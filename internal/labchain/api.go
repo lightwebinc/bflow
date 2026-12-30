@@ -19,7 +19,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 )
 
-// The loopback API, for daemons in separate processes (design 1.6). Every
+// The loopback API, for daemons in separate processes. Every
 // listener and every client refuses a non-loopback address.
 //
 //	POST /v1/tx                 body: raw transaction bytes -> {"txid"}

@@ -38,7 +38,8 @@ func (f *recTee) add(recs ...map[string]any) {
 }
 
 // ocRig is a payer on its own rxmeter (stamped every period) and a payee on
-// the edge's records (stamped on channel periods only), for R312.
+// the edge's records (stamped on channel periods only), for off-channel
+// periods.
 type ocRig struct {
 	*rig
 	t              *testing.T
@@ -164,11 +165,11 @@ func (o *ocRig) check(when string, periods, want, maxFlagged uint64) {
 	}
 }
 
-// TestOffChannelReplay (R312): channel, free, free seven times over, then
+// TestOffChannelReplay: channel, free, free seven times over, then
 // the channel. The payee's summaries mark the free periods; the payer takes
 // its own volume of them back; both bill the channel periods only, nothing
 // flagged. Restoring both stations replays to the same meters. With lag the
-// edge ships each record one period late (R307) and the payer's close waits
+// edge ships each record one period late and the payer's close waits
 // for the payee's summary.
 func TestOffChannelReplay(t *testing.T) {
 	t.Parallel()
@@ -424,7 +425,7 @@ func (o *ocRig) forgePayee(from, q, rise, delta uint64) json.RawMessage {
 	return out
 }
 
-// TestOffChannelPayeeDelta (fourth review, A): a payee signing honest
+// TestOffChannelPayeeDelta: a payee signing honest
 // cumulatives with zero deltas and a mark does not make the payer take its
 // volume back: the payee's volume comes from its cumulatives, which is what
 // reconcile settles on. A payee whose cumulatives did not rise (the period
@@ -475,7 +476,7 @@ func TestOffChannelPayeeDelta(t *testing.T) {
 	}
 }
 
-// TestEncodeFitting (fourth review, B): a summary whose off marks push it
+// TestEncodeFitting: a summary whose off marks push it
 // over summary.MaxMeterBytes leaves out its oldest marks until it fits.
 func TestEncodeFitting(t *testing.T) {
 	t.Parallel()

@@ -403,11 +403,10 @@ func FuzzDecodeBodies(f *testing.F) {
 	})
 }
 
-// TestOperatorOutputRetired: operator_output is not a contract v3 key (design
-// decision F9: close pays the payee's derived "<channel_id> close" key). A v3
-// contract carrying it on either party is refused as an unknown key, in a
-// contract file, a proposal and a reject's counter, and the refusal names
-// the key and why.
+// TestOperatorOutputRetired: operator_output is not a contract v3 key (close
+// pays the payee's derived "<channel_id> close" key). A v3 contract carrying
+// it on either party is refused as an unknown key, in a contract file, a
+// proposal and a reject's counter, and the refusal names the key and why.
 func TestOperatorOutputRetired(t *testing.T) {
 	good := mutate(t, func(*Contract) {})
 	c := exampleContract()
@@ -448,7 +447,7 @@ func TestOperatorOutputRetired(t *testing.T) {
 			if !errors.Is(err, canon.ErrRoundTrip) {
 				t.Fatalf("%s, %s: not refused as an unknown key: %v", side, name, err)
 			}
-			if msg := err.Error(); !strings.Contains(msg, tc.path) || !strings.Contains(msg, "F9") {
+			if msg := err.Error(); !strings.Contains(msg, tc.path) || !strings.Contains(msg, "<channel_id> close") {
 				t.Fatalf("%s, %s: refusal does not name the retired key: %v", side, name, err)
 			}
 		}

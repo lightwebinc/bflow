@@ -1,25 +1,38 @@
-# bflow and the pay-per-flow protocol
+# The Pay-Per-Flow protocol
 
-bflow is a runnable proof of concept of the pay-per-flow protocol. The
-protocol of record is the pay-per-flow protocol design (not yet published),
-with its companion documents on arrangements, metering, enforcement,
-accounting and treasury. This document stands on its own: it walks that
-design section by section and states, for each, the rule bflow builds,
-where, and every place the proof of concept simplifies or reads it.
+**Pay-Per-Flow** is a way to pay for metered network service on BSV. Both
+sides of a link meter the service on their own, sign what they counted, and
+reconcile: the lower of the two counts is what settles. The payer pays ahead
+with cumulative signed commitments in a bilateral payment channel, and the
+channel settles on chain in a transaction whose payment output is a
+spendable token committing to the Merkle root of the usage it pays for.
 
-Citations: **DESIGN** is the pay-per-flow protocol design, and its section
-names are quoted ("Usage summary & Merkle tree"). **design N.N** cites a
-section of bflow's build design, which accompanies it (also not yet
-published), and **design 3.12 Rn** one of its twelve readings of the
-protocol. Every rule cited that way is stated here in full. **F1** to
-**F9** are bflow's design decisions
-([architecture.md](architecture.md#design-decisions)).
+This document is the protocol as bflow builds it: every message, rule and
+byte layout below is in the code, with the package that holds it. Where the
+proof of concept simplifies, it says so (**PoC simplification**).
 
 Proof of concept means: the mechanism is proved end to end on a synthetic lab
 chain over loopback, and the places where a commercial implementation adds
 value are named, not built ([seams.md](seams.md)). bflow picks no prices and
 no commercial terms. Every rate, deposit, fee, cap and throttle in code,
 fixtures and the simulation is a labeled example.
+
+## Pay-Per-Flow in brief
+
+| Step | What happens |
+| --- | --- |
+| Contract | The payer proposes a canonical JSON contract: parties, a pinned rate schedule, the period, the prepay cap, tolerances and enforcement terms. The payee accepts, rejects or counters. |
+| Channel | The payer funds a 2-of-2 deposit (a **leg**) only once the payee has counter-signed a time-locked refund of it. |
+| Pay ahead | Before any service, the payer signs a first commitment of prepaid credit. Each later commitment is cumulative: the reconciled usage so far, rated, plus bounded headroom. |
+| Meter | Each period both sides sign a `METER_SUMMARY` of their own meter: usage leaves in an RFC 6962 Merkle tree. Both reconcile the two summaries the same way; the lower cumulative settles. |
+| Gate | The payee admits traffic while the best commitment covers what its own meter says is owed plus a lookahead; otherwise it throttles or drops, and a verified commitment restores service at once. |
+| Settle | On a trigger the payee completes a commitment and broadcasts it. Output 0 pays the payee and carries the 104-byte `MCH` payload: contract hash, seq, usage root and summary hash. Unused credit goes back to the payer. |
+| Prove | Anyone holding the contract can check one usage leaf against the root in a mined settlement, without the rest of the usage. |
+
+Two modes share one settlement core. In **bound** mode a consumer pays a
+network operator for delivery and a verify-only agent at the edge gates the
+flow. In **sovereign** mode two stations on a link each pay for what they
+receive, and can net the two directions into one payment per period.
 
 ## How to see it work
 
@@ -32,67 +45,78 @@ go run -tags bdk ./cmd/bflow-sim -sig-backend native   # with the native signatu
 
 The simulation runs in one process over loopback: a lab chain with its HTTP
 API and faucet, a payee server, a payer station, a verify-only agent, the
-funded-state feed over HTTP, then a second channel for the refund path and a
+funded-state feed over HTTP, then a second channel for the refund path, a
+third for cooperative re-anchor, claim and audit, and a net-settling
 sovereign link. It checks 39 invariants (listed at the end) and prints a
 per-period table.
 
 The daemons run the same code as separate processes on loopback:
 `bflow-sim chain` (lab chain and faucet), `bflow-payee`, `bflow-payer`,
-`bflow-agent`, with `bflow-sim contract` printing an example proposal.
+`bflow-agent`, with `bflow-sim contract` printing an example proposal
+([examples.md](examples.md)).
 
 ## Package map
 
-| Package | Role | DESIGN section |
+| Package | Role | Sections below |
 | --- | --- | --- |
-| `core/canon` | canonical JSON, strict guarded parser, hashes | Contract (canonical encoding) |
-| `core/keys` | strict key gate, BRC-42/43 key ids, lane and descriptor signatures | Identity & session, Payment addresses |
-| `core/contract` | contract v3, propose/accept/reject, segments | Contract |
-| `internal/leaf`, `internal/summary` | leaves, Merkle trees, proofs, summaries, rating | Settlement engine (usage summary), Metering |
-| `internal/meter` | adapter contract, usagerecord, bgw tap, flow5 synthetic | Metering |
-| `internal/reconcile` | two-sided reconciliation on cumulatives | Metering (reconciliation) |
-| `internal/channel` | 2-of-2 legs, refunds, commitments, completion, close | Channels, Commitments, Close |
-| `internal/settle` | commitment token and MCH payload, triggers, SPV wrapper, net summary | Settlement engine |
-| `internal/lane` | framing, signed envelopes, replay window, loopback connections, BRC-103 sessions, descriptors | Identity & session |
-| `internal/enforce` | funded predicate, gate, escalator seam, funded-state feed | Enforcement |
-| `internal/station` | payer and payee stations, payee server, verify-only agent, sovereign pairing, state files | Modes & architecture |
-| `cmd/bflow-payer`, `cmd/bflow-payee`, `cmd/bflow-agent` | the daemons | Configuration sketch |
+| `core/canon` | canonical JSON, strict guarded parser, hashes | [Contract](#contract) |
+| `core/keys` | strict key gate, BRC-42/43 key ids, lane and descriptor signatures | [Identity and session](#identity-and-session), [Payment addresses](#payment-addresses) |
+| `core/contract` | contract v3 and v4, propose/accept/reject, segments | [Contract](#contract) |
+| `internal/leaf`, `internal/summary` | leaves, Merkle trees, proofs, summaries, rating | [Usage summary](#usage-summary-and-merkle-tree), [Metering](#metering) |
+| `internal/meter` | meter adapters: usage records and the usage tee, bgateway taps, synthetic flow5 | [Metering](#metering) |
+| `internal/reconcile` | two-sided reconciliation on cumulatives | [Metering](#metering) |
+| `internal/channel` | 2-of-2 legs, refunds, commitments, re-anchors, credit refunds, close | [Channels](#channels), [Commitments](#commitments), [Close](#close) |
+| `internal/settle` | commitment token and `MCH` payload, triggers, SPV, net transactions | [Settlement engine](#settlement-engine) |
+| `internal/lane` | framing, signed envelopes, replay window, loopback connections, BRC-103 sessions, descriptors | [Identity and session](#identity-and-session) |
+| `internal/enforce` | funded predicate, gate, escalator seam, funded-state feed | [Enforcement](#enforcement) |
+| `internal/station` | payer and payee stations, payee server, verify-only agent, sovereign pairing, multi-channel host, claim, audit, state files | [Modes and architecture](#modes-and-architecture), [Persistence](#persistence) |
+| `internal/sweep` | collecting commitment tokens | [Transaction structure](#transaction-structure) |
+| `internal/labchain`, `internal/realchain` | the synthetic lab chain; the fit to a real chain | [Broadcast and proofs](#broadcast-and-proofs) |
+| `rxmeter` | a consumer's own receive counter ([rxmeter/README.md](../rxmeter/README.md)) | [Metering](#metering) |
+| `cmd/bflow-payer`, `cmd/bflow-payee`, `cmd/bflow-agent`, `cmd/bflow-station` | the daemons | |
+| `cmd/bflow-claim`, `cmd/bflow-audit`, `cmd/bflow-sweep`, `cmd/bflow-rxmeter` | operator tools and the receive-counter relay | |
 | `cmd/bflow-sim` | the end-to-end simulation, the lab chain server, example contracts | |
 
-`core/canon`, `core/keys` and `core/contract` are importable; the rest of
-the settlement core lives under `internal/`.
+`core/canon`, `core/keys`, `core/contract` and `rxmeter` are importable;
+the rest lives under `internal/`.
 
 ## Overview and the two modes
 
-DESIGN: one settlement core, two modes, everything between them
-configuration. bflow: one set of packages; the contract's
-`arrangement.mode`, `leaf_schema` and `subjects` select the behavior.
+One set of packages serves both modes; the contract's `arrangement.mode`,
+`leaf_schema` and `subjects` select the behavior.
 `internal/station.Station` is one side of one channel in either mode.
 
 ## Design principles
 
 | Principle | How bflow holds it |
 | --- | --- |
-| 1. Payment leads service | The first commitment (seq 1) is sent before any service, over the empty summary, and is pure prepaid credit: the whole `prepay_cap_sat` by default. Every later commitment is the rated reconciled floor plus headroom within `prepay_cap_sat` (design 3.12 R9). The gate compares the best commitment with the payee's own meter plus lookahead. |
+| 1. Payment leads service | The first commitment (seq 1) is sent before any service, over the empty summary, and is pure prepaid credit: the whole `prepay_cap_sat` by default. Every later commitment is the rated reconciled floor plus headroom within `prepay_cap_sat`. The gate compares the best commitment with the payee's own meter plus lookahead. |
 | 2. Two-sided metering is delivery proof | Each side meters on its own adapter, signs a `METER_SUMMARY`, and both reconcile identically (`internal/reconcile`): the lower cumulative settles, divergence beyond tolerance is flagged, persistent divergence raises a dispute with both signed summaries and Merkle proofs. |
 | 3. The settlement layer is unit-blind | `COMMITMENT` carries cumulative satoshis and a summary hash only; units live in leaves and dims, rates in the pinned schedule. |
 | 4. One admission authority | In bound mode the gate is exported state (the feed). The broker suspend path is the named `enforce.Escalator` seam; the listener admission input is a network question (seams.md). |
 | 5. Edges hold no value | `bflow-agent` verifies with public keys only: the payer's identity from the contract, the pinned payee identity, and leg and settlement keys from payee-signed descriptors. A test asserts no agent field can hold a key and its channel core cannot counter-sign. |
-| 6. Adopt, don't reinvent | go-sdk v1.7.11 for transactions, scripts, BRC-42, BEEF, SPV; the native libsecp256k1 backend through go-sdk's `transaction/bdk`; bcommon v0.68.0 for RFC 6962 roots (`commit`), the anyone-counterparty derivation (`pushdrop`) and a real chain's header source, broadcaster, chain view and wallet; payments verify through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)). Every externally supplied key passes the strict gate first (bcommon `guard.ParsePubKey`; go-sdk up to v1.7.6 accepted a compressed key with x >= p, and the gate does not depend on the SDK refusing it). go-wallet-toolbox is a seam, not used; a broadcaster with the ARC interface is used through bcommon on a real chain. |
+| 6. Adopt, don't reinvent | go-sdk v1.7.11 for transactions, scripts, BRC-42, BEEF, SPV; the native libsecp256k1 backend through go-sdk's `transaction/bdk`; bcommon v0.69.0 for RFC 6962 roots (`commit`), the anyone-counterparty derivation (`pushdrop`) and a real chain's header source, broadcaster, chain view and wallet; payments verify through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)). Every externally supplied key passes the strict gate first (bcommon `guard.ParsePubKey`; go-sdk up to v1.7.6 accepted a compressed key with x >= p, and the gate does not depend on the SDK refusing it). go-wallet-toolbox is a seam, not used; a broadcaster with the ARC interface is used through bcommon on a real chain. |
 
 ## Terminology
 
-bflow uses DESIGN's terms. Additions: a **leg** is one funded 2-of-2 of a
-half-channel (design 3.3); a channel rolls through legs because a settlement
-spends its leg (design 3.12 R1). A **station** is one side of one channel. The
-**tee** is the payee key holder's read-only record stream a verify-only
-agent follows.
+| Term | Meaning |
+| --- | --- |
+| channel | one payer paying one payee under one contract (a **half-channel** when the link pays both ways) |
+| leg | one funded 2-of-2 output of a channel; a channel rolls through legs because a settlement spends its leg |
+| commitment | the payer's signature on a transaction that pays the payee a cumulative amount from the leg |
+| period | the contract's `interval_sec`; each side closes and signs one meter summary per period |
+| settled floor | the latest reconciled summary, rated: what has been used, by the lower count |
+| headroom, prepaid credit | what a commitment holds above the settled floor |
+| station | one side of one channel |
+| tee | the payee key holder's read-only stream of signed records that a verify-only agent follows |
+| gate | the payee's (or agent's) decision to admit, throttle or drop the payer's traffic |
 
 ## Modes and architecture
 
 ### Bound mode
 
-DESIGN places a verify-only agent at the edge, a central channel service and
-a treasury. bflow:
+Bound mode has three roles: a verify-only agent at the edge, a channel
+service, and a treasury that holds the payee's keys. In bflow:
 
 - `bflow-payee` (station package `Server`) is the operator side: it
   terminates the payment lane, accepts contracts, counter-signs refunds,
@@ -102,12 +126,13 @@ a treasury. bflow:
 - `bflow-agent` is the verify-only edge agent: its own meter, its own
   reconciliation of the two signed summary streams, its own gate and feed,
   no private key.
-- **PoC reading.** DESIGN puts the agent on the payment lane, signing the
-  payee's messages through a claim sign API (design 3.8). claim is a later
-  build step, so here the lane terminates at the key holder and the agent
-  follows it through the tee (`GET /v1/tee`). Every tee record is signed by
-  the payer or the pinned payee, so the tee needs no trust; only the
-  transport of the agent's input differs from DESIGN.
+- **PoC simplification.** In production the agent would terminate the
+  payment lane itself and have a signing service sign the payee's
+  messages, so the edge still holds no key. That service is not built, so
+  here the lane terminates at the key holder
+  and the agent follows it through the tee (`GET /v1/tee`). Every tee
+  record is signed by the payer or the pinned payee, so the tee needs no
+  trust; only the transport of the agent's input differs.
 - The agent's gate treats an unreadable tee as a stale control input (fail
   functional, below).
 
@@ -120,22 +145,20 @@ funds its deposits.
 
 A sovereign link settles by either discipline. With `prepay` (contract v3
 or v4) each half-channel funds its own legs and settles them as in bound
-mode. With `net-settle` (contract v4 only, sovereign only: DESIGN's A4
-discipline, phase 6) the stations pay one net transaction per period from
-the net payer (see [Net settlement](#net-settlement-sovereign)). A bound
-contract with `net-settle` is refused by the contract check and by the
-verify-only agent.
+mode. With `net-settle` (contract v4 only, sovereign only) the stations pay
+one net transaction per period from the net payer (see
+[Net settlement](#net-settlement-sovereign)). A bound contract with
+`net-settle` is refused by the contract check and by the verify-only agent.
 
-**PoC simplification S1 (net-settle half-channels hold no deposit).** DESIGN
-leaves open whether net-settle half-channels are funded. bflow does not fund
-them and they carry no commitments: a payee keeps every commitment it
-accepted, and each stays spendable while the funding output is unspent, so
-commitments for the gross amounts next to net payments made outside the
-channel would let a payee take from the deposit what the net transactions
-already paid. Net-settle is therefore DESIGN's bounded-window discipline
-("Genuinely bidirectional value, trusted counterparty | `net-settle` (fewer
-TXs, bounded window both ways)"). What bounds each station's exposure as
-a payee:
+**Net-settle half-channels hold no deposit.** bflow does not fund them and
+they carry no commitments: a payee keeps every commitment it accepted, and
+each stays spendable while the funding output is unspent, so commitments
+for the gross amounts next to net payments made outside the channel would
+let a payee take from the deposit what the net transactions already paid.
+Net-settle is therefore a bounded-window discipline for genuinely
+two-way value between parties that extend each other limited trust: fewer
+transactions, a bounded exposure both ways. What bounds each station's
+exposure as a payee:
 
 - the peer's use it carries from the end of the last period the peer paid
   until its own header tip is `settle_blocks * (1 + stale_windows)` blocks
@@ -160,7 +183,7 @@ payee holds the net transaction with a Merkle proof that checks against its
 own headers; it is final once buried 6 blocks. A link that wants a deposit
 both ways uses `prepay`. The sovereign meter is synthetic flow5-v1
 (`meter.Flow5Synth`) or a bgateway site gateway's link meter
-(`-meter flow5-tap:<url>`); eBPF/XDP is lever 8.7.
+(`-meter flow5-tap:<url>`); an eBPF/XDP meter is not built.
 
 Both halves of a sovereign link must share their period terms:
 `interval_sec`, `effective_from`, `expires_at`, `lookahead_periods`,
@@ -171,10 +194,11 @@ BRC-103 session is what binds each lane to the peer's identity.
 
 ## Identity and session
 
-DESIGN: in bound mode no handshake, every MCH message signed by the payment
-identity key regardless of transport; in sovereign mode BRC-103/104.
+Every message is signed by the sender's identity key, whatever the
+transport, so a signed message is evidence on its own. On top of that the
+lane runs a BRC-103 mutual-authentication session by default.
 
-bflow's lane (`internal/lane`):
+The lane (`internal/lane`):
 
 - Frames: 4-byte big-endian length, bound checked before allocation
   (default 1 MiB).
@@ -246,36 +270,37 @@ bflow's lane (`internal/lane`):
   pre-contract replay window evicts its oldest entry when full. These are
   PoC bounds with labeled values; admission control proper is a seam.
 
-**PoC reading S2 (session).** BRC-103 runs over the lane's own frames on a
-loopback TCP connection, one `AuthMessage` per frame. BRC-104 (BRC-103
-over HTTP) is not used: the lane is one long-lived connection, not
-requests. The `plain` mode stays for bound mode, where the consumer's
-tunnel is the session (design 3.15), and for tests that put forged
-envelopes in front of the station's own checks. The envelope's `nonce`
-member stays in the signed envelope on both modes, so the envelope format
-does not depend on the session.
+**Session.** BRC-103 runs over the lane's own frames on a loopback TCP
+connection, one `AuthMessage` per frame. BRC-104 (BRC-103 over HTTP) is not
+used: the lane is one long-lived connection, not requests. The `plain` mode
+stays for bound mode, where the consumer's tunnel is the session, and for
+tests that put forged envelopes in front of the station's own checks. The
+envelope's `nonce` member stays in the signed envelope in both modes, so
+the envelope format does not depend on the session. The `ts` member and its
+freshness window make replay protection cover seq, nonce and freshness.
+Lane framing, `ts` and message names are not frozen; the signature triple
+is.
 
-**PoC addition S3.** The `ts` member and its freshness window are not in
-design 3.15; bflow adds them so replay protection covers seq, nonce and
-freshness. Lane framing, `ts` and message names are not frozen; the
-signature triple is.
+**Message set.** All bodies are canonical JSON inside the signed envelope.
 
-**Message set.** DESIGN's `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT`,
-`CONTRACT_REJECT`, `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `COMMITMENT` and
-`METER_SUMMARY`, plus bflow's `CHANNEL_FUNDED`,
-`COMMITMENT_RESULT`, `SETTLE_INTENT`, `LEG_SETTLED` and `CLOSE` (DESIGN's
-signed "close requests", named in design 3.11 and 3.15; on a net-settle
-half-channel a `CLOSE` with `final_period` is a close notice, under
-[Net settlement](#net-settlement-sovereign)), and the three
-messages of a cooperative re-anchor, `REANCHOR_PROPOSE`, `REANCHOR_SIGNED`
-and `REANCHOR_COMPLETE` (fields under
-[Cooperative re-anchor](#cooperative-re-anchor)), and the three messages of
-net settlement, `NET_SETTLEMENT`, `NET_ACK` and `NET_REFUSED` (under
-[Net settlement](#net-settlement-sovereign); a `NET_SETTLEMENT` carries
-Atomic BEEF of at most 64 KiB, a refusal's reason is at most 256 bytes).
-`LEG_SETTLED` carries the txid; the payer fetches the Atomic BEEF from its
-own chain source and SPV-verifies it (PoC choice: the body format is the
-channel package's and carries no BEEF). When the payee returned unused
+| Group | Messages |
+| --- | --- |
+| Contract | `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT`, `CONTRACT_REJECT` |
+| Legs | `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `CHANNEL_FUNDED` |
+| Metering and payment | `METER_SUMMARY`, `COMMITMENT`, `COMMITMENT_RESULT` |
+| Settlement | `SETTLE_INTENT`, `LEG_SETTLED`, `CREDIT_RETURNED`, `CLOSE` |
+| Cooperative re-anchor | `REANCHOR_PROPOSE`, `REANCHOR_SIGNED`, `REANCHOR_COMPLETE` (fields under [Cooperative re-anchor](#cooperative-re-anchor)) |
+| Net settlement | `NET_SETTLEMENT` (Atomic BEEF of at most 64 KiB), `NET_ACK`, `NET_REFUSED` (a reason of at most 256 bytes) (under [Net settlement](#net-settlement-sovereign)) |
+
+The tee also serves two payee-signed descriptor documents, which are not
+lane messages: `LEG_DESCRIPTOR` and `KEY_WINDOW` (see
+[Payment addresses](#payment-addresses)).
+
+On a net-settle half-channel a `CLOSE` with `final_period` is a close
+notice ([Net settlement](#net-settlement-sovereign)). `LEG_SETTLED` carries
+the txid; the payer fetches the Atomic BEEF from its own chain source and
+SPV-verifies it (PoC simplification: the body carries no BEEF). When the
+payee returned unused
 prepaid credit with the settlement, `LEG_SETTLED` also names the credit
 refund (`refund_txid`, `refund_sat`, see
 [Prepaid credit](#prepaid-credit)). `CREDIT_RETURNED` (`leg`, `n`,
@@ -291,47 +316,63 @@ returns (`late_sat`, informational).
 
 ## Contract
 
-DESIGN's canonical JSON contract, `version: 3` (design 3.2): version 2's
-document plus `arrangement.subjects`,
-`settlement.reconciliation_tolerance_bp`, `amount_threshold_sat`,
-`units_threshold`, `prepay_cap_sat`. Exchange: `CONTRACT_PROPOSE {contract}`
+The contract is one canonical JSON document (`core/contract`); its
+SHA-256 is the contract hash every settlement carries. Top-level members:
+`arrangement` (mode, discipline, leaf schema, metered and billed
+directions, subjects), `channel_id`, `effective_from`, `expires_at`,
+`parties` (payer and payee identity keys and roles), `pricing` (the pinned
+`rate_schedule_ref`, rounding, `minimum_settlement_sat`), `segments`
+(forward-only price changes), `settlement` (period, jitter, lookahead,
+tolerance, thresholds, `prepay_cap_sat`, `confirmation_depth`),
+`enforcement` (lapse and delinquency actions) and `version`. An example is
+[testdata/contract/contract-v3.json](../testdata/contract/contract-v3.json).
+
+| Version | Adds |
+| --- | --- |
+| 3 | the base document bflow accepts |
+| 4 | `enforcement.stale_windows` (required, 1 to 4), `enforcement.settle_blocks` (optional, 1 to 144, default 6), and `arrangement.discipline: net-settle` (sovereign only) |
+
+Unknown keys are refused, so a version 3 document carrying a version 4 key
+is refused. Exchange: `CONTRACT_PROPOSE {contract}`
 signed by the payer; the payee checks it names this payee, that the channel
 id is new with this payer (`channel.Registry`), that it holds the pinned rate
 schedule, and its own policy; it answers `CONTRACT_ACCEPT {contract_hash}` or
 `CONTRACT_REJECT {contract_hash, reason, counter?}`. A payer takes a
-counter-proposal when it holds the counter's schedule (policy), and proposes
-it. The simulation exercises reject, counter and accept.
+counter-proposal only if it keeps the channel, parties and arrangement, the
+payer holds every schedule it pins, and its pricing, segments and
+enforcement equal the proposal's, unless the payer's operator lists rate
+schedules it agrees to switch to (`-accept-counter-schedule`). It then
+proposes the counter. The simulation exercises reject, counter and accept.
 
-**Contract v3 has no `operator_output`.** DESIGN's payee `operator_output`
-existed only as the close output; design decision F9 has close pay the payee's
-derived `"<channel_id> close"` key, and the contract format is frozen at
-first publish, so v3 drops the field. A v3 contract carrying
-`parties.payee.operator_output` or `parties.payer.operator_output`, in a
-contract file, a `CONTRACT_PROPOSE` or a reject's counter, is refused like
-any unknown key, with a message naming the key and decision F9.
+**No `operator_output`.** The close pays the payee's derived
+`"<channel_id> close"` key (addresses are never reused), so the contract
+names no payee output. A contract carrying `parties.payee.operator_output`
+or `parties.payer.operator_output`, in a contract file, a
+`CONTRACT_PROPOSE` or a reject's counter, is refused with a message naming
+the key.
 
-**PoC simplification S4.** Only the payer proposes. Segment appends
+**PoC simplification.** Only the payer proposes. Segment appends
 (renegotiation) are implemented in `core/contract` and `internal/reconcile`
 but the stations do not drive a mid-channel segment round.
 
-**PoC simplification S5.** The rate schedule is a local `bflow-rates-v1` file,
-a lab stand-in for the rating catalog's resolved plan (design 3.2).
+**PoC simplification.** The rate schedule is a local `bflow-rates-v1` file
+pinned by its SHA-256, a lab stand-in for an operator's rating catalog.
 
 ## Channels
 
 ### Funding and refund
 
-DESIGN's order holds: the payer builds the funding transaction and the
+The order: the payer builds the funding transaction and the
 refund, `CHANNEL_OPEN` carries the unsigned refund and the payer's signature,
 the payee checks the refund's shape, lock time, sequence, destination and fee
 and answers `CHANNEL_OPEN_ACK` with its signature, and only then does the
 payer release and broadcast the funding. The payer then sends
 `CHANNEL_FUNDED` with Atomic BEEF, which the payee SPV-verifies to
-`confirmation_depth` before counting any commitment (design 3.12 R6). The
+`confirmation_depth` before counting any commitment. The
 simulation asserts the refund signature verified before the funding
 broadcast.
 
-**A stale open is replaced (R318).** An open whose refund lock time comes
+**A stale open is replaced.** An open whose refund lock time comes
 within the payee's minimum refund window of the tip before the payer holds
 the payee's signature (the payer away, or the payee unreachable, that long)
 can never be funded, and no other leg opens beside it. The payer replaces
@@ -345,15 +386,15 @@ replacement only once it would refuse the old open itself, and never while
 funding evidence for the leg waits for depth; the old output stays on its
 list of outputs it has counter-signed a refund of.
 
-**PoC simplification S6.** Deposits are a fixed example per leg
-(`Policy.DepositSat`); DESIGN sizes them through the treasury's value
-shaping sampler. Miner fees come out of the deposit (`settle_fee_sat`, design
-3.12 R3). The lab wallet mints one faucet coin per leg.
+**PoC simplification.** Deposits are a fixed example per leg
+(`Policy.DepositSat`); a commercial treasury would size them
+([seams.md](seams.md)). Miner fees come out of the deposit
+(`settle_fee_sat`). The lab wallet mints one faucet coin per leg.
 
-### Legs (a reading)
+### Legs
 
 A Spillman commitment spends the funding output, so a settlement ends its
-leg (design 3.12 R1). The payee's trigger sends `SETTLE_INTENT`, the payer
+leg. The payee's trigger sends `SETTLE_INTENT`, the payer
 opens leg k+1, and once k+1 is funded to depth the payee freezes leg k at
 its best, completes and broadcasts it, and sends `LEG_SETTLED`. A roll
 settles at the best so that the payer's move below costs it nothing; the
@@ -362,10 +403,10 @@ commitments count it, and the close returns what is left of it
 ([Prepaid credit](#prepaid-credit)). Service
 does not blink: leg k keeps counting until k+1 is confirmed, and the payer
 moves to k+1 without waiting for the settlement to be mined (below). The
-payer also opens k+1 early when leg k nears its deposit. Rolling legs suit a chain that
-confirms on demand (design decision F4): every settlement waits for a new
-funding transaction to confirm. A payer started with `-reanchor` continues
-the channel with a cooperative re-anchor instead (lever 8.1, below), and
+payer also opens k+1 early when leg k nears its deposit. Rolling legs suit
+a chain that confirms on demand: every settlement waits for a new funding
+transaction to confirm. A payer started with `-reanchor` continues the
+channel with a cooperative re-anchor instead (below), and
 rolls a leg only when a re-anchor is not taken or not worth its fee.
 
 **The payer's move to leg k+1.** From the moment the payee settles leg k it
@@ -409,8 +450,7 @@ that time and the payer nothing.
 
 ### Cooperative re-anchor
 
-DESIGN "Settlement and re-anchor": the settlement of leg k carries the next
-leg inside itself. Its output 1 is not change to the payer but a new 2-of-2
+The settlement of leg k carries the next leg inside itself. Its output 1 is not change to the payer but a new 2-of-2
 funding output under leg k+1's keys, holding what is left of the deposit:
 
 ```text
@@ -608,14 +648,13 @@ and refuses a reused channel id per payer.
 
 The payer signs `COMMITMENT {channel_id, leg, seq, cumulative_sat,
 usage_summary_hash, payer_sig}`; both sides rebuild the transaction
-deterministically. The payee verifies cheapest first, ECDSA last (design
-3.4 steps 1 to 8, `channel.Payee.Accept`), and keeps the best. The summary a
+deterministically. The payee verifies cheapest first, ECDSA last
+(`channel.Payee.Accept`), and keeps the best. The summary a
 commitment hashes is one of the payee's last reconciled summaries re-issued
 under the commitment's seq (or the empty opening summary), found by hash
 comparison.
 
-**Floor and headroom (design 3.12 R9, design decision F9).** As in DESIGN,
-the amount is a floor plus prepaid headroom: `rate(summary) <=
+**Floor and headroom.** The amount is a floor plus prepaid headroom: `rate(summary) <=
 cumulative_sat <= rate(summary) + prepay_cap_sat`, checked by the payer
 before it signs and by the payee before it counts (`TestFloorAndCap`). The
 payer's headroom policy (`Policy.HeadroomPeriods`, default
@@ -774,18 +813,20 @@ on.
 
 ## Metering
 
-The stations never meter; they ingest `meter.Reading` values from adapters:
+The stations never meter; they ingest `meter.Reading` values from adapters
+([configuration.md](configuration.md#meter-specs) lists the `-meter` specs):
 
-- bound mode: `meter.UsageRecordConfig` maps the 1BSV listener's record shape
-  (recorded files; `-meter usagerecord:<file>`);
-- bgateway: `meter.BgwTap` reads the router's tap over loopback
-  (`-meter bgw-tap:<url>`);
-- a bgateway site gateway's link meter: the same reader over flow5-v1
-  leaves, the record giving the period (`-meter flow5-tap:<url>`);
-- sovereign: `meter.Flow5Synth`, synthetic (`-meter flow5:<link>:<seed>`).
+| Adapter | Leaf schema | Source |
+| --- | --- | --- |
+| `meter.UsageRecordConfig` (`usagerecord:<file>`) | `usage-v1` | recorded 1BSV listener records |
+| `meter.UsageTee` (`usage-tee:<url>`) | `usage-v1` | a live usage tee: the 1BSV site aggregator's, or the consumer's own receive counter, [`rxmeter`](../rxmeter/README.md) |
+| `meter.BgwTap` (`bgw-tap:<url>`) | `gateway-v1` | the bgateway router's usage tap over loopback |
+| `meter.BgwTap` (`flow5-tap:<url>`) | `flow5-v1` | a bgateway site gateway's link meter, the record giving the period |
+| `meter.Flow5Synth` (`flow5:<link>:<seed>`) | `flow5-v1` | synthetic link flows, for sovereign links in the lab |
 
-Periods close at their end plus a grace (default 2 s); each side then signs
-its own `METER_SUMMARY` and the two reconcile on cumulatives (lower settles,
+A period closes 2 s after its end once its meter record is in, and at most
+`-settle-delay` (plus `-meter-lag` periods) after its end without it; each
+side then signs its own `METER_SUMMARY` and the two reconcile on cumulatives (lower settles,
 tolerance flags, dispute after 3 consecutive flagged periods, all in
 `internal/reconcile`). Both sides compute byte-identical reconciled
 summaries; the simulation compares the hashes every period.
@@ -827,12 +868,10 @@ rise of the payee's cumulatives, not its leaves' deltas),
 before closing the period or, for a mark that came later, at its next
 close. The mark can only lower what the payee is paid.
 
-**PoC simplification S7.** No live aggregator tee: its read moves the
-journal's served mark (design 5.2, a network question). The simulation feeds
-synthetic listener-shaped records to both sides; the payer's is its own
-receive count in the same shape.
+The simulation feeds synthetic listener-shaped records to both sides; the
+payer's is its own receive count in the same shape.
 
-**Open question: a meter that reads low.** `internal/reconcile`
+**A meter that reads low.** `internal/reconcile`
 measures each side's delta from the previous settled (lower) cumulative, so a
 payer meter that reads persistently low accumulates a gap that is flagged in
 every later period, and a dispute follows every three periods, until the
@@ -870,9 +909,9 @@ with a newly funded leg.
 
 ### Usage summary and Merkle tree
 
-Design decision F2: the usage-root trees are RFC 6962 before any on-chain
-anchor, built by the `commit` package of bcommon. Each metered direction's leaves are sorted by SHA-256 of the
-leaf key, and their leaf hashes (SHA-256 of each leaf's canonical bytes) are
+The usage-root trees are RFC 6962 trees, built by the `commit` package of
+bcommon. Each metered direction's leaves are sorted by SHA-256 of the leaf
+key, and their leaf hashes (SHA-256 of each leaf's canonical bytes) are
 the tree's 32-byte members:
 
 ```text
@@ -903,10 +942,10 @@ against the usage root there, and shows a tampered leaf refused.
 
 ### Net settlement (sovereign)
 
-DESIGN: "Both stations exchange signed `METER_SUMMARY` messages at tick
-time, compute identical `SettlementSummary` values (amounts owed each way,
-net payer, net amount), and the **net payer** constructs the settlement TX.
-Reconciliation rules above apply first."
+Both stations exchange signed `METER_SUMMARY` messages each period,
+reconcile them as above, compute the same net summary (amounts owed each
+way, net payer, net amount), and the **net payer** builds the settlement
+transaction.
 
 As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
 
@@ -1116,7 +1155,7 @@ As built (`station.Sovereign.Step`, `settle.BuildNetTx`, `settle.CheckNetTx`):
 Every settlement pays the payee's BRC-42 key `"<channel_id> <seq>"` under
 `[2, "metered channel"]`, and the close pays its `"<channel_id> close"` key
 (below); funding, change and refund keys add `fund`, `change` and `refund`
-key ids (design 3.8), and a net-settle period pays the net payee's
+key ids, and a net-settle period pays the net payee's
 `"<channel_id> net <period>"` key on the net payer's half-channel, a key id
 no settlement or close key can take. No address is reused: the close key id is never a
 settlement key id, and a test checks the close key against every key of the
@@ -1139,8 +1178,8 @@ out 1 : the rest -> P2PKH(payer change), left out when zero;
         in a re-anchor, the next leg's 2-of-2 funding output
 ```
 
-A net transaction spends the net payer's own coins (DESIGN: "payer UTXOs
-(net TX)") and has one or two outputs.
+A net transaction spends the net payer's own coins and has one or two
+outputs.
 
 **The payment is the token.** Output 0 is a PushDrop lock (BRC-48, the key
 first, one field), exactly 142 bytes, and its value is the payment:
@@ -1162,10 +1201,19 @@ field from the lock (tested). A station's state file holds settlements in
 this form under state version 2; a file of another version is refused when
 it is loaded (tested).
 
-The payload is 104 bytes, DESIGN's field list (design 3.12 R4, design
-decision F1): `"MCH"`, version `0x03`, the contract hash (32), seq (4,
-big-endian), the usage root (32), the summary hash (32). A 105-byte payload
-is refused (tested).
+The `MCH` payload is 104 bytes (`settle.Payload`):
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 3 | `"MCH"` |
+| 3 | 1 | version `0x03` |
+| 4 | 32 | contract hash |
+| 36 | 4 | seq, big-endian (`0xFFFFFFFF` for the close; the period for a net payment) |
+| 40 | 32 | usage root |
+| 72 | 32 | summary hash |
+
+A payload of any other length, a 105-byte one included, is refused
+(tested).
 
 **Collecting retires the token.** The payee alone spends output 0, with the
 unlocking script `<DER signature || 0x41>` (SIGHASH_ALL | FORKID) under the
@@ -1188,7 +1236,7 @@ from an earlier settlement's token, for two reasons:
 
 ### Broadcast and proofs
 
-**PoC simplification S8.** `station.Chain` is satisfied by the lab chain's
+**PoC simplification.** `station.Chain` is satisfied by the lab chain's
 loopback client, which mines on demand (`-lab-mine`) and mints the BUMPs,
 and by `realchain.Chain`, which submits through a broadcaster with the ARC
 interface, reads proofs from it and from a chain view, and checks them
@@ -1200,10 +1248,9 @@ broadcast fails is kept and retried every step, never dropped (tested).
 ### Close
 
 The payer sends `CLOSE {reason}` and a close commitment with seq
-`0xFFFFFFFF` (design 3.11) whose output 0 pays the payee's freshly derived
-BRC-42 key, key id `"<channel_id> close"` under `[2, "metered channel"]`, the
-protocol id of the settlement keys (design decision F9, replacing design 3.12
-R10's reused `operator_output`: addresses are never reused). The payee
+`0xFFFFFFFF` whose output 0 pays the payee's freshly derived BRC-42 key,
+key id `"<channel_id> close"` under `[2, "metered channel"]`, the protocol
+id of the settlement keys (addresses are never reused). The payee
 accepts it with the same checks, rebuilding the transaction with that key,
 so a close paying any other key or script fails on the signature; it
 completes and broadcasts it, closes the gate and sends `LEG_SETTLED`; the
@@ -1212,9 +1259,8 @@ not the commitment token of that key. The verify-only agent verifies the close f
 the payee's signed key windows. The simulation checks the close pays the
 derived key, that no settlement's output 0 key repeats another's, that the agent
 verified the close, and that the sum of output 0 over all settlements equals
-the close cumulative. Contract v3 carries no close output: DESIGN's
-`parties.payee.operator_output` is not a v3 key (see Contract, above).
-The close pays what was used: its cumulative is the final settled floor,
+the close cumulative. The contract names no close output (see
+[Contract](#contract)). The close pays what was used: its cumulative is the final settled floor,
 not the best commitment signed before it, whose headroom is prepaid credit.
 Credit that earlier rolls carried is returned by the close's credit refund
 ([Prepaid credit](#prepaid-credit)).
@@ -1248,10 +1294,10 @@ mined, and SPV-verified.
 
 ### Claim
 
-DESIGN's treasury "claims" by completing and broadcasting the best
-commitment the payee holds, at close or when a payer does not re-anchor;
-bflow pays the settled floor instead ([Prepaid credit](#prepaid-credit)). A
-running `bflow-payee` does this by itself: at close, at the refund-safety
+A claim completes and broadcasts a commitment the payee holds, paying the
+settled floor and returning the credit above it
+([Prepaid credit](#prepaid-credit)). A running `bflow-payee` claims by
+itself: at close, at the refund-safety
 trigger, and when a re-anchor is given up. `bflow-claim` is the same act
 asked for by an operator, for a channel whose payer is gone and that should
 be settled now. It takes a lock on the state file and is refused while
@@ -1269,8 +1315,8 @@ claimed is not claimed twice, and a claim the chain has not taken is sent
 again. A leg with no commitment has nothing to claim; the payer's refund
 recovers it. It signs nothing the payee had not already accepted.
 
-Not built: the bound-mode sign service of design 3.8 (an agent that holds no
-key and asks a claim service to sign each payee message), and claim batching
+Not built: a bound-mode signing service (an agent that holds no key and
+asks a claim service to sign each payee message), and claim batching
 across channels. `bflow-payee` holds the payee key itself (seams.md).
 
 ### Audit
@@ -1299,7 +1345,7 @@ settlements match what was metered:
    under that seq (or the empty opening summary), the usage root must be
    that summary's, and the cumulative paid must lie between that summary's
    rating and the rating plus `prepay_cap_sat` (plus the late owed returns
-   of earlier legs, R308).
+   of earlier legs).
 7. A credit refund on file must be proven to depth, spend the settlement's
    output 0, and pay its `refund_sat` in output 0. The report's paid amount
    is net of the credit returned (`returned_sat`), owed returns included
@@ -1313,7 +1359,7 @@ findings. A state file with no settlement gives the audit nothing to prove
 on chain: the command says that nothing was checked and exits 3, not 0. It
 also builds a single-leaf proof from a state file
 (`-prove <period>:<direction>`) and verifies such a proof against the usage
-root of a mined settlement alone, given only the contract (design 3.5).
+root of a mined settlement alone, given only the contract.
 
 Limits:
 
@@ -1336,13 +1382,13 @@ Limits:
 
 - Predicate: `best_commitment.cumulative_sat >= owed(own meter, the period in
   progress included) + lookahead_periods * expected_period_spend`, with
-  expected spend the largest owed delta over the last 3 periods (design
-  3.14).
+  expected spend the largest owed delta over the last 3 periods.
 - Gate states: `funded`; `lapsed` (the contract's `lapse_action`, throttled or
   dropped); `delinquent` after `max_unsettled_periods` periods in lapse, when
   the durable path is asked; `closed`. A verified commitment that makes the
-  predicate true restores `funded` at once. The gate never escalates a
-  throttle contract to a drop by itself (design 3.12 R12): the `Escalator`
+  predicate true restores `funded` at once; a delinquent prepay gate also
+  needs a commitment above the best it held when it escalated. The gate never escalates a
+  throttle contract to a drop by itself: the `Escalator`
   decides from `delinquency_action` (PoC: `notify` keeps the lapse action,
   `suspend` and `close` drop) and writes an evidence record.
 - Fail functional: a silent meter freezes owed; a stale control input (for
@@ -1356,10 +1402,10 @@ Limits:
   [Net settlement](#net-settlement-sovereign)).
 - The funded-state feed: `GET /v1/funded`, `GET /v1/funded?payer=<key>`
   (strict gate on the key), `GET /v1/funded?subject=<id>`, and an atomic JSON
-  file. Per-subject states use design 5.1's vocabulary
-  (`funded|throttled|dropped`); gateway-v1 subjects appear under `publishers`
-  exactly as design 5.1 specifies, other schemas under `subjects`, and each
-  payer under `payers`. The golden is `internal/enforce/testdata/feed-v1.json`.
+  file. Per-subject states are `funded`, `throttled` or `dropped`;
+  gateway-v1 subjects appear under `publishers`, other schemas under
+  `subjects`, each payer under `payers` and each channel under `channels`
+  ([seams.md](seams.md#the-funded-state-feed-for-bgateway-routers-and-a-1bsv-listener)). The golden is `internal/enforce/testdata/feed-v1.json`.
 - A channel reaches the feed with its first funded leg (a net-settle half,
   which has no legs, once its contract is accepted); before that it has
   paid nothing, its gate neither lapses nor escalates, and it names no
@@ -1374,29 +1420,24 @@ Limits:
   a refund while it cannot read the chain tip; the payer resends
   `CHANNEL_OPEN` every step until acked.
 
-**PoC simplification S9.** Actuation is proved only through the simulation's
+**PoC simplification.** Actuation is proved only through the simulation's
 stand-in for the listener's admission input: a throttled payer's next period
 is delivered at the feed's token-bucket rate. The listener admission input
 and the broker's suspend primitive are seams.
 
-**Reading S10 (stale control).** design 3.14 says a
-silent control plane means "state unchanged". The gate keeps the last known
-state for `stale_windows` credit windows (one for contract v3) after its
-control input goes stale, then
-throttles, and never drops or escalates for staleness alone, the rule the
-protocol's enforcement document states: design 3.12
-R11's treatment generalized from an exhausted key window to any stale
-control input. Design decision F7 applies it to a stale
-funded-state feed (bgateway's router applies the same rule to the feed it
-reads). **Contract v4 `enforcement.stale_windows`** (ruling O42) sets the
-hold: an integer 1 to 4, required in version 4 and refused outside that
-range; a version 3 contract has no such key and holds one window. The
-payee's gate, the verify-only agent's gate and the feed's per-channel entry
-all carry it: the feed writes `stale_windows` in each `channels` entry (an
-additive member), so a router can hold a stale feed that many windows
-before it throttles that channel's payer; a reader that ignores it holds
-one. Design decision F8 bounds the
-bounded exhausted key window: an agent that lacks the payee key for a
+**Stale control.** A silent control input leaves the state unchanged for a
+while: the gate keeps the last known state for `stale_windows` credit
+windows after its control input goes stale, then throttles, and never
+drops or escalates for staleness alone. The same rule covers a stale
+funded-state feed (bgateway's router applies it to the feed it reads).
+**Contract v4 `enforcement.stale_windows`** sets the hold: an integer 1 to
+4, required in version 4 and refused outside that range; a version 3
+contract has no such key and holds one window. The payee's gate, the
+verify-only agent's gate and the feed's per-channel entry all carry it: the
+feed writes `stale_windows` in each `channels` entry (an additive member),
+so a router can hold a stale feed that many windows before it throttles
+that channel's payer; a reader that ignores it holds one. An exhausted key
+window is a stale control input too: an agent that lacks the payee key for a
 commitment's seq cannot verify payment, so it reads the condition as a stale
 control input and evaluates nothing until keys arrive, not even its last
 verified commitment against its own growing meter (that would lapse, and on a
@@ -1405,7 +1446,7 @@ throttles, never drops (`TestExhaustedKeyWindowHoldsThenThrottles`).
 
 ## Custody and treasury
 
-**PoC simplification S11.** Keys are `keys.LocalDeriver` over a key file or a
+**PoC simplification.** Keys are `keys.LocalDeriver` over a key file or a
 lab key label. `bflow-claim` is the one treasury act that is built: an
 operator's claim of one channel ([Claim](#claim)). The rest of the treasury
 (key hierarchy, hot caps, claims batching, sweeps, governance through
@@ -1420,7 +1461,7 @@ reconciled period it covers, summary hash) as the input such posting needs.
 
 ## Security considerations
 
-| Threat (DESIGN) | Where bflow handles it |
+| Threat | Where bflow handles it |
 | --- | --- |
 | Non-payment | Payment leads service (seq 1 before service; floor plus headroom); the gate lapses when commitments stop covering delivery. |
 | Delivery fraud | Two-sided metering; the lower cumulative settles. |
@@ -1442,7 +1483,7 @@ reconciled period it covers, summary hash) as the input such posting needs.
 
 ## Persistence
 
-**PoC simplification S12.** The core packages keep state in memory and export
+**PoC simplification.** The core packages keep state in memory and export
 none. A station therefore journals every mutating call it makes on them
 (with the clock and chain tip those calls read) and, on restart, replays the
 journal into fresh cores, then loads its own snapshot (lane counters, replay
@@ -1460,7 +1501,7 @@ snapshot, refused to new proposals and retried (`Server.Failed`,
 rewriting it whole per step costs O(n^2) writes over a channel's life;
 compaction, replication and HA are the operations seam. The verify-only
 agent keeps no state file: it rebuilds from the tee, which keeps every
-record of the channel (R306) in an append-only file beside the payee's
+record of the channel in an append-only file beside the payee's
 state file (`<channel>.json.tee`, one record a line, synced before the
 state file is written, so the state never names an envelope the tee
 lacks). The state records how many records it covers: only those are

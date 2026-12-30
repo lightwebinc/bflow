@@ -9,8 +9,8 @@ import (
 	"github.com/lightwebinc/bflow/core/canon"
 )
 
-// Evidence is what an escalation carries (docs/enforcement.md
-// "Observability": every enforcement transition carries the predicate inputs
+// Evidence is what an escalation carries (docs/protocol.md
+// "Enforcement": every enforcement transition carries the predicate inputs
 // and the last summary hashes, so a suspension is explainable after the
 // fact).
 type Evidence struct {
@@ -24,11 +24,11 @@ type Evidence struct {
 	Subjects          []string `json:"subjects"`
 }
 
-// Escalator is the durable path (design 3.14, section 7): notify, suspend
-// through the broker's reversible suspend primitive, and ultimately close.
-// It returns the action the gate applies while the channel is delinquent.
-// The PoC implementation is RecordEscalator; the broker, the notifier and
-// channel close are the commercial seam.
+// Escalator is the durable path: notify, suspend through the broker's
+// reversible suspend primitive, and ultimately close. It returns the action
+// the gate applies while the channel is delinquent. The PoC implementation is
+// RecordEscalator; the broker, the notifier and channel close are the
+// commercial seam.
 type Escalator interface {
 	Escalate(ev Evidence) (Action, error)
 }

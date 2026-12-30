@@ -9,7 +9,7 @@ import (
 
 // Frame bounds (PoC bounds, not frozen).
 const (
-	// DefaultMaxFrame is the default frame bound: 1 MiB (design 3.15).
+	// DefaultMaxFrame is the default frame bound: 1 MiB.
 	DefaultMaxFrame = 1 << 20
 	// MinFrame is the smallest frame bound a connection may be configured
 	// with: room for an envelope with a small body.

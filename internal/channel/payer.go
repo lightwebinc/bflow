@@ -20,15 +20,15 @@ import (
 
 // OpenParams are the payer's numbers for one funding leg. Choosing them
 // (deposit sizing through the treasury's value-shaping sampler, the fee
-// policy, which wallet UTXOs to spend) is commercial (design section 7); the
+// policy, which wallet UTXOs to spend) is commercial; the
 // PoC passes labeled lab values.
 type OpenParams struct {
 	DepositSat uint64
 	// SettleFeeSat is the miner fee every commitment on the leg leaves
-	// unassigned, out of the payer's change (design 3.12 R3).
+	// unassigned, out of the payer's change.
 	SettleFeeSat uint64
 	// RefundFeeSat is the refund's miner fee, at most SettleFeeSat (the
-	// payee refuses more: PoC reading of "checks ... fee", design 3.3).
+	// payee refuses more: PoC reading of "checks ... fee").
 	RefundFeeSat uint64
 	// FundingFeeSat is the funding transaction's miner fee.
 	FundingFeeSat uint64
@@ -42,7 +42,7 @@ type OpenParams struct {
 	// FundingLockTime is the funding transaction's nLockTime: 0 on a first
 	// open; a replacement (ReopenLeg) sets the tip it is built at, a height
 	// already reached, so the same inputs make a funding transaction of
-	// another txid that is valid at once (R318).
+	// another txid that is valid at once.
 	FundingLockTime uint32
 }
 
@@ -78,8 +78,7 @@ type payerLeg struct {
 }
 
 // Payer is the payer's side of one channel: it funds legs, holds refunds,
-// and signs commitments. Safe for concurrent use; one lock per channel
-// (design 1.4).
+// and signs commitments. Safe for concurrent use; one lock per channel.
 type Payer struct {
 	mu      sync.Mutex
 	t       Terms
@@ -92,14 +91,14 @@ type Payer struct {
 	closed  bool
 	// tokens are the settlements of this channel the payer has verified
 	// (each output 0 a commitment token of the payee's): the only outputs
-	// a credit refund may spend (R308).
+	// a credit refund may spend.
 	tokens map[chainhash.Hash]bool
-	// late is the total of late owed returns this payer verified (R308):
+	// late is the total of late owed returns this payer verified:
 	// commitments may carry that much more above the floor (SetLate).
 	late uint64
 }
 
-// SetLate raises the total of late owed returns to sat (R308; never
+// SetLate raises the total of late owed returns to sat (never
 // lowered): commitments may then be up to the floor plus sat plus the
 // prepay cap.
 func (p *Payer) SetLate(sat uint64) {
@@ -150,7 +149,7 @@ func (o OpenParams) Check() error {
 // lets the refund spend it before broadcast. Third-party signature
 // malleation after broadcast would change the txid and orphan the refund; the
 // lab chain has no such relay, and a production payer relies on low-S
-// standardness or a trusted broadcast path (design section 7).
+// standardness or a trusted broadcast path.
 func (p *Payer) OpenLeg(o OpenParams) (*Open, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -171,7 +170,7 @@ func (p *Payer) OpenLeg(o OpenParams) (*Open, error) {
 	return p.openLocked(p.next, o)
 }
 
-// ReopenLeg replaces the last leg while its open is unacknowledged (R318):
+// ReopenLeg replaces the last leg while its open is unacknowledged:
 // an open whose refund lock time came too near the tip before the payee
 // counter-signed it can never be funded. The leg was never released (its
 // funding transaction is held until the payee's refund signature verifies),
@@ -410,12 +409,12 @@ func (p *Payer) Commit(cumulativeSat uint64, s Summary) (*Commitment, error) {
 	return p.signLocked(p.bestSeq+1, cumulativeSat, s)
 }
 
-// Close signs the close commitment (seq 0xFFFFFFFF, design 3.11) over the
-// final summary, output 0 to the payee's derived "<channel_id> close" key
-// (design decision F9). It pays what was used: its cumulative is the final
-// summary's settled floor (SettledCumulative), not the best signed, whose
-// headroom is prepaid credit (R308). It is the one commitment that may be
-// below the best; it is never below the summary's floor.
+// Close signs the close commitment (seq 0xFFFFFFFF) over the final summary,
+// output 0 to the payee's derived "<channel_id> close" key. It pays what was
+// used: its cumulative is the final summary's settled floor
+// (SettledCumulative), not the best signed, whose headroom is prepaid credit.
+// It is the one commitment that may be below the best; it is never below the
+// summary's floor.
 //
 // The payer signs no other commitment after it. The close itself may be
 // signed again, over a later summary, while the leg is not settled: a payee
@@ -446,8 +445,7 @@ func (p *Payer) Close(cumulativeSat uint64, s Summary) (*Commitment, error) {
 }
 
 // payeeKey is the payee key a commitment of seq pays, as the payer derives
-// it: "<channel_id> <seq>", or "<channel_id> close" for the close (design
-// decision F9).
+// it: "<channel_id> <seq>", or "<channel_id> close" for the close.
 func (p *Payer) payeeKey(seq uint32) (*ec.PublicKey, error) {
 	if seq == settle.SeqClose {
 		return keys.PayeeCloseKeyByPayer(p.d, p.t.Payee, p.t.Channel)
@@ -501,7 +499,7 @@ func (p *Payer) signLocked(seq uint32, cum uint64, s Summary) (*Commitment, erro
 	}, nil
 }
 
-// LegSettled handles LEG_SETTLED (design 3.9 step 5): it SPV-verifies the
+// LegSettled handles LEG_SETTLED: it SPV-verifies the
 // settlement to depth, checks it spends the leg's funding output with the
 // payload and payee key of the named seq, sets the next leg's settled base to
 // what was settled, and moves commitments to the next leg. A settlement of
@@ -526,9 +524,9 @@ func (p *Payer) signLocked(seq uint32, cum uint64, s Summary) (*Commitment, erro
 // and reports what spent the funding output with ResolveLeg: the refund ends
 // the question, a commitment raises the successor's base by what it paid. A
 // payer unwilling to carry the exposure waits for ResolveLeg before it signs
-// on leg k+1 (payer policy, design section 7).
+// on leg k+1 (payer policy).
 //
-// A LEG_SETTLED that names a credit refund (RefundSat, R308) is taken only
+// A LEG_SETTLED that names a credit refund (RefundSat) is taken only
 // with the refund's Atomic BEEF (refundBEEF) verified to depth too, paying
 // exactly that to the leg's refund key: the leg's settled base after it is
 // then the settlement less the refund, what the payee kept.
@@ -572,7 +570,7 @@ func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef, refundBEEF 
 	base := l.SettledBase
 	if m.Seq == 0 && m.RefundSat != 0 {
 		// Nothing settled on the leg, but the credit an earlier roll
-		// carried as its base is returned (R308): the leg ends at its base
+		// carried as its base is returned: the leg ends at its base
 		// less the refund.
 		back, err := p.checkCreditRefund(ctx, l, m, 0, refundBEEF, tracker)
 		if err != nil {
@@ -701,7 +699,7 @@ func (p *Payer) Provisional(leg uint32) (exposureSat uint64, ok bool) {
 // payee settled after announcing nothing). A commitment's output 0 is added
 // to the successor's settled base so the payer never pays it twice; if that
 // successor is already settled, the overpayment is returned with
-// ErrSettlement for the dispute path (design section 7).
+// ErrSettlement for the dispute path.
 func (p *Payer) ResolveLeg(ctx context.Context, leg uint32, txid chainhash.Hash, beef []byte, tracker chaintracker.ChainTracker) (paidSat uint64, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

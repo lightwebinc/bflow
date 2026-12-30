@@ -556,7 +556,7 @@ func TestAgentVerifiesAndRefusesForgeries(t *testing.T) {
 }
 
 // TestAgentHoldsNoPrivateKey: nothing reachable from an Agent's own fields
-// is a private key or anything that can sign (design 3.8 done-check).
+// is a private key or anything that can sign.
 func TestAgentHoldsNoPrivateKey(t *testing.T) {
 	t.Parallel()
 	bad := []reflect.Type{reflect.TypeOf(&ec.PrivateKey{}), reflect.TypeOf(&keys.LocalDeriver{})}
@@ -637,7 +637,7 @@ func TestSettlementBroadcastRetried(t *testing.T) {
 // TestRefundSafetySettlesAndChannelContinues: with no successor leg, the
 // payee settles at the refund-safety trigger, on its own: at the smallest
 // commitment at or above its settled floor, returning what it paid above
-// the floor in a credit refund to the payer's leg 1 refund key (R308). The
+// the floor in a credit refund to the payer's leg 1 refund key. The
 // payer verifies both on chain, opens the next leg from what the payee
 // kept, and the channel carries on.
 func TestRefundSafetySettlesAndChannelContinues(t *testing.T) {
@@ -771,7 +771,7 @@ func (c chanTee) Tee(ctx context.Context, ch string, since uint64) (*TeeResponse
 
 // TestAgentsShareOneBoard: several channel agents on one board (bflow-agent
 // with repeated -channel) serve every channel in one feed, each under its own
-// id, and the feed's credit window is the smallest of theirs (R305).
+// id, and the feed's credit window is the smallest of theirs.
 func TestAgentsShareOneBoard(t *testing.T) {
 	t.Parallel()
 	ex := summary.ExampleSchedule()
@@ -845,7 +845,7 @@ func (unknownTee) Tee(context.Context, string, uint64) (*TeeResponse, error) {
 
 // TestAgentUnknownChannelSettles: a channel the payee's tee does not know
 // settles (it does not hold the feed for the others), lists nothing, and is
-// followed again once the tee knows it (R305).
+// followed again once the tee knows it.
 func TestAgentUnknownChannelSettles(t *testing.T) {
 	t.Parallel()
 	ex := summary.ExampleSchedule()
@@ -905,7 +905,7 @@ func TestTeeClientUnknown(t *testing.T) {
 }
 
 // returnedOn is the credit a station's info records returned with leg's
-// settlement (R308).
+// settlement.
 func returnedOn(i Info, leg uint32) uint64 {
 	var n uint64
 	for _, c := range i.Credits {

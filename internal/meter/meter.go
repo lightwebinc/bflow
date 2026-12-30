@@ -1,18 +1,18 @@
-// Package meter is bflow's meter side: the adapter contract of pay-per-flow
-// docs/metering.md ("The settlement core never meters. It consumes meter
-// adapters and commits to what they report"), the Meter that turns adapter
-// readings into channel-local cumulative leaves per contract period (bflow
-// design 3.6), and three adapters:
+// Package meter is bflow's meter side: the Pay-Per-Flow adapter contract
+// (docs/protocol.md "Metering": the settlement core never meters; it
+// consumes meter adapters and commits to what they report), the Meter that
+// turns adapter readings into channel-local cumulative leaves per contract
+// period, and three adapters:
 //
 //   - UsageRecord (bound mode): the 1BSV listener's metering record, read
 //     from a recorded file of JSON lines or a recorded aggregator pull
 //     response. It never pulls a live aggregator: the aggregator's
 //     GET /v1/usage moves the journal's served mark, so a live agent needs a
-//     read-only tee first (design 5.2, an open question).
-//   - BgwTap (bgateway R1.4): the router's gateway-v1 usage tap, over loopback
-//     HTTP or from a recorded file (design 5.1).
+//     read-only tee first (an open question).
+//   - BgwTap (bgateway): the router's gateway-v1 usage tap, over loopback
+//     HTTP or from a recorded file.
 //   - Flow5Synth (sovereign mode): deterministic synthetic flow5-v1
-//     readings. The eBPF/XDP meter is lever 8.7, not built.
+//     readings. The eBPF/XDP meter is not built.
 package meter
 
 import (
@@ -44,8 +44,8 @@ type Sample struct {
 	Cumulative bool
 }
 
-// Reading is DESIGN's adapter Reading (docs/metering.md "Adapter
-// contract"), carrying samples instead of bare leaves.
+// Reading is the protocol's adapter Reading (docs/protocol.md
+// "Metering"), carrying samples instead of bare leaves.
 type Reading struct {
 	// Subject is the contract subject (consumer, link or publisher).
 	Subject string
@@ -77,7 +77,7 @@ type Adapter interface {
 	Poll(ctx context.Context) ([]Reading, error)
 }
 
-// Bounds and PoC defaults (not frozen; policy parameters, design section 7).
+// Bounds and PoC defaults (not frozen; policy parameters).
 const (
 	// DefaultMaxKeys is also the most a Meter takes: a period's leaves are
 	// its touched keys, and a METER_SUMMARY carries no more than this.
@@ -150,7 +150,7 @@ type keyState struct {
 	touched    map[uint64]bool
 }
 
-// Meter keeps channel-local cumulatives per leaf key (design 3.6): they
+// Meter keeps channel-local cumulatives per leaf key: they
 // start at zero when the contract takes effect and never fall, across meter
 // restarts (an epoch change falls back to the period delta rather than a
 // negative difference), replays (record id dedup) and lost records (the
@@ -177,7 +177,7 @@ type Meter struct {
 	latestEnd time.Time
 	// reached holds each open period (above closed) whose end an accepted
 	// in-channel reading covers: the source has reported through it. A
-	// reading wholly in a later period does not mark an earlier one (R290).
+	// reading wholly in a later period does not mark an earlier one.
 	// Pruned on Close; bounded by maxAhead.
 	reached map[uint64]struct{}
 	// off holds, per period, the subjects an Off reading marked off this
@@ -249,7 +249,7 @@ func (m *Meter) LatestEnd() time.Time { return m.latestEnd }
 // Reached reports whether the source has reported through period n: an
 // accepted in-channel reading covers n's end (starts before it, ends at or
 // after it). Unlike LatestEnd, a reading wholly in period n+1 does not
-// reach n, so it cannot end the settle wait for n early (R290).
+// reach n, so it cannot end the settle wait for n early.
 func (m *Meter) Reached(n uint64) bool {
 	_, ok := m.reached[n]
 	return ok
@@ -350,7 +350,7 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 // markReached marks every open period whose end the accepted reading r
 // covers (r.PeriodStart < end <= r.PeriodEnd, the end clamped to now plus
 // one period): the source has reported through it, aligned or not. A
-// reading starting at or after a period's end does not mark it (R290).
+// reading starting at or after a period's end does not mark it.
 // raw is r's period; the range is bounded by maxAhead.
 func (m *Meter) markReached(r Reading, raw uint64) {
 	end := r.PeriodEnd
@@ -725,7 +725,7 @@ func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
 
 // Units returns the channel-local cumulative per rating dimension, including
 // the period in progress: the payee's own meter for the funded predicate's
-// owed(c) (design 3.14). A sum that would overflow saturates.
+// owed(c). A sum that would overflow saturates.
 func (m *Meter) Units() map[string]uint64 { return m.units(true) }
 
 // ClosedUnits is Units through the last closed period only, without the

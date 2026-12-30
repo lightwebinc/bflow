@@ -144,7 +144,7 @@ func (s *sim) reanchorChannel() error {
 	if err != nil {
 		return err
 	}
-	// R308: the claim pays the settled floor. It takes the smallest
+	// the claim pays the settled floor. It takes the smallest
 	// commitment held that covers it and returns the rest to the payer.
 	var returned uint64
 	for _, cr := range claimer.Info().Credits {

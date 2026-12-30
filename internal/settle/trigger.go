@@ -12,8 +12,8 @@ import (
 	"github.com/lightwebinc/bflow/core/contract"
 )
 
-// Rand is the jitter source. Production uses CryptoRand, fresh per leg
-// (design 3.9); tests inject a seeded source so trigger timing is
+// Rand is the jitter source. Production uses CryptoRand, fresh per leg;
+// tests inject a seeded source so trigger timing is
 // deterministic. math/rand/v2's *Rand satisfies it.
 type Rand interface{ Uint64() uint64 }
 
@@ -34,7 +34,7 @@ func CryptoRand() Rand { return cryptoRand{} }
 // Reason names the trigger that fired.
 type Reason string
 
-// Trigger reasons (design 3.9).
+// Trigger reasons.
 const (
 	ReasonNone         Reason = ""
 	ReasonElapsed      Reason = "elapsed"
@@ -45,7 +45,7 @@ const (
 )
 
 // Params are one leg's trigger terms: the contract's, plus two PoC policy
-// parameters (not terms, design section 7).
+// parameters (not terms).
 type Params struct {
 	PeriodSec            uint64 // settlement.interval_sec
 	MaxUnsettledPeriods  uint64 // settlement.max_unsettled_periods: the elapsed bound
@@ -55,8 +55,8 @@ type Params struct {
 	MinimumSettlementSat uint64 // pricing.minimum_settlement_sat
 
 	// SafetyBlocks: settle once tip + 1 + SafetyBlocks reaches
-	// refund_locktime, before the payer's refund can mature (docs/treasury.md
-	// "force settlement before a payer's refund window opens"). A refund with
+	// refund_locktime, before the payer's refund can mature (force
+	// settlement before a payer's refund window opens). A refund with
 	// nLockTime L is final for block L + 1, so the settlement broadcast at the
 	// firing tip has SafetyBlocks blocks to be mined in before the refund can
 	// race it. At least 1. Set it equal to the payee's
@@ -66,7 +66,7 @@ type Params struct {
 	// so a leg funded to depth has blocks left to serve in. PoC parameter.
 	SafetyBlocks uint32
 	// RollMarginSat: settle once the leg's remaining deposit falls below it.
-	// PoC parameter (design: two periods of headroom).
+	// PoC parameter (two periods of headroom).
 	RollMarginSat uint64
 }
 
@@ -88,7 +88,7 @@ func ParamsFrom(c *contract.Contract, safetyBlocks uint32, rollMarginSat uint64)
 var ErrParams = errors.New("settle: invalid trigger parameters")
 
 // Trigger is one leg's trigger set with its jitter drawn once, when the leg
-// opens (design 3.9: J uniform in [-pct, +pct], fresh per leg, one draw per
+// opens (J uniform in [-pct, +pct], fresh per leg, one draw per
 // threshold).
 type Trigger struct {
 	p                      Params
@@ -187,7 +187,7 @@ type Decision struct {
 
 // Evaluate checks the triggers in the order refund safety, deposit,
 // elapsed, amount, units. The first three fire regardless of
-// minimum_settlement_sat (they bound the carry, design 3.9); amount and units
+// minimum_settlement_sat (they bound the carry); amount and units
 // below the minimum are carried. Nothing fires with nothing owed on the leg:
 // a commitment with a zero output 0 is never accepted, so there is nothing to
 // broadcast (the payer's refund covers an idle leg).

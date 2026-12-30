@@ -1,12 +1,12 @@
-// Package contract is the bflow contract (pay-per-flow DESIGN "Contract",
-// bflow design 3.2): its canonical JSON, validation, hash, segments and the
-// propose, accept and reject bodies.
+// Package contract is the bflow contract (docs/protocol.md "Contract"):
+// its canonical JSON, validation, hash, segments and the propose, accept and
+// reject bodies.
 //
-// The contract is version 3, as in DESIGN: version 2's document plus
+// The contract is version 3, as in the protocol: version 2's document plus
 // arrangement.subjects, settlement.reconciliation_tolerance_bp,
 // settlement.amount_threshold_sat, settlement.units_threshold and
-// settlement.prepay_cap_sat (design 3.2 and 3.12 R7), or version 4: version
-// 3's document plus enforcement.stale_windows (ruling O42). A parser that
+// settlement.prepay_cap_sat, or version 4: version
+// 3's document plus enforcement.stale_windows. A parser that
 // refuses unknown keys must not share a version number with one that does
 // not know them, so version 2 is not accepted, and a version 3 document that
 // carries a version 4 key is refused.
@@ -43,7 +43,7 @@ const (
 	ModeSovereign = "sovereign"
 
 	// DisciplinePrepay is the prepay discipline (every version).
-	// DisciplineNetSettle is DESIGN's net-settle (arrangement A4, phase 6):
+	// DisciplineNetSettle is the protocol's net-settle:
 	// contract version 4, sovereign mode only.
 	DisciplinePrepay    = "prepay"
 	DisciplineNetSettle = "net-settle"
@@ -71,7 +71,7 @@ const (
 	MaxMoneySat      = 21_000_000 * 100_000_000
 	MaxDisputeWindow = 366 * 24 * 3600
 	MaxRoleLen       = 32
-	// MaxStaleWindows bounds enforcement.stale_windows (ruling O42): the
+	// MaxStaleWindows bounds enforcement.stale_windows: the
 	// credit windows a gate holds the last known state once its control
 	// input is stale, before it throttles.
 	MaxStaleWindows = 4
@@ -111,7 +111,7 @@ type Arrangement struct {
 	Mode              string   `json:"mode"`
 	// Subjects are the meter subjects the channel pays for: consumer ids
 	// (usage-v1), publisher identity keys (gateway-v1) or link ids (flow5-v1).
-	// PoC addition (design 3.2).
+	// PoC addition.
 	Subjects []string `json:"subjects"`
 }
 
@@ -121,19 +121,18 @@ type Parties struct {
 	Payer Party `json:"payer"`
 }
 
-// Party is one side of the contract: its identity key and role. DESIGN's
-// payee operator_output (design 3.12 R10) is not a contract v3 key: design
-// decision F9 has close pay the payee's derived "<channel_id> close" key, so a
-// v3 contract carrying operator_output on either party is refused as an
-// unknown key (retiredKey names it).
+// Party is one side of the contract: its identity key and role. Contract v2's
+// payee operator_output is not a contract v3 key: close pays the payee's
+// derived "<channel_id> close" key, so a v3 contract carrying operator_output
+// on either party is refused as an unknown key (retiredKey names it).
 type Party struct {
 	IdentityKey string `json:"identity_key"`
 	Role        string `json:"role"`
 }
 
-// Pricing pins the rate schedule by hash. The summary is informative (DESIGN:
-// "The summary field is informative; the hash is normative") and is carried
-// as an opaque canonical object.
+// Pricing pins the rate schedule by hash. The summary is informative (the
+// protocol: "The summary field is informative; the hash is normative") and is
+// carried as an opaque canonical object.
 type Pricing struct {
 	MinimumSettlementSat uint64          `json:"minimum_settlement_sat"`
 	RateScheduleRef      string          `json:"rate_schedule_ref"`
@@ -141,8 +140,7 @@ type Pricing struct {
 	Rounding             string          `json:"rounding"`
 }
 
-// Settlement holds the period and trigger terms. interval_sec is the period
-// (design 3.2).
+// Settlement holds the period and trigger terms. interval_sec is the period.
 type Settlement struct {
 	AmountThresholdSat        uint64 `json:"amount_threshold_sat"`
 	ConfirmationDepth         uint64 `json:"confirmation_depth"`
@@ -170,7 +168,7 @@ type Enforcement struct {
 }
 
 // Segment is a forward-only price change: from EffectiveFrom, usage rates
-// under RateScheduleRef (DESIGN "segments implement renegotiation").
+// under RateScheduleRef (segments implement renegotiation).
 type Segment struct {
 	EffectiveFrom   string `json:"effective_from"`
 	RateScheduleRef string `json:"rate_schedule_ref"`
@@ -203,7 +201,7 @@ func Decode(b []byte) (*Contract, error) {
 // why. They are refused like any unknown key (canon.ErrRoundTrip);
 // retiredKey only names them in the error.
 var retiredKeys = map[string]string{
-	"operator_output": "removed from contract v3 (design decision F9: close pays the payee's derived \"<channel_id> close\" key)",
+	"operator_output": "removed from contract v3 (close pays the payee's derived \"<channel_id> close\" key)",
 }
 
 // retiredKey adds to err, a refusal of doc, the path and reason of a
@@ -342,7 +340,7 @@ func SettleBlocksOf(c *Contract) uint64 {
 	return c.Enforcement.SettleBlocks
 }
 
-// Validate checks every term against design 3.2 and the rules above.
+// Validate checks every term against the rules above.
 func (c *Contract) Validate() error {
 	if c.Version != Version3 && c.Version != Version4 {
 		return fmt.Errorf("%w: %d (bflow accepts %d and %d)", ErrVersion, c.Version, Version3, Version4)
@@ -365,8 +363,8 @@ func (c *Contract) Validate() error {
 	}
 	if c.Arrangement.Discipline == DisciplineNetSettle {
 		// Net settlement nets two half-channels between two sovereign
-		// stations (DESIGN "Net settlement (sovereign)"); a bound channel
-		// has one paying side and nothing to net.
+		// stations (docs/protocol.md "Net settlement (sovereign)"); a bound
+		// channel has one paying side and nothing to net.
 		switch {
 		case c.Version < Version4:
 			return invalid("arrangement.discipline %q needs contract version %d", DisciplineNetSettle, Version4)

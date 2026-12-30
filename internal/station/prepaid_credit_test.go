@@ -12,7 +12,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
-// R308: commitments are a settled floor plus prepaid credit; settlement pays
+// commitments are a settled floor plus prepaid credit; settlement pays
 // the settled floor; unused credit returns to the payer.
 
 // replayed stops both stations and restores each from its state file

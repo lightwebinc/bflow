@@ -12,18 +12,17 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 )
 
-// The MCH payload (design 3.10; frozen at first publish, design section 10
-// item 11).
+// The MCH payload (frozen at first publish).
 const (
-	// PayloadLen is the payload's length: DESIGN's field list sums to 104,
-	// and the field list is normative (design 3.12 R4, design decision F1).
+	// PayloadLen is the payload's length: the protocol's field list sums to
+	// 104, and the field list is normative.
 	PayloadLen = 104
-	// PayloadVersion is DESIGN's version byte.
+	// PayloadVersion is the protocol's version byte.
 	PayloadVersion = 0x03
 	// TokenLockLen is the commitment token's lock: 0x21 <33-byte key>
 	// OP_CHECKSIG OP_PUSHDATA1 0x68 <104 bytes> OP_DROP, 142 bytes.
 	TokenLockLen = 1 + keys.PubKeyLen + 3 + PayloadLen + 1
-	// SeqClose marks the close commitment (DESIGN "Close").
+	// SeqClose marks the close commitment (docs/protocol.md "Close").
 	SeqClose uint32 = 0xFFFFFFFF
 	// MaxSeq is the largest ordinary commitment seq.
 	MaxSeq uint32 = 0xFFFFFFFE
@@ -40,7 +39,7 @@ var ErrPayload = errors.New("settle: not an MCH payload")
 type Payload struct {
 	ContractHash [32]byte // active contract (current segment set)
 	Seq          uint32   // 0xFFFFFFFF is close
-	UsageRoot    [32]byte // Merkle root over the period's leaves (design 3.5)
+	UsageRoot    [32]byte // Merkle root over the period's leaves
 	SummaryHash  [32]byte // SHA-256 of the canonical usage summary
 }
 

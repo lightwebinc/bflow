@@ -1,16 +1,26 @@
 # Examples
 
-Runnable walkthroughs. Sections 1 to 6 are on loopback and bflow's
-synthetic lab chain: every coin in them is minted by the lab chain's faucet
-(faucet and coinbase: only on the synthetic lab chain, for development and
-tests), and no real coin is involved. Section 7 runs a channel on a real
-chain and spends that chain's coin. Section 8 is on the lab chain again.
-Every command in sections 1 to 6 and 8 was run as written, from the
-repository root, with the output shown abridged; section 7 was run on a
-private test chain, and is shown here with example addresses in place of
-that chain's.
-Run-specific values (channel ids, txids, times) differ on every run. Lab
-state goes under `state/`, which git ignores.
+Runnable walkthroughs of Pay-Per-Flow with bflow. Sections 1 to 6 and 8 run
+on loopback and bflow's synthetic lab chain: every coin in them is minted by
+the lab chain's faucet (faucet and coinbase: only on the synthetic lab
+chain, for development and tests), and no real coin is involved. Section 7
+runs a channel on a real chain and spends that chain's coin; it is shown
+with documentation addresses in place of a private test chain's.
+
+Commands run from the repository root; output is abridged. Run-specific
+values (channel ids, txids, times, and amounts that depend on timing) differ
+on every run. Lab state goes under `state/`, which git ignores.
+
+| Section | Shows | Needs |
+| --- | --- | --- |
+| [1. The simulation](#1-the-simulation) | every part in one process, 39 invariants | nothing |
+| [2. Separate processes](#2-payee-payer-and-agent-as-separate-processes) | chain, payee, payer and verify-only agent | nothing |
+| [3. The funded-state feed](#3-reading-the-funded-state-feed) | the gate as HTTP and file | section 2 running |
+| [4. Your own rates](#4-a-rate-schedule-of-your-own) | pinning a rate schedule by hash | nothing |
+| [5. bgateway](#5-the-bgateway-seam-test) | a router gated by the feed | bgateway binaries and a funded home |
+| [6. The container](#6-the-container) | the image | Docker |
+| [7. A real chain](#7-a-channel-on-a-real-chain) | a channel on a test chain | header source, broadcaster, chain view, BRC-100 wallet |
+| [8. Re-anchor, claim, audit](#8-re-anchor-claim-and-audit) | settling without new funding, an operator's claim, a keyless audit | nothing |
 
 Build first (modules come from the public Go module proxy):
 
@@ -31,7 +41,7 @@ One process runs a lab chain with its HTTP API and faucet, a payee server, a
 payer station, a verify-only agent and the funded-state feed, then a second
 channel for the refund path and a sovereign link, on a virtual clock. It
 prints the channel, a per-period table and 39 invariants, and exits non-zero
-if any fails (about 10 seconds):
+if any fails (a few seconds):
 
 ```text
 main channel 8700d1d19a811722 (bound mode, usage-v1, prepay; payer 02540319a515c4f9, payee 0289957849c4fe6d)
@@ -41,7 +51,7 @@ main channel, per period (bytes are delivered egress; sat at the LABELED EXAMPLE
   n      payee      payer div bp flag    floor     best     owed gate@end   gate@after leg stl
   1    2000000    1992000     40          1992     7987     2000 funded     funded       1   0
   ...
- 10    2000000    2006000      0         19998    20671    20000 throttled  throttled    4   3
+ 10    2000000    2006000      0         19998    20671    20000 throttled  throttled    3   2
  11     499980     499980      0         20498    20671    20500 throttled  throttled    4   3
  12    2000000    1999997      0         22498    28740    22500 funded     funded       4   3
 
@@ -258,8 +268,8 @@ the agent's feed gates the router. Two tests run it:
 `TestBgatewayRouterSeam` judges the publisher by the feed's `publishers`
 member, and `TestBgatewayChannelSeam` registers the publisher's channel in
 the router's `funded.channels`, so the router's door judges each batch on
-the channel's own entry (bgateway `docs/bflow-seam.md`, "Channel senders:
-the door").
+the channel's own entry (bgateway's `docs/bflow-seam.md`, "Channel
+senders: the door").
 
 `bgw-pub` publishes from a home that holds a proven sheet, and the home's
 identity key is the publisher key of every batch, so it is the channel's
@@ -267,8 +277,8 @@ payer key too. The tests read it from the home and skip unless
 `BGW_SEAM_BIN` names a directory holding both binaries and `BGW_SEAM_HOME`
 names such a home. The channel itself runs on the synthetic lab chain in
 the test process; the router takes the home's sheet under
-`-trust-any-root`, so the sheet may come from any test chain. The three runs
-above spent 759 of the home's stamps, about 250 a test. With the bgateway
+`-trust-any-root`, so the sheet may come from any test chain. Each test
+spends about 250 of the home's stamps. With the bgateway
 repository checked out beside this one and a home made with `bgw-pub chain
 init`, `chain fund` and `chain mint`:
 
@@ -306,8 +316,8 @@ feeds records in the 1BSV listener's usage record shape through reconciled
 periods to a mined settlement, and `TestListenerShapeUnchanged` checks
 bflow's field-for-field mirror of that record against `meter.UsageWire`.
 The second test also compares the mirror with the listener's own source
-when `BFLOW_LISTENER_DIR` names a checkout of it, and skips that comparison
-otherwise.
+when a checkout of it sits beside this repository or `BFLOW_LISTENER_DIR`
+names one, and skips that comparison otherwise.
 
 The recorded fixtures the tests read are in the repository: the golden
 contract, key derivations and canonical-JSON vectors under `testdata/`
@@ -486,6 +496,7 @@ asked for. Each channel test takes about 7,100 satoshis from the wallet:
 | Test | What it runs |
 | --- | --- |
 | `TestLiveChannel` | a wallet payment, the funding, three paid periods, the close, and a check of the mined settlement by SPV from the header source; the payee then collects: it spends the settlement's commitment token (output 0) to its own key, and the test waits for that spend to be mined |
+| `TestLiveRoll` | the same across a leg roll (about 14,200 satoshis, two legs): the payee asks to settle leg 1, the wallet funds leg 2, the payer pays on leg 2 before leg 1's settlement is mined and the gate stays funded; the close and a read-only audit follow |
 | `TestLiveReanchor` | the funding, two settlements by cooperative re-anchor with the wallet asked once, the close; then the keyless audit of both state files from a chain that only reads, a leaf proven against a mined re-anchor, and a claim that finds nothing left to do |
 | `TestLiveClaim` | the same two re-anchors, then a payer that goes silent: the claim, from the payee's state file on a chain of its own, settles the last leg and waits for the block; the audit follows |
 | `TestLiveNet` | a sovereign link that net-settles: station A pays the net of period 1 and station B the reversal of period 2, each in one transaction from its own wallet payment (about 2,000 satoshis in all); the test waits until each is mined and the payee holds its Merkle proof and acknowledges it, both stations hold the same txid and height, a chain that only reads audits them, and both stations close once period 3, the one holding the close time, is reconciled; station B then collects period 1: it spends that transaction's commitment token to its own key, and the test waits for that spend to be mined |
@@ -500,8 +511,9 @@ BFLOW_LIVE_KEYS=$HOME/bflow-live-keys \
 go test -count=1 -run TestLiveChannel -v ./internal/realchain/
 ```
 
-Name `TestLiveReanchor`, `TestLiveClaim` or `TestLiveNet` in `-run` for the
-others.
+Name `TestLiveRoll`, `TestLiveReanchor`, `TestLiveClaim` or `TestLiveNet`
+in `-run` for the others. The tests mine nothing and wait for the chain's
+own blocks, up to `BFLOW_LIVE_WAIT` each (default `12m`).
 `BFLOW_LIVE_KEYS` keeps the run's two identity keys in that directory
 (mode 0600), which is the only way back to the coin the run leaves at
 their derived keys. Without it the keys are dropped and that coin is gone.
@@ -538,10 +550,10 @@ grep " reanchor " state/re/payer.log | head -4
 ```
 
 ```text
-... payer 851426d6 reanchor             leg 1: re-anchor proposed at seq 1: it pays the settled floor (cumulative 21); the credit up to the best, 10000, rides on in the next leg
-... payer 851426d6 reanchor             leg 1: payee's signature verified, settlement ce01460b... completed and held; refund of its output 1 (99679 sat, lock time 1146) sent for counter-signature
-... payer 851426d6 reanchor             leg 1: the refund of output 1 is held; settlement ce01460b... is broadcast from this side before its signature is released
-... payer 851426d6 reanchor             leg 1: settlement ce01460b... taken by the chain and released to the payee; commitments continue on leg 2 at once
+... payer e338b29d reanchor             leg 1: re-anchor proposed at seq 1: it pays the settled floor (cumulative 21); the credit up to the best, 10000, rides on in the next leg
+... payer e338b29d reanchor             leg 1: payee's signature verified, settlement 7d094f74... completed and held; refund of its output 1 (99679 sat, lock time 1146) sent for counter-signature
+... payer e338b29d reanchor             leg 1: the refund of output 1 is held; settlement 7d094f74... is broadcast from this side before its signature is released
+... payer e338b29d reanchor             leg 1: settlement 7d094f74... taken by the chain and released to the payee; commitments continue on leg 2 at once
 ```
 
 A re-anchor pays the settled floor only. The first one comes before any
@@ -560,13 +572,13 @@ bin/bflow-claim -lab-key payee -state state/re/payee/$CHANNEL.json -lab-mine 2> 
 ```
 
 ```text
-leg 3 settled by seq 6 (claim): 9892 sat to the payee key, cumulative 21867 sat, txid 45f3098c..., block 1005, 2 confirmations
+leg 4 settled by seq 9 (claim): 10141 sat to the payee key, cumulative 28982 sat, txid 20b4cdfe..., block 1006, 2 confirmations
 ```
 
 Run it again and nothing new is broadcast:
 
 ```text
-no leg is open; the last settlement on file: leg 3 settled by seq 6 (claim): 9892 sat to the payee key, cumulative 21867 sat, txid 45f3098c..., block 1005, 2 confirmations
+no leg is open; the last settlement on file: leg 4 settled by seq 9 (claim): 10141 sat to the payee key, cumulative 28982 sat, txid 20b4cdfe..., block 1006, 2 confirmations
 ```
 
 A payer killed just after a re-anchor has signed no commitment on the new
@@ -576,9 +588,6 @@ leg yet. The claim then says so, and the payer's refund recovers that leg:
 leg 4: no commitment held, nothing is owed on it; the payer's refund recovers its deposit
 ```
 
-(Seen with `sleep 67` in place of `sleep 55` above: the third re-anchor
-was four seconds old.)
-
 The audit reads the payee's state file and the chain, and holds no key:
 
 ```sh
@@ -586,43 +595,45 @@ bin/bflow-audit -state state/re/payee/$CHANNEL.json
 ```
 
 ```text
-channel 851426d6... (payee state file), contract 6809ab66...
-7 periods rebuilt from the signed summaries (0 flagged), metered floor 16630 sat, prepay cap 10000 sat
-leg 1 seq 1 reanchor   ce01460b... block 1003 (4 conf): input 100000, paid 21, next leg 99679, fee 300; cumulative 21 against 0 metered through period 0
-leg 2 seq 5 reanchor   b25f6035... block 1004 (3 conf): input 99679, paid 11954, next leg 87425, fee 300; cumulative 11975 against 11975 metered through period 5
-leg 3 seq 6 commitment 45f3098c... block 1005 (2 conf): input 87425, paid 9892, next leg 0, fee 300; cumulative 21867 against 14412 metered through period 6
-ok: 3 settlements on chain to depth 1 pay 16630 sat, as metered
+channel e338b29d... (payee state file), contract 1ed78195...
+9 periods rebuilt from the signed summaries (0 flagged), metered floor 21323 sat, prepay cap 10000 sat
+leg 1 seq 1 reanchor   7d094f74... block 1003 (5 conf): input 100000, paid 21, next leg 99679, fee 300; cumulative 21 against 0 metered through period 0
+leg 2 seq 4 reanchor   256404aa... block 1004 (4 conf): input 99679, paid 9543, next leg 89836, fee 300; cumulative 9564 against 9564 metered through period 4
+leg 3 seq 8 reanchor   8669a5e0... block 1005 (3 conf): input 89836, paid 9277, next leg 80259, fee 300; cumulative 18841 against 18841 metered through period 8
+leg 4 seq 9 commitment 20b4cdfe... block 1006 (2 conf): input 80259, paid 10141, next leg 0, fee 300; cumulative 28982 against 21323 metered through period 9
+ok: 4 settlements on chain to depth 1 pay 21323 sat, as metered
 ```
 
 Each leg's input is the amount the settlement before it left in output 1.
 A re-anchor's cumulative equals the metered floor: it pays the settled
-floor and nothing more. The claim settled the best commitment it held, so
-its cumulative runs ahead of the metered floor by the prepaid headroom,
-within the prepay cap; credit above the floor goes back to the payer
-([protocol.md](protocol.md#prepaid-credit)). A state file with no settlement yet has nothing to
-prove on chain: the command says that nothing was checked and exits `3`.
-It exits `1` when something does not match, for example a state file whose
-recorded amount was edited:
+floor and nothing more. The claim settled a commitment that runs ahead of
+the metered floor by prepaid headroom, within the prepay cap; the credit
+above the floor went back to the payer in a credit refund, so the channel
+pays exactly what was metered ([protocol.md](protocol.md#prepaid-credit)).
+A state file with no settlement yet has nothing to prove on chain: the
+command says that nothing was checked and exits `3`. It exits `1` when
+something does not match, for example a state file whose recorded amount
+was edited:
 
 ```text
-FINDING: settlement 1 (leg 1 seq 1, 8ac841f2f9cf): output 0 is 7500 sat on chain, 7400 sat on file
+FINDING: settlement 2 (leg 2 seq 4, 256404aac24e): output 0 is 9543 sat on chain, 9443 sat on file
 ```
 
 One usage leaf, proven from the state file and then verified with only the
 contract, the proof and the chain:
 
 ```sh
-bin/bflow-audit -state state/re/payee/$CHANNEL.json -prove 5:egress -out state/re/leaf.json
-bin/bflow-audit -contract state/re/proposal.json -txid b25f6035... -proof state/re/leaf.json
+bin/bflow-audit -state state/re/payee/$CHANNEL.json -prove 4:egress -out state/re/leaf.json
+bin/bflow-audit -contract state/re/proposal.json -txid 256404aa... -proof state/re/leaf.json
 ```
 
 ```text
-leaf proven against the usage root of settlement b25f6035... (seq 5, block 1004, 3 confirmations)
-  usage root a17dbf17...
-  egress leaf {"bytes_ab":160698,"bytes_ab_cumulative":907422,...,"link":"link-a-b",...,"schema":"flow5-v1",...}
+leaf proven against the usage root of settlement 256404aa... (seq 4, block 1004, 4 confirmations)
+  usage root 448bc036...
+  egress leaf {"bytes_ab":218270,"bytes_ab_cumulative":746724,...,"link":"link-a-b",...,"schema":"flow5-v1",...}
 ```
 
-Prove the period a settlement's audit line names ("through period 5"
+Prove the period a settlement's audit line names ("through period 4"
 here) and use that settlement's full txid; a leaf of another period does
 not verify against it (`usage root mismatch`). A
 proof whose leaf was altered is refused and the command exits `1`.

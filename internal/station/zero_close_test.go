@@ -78,7 +78,7 @@ func checkClose(t *testing.T, r *rig, l LegView, wantOut0 uint64) {
 	for _, path := range []string{r.payeeState(), r.pcfg.StatePath} {
 		rep := r.audit(path)
 		// Paid in all: the close's cumulative, less the credit earlier
-		// settlements carried that the close returned (R308).
+		// settlements carried that the close returned.
 		if !rep.OK() || rep.PaidSat+rep.ReturnedSat != st.Cumulative || rep.Settlements[len(rep.Settlements)-1].Kind != "close" {
 			t.Fatalf("%s: audit %+v", path, rep)
 		}
@@ -109,7 +109,7 @@ func checkClose(t *testing.T, r *rig, l LegView, wantOut0 uint64) {
 	}
 }
 
-// R277: a leg with nothing owed above its settled base closes
+// a leg with nothing owed above its settled base closes
 // cooperatively: output 0 is the minimal close token (channel.CloseTokenSat,
 // above the sweep's dust floor), output 1 the rest of the deposit less the
 // settle fee to the payer, signed and verified as any close.
@@ -162,7 +162,7 @@ func TestZeroOwedCloseCooperative(t *testing.T) {
 	}
 	// The leg roll settled leg 1 at the payer's best and carried the credit
 	// above the floor on as leg 2's base; nothing used it, so the close
-	// returns it (R308): the payer pays the final floor and the close token.
+	// returns it: the payer pays the final floor and the close token.
 	qi, pi := r.payee().Info(), r.payer.Info()
 	due := l.Base - qi.Floor
 	if l.Base <= qi.Floor || len(qi.Credits) != 1 || qi.Credits[0].DueSat != due || qi.Credits[0].RefundSat != due || !qi.Credits[0].Sent {
@@ -179,8 +179,8 @@ func TestZeroOwedCloseCooperative(t *testing.T) {
 	sameMoney(t, "payee", qi, q2)
 }
 
-// An ordinary close (something owed) pays what is owed, unchanged by R277:
-// the final settled floor, not the best signed before it (R308).
+// An ordinary close (something owed) pays what is owed, unchanged by the
+// zero-owed rule: the final settled floor, not the best signed before it.
 func TestOwedCloseUnchanged(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
@@ -208,7 +208,7 @@ func TestOwedCloseUnchanged(t *testing.T) {
 
 // The zero-owed close is exactly the close at base plus the token, with
 // nothing owed above the base beyond the token; nothing else passes the cap
-// exemption. What the payer signed before does not count (R308).
+// exemption. What the payer signed before does not count.
 func TestZeroOwedCloseRule(t *testing.T) {
 	t.Parallel()
 	const base, tok = 34_280, channel.CloseTokenSat

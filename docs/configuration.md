@@ -1,24 +1,39 @@
 # Configuration
 
-Every setting is a flag; there are no environment variables and no config
-file beyond the contract, rate-schedule and key files below. The tables are
-taken from the code and from each command's `-h`.
+How to configure every bflow command. bflow is a proof of concept of
+Pay-Per-Flow: bilateral BSV payment channels that settle what two
+independent meters agreed.
+
+Settings are flags. The only files are the contract, rate-schedule, key and
+host config files below. The only environment variables are the usage
+tee's credentials ([Meter specs](#meter-specs)). The tables follow the code
+and each command's `-h`.
 
 ## Install
 
 ```sh
-go install github.com/lightwebinc/bflow/cmd/bflow-sim@latest
-go install github.com/lightwebinc/bflow/cmd/bflow-payee@latest
-go install github.com/lightwebinc/bflow/cmd/bflow-payer@latest
-go install github.com/lightwebinc/bflow/cmd/bflow-agent@latest
+go install github.com/lightwebinc/bflow/cmd/...@latest
 ```
 
 Release tarballs `bflow_<version>_<os>_<arch>.tar.gz` (linux and darwin,
 amd64 and arm64) on GitHub Releases hold every command plus `LICENSE`,
 `NOTICE`, `LICENSE-THIRD-PARTY` and `README.md`; check them against the
-release's `SHA256SUMS`. The image is described [below](#container-image).
-`bflow-claim` and `bflow-audit` are [below](#bflow-claim); `bflow-lab` is a
-placeholder ([Stubs](#stubs)).
+release's `SHA256SUMS`. Release binaries are pure Go (no cgo), so they use
+the `go` signature backend. The image is described
+[below](#container-image).
+
+| Command | What it is |
+| --- | --- |
+| [`bflow-payee`](#bflow-payee) | the payee daemon: payment lane, one station per channel, feed and tee |
+| [`bflow-payer`](#bflow-payer) | the payer daemon |
+| [`bflow-agent`](#bflow-agent) | the verify-only edge agent; holds no private key |
+| [`bflow-station`](#bflow-station) | a station with many channels, one per neighbor (lab chain only) |
+| [`bflow-claim`](#bflow-claim) | settles a channel's open leg for the payee |
+| [`bflow-audit`](#bflow-audit) | keyless audit of a channel's settlements |
+| [`bflow-sweep`](#bflow-sweep) | collects a station's commitment tokens into its wallet (lab chain only) |
+| [`bflow-sim`](#bflow-sim) | the end-to-end simulation, the lab chain, an example contract |
+| `bflow-rxmeter` | a consumer's own receive counter; its flags are in [rxmeter/README.md](../rxmeter/README.md) |
+| [`bflow-lab`](#stubs) | a stub |
 
 ## Networks
 
@@ -37,11 +52,12 @@ Three rules hold for every command:
   lab chain and the wallet are a `host:port` whose host is a loopback IP
   literal (`127.0.0.1`, `[::1]`). Names, `localhost` included, and any other
   address are refused at start
-  (`labchain: address is not a loopback IP literal`). A `bgw-tap` or `flow5-tap` URL must
-  be plain `http` to a loopback IP. The one exception is a real chain's
-  services: its broadcaster, its chain view and a header source whose
-  headers are checked are URLs and may be on other hosts
-  ([A real chain](#a-real-chain)).
+  (`labchain: address is not a loopback IP literal`). A `bgw-tap` or
+  `flow5-tap` URL must be plain `http` to a loopback IP. Two exceptions may
+  be on other hosts: a `usage-tee` URL over `https` (plain `http` stays
+  loopback only; [Meter specs](#meter-specs)), and a real chain's services
+  (its broadcaster, its chain view and a header source whose headers are
+  checked; [A real chain](#a-real-chain)).
 - **Labeled examples.** A value marked LABELED EXAMPLE or LAB ONLY is a
   lab value, never a commercial term (see [seams.md](seams.md)).
 - **Exit codes.** `2` for a flag or input the command refuses before it runs,
@@ -87,7 +103,7 @@ feed and the tee. It holds the payee key (the claim and treasury stand-in).
 | `-wallet`, `-wallet-budget`, `-wallet-clear-hold` | none | with `-header-source`, optional: the wallet that funds an owed credit return the channel's tokens and the payee's credit change do not cover, its budget per channel, and the release of a wallet hold ([A real chain](#a-real-chain)). On the lab chain the lab faucet does this |
 
 Prepaid credit the payee could not return when it settled is owed back
-and returned later on its own (R308, [protocol.md](protocol.md#prepaid-credit)):
+and returned later on its own ([protocol.md](protocol.md#prepaid-credit)):
 from the channel's tokens and the payee's credit change first, from the
 wallet for what they do not cover. Without `-wallet` on a real chain such a
 return waits, logged, and the audit reports the credit still owed; only
@@ -118,7 +134,7 @@ refunds, closes.
 | Flag | Default | Notes |
 | --- | --- | --- |
 | `-payee` | `127.0.0.1:9600` | the payee's payment lane; redialed every tick while down |
-| `-contract` | none | the proposal, a canonical contract v3 file ([below](#contract-file)). A `channel_id` of 64 zeros draws a fresh one. Ignored when the state file exists |
+| `-contract` | none | the proposal, a canonical contract file, version 3 or 4 ([below](#contract-file)). A `channel_id` of 64 zeros draws a fresh one. Ignored when the state file exists |
 | `-state` | none, **required** | the payer's state file, written atomically after every step and message. With an existing file the payer resumes |
 | `-deposit` | `100000` | LABELED EXAMPLE: satoshis per leg; `0` means the default (value shaping is a commercial seam) |
 | `-refund-blocks` | `144` | LABELED EXAMPLE: refund lock time above the tip, in blocks; `0` means the default. The payee refuses fewer than the larger of 6 and `confirmation_depth` + 3 |
@@ -172,7 +188,7 @@ sends nothing and holds no coin.
 
 The agent builds its meter once the tee has shown it the contract. It keeps
 no state file: it rebuilds from the tee, which keeps every record of the
-channel (R306), so a restart reads each channel again from its first
+channel, so a restart reads each channel again from its first
 record. The feed answers 503 until every channel has read the tee to its
 end, been found unknown to the tee (404: listed nowhere, asked again every
 tick), or been found missing records (`ErrTeeGap`, a fault on the payee's
@@ -272,7 +288,7 @@ exits 1; only a missing one is proposed anew.
 
 Closing a net-settle neighbor's link: with `http` set, run
 `bflow-station close -http <http> -config <host config> -neighbor <name>
-[-reason <text>]` against the running daemon (it posts
+[-reason <text>]` (the reason defaults to `operator`) against the running daemon (it posts
 `{"neighbor":..,"reason":..}` to `POST /v1/close`, loopback only). Only
 the operator can close: the daemon makes a control token at
 `<host config>.token` (mode 0600; one readable by group or others refuses
@@ -323,8 +339,7 @@ daemon logs a neighbor's last step error each time it changes. Each step's error
 other neighbors keep stepping. SIGINT or SIGTERM stops it (exit 0); a bad
 config exits 2.
 
-Meters, the feed and escalation (a transit station's channels, program 39
-S7 item 4):
+Meters, the feed and escalation (a transit station's channels):
 
 | Member | Default | Meaning |
 | --- | --- | --- |
@@ -368,7 +383,8 @@ the neighbor paid after they leave its recent final periods
 | `-fee-per-kb` | `100` | fee in sat per 1000 bytes of the signed transaction; 1 to 100000 (a fee that would overflow is refused); a token not above its own input fee (about 115 bytes) is held, and a sweep short of fee plus dust reports `max_fee_per_kb` |
 | `-min-conf` | `1` | confirmations a token needs; at least 1 |
 | `-log` | `bflow-sweep.log` beside the first `-state` | the sweep log: mode 0600 (looser is refused), one JSON line per sweep (`txid`, `key_id`, amounts, `raw`, `swept`), appended and synced before the sweep is submitted |
-| `-periods a-b` | none | recovery, with one payer-half `-state`: net periods its file no longer lists. With `-txid` (repeatable) each period's key id is tried on output 0 of each transaction; without, each period's token key is printed (`<period> <key id> <key>`) to find the transactions by |
+| `-periods a-b` | none | recovery, with one payer-half `-state`: net periods its file no longer lists. With `-txid` (repeatable) each period's key id is tried on output 0 of each transaction; without, each period's token key is printed (`<period> <key id> <key>`) to find the transactions by. At most 4096 periods |
+| `-txid` | none | with `-periods`: a transaction whose output 0 may hold a net token of those periods; repeatable |
 | `-dry-run` | off | build and sign, print, do not submit or log |
 | `-every` | `0` (once) | sweep again at this interval until stopped |
 | `-lab-mine` | off | mine a block after the sweep (synthetic lab chain only) |
@@ -392,10 +408,10 @@ applications built on it.
 
 | Flag | On | Notes |
 | --- | --- | --- |
-| `-header-source` | payee, payer, agent | the SPV header source, one of two kinds. **This host's own header daemon**, by its bare URL (`http://127.0.0.1:8090`): it serves no header fields, so nothing it says can be checked, and it is trusted. For that reason it must be a loopback IP literal; a bare URL to any other host, or to a name, is refused at start. **A source that serves header fields**, on any host: `chaintracks:<url>`, `bhs:<url>` (a block-headers-service), `arcade:<url>`, `wallet:<url>`, `woc:main`, `woc:test`. Every header it serves is hashed and its proof of work checked. The daemon reads the tip once at start (and, from a source that serves header fields, checks the tip header's work) and exits `2` if the source is down, reports height 0 or fails the check |
-| `-regtest` | payee, payer, agent | the chain is a test chain with no work floor: a header is held to its own target. Without it only a source held to mainnet's difficulty floor is taken, so a test chain's headers are refused and so is `woc:test`. Also what allows `-lab-key` on a real chain |
-| `-settle` | payee, payer | the broadcaster: `arcade:<url>` or `arc:<url>`. A leg that gives no answer (`tcp:`, `rpc:`) is refused: the daemon must know the network took a transaction. **Required** |
-| `-chain-view` | payee, payer | where transactions and proofs are read by txid: `asset:<url>` for a node's asset API, `woc:main` or `woc:test`, or several separated by commas. Every proof it answers is checked against the header source. **Required** |
+| `-header-source` | payee, payer, agent, claim, audit | the SPV header source, one of two kinds. **This host's own header daemon**, by its bare URL (`http://127.0.0.1:8090`): it serves no header fields, so nothing it says can be checked, and it is trusted. For that reason it must be a loopback IP literal; a bare URL to any other host, or to a name, is refused at start. **A source that serves header fields**, on any host: `chaintracks:<url>`, `bhs:<url>` (a block-headers-service), `arcade:<url>`, `wallet:<url>`, `woc:main`, `woc:test`. Every header it serves is hashed and its proof of work checked. The daemon reads the tip once at start (and, from a source that serves header fields, checks the tip header's work) and exits `2` if the source is down, reports height 0 or fails the check |
+| `-regtest` | payee, payer, agent, claim, audit | the chain is a test chain with no work floor: a header is held to its own target. Without it only a source held to mainnet's difficulty floor is taken, so a test chain's headers are refused and so is `woc:test`. Also what allows `-lab-key` on a real chain |
+| `-settle` | payee, payer, claim | the broadcaster: `arcade:<url>` or `arc:<url>`. A leg that gives no answer (`tcp:`, `rpc:`) is refused: the daemon must know the network took a transaction. **Required** |
+| `-chain-view` | payee, payer, claim, audit | where transactions and proofs are read by txid: `asset:<url>` for a node's asset API, `woc:main` or `woc:test`, or several separated by commas. Every proof it answers is checked against the header source. **Required** |
 | `-wallet` | payer; payee, optional | the BRC-100 wallet that funds each leg (payer), or an owed credit return the channel's tokens do not cover (payee): `json+http://127.0.0.1:3321` for a desktop wallet's JSON interface, `http://127.0.0.1:<port>` for the wallet wire. This host only: the host must be a loopback IP literal, and a wallet on another machine (`auth+https://...`) is refused at start. The wallet may ask its user to approve each payment. **Required** on the payer |
 | `-wallet-budget` | payer; payee with `-wallet` | the payee's: the most satoshis each channel may take from the wallet for owed credit returns, kept in that channel's state file (required with `-wallet`; a channel asks for at most 4 coins per credit). The payer's: the most satoshis this channel may take from the wallet. Each leg takes the deposit, the funding fee and 1,000 satoshis; every settlement needs a new leg. **Required**, no default; a budget below one leg's need is refused at start. What was asked so far is kept in the state file, so the count carries on across restarts; give a larger budget to let more legs roll |
 | `-wallet-clear-hold <key id>` | payer; payee with `-wallet` | when resuming state: drop the hold left by a payment the wallet may have made and the station does not hold. Its value is the key id of that hold, as the log line `wallet_held` names it (with the amount and the time). Give it for one start, after looking into that payment in the wallet. The payer's: refused at start, exit `2`, when the key id is not the one of the hold on file, when no hold is on file, and when there is no state file. The payee's: cleared in the one channel whose state file holds it (a wallet key id is that channel's own); refused at start when no channel's state file holds it, and without `-state-dir`. Either way it cannot stay in a service's command line. The amount stays counted against the budget |
@@ -539,11 +555,6 @@ by label, the example schedule pinned, a fresh channel id, a 30-day term.
 
 ## Meter specs
 
-**Rollout for a usage tee (R312).** The edge runs shard-listener-1bsv
-v0.51.0 or later (channel-local totals and `channel_series`) before
-any bflow reads its tee. Then upgrade payers before payees: a payee's
-`METER_SUMMARY` may carry `off_channel`, which an older payer refuses.
-
 `-meter` selects the adapter a daemon reads its own meter from. The adapter
 must match the contract's `leaf_schema`.
 
@@ -551,10 +562,22 @@ must match the contract's `leaf_schema`.
 | --- | --- | --- |
 | `none` | any | no meter (a payer that only pays) |
 | `usagerecord:<file>[:<edge_id>]` | `usage-v1` | recorded 1BSV listener records, one JSON object per line; `<edge_id>` stands in for records that carry none. Records whose `consumer_id` is not a contract subject are skipped |
-| `usage-tee:<url>[:<edge_id>]` | `usage-v1` | a 1BSV usage tee (the site aggregator's `GET /v1/usage/tee`, or a consumer's `bflow-rxmeter`): plain http on loopback or https. Only records stamped with the contract's `channel_id` are billed, from their channel-local cumulatives (`channel_*_total`, `channel_series`); a stamped record without them is refused, so the edge needs the listener's first release after v0.50.0. An unstamped or other-channel record marks its subject off the channel for the period |
+| `usage-tee:<url>[:<edge_id>]` | `usage-v1` | a 1BSV usage tee (the site aggregator's `GET /v1/usage/tee`, or a consumer's `bflow-rxmeter`): plain http on loopback or https. Only records stamped with the contract's `channel_id` are billed, from their channel-local cumulatives (`channel_*_total`, `channel_series`); a stamped record without them is refused, so the edge needs shard-listener-1bsv v0.51.1 or later. An unstamped or other-channel record marks its subject off the channel for the period |
 | `bgw-tap:<url>` | `gateway-v1` | the bgateway router's tap, for example `bgw-tap:http://127.0.0.1:18790`; any path in the URL is replaced by the tap's `/v1/bflow/usage` |
 | `flow5-tap:<url>` | `flow5-v1` | a bgateway site gateway's link meter, for example `flow5-tap:http://127.0.0.1:9751`; the same tap document as `bgw-tap`, one leaf per directed link, the record giving the period |
 | `flow5:<link>:<seed>[:<scale_bp>]` | `flow5-v1` | synthetic readings, one period per contract period: 8 flows, about 150,000 bytes per flow per period. Two meters with the same seed see the same true traffic; `<scale_bp>` reads it in basis points of the truth (`9990` reads 0.1% low; omitted or `0` reads exactly) |
+
+A `usage-tee` meter reads its credentials from the environment:
+
+| Variable | Use |
+| --- | --- |
+| `BFLOW_TEE_TOKEN` | sent as a bearer token on every read |
+| `BFLOW_TEE_CERT`, `BFLOW_TEE_KEY`, `BFLOW_TEE_CA` | a client certificate, its key and the CA file for an `https` tee (TLS 1.3, mutual). All three or none: one or two set stops the command |
+
+**Upgrade order for a usage tee.** The edge runs shard-listener-1bsv
+v0.51.1 or later (channel-local totals and `channel_series` on its wire)
+before any bflow reads its tee. Then upgrade payers before payees: a payee's
+`METER_SUMMARY` may carry `off_channel`, which an older payer refuses.
 
 ## Contract file
 
@@ -620,7 +643,7 @@ its keys are lab keys):
 | `version` | `3` or `4`; a version 3 document that carries a version 4 key is refused |
 | `channel_id` | 64 lowercase hex; new per (payer, payee). 64 zeros in a `-contract` file draws a fresh one |
 | `arrangement.mode` | `bound` or `sovereign` |
-| `arrangement.discipline` | `prepay`, or `net-settle` (version 4, sovereign only: one net transaction per period, no deposit). `bflow-payer` and `bflow-payee` refuse a `net-settle` contract at start: no daemon runs the sovereign net step yet (it runs in `bflow-sim` and the tests) |
+| `arrangement.discipline` | `prepay`, or `net-settle` (version 4, sovereign only: one net transaction per period, no deposit). `bflow-payer` and `bflow-payee` refuse a `net-settle` contract at start: they do not run the sovereign net step. [`bflow-station`](#bflow-station) runs it, as do `bflow-sim` and the tests |
 | `arrangement.metered_directions` | non-empty, strictly ascending subset of `egress`, `ingress` |
 | `arrangement.billed_directions` | non-empty, strictly ascending subset of the metered directions |
 | `arrangement.leaf_schema` | `usage-v1`, `flow5-v1` or `gateway-v1` |

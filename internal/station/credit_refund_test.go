@@ -16,7 +16,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
-// Prepaid credit refunds under trouble (R308 review): a token spent
+// Prepaid credit refunds under trouble: a token spent
 // elsewhere, a refund the chain refuses, a token that cannot be read, and
 // the deposit of a leg settled with nothing on it.
 
@@ -473,7 +473,7 @@ func TestRollReanchorCloseReturnsCredit(t *testing.T) {
 		t.Fatalf("payer credits %+v, results %v", pi.Credits, pi.Results)
 	}
 	// Nothing owed above the last leg's base: the close pays the floor and
-	// the close token (R277), the rest comes back.
+	// the close token, the rest comes back.
 	if rep := r.audit(r.payeeState()); !rep.OK() || rep.PaidSat != qi.Floor+channel.CloseTokenSat {
 		t.Fatalf("audit %+v, floor %d", rep, qi.Floor)
 	}

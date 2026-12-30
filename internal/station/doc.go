@@ -1,6 +1,6 @@
 // Package station runs the two sides of a pay-per-flow channel over the
-// payment lane (pay-per-flow DESIGN "Modes & architecture"; bflow design 3.3
-// to 3.15), and the verify-only edge agent of bound mode.
+// payment lane (docs/protocol.md "Modes and architecture"), and the
+// verify-only edge agent of bound mode.
 //
 //   - A payer Station (NewPayer, Connect) proposes a contract, opens funding
 //     legs (refund counter-signed before the funding is broadcast), meters

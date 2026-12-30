@@ -154,7 +154,7 @@ func run(args []string) int {
 		peerLag = 1
 	}
 	// The payer's own receive counter stamps every period; only the payee's
-	// edge records say which periods were off the channel (R312).
+	// edge records say which periods were off the channel.
 	awaitOff := strings.HasPrefix(*meterSpec, "usage-tee:")
 	if awaitOff && peerLag == 0 {
 		fmt.Fprintln(os.Stderr, "bflow-payer: -payee-lag 0 with a usage-tee meter: the payee's off marks would always come after the close; use 1 or more")
@@ -209,10 +209,10 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
 		return 1
 	}
-	// The payer meters what it received, never the edge's own records
-	// (1bsv-ops edge-channel-mode.md section 4, R250). Its usage-tee is the
-	// consumer's own receive counter on its own host (plain http, loopback);
-	// https is the operator's mTLS seam to the aggregator, which it refuses.
+	// The payer meters what it received, never the edge's own records. Its
+	// usage-tee is the consumer's own receive counter on its own host (plain
+	// http, loopback); https is the operator's mTLS seam to the aggregator,
+	// which it refuses.
 	if strings.HasPrefix(*meterSpec, "usage-tee:https:") {
 		fmt.Fprintln(os.Stderr, "bflow-payer: meter: usage-tee over https is the operator's seam; a payer meters what it received, on loopback")
 		return 2

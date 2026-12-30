@@ -791,7 +791,7 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 			return
 		}
 		// Another open of a counter-signed leg: the payer replaces an open
-		// whose acknowledgement it never had (R318). The core takes it only
+		// whose acknowledgement it never had. The core takes it only
 		// for an unfunded leg whose refund lock time is now too near the
 		// tip; never while funding evidence for the leg waits for depth.
 		if _, waiting := s.snap.PendingFunded[o.Leg]; waiting || (li.State != "acked") {
@@ -806,13 +806,13 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 		s.logLocked("open_deferred", "leg %d: chain tip unknown, refund not counter-signed yet", o.Leg)
 		return
 	}
-	// A replacement (R318) is not deferred for an owed return: the open it
+	// A replacement is not deferred for an owed return: the open it
 	// replaces was counter-signed already, on the old base.
 	_, replacing := s.snap.Acks[o.Leg]
 	if o.Leg > 1 && !replacing && s.owedInFlightLocked(o.Leg-1) {
 		// A return of credit owed on the leg before is built and not yet
-		// announced: once mined it moves that leg's net, this leg's base
-		// (R308). The payer resends CHANNEL_OPEN. Deferred at most until
+		// announced: once mined it moves that leg's net, this leg's base.
+		// The payer resends CHANNEL_OPEN. Deferred at most until
 		// the return lapses, and never until the open's refund lock time
 		// is too near the tip to be counter-signed: the payer could not
 		// open the leg at all. Counter-signed then, on the old base, a
@@ -908,7 +908,7 @@ func (s *Station) onFundedLocked(ctx context.Context, body []byte) {
 
 // pushDescriptorsLocked puts the signed LegDescriptor of a funded leg, and a
 // settlement key window when the next seqs are not covered, on the tee (the
-// verify-only agent's input, design 3.8).
+// verify-only agent's input).
 func (s *Station) pushDescriptorsLocked(leg uint32) {
 	l := s.payeeLegLocked(leg)
 	if l == nil {
@@ -1012,7 +1012,7 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 	}
 	sum, period := s.summaryForLocked(cm.Seq, cm.SummaryHash)
 	if cm.Seq == settle.SeqClose && sum.Hash == cm.SummaryHash && period < s.rec.Last() {
-		// R308: the close pays the final settled floor, so its summary must
+		// the close pays the final settled floor, so its summary must
 		// be the latest reconciled period. The payer closes again over it.
 		if s.verifyLocked(e) {
 			s.snap.Results[channel.Reason(channel.ErrCloseNotFinal)]++
@@ -1022,7 +1022,7 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 		return
 	}
 	if cm.Seq == settle.SeqClose && sum.Hash == cm.SummaryHash && s.snap.LateSat > 0 && cm.CumulativeSat < sum.FloorSat+s.snap.LateSat {
-		// R308: late owed returns are paid on top of the floor (the payer
+		// late owed returns are paid on top of the floor (the payer
 		// has them back already). Refused as not final: the payer closes
 		// again once it has verified them.
 		if s.verifyLocked(e) {
@@ -1050,7 +1050,7 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 		switch {
 		case fresh && !checked:
 			// Acceptance rests on payer_sig: it advances the lane window
-			// without a second ECDSA (design 3.15) and authenticates the
+			// without a second ECDSA and authenticates the
 			// connection.
 			_ = s.replay.Commit(e)
 			s.authenticatedLocked()
@@ -1142,7 +1142,7 @@ func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 	}
 	// What funds service is what the payee can take on chain: credit a
 	// settlement returned, or a re-anchor did not take, no longer counts.
-	// Late owed returns (R308) are owed on top: the payer has them back.
+	// Late owed returns are owed on top: the payer has them back.
 	in := enforce.Inputs{OwedSat: satAdd(owed, s.snap.LateSat), LookaheadSat: enforce.TermsOf(s.c).Lookahead(s.snap.Spend.Expected()), BestSat: s.payee.Enforceable()}
 	s.settledFloorLocked()
 	for n := s.rec.Last(); n > 0 && n+2 > s.rec.Last(); n-- {
@@ -1166,9 +1166,9 @@ func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 	s.triggerEvalLocked(ctx, h)
 }
 
-// triggerEvalLocked evaluates the active leg's settlement triggers (design
-// 3.9): refund safety settles at once; any other trigger asks the payer for
-// leg k+1 with SETTLE_INTENT, and leg k is settled once k+1 is funded.
+// triggerEvalLocked evaluates the active leg's settlement triggers: refund
+// safety settles at once; any other trigger asks the payer for leg k+1 with
+// SETTLE_INTENT, and leg k is settled once k+1 is funded.
 func (s *Station) triggerEvalLocked(ctx context.Context, h uint32) {
 	leg := s.payee.ActiveLeg()
 	if leg == 0 || s.snap.Reanchor != nil {
@@ -1196,7 +1196,7 @@ func (s *Station) triggerEvalLocked(ctx context.Context, h uint32) {
 	if !d.Fire && prog.OwedSinceSettleSat == 0 && s.payee.BestOnLeg(leg) == nil {
 		// Nothing owed on the leg, so no trigger fires; but a base above the
 		// settled floor is credit an earlier roll carried, owed back to the
-		// payer (R308). At the refund-safety height the leg is frozen with
+		// payer. At the refund-safety height the leg is frozen with
 		// nothing settled and that credit returned (a payer gone right
 		// after a roll).
 		if li := s.snap.Legs[leg]; li != nil && li.Base > s.settledFloorLocked() {
@@ -1227,7 +1227,7 @@ func (s *Station) triggerEvalLocked(ctx context.Context, h uint32) {
 // settleOwnLocked settles the active leg on the payee's own initiative
 // (SettleLeg: the refund-safety trigger): at the smallest commitment at or
 // above the settled floor, returning what it pays above the floor to the
-// payer (R308). The refund is built before the core settles, with the
+// payer. The refund is built before the core settles, with the
 // amount the payer will be told of. While a token that may hold the credit
 // cannot be read the settlement waits, unless it is urgent (the leg's
 // refund window is a block away): then the credit not returned is recorded
@@ -1273,10 +1273,10 @@ func (s *Station) settleBestLocked(ctx context.Context, leg uint32, best *channe
 	s.finishOwnLocked(ctx, leg, o, reason)
 }
 
-// closeSettleLocked completes an accepted close commitment (design 3.11),
+// closeSettleLocked completes an accepted close commitment,
 // publishes it and closes the gate.
 //
-// The close pays the final settled floor (R308). Credit earlier settlements
+// The close pays the final settled floor. Credit earlier settlements
 // carried above it (a roll settles the best, and the credit rides on as the
 // next leg's base) is returned with it, from those settlements' tokens
 // (closeCreditLocked); LEG_SETTLED names the refund.
@@ -1565,7 +1565,7 @@ func (s *Station) stepPayeeLocked(ctx context.Context) {
 	before := s.m.Closed()
 	s.closePeriodsLocked(ctx)
 	if s.m.Closed() != before {
-		s.payee.ResetPeriod() // the ban budget is per period (design 3.4)
+		s.payee.ResetPeriod() // the ban budget is per period
 	}
 	for leg, body := range s.snap.PendingFunded {
 		// Evidence that has not checked by the leg's refund lock time is of

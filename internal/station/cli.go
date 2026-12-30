@@ -118,7 +118,7 @@ func LoadSchedules(paths []string) (map[string]*summary.Schedule, error) {
 }
 
 // LoadContract reads a canonical contract file. A channel_id of 64 zeros is
-// replaced by a fresh random id (design 3.2: the proposer draws it).
+// replaced by a fresh random id (the proposer draws it).
 func LoadContract(path string) (*contract.Contract, error) {
 	b, err := readSmall(path, int64(contract.Limits.MaxBytes))
 	if err != nil {
@@ -148,11 +148,11 @@ func (s *Strings) Set(v string) error { *s = append(*s, v); return nil }
 // MeterSpec builds a meter adapter for contract c from a flag value:
 //
 //	none                                  no meter (a payer that only pays)
-//	usagerecord:<file>[:<edge_id>]        recorded 1BSV listener records, one JSON per line (design 5.2)
+//	usagerecord:<file>[:<edge_id>]        recorded 1BSV listener records, one JSON per line
 //	usage-tee:<url>[:<edge_id>]           the site aggregator's live read-only usage tee (GET /v1/usage/tee);
 //	                                      bearer token from BFLOW_TEE_TOKEN; https takes a client certificate
 //	                                      from BFLOW_TEE_CERT, BFLOW_TEE_KEY and BFLOW_TEE_CA (the mTLS seam)
-//	bgw-tap:<url>                         the bgateway router's bflow tap over loopback (design 5.1)
+//	bgw-tap:<url>                         the bgateway router's bflow tap over loopback
 //	flow5-tap:<url>                       a bgateway site gateway's link meter over loopback (flow5-v1)
 //	flow5:<link>:<seed>[:<scale_bp>]      synthetic flow5-v1 readings, one period per contract period
 //

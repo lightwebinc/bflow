@@ -207,7 +207,7 @@ func TestClaimOverRealChain(t *testing.T) {
 	r.runReanchor(time.Minute, block, false)
 	best := r.payee().Info()
 	_, st := r.claim(chainOver(n, &lagging{t: n.c.Tracker()}), time.Minute, block)
-	// R308: the claim takes the smallest commitment held that covers the
+	// the claim takes the smallest commitment held that covers the
 	// settled floor, not the best, and returns the rest to the payer.
 	if st.Leg != 3 || st.Reason != "claim" || st.Cumulative < best.Floor || st.Cumulative >= best.BestCum || n.sentCount(st.Txid) != 1 {
 		t.Fatalf("claim %+v, best %d, floor %d", st, best.BestCum, best.Floor)

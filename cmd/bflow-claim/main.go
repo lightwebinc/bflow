@@ -21,7 +21,7 @@
 //	    -chain-view asset:http://192.0.2.11:8090 -wait 30m
 //
 // With -write-off-owed it claims nothing: it records the prepaid credit the
-// payee still owes back on that leg (R308) as written off, not returned,
+// payee still owes back on that leg as written off, not returned,
 // with the -why given. The payee returns owed credit on its own; this is
 // the operator's choice to stop, for credit it cannot return (no wallet,
 // every return refused). The audit reports what is written off.

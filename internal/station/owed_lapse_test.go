@@ -17,7 +17,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// An owed return the chain does not mine (R308 re-review): bumped once by
+// An owed return the chain does not mine: bumped once by
 // a child from its change; past maxReturnWaitBlocks it no longer defers
 // the next leg, and mined after that leg opened it is late: no net moves,
 // on either side. A payer holding commitments for a return keeps it past
@@ -496,7 +496,7 @@ func (r *rig) closeLessLate(o OwedReturn) {
 		t.Fatalf("the close at %d does not pay the floor %d plus the late return %d", st.Cumulative, qi.Floor, o.RefundSat)
 	}
 	// The floor in all; a zero-owed close (nothing owed above its leg's
-	// base) adds its 21 sat token (R277).
+	// base) adds its 21 sat token.
 	want := qi.Floor
 	if st := qi.Settlements[len(qi.Settlements)-1]; st.Out0Sat == channel.CloseTokenSat {
 		want += channel.CloseTokenSat

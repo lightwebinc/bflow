@@ -30,7 +30,7 @@ import (
 // tracker), submission, Atomic BEEF of a known transaction, and, on the lab
 // chain only, mining on demand. labchain.Client implements it over loopback.
 //
-// This is the broadcast seam (DESIGN "Broadcast & proofs"; design section 7).
+// This is the broadcast seam (docs/protocol.md "Broadcast and proofs").
 // realchain.Chain implements it on a real chain: a broadcaster with the ARC
 // interface, a chain view and a header source. The operator's fabric-native
 // transaction ingress lane would attach here too. On a real chain Mine is
@@ -169,7 +169,7 @@ func (f *FaucetClient) FundKey(ctx context.Context, pub *ec.PublicKey, sats uint
 	return transaction.NewTransactionFromBytes(raw)
 }
 
-// Wallet supplies a payer's funding inputs (design section 7: which UTXOs to
+// Wallet supplies a payer's funding inputs (which UTXOs to
 // spend, and the change policy, are the treasury's or the station wallet's
 // business; value shaping of deposits is a commercial seam). LabWallet is
 // the lab chain's; realchain.Wallet has a BRC-100 wallet pay each leg.

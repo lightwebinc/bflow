@@ -671,8 +671,8 @@ func TestClose(t *testing.T) {
 	l.commit(9_000, summary(1, 4_000))
 	leg := l.payerLegCopy(1)
 
-	// The close pays the settled floor, not the credit signed before it
-	// (R308): below the best is fine, below its summary's floor is refused
+	// The close pays the settled floor, not the credit signed before it:
+	// below the best is fine, below its summary's floor is refused
 	// by both sides.
 	if _, err := l.payer.Close(4_999, summary(2, 5_000)); !errors.Is(err, ErrBelowFloor) {
 		t.Fatalf("payer close below the floor: %v", err)
@@ -811,13 +811,13 @@ func (w windowKeys) CloseKey() (*ec.PublicKey, error) {
 	return nil, fmt.Errorf("no close key pushed")
 }
 
-// TestCloseKey (design decision F9): the close pays the payee's freshly derived
-// "<channel_id> close" key, which differs from every settlement key; the key
-// holder and a verify-only payee holding only the pushed keys both accept
-// it; a close paying any other key or script (the contract's fixed
-// output DESIGN had, a settlement key, another channel's close key) is refused
-// by the verifier, and a mined close paying another key is refused by the
-// payer's settlement check.
+// TestCloseKey: the close pays the payee's freshly derived "<channel_id>
+// close" key, which differs from every settlement key; the key holder and a
+// verify-only payee holding only the pushed keys both accept it; a close
+// paying any other key or script (the contract's fixed output contract v2
+// had, a settlement key, another channel's close key) is refused by the
+// verifier, and a mined close paying another key is refused by the payer's
+// settlement check.
 func TestCloseKey(t *testing.T) {
 	l := newLab(t, 1)
 	l.open(50)
@@ -855,8 +855,8 @@ func TestCloseKey(t *testing.T) {
 	// A close paying anything but the derived close key is refused by both
 	// verifiers, on the signature (the payee rebuilds the transaction with
 	// the close key), and closes nothing.
-	// A fixed output, as DESIGN's operator_output was (contract v3 carries
-	// none since design decision F9).
+	// A fixed output, as contract v2's operator_output was (contract v3
+	// carries none).
 	op, _ := hex.DecodeString("76a914000000000000000000000000000000000000000088ac")
 	next, _ := keys.PayeeSettlementKey(l.payeeD, payerID, terms.Channel, 3)
 	oldForm, _ := keys.PayeeSettlementKey(l.payeeD, payerID, terms.Channel, settle.SeqClose)
@@ -963,7 +963,7 @@ func TestVerifyOnlyPayee(t *testing.T) {
 			continue
 		}
 		// Past the key window: refused without ECDSA and never counted
-		// (design 3.12 R11 bounds this condition elsewhere).
+		// (the exhausted-window rule bounds this condition elsewhere).
 		if !errors.Is(errAgent, ErrKeyUnknown) || attr != AttrNone || agent.ECDSAVerifies() != before {
 			t.Fatalf("outside the window: %v %v", errAgent, attr)
 		}

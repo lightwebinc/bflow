@@ -15,17 +15,17 @@ import (
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
-// Prepaid credit (R308, design decision F9). A commitment is the settled
-// floor plus prepaid credit; settlement pays the floor, and credit the payee
-// took on chain without using it goes back to the payer. A payee settles
-// what it initiates (a refund-safety settlement, a re-anchor given up) at
-// the smallest commitment at or above its settled floor and returns the
-// excess in a credit refund: one transaction spending the settlement's
-// commitment token (and, at the close, earlier tokens of the channel) to
-// the payer's "<channel_id> credit-refund <leg>" key, with the payee's change to
-// its own "<channel_id> credit <leg>" key. LEG_SETTLED names it, and the
-// payer verifies it on chain before it counts the leg as settled: the leg
-// after it starts from what the payee kept.
+// Prepaid credit. A commitment is the settled floor plus prepaid credit;
+// settlement pays the floor, and credit the payee took on chain without using
+// it goes back to the payer. A payee settles what it initiates (a
+// refund-safety settlement, a re-anchor given up) at the smallest commitment
+// at or above its settled floor and returns the excess in a credit refund:
+// one transaction spending the settlement's commitment token (and, at the
+// close, earlier tokens of the channel) to the payer's "<channel_id>
+// credit-refund <leg>" key, with the payee's change to its own "<channel_id>
+// credit <leg>" key. LEG_SETTLED names it, and the payer verifies it on chain
+// before it counts the leg as settled: the leg after it starts from what the
+// payee kept.
 
 // Credit refund sizes, rounded up: a token input with its PushDrop unlock
 // (one signature) and a P2PKH output, over a base of version, counts and
@@ -222,21 +222,21 @@ func (p *Payer) checkReturnTx(ctx context.Context, txid chainhash.Hash, beef []b
 	return nil
 }
 
-// CreditReturned verifies a later return of owed credit (CREDIT_RETURNED,
-// R308) with its Atomic BEEF: the leg is settled, refund_sat is at most
-// what the leg ends at, and the transaction, SPV-verified to depth, pays
-// exactly refund_sat to the payer's "<channel_id> credit-owed <leg> <n>"
-// key. Its inputs may be any coin: only an owed credit return of the payee
-// ever pays that key, so whatever pays it is the payer's (the credit refund
-// rule that its inputs are settlement tokens kept a return from passing off
-// a payment to another key of the payer's; this key has no other payment).
-// The leg then ends refund_sat lower, and so does the base of the leg after
-// it, which must hold no commitment the payer signed (the payee opens no
-// next leg while a return of this one is not announced, and the payer signs
-// none on it while a CREDIT_RETURNED waits for the chain). A late return
-// (m.Late: mined only after the payee counter-signed the next leg on the
-// old base) is verified the same way and moves no net: the payee takes it
-// off the next credit due back (the payer expects that much less). The caller keeps each txid once.
+// CreditReturned verifies a later return of owed credit (CREDIT_RETURNED)
+// with its Atomic BEEF: the leg is settled, refund_sat is at most what the
+// leg ends at, and the transaction, SPV-verified to depth, pays exactly
+// refund_sat to the payer's "<channel_id> credit-owed <leg> <n>" key. Its
+// inputs may be any coin: only an owed credit return of the payee ever pays
+// that key, so whatever pays it is the payer's (the credit refund rule that
+// its inputs are settlement tokens kept a return from passing off a payment
+// to another key of the payer's; this key has no other payment). The leg then
+// ends refund_sat lower, and so does the base of the leg after it, which must
+// hold no commitment the payer signed (the payee opens no next leg while a
+// return of this one is not announced, and the payer signs none on it while a
+// CREDIT_RETURNED waits for the chain). A late return (m.Late: mined only
+// after the payee counter-signed the next leg on the old base) is verified
+// the same way and moves no net: the payee takes it off the next credit due
+// back (the payer expects that much less). The caller keeps each txid once.
 func (p *Payer) CreditReturned(ctx context.Context, m *CreditReturned, beef []byte, tracker chaintracker.ChainTracker) error {
 	if m == nil || m.N == 0 {
 		return fmt.Errorf("%w: no return", ErrSettlement)

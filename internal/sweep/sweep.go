@@ -220,7 +220,7 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 		if sat <= inputFee(p.FeePerKB) {
 			heldSat, held = heldSat+sat, held+1
 			// Spending it would lower the output: keep it, unspent and the
-			// payee's, for a sweep at a lower rate (R289). A zero-owed close
+			// payee's, for a sweep at a lower rate. A zero-owed close
 			// token (21 sat) is held only from 174 sat/kB.
 			tx.Inputs = tx.Inputs[:len(tx.Inputs)-1]
 			skip(t, fmt.Sprintf("held: %d sat is not above its input fee at %d sat/kB; sweep at a lower rate", sat, p.FeePerKB))
@@ -312,7 +312,7 @@ func sign(tx *transaction.Transaction, d keys.Deriver, ins []settle.WalletInput,
 	return nil
 }
 
-// addCreditInput appends the payee's change of a credit refund (R308):
+// addCreditInput appends the payee's change of a credit refund:
 // output in.Vout of in.Tx, a P2PKH to d's key under in.KeyID.
 func addCreditInput(tx *transaction.Transaction, d keys.Deriver, in settle.WalletInput) (uint64, int, error) {
 	if in.Tx == nil || int(in.Vout) >= len(in.Tx.Outputs) {

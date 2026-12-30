@@ -18,7 +18,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
-// Owed credit (R308: no credit is ever kept for good). A settlement that
+// Owed credit (no credit is ever kept for good). A settlement that
 // could not return all its credit (no token left to return it from, a
 // token unreadable at the last block, a refund the chain refused until the
 // rebuilds ran out, a close that could wait no longer, a refund below dust

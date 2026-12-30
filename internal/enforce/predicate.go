@@ -8,7 +8,7 @@ import (
 )
 
 // DefaultSpendPeriods is how many periods expected_period_spend looks back
-// (PoC parameter, design 3.14; DESIGN leaves it open).
+// (PoC parameter; the protocol leaves it open).
 const DefaultSpendPeriods = 3
 
 // Inputs are what the predicate reads.
@@ -17,7 +17,7 @@ type Inputs struct {
 	OwedSat      uint64 `json:"owed_sat"`      // owed(payee's own meter cumulative), the period in progress included
 	LookaheadSat uint64 `json:"lookahead_sat"` // lookahead_periods * expected_period_spend
 	// Summaries are the last reconciled summary hashes, carried as evidence
-	// for an escalation (docs/enforcement.md "Observability").
+	// for an escalation.
 	Summaries []string `json:"summaries,omitempty"`
 }
 
@@ -67,18 +67,18 @@ func TermsOf(c *contract.Contract) Terms {
 
 // StaleHold is how long a stale control input holds the last known state
 // before a funded subject is throttled: max(stale_windows, 1) credit
-// windows (ruling O42; one window when the term is absent).
+// windows (one window when the term is absent).
 func (t Terms) StaleHold() time.Duration {
 	return time.Duration(max(t.StaleWindows, 1)) * t.CreditWindow()
 }
 
-// CreditWindow is max(lookahead_periods, 1) * interval_sec (design 3.14).
+// CreditWindow is max(lookahead_periods, 1) * interval_sec.
 func (t Terms) CreditWindow() time.Duration {
 	return time.Duration(max(t.LookaheadPeriods, 1)) * t.Period
 }
 
 // DelinquentAfter is how long a lapse lasts before the durable path is
-// asked: max_unsettled_periods periods (design 3.14; at least one period).
+// asked: max_unsettled_periods periods (at least one period).
 func (t Terms) DelinquentAfter() time.Duration {
 	return time.Duration(max(t.MaxUnsettledPeriods, 1)) * t.Period
 }

@@ -1,0 +1,22 @@
+# Scheduled vulnerability scan. An advisory published against a dependency does
+# not wait for a commit, so detection latency on a quiet repo is unbounded.
+# A red run here means a new advisory hit a dependency; fix by bumping it.
+name: Vuln scan
+
+on:
+  schedule:
+    # Tuesdays and Fridays 04:00 UTC, with Renovate's Tuesday and Friday wave;
+    # CodeQL holds Mondays 03:00, so a failure names its scanner.
+    - cron: "0 4 * * 2,5"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    uses: lightwebinc/ci/.github/workflows/govulncheck.yml@d4d5392941ee3bb7fef52546917e253deb011ae1 # v0.8.4

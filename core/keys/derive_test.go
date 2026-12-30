@@ -37,7 +37,7 @@ type derivationFile struct {
 	Keys      []derivedKey `json:"keys"`
 }
 
-// buildVectors derives every key id of design 3.8 from both sides and
+// buildVectors derives every key id from both sides and
 // requires the two sides to agree before writing a vector.
 func buildVectors(t *testing.T) derivationFile {
 	t.Helper()
@@ -45,7 +45,7 @@ func buildVectors(t *testing.T) derivationFile {
 	payerID, payeeID := payer.IdentityKey(), payee.IdentityKey()
 	c := labChannel()
 	f := derivationFile{
-		Comment:   "bflow derivation vectors (design 3.8): lab keys LabKey(\"payer\"), LabKey(\"payee\"); every pub is derived on both sides and must agree.",
+		Comment:   "bflow derivation vectors: lab keys LabKey(\"payer\"), LabKey(\"payee\"); every pub is derived on both sides and must agree.",
 		Protocol:  []any{2, ProtocolName},
 		ChannelID: c.String(),
 		Payer:     PubKeyHex(payerID),
@@ -142,10 +142,10 @@ func TestDerivationVectors(t *testing.T) {
 	}
 }
 
-// TestDesignFact1 re-runs design 1.8 fact 1 with go-sdk directly: the payer's
+// TestPayerDerivesPayeeKey checks with go-sdk directly that the payer's
 // GetPublicKey for the payee equals the payee's own forSelf key, and the
 // payee's PrivateKey.DeriveChild with the BRC-43 invoice gives the same point.
-func TestDesignFact1(t *testing.T) {
+func TestPayerDerivesPayeeKey(t *testing.T) {
 	ctx := context.Background()
 	payerKey, payeeKey := LabKey("payer"), LabKey("payee")
 	pw, err := wallet.NewProtoWallet(wallet.ProtoWalletArgs{Type: wallet.ProtoWalletArgsTypePrivateKey, PrivateKey: payerKey})
@@ -175,7 +175,7 @@ func TestDesignFact1(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !a.PublicKey.IsEqual(b.PublicKey) || !a.PublicKey.IsEqual(child.PubKey()) {
-		t.Fatal("design fact 1 does not hold")
+		t.Fatal("payer and payee derive different settlement keys")
 	}
 	if Invoice(keyID) != "2-metered channel-"+labChannel().String()+" 1" {
 		t.Fatalf("invoice %q", Invoice(keyID))
@@ -260,7 +260,7 @@ func TestLegKeysDistinct(t *testing.T) {
 	}
 }
 
-// TestCloseKeyDistinct (design decision F9): the close key id is never a
+// TestCloseKeyDistinct: the close key id is never a
 // settlement key id (its last word is not a decimal seq, 0xFFFFFFFF
 // included), and the close key differs from every settlement key of the
 // first key windows, as the payer and the payee each derive them.

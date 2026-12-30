@@ -9,9 +9,9 @@ import (
 )
 
 // TestTeeShapeVectors runs the shared shape vectors through misaligned.
-// testdata/tee-shapes.json has an identical copy in 1bsv-ops
-// services/rating/usage/testdata, whose rating port must give the same
-// verdicts: the two repos cannot drift without one of these tests failing.
+// testdata/tee-shapes.json has an identical copy beside the rating
+// service's usage shape, whose rating port must give the same verdicts:
+// the two cannot drift without one of these tests failing.
 func TestTeeShapeVectors(t *testing.T) {
 	b, err := os.ReadFile("testdata/tee-shapes.json")
 	if err != nil {

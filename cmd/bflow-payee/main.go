@@ -23,7 +23,7 @@
 //	    -chain-view asset:http://192.0.2.11:8090
 //
 // Prepaid credit the payee could not return when it settled is owed back
-// and returned later (R308), from the channel's tokens and the payee's
+// and returned later, from the channel's tokens and the payee's
 // credit change, and from a wallet for what they do not cover: on the lab
 // chain the lab faucet, on a real chain the BRC-100 wallet named by -wallet
 // (optional; without it such a return waits, logged, and the audit reports

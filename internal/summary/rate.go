@@ -11,8 +11,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/leaf"
 )
 
-// Rating (pay-per-flow docs/metering.md "Rating the summary", bflow design
-// 3.2):
+// Rating (docs/protocol.md "Metering"):
 //
 //	cumulative_sat floor = rate(summary)
 //	rate(summary) = segment_base.sat
@@ -21,16 +20,16 @@ import (
 //
 // The schedule is pinned by rate_schedule_ref = SHA-256 of its canonical
 // bytes. The schedule file is bflow-rates-v1, a LAB STAND-IN for the rating
-// catalog's resolved plan snapshot (DESIGN's rate_schedule_ref in bound
+// catalog's resolved plan snapshot (the protocol's rate_schedule_ref in bound
 // mode); it is not frozen. Rating and invoicing integration is a commercial
-// seam (design section 7). bflow picks no prices: every schedule in tests
-// and fixtures is a labeled example.
+// seam. bflow picks no prices: every schedule in tests and fixtures is a
+// labeled example.
 
 // SchemaRates is the lab schedule's schema id.
 const SchemaRates = "bflow-rates-v1"
 
-// RoundingCeil is the only rounding (DESIGN: "ceil rounding in the
-// schedule's billing unit").
+// RoundingCeil is the only rounding (the protocol: "ceil rounding in
+// the schedule's billing unit").
 const RoundingCeil = "ceil"
 
 // MaxPrices bounds a schedule's priced dimensions.
@@ -151,8 +150,8 @@ func (s *Schedule) Validate() error {
 
 // CheckContract checks a schedule against a contract's arrangement: every
 // priced dimension is in a metered direction, and a direction that is
-// metered but not billed is priced at zero (DESIGN: free ingress is "a
-// metered direction at rate zero", so "measured, never billed" holds by
+// metered but not billed is priced at zero (the protocol: free ingress is
+// "a metered direction at rate zero", so "measured, never billed" holds by
 // construction).
 func (s *Schedule) CheckContract(c *contract.Contract) error {
 	if err := s.Validate(); err != nil {
@@ -213,7 +212,7 @@ func Rate(s *Summary, sched *Schedule) (uint64, error) {
 }
 
 // RateUnits rates cumulative units (dimension to cumulative) forward from
-// base. The funded predicate uses it on the payee's own meter (design 3.14);
+// base. The funded predicate uses it on the payee's own meter;
 // Rate uses it on a summary. The schedule is not re-pinned here.
 func RateUnits(units map[string]uint64, base SegmentBase, sched *Schedule) (uint64, error) {
 	if err := sched.Validate(); err != nil {

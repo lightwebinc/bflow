@@ -26,11 +26,7 @@ jobs:
       id-token: write
     uses: lightwebinc/ci/.github/workflows/image-publish.yml@d4d5392941ee3bb7fef52546917e253deb011ae1 # v0.8.4
     with:
-      runs-on: '["self-hosted", "lax"]'
       tag: ${{ inputs.tag }}
       latest: true
-      # a keyless signature names the repository and workflow in a public
-      # transparency log; this repository is private
-      sign: false
       environment: ""
       dry-run: ${{ inputs.dry-run }}

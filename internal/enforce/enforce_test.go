@@ -294,7 +294,7 @@ func TestFeedGolden(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(append(doc, '\n'), want) {
-		t.Fatalf("feed drifted from the golden (design section 10 item 12):\n%s\n%s", doc, want)
+		t.Fatalf("feed drifted from the golden:\n%s\n%s", doc, want)
 	}
 	f, err := DecodeFeed(bytes.TrimSpace(want))
 	if err != nil {

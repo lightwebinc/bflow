@@ -1,5 +1,5 @@
 {
-  "comment": "bflow derivation vectors (design 3.8): lab keys LabKey(\"payer\"), LabKey(\"payee\"); every pub is derived on both sides and must agree.",
+  "comment": "bflow derivation vectors: lab keys LabKey(\"payer\"), LabKey(\"payee\"); every pub is derived on both sides and must agree.",
   "protocol": [
     2,
     "metered channel"

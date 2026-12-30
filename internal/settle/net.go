@@ -17,7 +17,7 @@ import (
 )
 
 // SigHash is the only sighash type bflow signs: SIGHASH_ALL | FORKID
-// (frozen, design section 10 item 10).
+// (frozen).
 const SigHash = sighash.AllForkID
 
 // P2PKH is the pay-to-public-key-hash lock for pub.
@@ -44,8 +44,8 @@ const (
 	SideB    Side = 2
 )
 
-// NetSummary is DESIGN's SettlementSummary: amounts owed each way over the
-// same period, the net payer and the net amount. Both stations compute it
+// NetSummary is the protocol's SettlementSummary: amounts owed each way over
+// the same period, the net payer and the net amount. Both stations compute it
 // from their reconciled summaries and must reach identical values.
 type NetSummary struct {
 	OwedAToBSat uint64
@@ -66,12 +66,12 @@ func Net(owedAToB, owedBToA uint64) NetSummary {
 	return s
 }
 
-// NetParams builds the net settlement transaction (DESIGN "Transaction
-// structure": inputs are the net payer's UTXOs). The net transaction is
-// labeled with the net payer's own half-channel: Channel and the Payload's
-// contract hash are that half-channel's, and the recipient's key is
-// "<channel_id> net <period>" there (keys.NetKeyID), a key id no channel
-// settlement uses, new every period.
+// NetParams builds the net settlement transaction (docs/protocol.md
+// "Transaction structure": inputs are the net payer's UTXOs). The net
+// transaction is labeled with the net payer's own half-channel: Channel and
+// the Payload's contract hash are that half-channel's, and the recipient's
+// key is "<channel_id> net <period>" there (keys.NetKeyID), a key id no
+// channel settlement uses, new every period.
 type NetParams struct {
 	Payer     keys.Deriver
 	Recipient *ec.PublicKey // recipient identity key, already through keys.ParsePubKey
@@ -191,13 +191,13 @@ type NetHalf struct {
 }
 
 // NetPeriod is the document a net settlement commits to: the period's
-// SettlementSummary over both half-channels (DESIGN "Net settlement
-// (sovereign)"), with side A the station whose identity key sorts first.
-// Both stations build it from byte-identical reconciled summaries, so its
-// hash, the payload's summary_hash, is identical on both. NetSat is this
-// period's payment: the change in the cumulative position A over B
-// (OwedSat of a_to_b less OwedSat of b_to_a) since the previous period,
-// paid by Payer ("a" or "b"; "none" when zero).
+// SettlementSummary over both half-channels (docs/protocol.md "Net settlement
+// (sovereign)"), with side A the station whose identity key sorts first. Both
+// stations build it from byte-identical reconciled summaries, so its hash,
+// the payload's summary_hash, is identical on both. NetSat is this period's
+// payment: the change in the cumulative position A over B (OwedSat of a_to_b
+// less OwedSat of b_to_a) since the previous period, paid by Payer ("a" or
+// "b"; "none" when zero).
 type NetPeriod struct {
 	A      string  `json:"a"` // side A's identity key
 	AToB   NetHalf `json:"a_to_b"`

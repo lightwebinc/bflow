@@ -30,7 +30,7 @@ func protoWallet(t *testing.T, priv *ec.PrivateKey) *wallet.ProtoWallet {
 }
 
 // TestLaneSignatureMatrix pins the exact create and verify settings of the
-// lane signature (design 3.8: "The builder pins the exact create/verify
+// lane signature ("The builder pins the exact create/verify
 // settings with a matrix test before the freeze"). The signature is go-sdk
 // CreateSignature with counterparty anyone and the domain digest signed
 // directly; only the rows marked valid verify.

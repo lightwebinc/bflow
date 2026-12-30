@@ -41,7 +41,7 @@ test-nocgo:            ## build and test with CGO_ENABLED=0
 	CGO_ENABLED=0 $(GO) test ./...
 
 # Rewrite the golden files from the current code. Review the diff: goldens
-# are frozen items (design section 10).
+# are frozen: a diff is a protocol change.
 golden:                ## rewrite goldens; a diff is a protocol change
 	$(GO) test ./core/keys ./core/contract -run 'Golden|Vectors' -update
 

@@ -76,7 +76,7 @@ func (l *lab) settled(leg, seq uint32, txid chainhash.Hash) error {
 // TestReanchorTwice re-anchors a channel twice and closes it: three legs on
 // one funded coin, the second and third never returned to a wallet. Each
 // settlement pays the settled floor of its commitment's summary, the
-// prepaid credit above it staying in the coin carried on (R308); together
+// prepaid credit above it staying in the coin carried on; together
 // they pay the final floor, each pays a key of its own, and a refund of a
 // leg whose coin moved on is refused.
 func TestReanchorTwice(t *testing.T) {
@@ -188,7 +188,7 @@ func TestReanchorRefundHeld(t *testing.T) {
 		t.Fatalf("refund at its lock time: %v", err)
 	}
 	// Nothing is owed over the empty summary: the re-anchor pays the token,
-	// and the 5000 prepaid stays the payer's in leg 2 (R308).
+	// and the 5000 prepaid stays the payer's in leg 2.
 	if got, want := r2.Outputs[0].Satoshis, uint64(exDeposit-exSettleFee-CloseTokenSat-exRefundFee); got != want {
 		t.Fatalf("refund returns %d, want %d", got, want)
 	}
@@ -221,7 +221,7 @@ func TestReanchorNeverMined(t *testing.T) {
 // TestReanchorDoubleSpend: the re-anchor and the commitment it settles
 // spend the same output; whichever is mined, the other is refused. Both pay
 // the same key and payload; the re-anchor pays the settled floor, the
-// commitment the floor plus the credit prepaid on it (R308).
+// commitment the floor plus the credit prepaid on it.
 func TestReanchorDoubleSpend(t *testing.T) {
 	l := newLab(t, 1)
 	l.open(40)
@@ -605,7 +605,7 @@ func TestReanchorRefusals(t *testing.T) {
 	t.Run("payer: nothing to carry on", func(t *testing.T) {
 		l := newLab(t, 1)
 		l.open(40)
-		// The re-anchor pays the settled floor (R308): with the floor at the
+		// The re-anchor pays the settled floor: with the floor at the
 		// whole deposit nothing is left to carry on.
 		l.commit(exDeposit-exSettleFee, Summary{Hash: h32("s"), UsageRoot: h32("r"), FloorSat: exDeposit - exSettleFee})
 		if _, err := l.payer.ProposeReanchor(); !errors.Is(err, ErrReanchor) {

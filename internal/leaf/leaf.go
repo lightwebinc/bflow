@@ -1,6 +1,6 @@
 // Package leaf is bflow's usage leaves: the canonical-JSON records hashed
-// into a period's Merkle tree (pay-per-flow docs/metering.md "Leaf schemas",
-// bflow design 3.5), the tree itself, and single-leaf disclosure proofs.
+// into a period's Merkle tree (docs/protocol.md "Metering"),
+// the tree itself, and single-leaf disclosure proofs.
 //
 // Three schemas are built, each pinned by id in the contract's
 // arrangement.leaf_schema:
@@ -9,11 +9,11 @@
 //     class, direction);
 //   - flow5-v1 (sovereign mode, station-to-station 5-tuple flows), key
 //     (link, src, dst, sport, dport, proto);
-//   - gateway-v1 (bgateway forwarding, R1.4), key (publisher, topic, dst_class,
+//   - gateway-v1 (bgateway forwarding), key (publisher, topic, dst_class,
 //     policy).
 //
 // Every numeric unit field f is paired with f_cumulative, the channel-local
-// cumulative through the period's end (design 3.5; DESIGN's usage-v1 already
+// cumulative through the period's end (the protocol's usage-v1 already
 // has bytes_cumulative, the PoC extends the pattern to every unit field so
 // reconciliation runs on cumulatives). A new field is a new schema id: the
 // decoder refuses unknown keys, so an adapter upgrade never changes the
@@ -38,8 +38,8 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 )
 
-// Schema ids (DESIGN's; none has been published, so the PoC additions are
-// part of v1 at first publish, design section 10 item 8).
+// Schema ids (the protocol's; none has been published, so the PoC additions are
+// part of v1 at first publish).
 const (
 	SchemaUsageV1 = contract.SchemaUsageV1
 	SchemaFlow5V1 = contract.SchemaFlow5V1
@@ -52,7 +52,7 @@ const (
 	DirIngress = contract.DirIngress
 )
 
-// usage-v1 aggregate classes (design 3.5). ClassAll is one leaf per
+// usage-v1 aggregate classes. ClassAll is one leaf per
 // (consumer_id, edge_id, direction) carrying the aggregate; it is the
 // reconciliation anchor and never a priced dimension. ClassUnattributed is
 // derived after reconciliation and never sent by a meter.
@@ -116,8 +116,8 @@ type Unit struct {
 }
 
 // Dim is one rating dimension's cumulative contribution from a leaf: a
-// dimension is "<direction>.<field>" or "<direction>.<field>.<class>"
-// (design 3.2). Summaries sum these over leaves; rates price them.
+// dimension is "<direction>.<field>" or "<direction>.<field>.<class>".
+// Summaries sum these over leaves; rates price them.
 type Dim struct {
 	Name string
 	Cum  uint64
@@ -128,7 +128,7 @@ type Dim struct {
 type Leaf interface {
 	// Schema is the leaf's schema id.
 	Schema() string
-	// Subject is the contract subject the leaf belongs to (design 3.2):
+	// Subject is the contract subject the leaf belongs to:
 	// the consumer id, the link id or the publisher key.
 	Subject() string
 	// Direction is the metered direction whose tree holds the leaf.
@@ -142,9 +142,9 @@ type Leaf interface {
 	Units() []Unit
 	// Dims are the rating dimensions the leaf contributes to.
 	Dims() []Dim
-	// Primary is the direction's primary unit (design 3.5, DESIGN's
-	// per-direction units): ok is false for a leaf that does not count
-	// towards the direction's units (usage-v1 classes other than "all").
+	// Primary is the direction's primary unit (the protocol's per-direction
+	// units): ok is false for a leaf that does not count towards the
+	// direction's units (usage-v1 classes other than "all").
 	Primary() (delta, cum uint64, ok bool)
 	// Encode is the leaf's canonical bytes.
 	Encode() []byte
@@ -236,7 +236,7 @@ func ValidID(s string) error {
 
 // ValidClass is the rule for a usage-v1 class: 1 to MaxClassLen bytes of
 // [a-z0-9_-], starting with a letter. The listener's class strings (tx,
-// block, subtree, beef, header) pass verbatim (design 3.5).
+// block, subtree, beef, header) pass verbatim.
 func ValidClass(s string) error {
 	if len(s) == 0 || len(s) > MaxClassLen || s[0] < 'a' || s[0] > 'z' {
 		return fmt.Errorf("class %q is not 1 to %d bytes starting with a-z", s, MaxClassLen)
@@ -352,7 +352,7 @@ func mustMarshal(v any) []byte {
 	return b
 }
 
-// UsageV1 is a usage-v1 leaf (DESIGN, bound mode; design 3.5).
+// UsageV1 is a usage-v1 leaf (the protocol's, bound mode).
 type UsageV1 struct {
 	Bytes             uint64 `json:"bytes"`
 	BytesCumulative   uint64 `json:"bytes_cumulative"`
@@ -418,7 +418,7 @@ func (u UsageV1) Dims() []Dim {
 }
 
 // Primary implements Leaf: bytes of the "all" leaf, the aggregate both
-// sides can produce (design 3.5).
+// sides can produce.
 func (u UsageV1) Primary() (uint64, uint64, bool) {
 	return u.Bytes, u.BytesCumulative, u.Class == ClassAll
 }
@@ -443,7 +443,7 @@ func (u UsageV1) Validate() error {
 	switch u.Dir {
 	case DirEgress:
 	case DirIngress:
-		// The listener splits only egress by class (design 3.5).
+		// The listener splits only egress by class.
 		if u.Class != ClassAll {
 			return invalid("ingress class %q, ingress has only %q", u.Class, ClassAll)
 		}
@@ -469,7 +469,7 @@ func (u UsageV1) With(_ Leaf, start, end string, units []Unit) (Leaf, error) {
 	return n, n.Validate()
 }
 
-// Flow5V1 is a flow5-v1 leaf (DESIGN, sovereign mode; design 3.5): DESIGN's
+// Flow5V1 is a flow5-v1 leaf (the protocol's, sovereign mode): its
 // fields plus link (the subject) and the _cumulative pairs.
 //
 // PoC reading: a flow5-v1 leaf has no direction field (one leaf carries both
@@ -593,7 +593,7 @@ func (f Flow5V1) With(other Leaf, _, _ string, units []Unit) (Leaf, error) {
 	return n, n.Validate()
 }
 
-// BgwV1 is a gateway-v1 leaf (new, bgateway R1.4; design 3.5). Every gateway-v1 leaf
+// BgwV1 is a gateway-v1 leaf (new, for bgateway). Every gateway-v1 leaf
 // is egress: router to downstream.
 type BgwV1 struct {
 	Batches           uint64 `json:"batches"`
@@ -643,7 +643,7 @@ func (b BgwV1) Units() []Unit {
 }
 
 // Dims implements Leaf: egress.batches, egress.bytes, egress.packets (the
-// dimensions are aggregate; per-topic pricing is lever 8.8).
+// dimensions are aggregate; per-topic pricing is not built).
 func (b BgwV1) Dims() []Dim {
 	us := b.Units()
 	out := make([]Dim, len(us))
@@ -659,8 +659,7 @@ func (b BgwV1) Primary() (uint64, uint64, bool) { return b.Bytes, b.BytesCumulat
 // Encode implements Leaf.
 func (b BgwV1) Encode() []byte { return mustMarshal(b) }
 
-// Validate implements Leaf. The publisher key passes the strict gate
-// (design 3.13).
+// Validate implements Leaf. The publisher key passes the strict gate.
 func (b BgwV1) Validate() error {
 	if b.SchemaID != SchemaBgwV1 {
 		return fmt.Errorf("%w: %q", ErrSchema, b.SchemaID)

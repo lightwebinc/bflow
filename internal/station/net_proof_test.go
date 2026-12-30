@@ -536,11 +536,11 @@ func TestNetUnsettledPastBound(t *testing.T) {
 	}
 }
 
-// TestRev5PayerTipJumpCountsOne: the payer's header source was behind at
+// TestNetPayerTipJumpCountsOne: the payer's header source was behind at
 // the final period's end and catches up all at once, far more blocks than
 // payerGive. That counts one block: the payer keeps its period pending and
 // gives it up only after payerGive steps that each found a higher tip.
-func TestRev5PayerTipJumpCountsOne(t *testing.T) {
+func TestNetPayerTipJumpCountsOne(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.ExpiresAt = "2026-09-28T00:02:00Z" })
 	if !l.stA.SideA() {
@@ -566,11 +566,11 @@ func TestRev5PayerTipJumpCountsOne(t *testing.T) {
 	}
 }
 
-// TestR4GateAfterUnsettled: a peer that never pays is never forgiven on
+// TestNetGateAfterUnsettled: a peer that never pays is never forgiven on
 // the payee: before the payer gives the period up the payee's gate has
 // lapsed on it (block deadline), and past that the period is still owed
 // and the gate is never funded again.
-func TestR4GateAfterUnsettled(t *testing.T) {
+func TestNetGateAfterUnsettled(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) {
 		c.ExpiresAt = "2026-09-28T00:03:00Z"
@@ -606,11 +606,11 @@ func TestR4GateAfterUnsettled(t *testing.T) {
 	}
 }
 
-// TestR4CloseForgivesDebt: the peer owes period 1, never pays, closes,
+// TestNetCloseForgivesDebt: the peer owes period 1, never pays, closes,
 // and then sends nothing more. The honest station's gate lapsed on the
 // period, it closes with the peer, and its gate is never funded again;
 // the period stays owed on it.
-func TestR4CloseForgivesDebt(t *testing.T) {
+func TestNetCloseForgivesDebt(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.Enforcement.LapseAction = contract.LapseDrop })
 	if !l.stA.SideA() {
@@ -662,11 +662,11 @@ func (c parentUnmined) AtomicBEEF(ctx context.Context, id chainhash.Hash) ([]byt
 	return c.Chain.AtomicBEEF(ctx, id)
 }
 
-// TestR4UnminedParentIsADeadline: the payee's view of the chain serves
+// TestNetUnminedParentIsADeadline: the payee's view of the chain serves
 // nothing about the payer's funding transactions. The proof of the net
 // transaction itself is all the payee needs: it settles, the gate stays
 // funded.
-func TestR4UnminedParentIsADeadline(t *testing.T) {
+func TestNetUnminedParentIsADeadline(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.Enforcement.LapseAction = contract.LapseDrop })
 	if !l.stA.SideA() {
@@ -694,10 +694,10 @@ func TestR4UnminedParentIsADeadline(t *testing.T) {
 	}
 }
 
-// TestR4MinedPaymentBelowPayeeFloorLapses: the payer pays with a fee far
+// TestNetMinedPaymentBelowPayeeFloorLapses: the payer pays with a fee far
 // below any floor; the transaction mines. The payee holds no fee floor of
 // its own: the proof settles the period and the gate stays funded.
-func TestR4MinedPaymentBelowPayeeFloorLapses(t *testing.T) {
+func TestNetMinedPaymentBelowPayeeFloorLapses(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) {
 		c.Enforcement.StaleWindows = 1
@@ -722,12 +722,12 @@ func TestR4MinedPaymentBelowPayeeFloorLapses(t *testing.T) {
 	}
 }
 
-// TestR4PayeeChainOutageDropsPaidPeer: the payee's header source is down
+// TestNetPayeeChainOutageDropsPaidPeer: the payee's header source is down
 // from before the payment until long after (many blocks go by on the
 // chain). An outage is no verdict: the proof waits in the inbox, the
 // deadline does not move, nothing is refused, the gate stays funded; once
 // the headers are back, the period settles.
-func TestR4PayeeChainOutageDropsPaidPeer(t *testing.T) {
+func TestNetPayeeChainOutageDropsPaidPeer(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.Enforcement.LapseAction = contract.LapseDrop })
 	if !l.stA.SideA() {
@@ -847,11 +847,11 @@ func TestNetReorgReturnsAwait(t *testing.T) {
 	}
 }
 
-// TestR4UnackedLedgerGrows: a payee that never acknowledges. Mined periods
+// TestNetUnackedLedgerGrows: a payee that never acknowledges. Mined periods
 // are final on the payer once buried, so its open ledger stays small; the
 // unacknowledged ones are sent again oldest first, at most netSendsPerStep
 // a step, with backoff.
-func TestR4UnackedLedgerGrows(t *testing.T) {
+func TestNetUnackedLedgerGrows(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {

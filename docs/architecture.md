@@ -1,11 +1,15 @@
 # Architecture
 
-One settlement core, two modes, and everything between them configuration.
-The contract's `arrangement.mode`, `leaf_schema` and `subjects` select the
-behavior; the packages are the same in both modes. This page is the map.
-[protocol.md](protocol.md) walks the pay-per-flow protocol section by section
-and records every place the proof of concept simplifies or reads it;
-[seams.md](seams.md) lists what a commercial implementation adds.
+bflow is a proof of concept of **Pay-Per-Flow**: bilateral BSV payment
+channels that settle what two independent meters agreed. This page is the
+map of how it is built.
+
+One settlement core serves two modes. The contract's `arrangement.mode`,
+`leaf_schema` and `subjects` select the behavior; the packages are the same
+in both modes. [protocol.md](protocol.md) walks the Pay-Per-Flow protocol
+section by section and records every place the proof of concept simplifies
+or reads it; [seams.md](seams.md) lists what a commercial implementation
+adds.
 
 By default everything runs on bflow's synthetic lab chain over loopback
 ([The lab chain](#the-lab-chain)). The daemons can run on a real chain
@@ -125,7 +129,7 @@ first leg is not funded within an hour is expired with its state file.
 
 ## The payment lane
 
-`internal/lane` carries every pay-per-flow message between a payer and a
+`internal/lane` carries every Pay-Per-Flow message between a payer and a
 payee over TCP on loopback.
 
 - **Frames:** a 4-byte big-endian length, bound-checked before allocation
@@ -150,16 +154,24 @@ payee over TCP on loopback.
   a 256-frame outbox, a bad-message budget of 16, and at most 64 connections
   per listener.
 
-**Messages:** `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT`, `CONTRACT_REJECT`,
-`CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `CHANNEL_FUNDED`, `COMMITMENT`,
-`COMMITMENT_RESULT`, `METER_SUMMARY`, `SETTLE_INTENT`, `LEG_SETTLED`,
-`CLOSE`, the re-anchor messages, and `NET_SETTLEMENT`, `NET_ACK` and `NET_REFUSED`. On BRC-103 they ride as general messages; certificate policy for
+**Messages:**
+
+| Group | Messages |
+| --- | --- |
+| contract | `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT`, `CONTRACT_REJECT` |
+| legs | `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `CHANNEL_FUNDED`, `SETTLE_INTENT`, `LEG_SETTLED`, `CREDIT_RETURNED`, `CLOSE` |
+| payment | `METER_SUMMARY`, `COMMITMENT`, `COMMITMENT_RESULT` |
+| re-anchor | `REANCHOR_PROPOSE`, `REANCHOR_SIGNED`, `REANCHOR_COMPLETE` |
+| net settlement | `NET_SETTLEMENT`, `NET_ACK`, `NET_REFUSED` |
+| tee only | `LEG_DESCRIPTOR`, `KEY_WINDOW` (payee-signed, for the agent) |
+
+On BRC-103 they ride as general messages; certificate policy for
 inter-domain peers is a seam.
 
 ## Channel lifecycle
 
 1. **Contract.** The payer sends `CONTRACT_PROPOSE {contract}`, a canonical
-   version 3 contract ([configuration.md](configuration.md#contract-file)).
+   version 3 or 4 contract ([configuration.md](configuration.md#contract-file)).
    The payee checks that it names this payee, that the channel id is new
    with this payer, that it holds the pinned rate schedule, and its own
    policy (subject ownership, admission bounds). It answers
@@ -190,7 +202,7 @@ inter-domain peers is a seam.
    carries on as leg k+1's base, and the close returns what is left of it. The payer moves to k+1 on that
    message, when it names the last commitment signed on leg k, and checks
    the settlement by SPV once it is mined
-   ([protocol.md](protocol.md#legs-a-reading)). Service
+   ([protocol.md](protocol.md#legs)). Service
    does not blink: leg k keeps counting until k+1 is confirmed. The payer
    also opens k+1 early when leg k nears its deposit. Rolling legs wait for
    a funding transaction to confirm at every settlement (design decision
@@ -216,7 +228,7 @@ inter-domain peers is a seam.
    the contract carries no fixed close output); the payee completes and
    broadcasts it, closes the gate and sends `LEG_SETTLED`. The close pays
    what was used: the final reconciled summary's settled floor, or the leg's
-   base plus the 21 sat close token when nothing is owed above it (R277).
+   base plus the 21 sat close token when nothing is owed above it.
    It is exempt from "at least the best" but never below its summary's
    floor, and the payee refuses a close over any summary but its latest
    reconciled one (`close_not_final`); the payer closes again over that
@@ -278,10 +290,9 @@ zero inside an epoch; it is mixed into the reading's epoch, so a new run is
 a new mark, never a difference from the old one. A lost channel record
 still heals through the channel-local cumulative, and a restart replays the
 journalled readings unchanged. A record of the channel without these fields
-is refused (`TeeStats.NoChannelTotals`): the edge needs a
-shard-listener-1bsv whose shipper sends them (after v0.51.0, which
-computed them and left them off its wire). `rxmeter` writes the
-same fields. The payee and the agent log it when it begins (`meter: usage tee: a record of this channel carries no channel-local totals`): nothing is metered from such records, so their periods reconcile against zero and are flagged. Every hop from the listener to the tee must carry the members. The agent does not log `ok again` until a poll has read records of the channel and every one was readable.
+is refused (`TeeStats.NoChannelTotals`): the edge needs
+shard-listener-1bsv v0.51.1 or later, which puts them on its wire.
+`rxmeter` writes the same fields. The payee and the agent log it when it begins (`meter: usage tee: a record of this channel carries no channel-local totals`): nothing is metered from such records, so their periods reconcile against zero and are flagged. Every hop from the listener to the tee must carry the members. The agent does not log `ok again` until a poll has read records of the channel and every one was readable.
 
 An unstamped or other-channel record is not billed; it becomes an off
 reading (`Reading.Off`) that marks its subject off the channel for the
@@ -325,10 +336,10 @@ Known residuals: a payee away for more than 64 periods, or a mark more than
 payee leaves also carry a late channel record of an earlier period is
 capped at those leaves.
 
-**Rollout.** The `off_channel` field is new in a signed message: a receiver
-that predates it refuses a summary carrying it. Upgrade payers first, then
-payees; the edge needs shard-listener-1bsv v0.51.0 or later (channel
-totals and `channel_series`) before either reads a usage tee.
+**Upgrade order.** A receiver built before `off_channel` existed refuses
+a summary carrying it. Upgrade payers first, then payees; the edge needs
+shard-listener-1bsv v0.51.1 or later (channel totals and `channel_series`)
+before either reads a usage tee.
 
 A period closes at its end plus a grace (default 2 s), once the meter holds
 an accepted reading covering the period's end (starting before it and
@@ -418,7 +429,7 @@ pinned `bflow-rates-v1` schedule, ceil-rounded per priced dimension.
   `lookahead_periods` periods, at least one; `stale_windows` is a contract
   version 4 term, 1 to 4, and 1 for a version 3 contract), then throttles a
   funded payer, and never drops or escalates on an outage alone (design
-  decision F7, ruling O42). A net-settle payee half's unproven period is not
+  decision F7). A net-settle payee half's unproven period is not
   an outage: past its block deadline its gate lapses with `lapse_action`. An agent whose payee key window
   is exhausted cannot verify payment, so it treats that the same way and
   evaluates nothing meanwhile, not even its last verified commitment against
@@ -439,7 +450,7 @@ payee-signed leg descriptors and settlement key windows (domain
 the payee's close key, one per channel, so the agent verifies a close with
 public keys only. It checks every record from the payer's identity key (from
 the contract) and the pinned payee identity key, so the tee needs no trust.
-The tee is complete (R306): it keeps every record of the channel from the
+The tee is complete: it keeps every record of the channel from the
 first, in its own append-only file beside the payee's state file
 (`<channel>.json.tee`), so an agent that starts late, restarts or moves
 host reads the channel from record 1 and verifies all of it. Each record
@@ -449,10 +460,10 @@ and new ones at its own header source's tip. A tee missing records is a
 fault on the payee's host: the agent reports `ErrTeeGap` and holds its
 gate.
 
-**Reading.** The protocol puts the agent on the payment lane, signing the payee's
-messages through a claim sign API. claim is a later build step, so here the
-lane terminates at the key holder and the agent follows it through the tee;
-only the transport of the agent's input differs.
+**Reading.** The protocol puts the agent on the payment lane, signing the
+payee's messages through a claim sign API. bflow does not build that API:
+the lane ends at the key holder and the agent follows it through the tee.
+Only the transport of the agent's input differs.
 
 ## Persistence
 
@@ -611,7 +622,7 @@ Each stand-in and interface is in [seams.md](seams.md).
 | --- | --- |
 | `core/canon` | canonical JSON: strict guarded parser, encoder, hashes |
 | `core/keys` | strict public-key gate, BRC-42/43 key ids, lane and descriptor signatures, lab keys |
-| `core/contract` | contract v3, validation, hash, segments, propose/accept/reject |
+| `core/contract` | contract versions 3 and 4, validation, hash, segments, propose/accept/reject |
 | `internal/leaf`, `internal/summary` | usage leaves (usage-v1, flow5-v1, gateway-v1), Merkle trees and proofs, summaries, rating |
 | `internal/meter` | adapter contract; 1BSV usage records, bgateway usage tap, synthetic flow5 |
 | `internal/reconcile` | two-sided reconciliation on cumulatives, tolerance flags, disputes |
@@ -619,25 +630,29 @@ Each stand-in and interface is in [seams.md](seams.md).
 | `internal/settle` | `MCH` payload, jittered triggers, SPV wrapper, net summary |
 | `internal/lane` | payment lane: framing, signed envelopes, replay window, descriptors |
 | `internal/enforce` | funded predicate, gate, escalator seam, funded-state feed |
-| `internal/station` | payer and payee stations, payee server, tee, verify-only agent, sovereign pairing, state files, the claim and the keyless audit |
+| `internal/station` | payer and payee stations, payee server, tee, verify-only agent, sovereign pairing, the many-channel host, state files, the claim and the keyless audit |
 | `internal/labchain` | synthetic chain: UTXOs, scripts, lock times, BUMPs, tracker, loopback API and faucet |
 | `internal/realchain` | the chain seam on a real chain: broadcaster, chain view, header source and BRC-100 wallet, all through bcommon; the daemons' real-chain flags |
 | bcommon `sigbackend` | native (`-tags bdk`, cgo) and pure-Go signature backends, shared with other applications |
+| `internal/sweep` | the sweep of commitment tokens into the payee's wallet |
 | `internal/seam` | integration proofs against bgateway and the 1BSV listener record shape (tests only) |
+| `rxmeter` | a channel-mode consumer's own receive counter, served on the usage tee wire ([rxmeter/README.md](../rxmeter/README.md)) |
 | `cmd/bflow-sim` | the end-to-end simulation; `chain` serves the lab chain, `contract` prints an example proposal |
 | `cmd/bflow-payer`, `cmd/bflow-payee`, `cmd/bflow-agent` | the daemons |
+| `cmd/bflow-station` | the many-channel station (`station.Host`) and its `close` command |
+| `cmd/bflow-rxmeter` | the receive counter as a relay in front of the consumer's receiver |
 | `cmd/bflow-claim` | claims a channel's open leg for the payee from its state file |
 | `cmd/bflow-sweep` | collects the commitment tokens paid to a station into its wallet (`internal/sweep`) |
 | `cmd/bflow-audit` | keyless audit of a channel's settlements against the chain and the signed summaries; leaf proofs |
 | `cmd/bflow-lab` | not built: a stub that prints what replaces it and exits 2 |
 
-Only `core/canon`, `core/keys` and `core/contract` are importable; the
-rest of the settlement core lives under `internal/`.
+Only `core/canon`, `core/keys`, `core/contract` and `rxmeter` are
+importable; the rest of the settlement core lives under `internal/`.
 
 ## Design decisions
 
-These rules shape bflow. The F-numbers are stable anchors cited in code
-comments.
+These rules shape bflow. The ids are stable anchors cited across these
+documents.
 
 | Id | Decision | In bflow |
 | --- | --- | --- |
@@ -646,10 +661,10 @@ comments.
 | F4 | rolling funding legs are a lab-only reading | built, and the default; the cooperative re-anchor used outside the lab is built behind the payer's `-reanchor`, with the rolling leg as its fallback |
 | F7 | a stale funded-state feed holds `stale_windows` credit windows (one for contract v3), then throttles, and never drops for staleness alone | the gate here, and the router's `funded` rule in bgateway; the feed's `channels` entry carries the contract's `stale_windows` for a router to apply (bgateway reads one window today) |
 | F8 | an exhausted payee key window throttles after the stale hold (`stale_windows` credit windows) | the agent reads it as a stale control input and evaluates nothing meanwhile |
-| F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; the headroom is prepaid credit, never payment (R308): the opening commitment carries the whole cap, settlement pays the settled floor (the close its final floor, a payee's own settlement the smallest commitment covering it, a re-anchor its commitment's floor), and unused credit returns to the payer in a credit refund to `"<channel_id> credit-refund <leg>"` (spending only settlement tokens of the channel) or stays in its 2-of-2; close pays `"<channel_id> close"`, carried in every key window; contract v3 has no `operator_output` |
+| F9 | commitments are a settled floor plus prepaid headroom; close pays a derived key | `floor <= cumulative <= floor + prepay_cap_sat`; the headroom is prepaid credit, never payment: the opening commitment carries the whole cap, settlement pays the settled floor (the close its final floor, a payee's own settlement the smallest commitment covering it, a re-anchor its commitment's floor), and unused credit returns to the payer in a credit refund to `"<channel_id> credit-refund <leg>"` (spending only settlement tokens of the channel) or stays in its 2-of-2; close pays `"<channel_id> close"`, carried in every key window; the contract has no `operator_output` |
 | | shared routines come from bcommon rather than being duplicated | `commit` (roots), `pushdrop` (the anyone-counterparty derivation), `headers`, `publish`, `nodeapi`, `producer`, `walletfund`, `jsonwallet` and `guard` (a real chain); not `verify`, the carrier SPV with no finality rule: funding and settlement are payments and go through go-sdk's `spv.Verify` ([seams.md](seams.md#bcommon)) |
 
-Contract v3 has no `operator_output`: a contract carrying it on either party
+The contract has no `operator_output`: a contract carrying it on either party
 is refused as an unknown key, and the refusal names it
 ([configuration.md](configuration.md#contract-file)).
 

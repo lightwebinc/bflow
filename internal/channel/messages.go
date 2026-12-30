@@ -7,7 +7,7 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 )
 
-// Lane message types this package owns (design 3.15; names are not frozen,
+// Lane message types this package owns (names are not frozen,
 // they give way to BRC-103).
 const (
 	TypeOpen             = "CHANNEL_OPEN"
@@ -19,7 +19,7 @@ const (
 	TypeLegSettled       = "LEG_SETTLED"
 	TypeClose            = "CLOSE"
 	// TypeCreditReturned names a later return of prepaid credit the payee
-	// could not return when it settled a leg (R308, CREDIT_RETURNED).
+	// could not return when it settled a leg (CREDIT_RETURNED).
 	TypeCreditReturned = "CREDIT_RETURNED"
 	// TypeNetSettlement and TypeNetAck carry a sovereign net settlement
 	// (contract v4 discipline net-settle): the net payer sends its mined
@@ -33,9 +33,9 @@ const (
 	TypeNetRefused    = "NET_REFUSED"
 )
 
-// Open is CHANNEL_OPEN (DESIGN, plus leg and settle_fee_sat, design 3.3
-// step 3): the payer's proposal of a funding leg. The funding transaction is
-// signed but not broadcast; its txid is final, so the refund can spend it.
+// Open is CHANNEL_OPEN (the protocol's, plus leg and settle_fee_sat): the
+// payer's proposal of a funding leg. The funding transaction is signed but
+// not broadcast; its txid is final, so the refund can spend it.
 type Open struct {
 	ContractHash    [32]byte
 	Leg             uint32
@@ -46,8 +46,9 @@ type Open struct {
 	PayerRefundSig  []byte // strict DER over the refund's sighash, no sighash byte
 	SettleFeeSat    uint64
 	// ReanchorOf, when not 0, says the leg is output 1 of that leg's
-	// re-anchor settlement (DESIGN "Settlement and re-anchor"): the funding
-	// outpoint is that settlement's, and no funding transaction is sent.
+	// re-anchor settlement (docs/protocol.md "Cooperative re-anchor"): the
+	// funding outpoint is that settlement's, and no funding transaction is
+	// sent.
 	ReanchorOf uint32
 }
 
@@ -58,15 +59,14 @@ type OpenAck struct {
 	PayeeRefundSig []byte
 }
 
-// Funded is CHANNEL_FUNDED (design 3.3 step 4, 3.12 R6): the funding
-// transaction as Atomic BEEF, which the payee SPV-verifies with depth before
-// it counts any commitment on the leg.
+// Funded is CHANNEL_FUNDED: the funding transaction as Atomic BEEF, which the
+// payee SPV-verifies with depth before it counts any commitment on the leg.
 type Funded struct {
 	Leg        uint32
 	AtomicBEEF []byte
 }
 
-// Commitment is COMMITMENT (DESIGN's fields plus leg, design 3.4). It carries
+// Commitment is COMMITMENT (the protocol's fields plus leg). It carries
 // no transaction: both sides rebuild it with BuildCommitmentTx.
 type Commitment struct {
 	Channel       keys.ChannelID
@@ -87,16 +87,16 @@ type CommitmentResult struct {
 	Reason string
 }
 
-// SettleIntent is SETTLE_INTENT (design 3.9 step 1): a trigger fired on leg.
+// SettleIntent is SETTLE_INTENT: a trigger fired on leg.
 type SettleIntent struct {
 	Leg uint32
 }
 
-// LegSettled is LEG_SETTLED (design 3.9 step 4). Seq 0 with a zero Txid
+// LegSettled is LEG_SETTLED. Seq 0 with a zero Txid
 // says the leg was frozen with nothing to settle (the payer's refund covers
 // its deposit). RefundSat, when not 0, is the unused prepaid credit the
 // payee returned with the settlement, paid to the payer's "<channel_id>
-// refund <leg>" key by RefundTxid (R308): the payer counts the leg settled
+// refund <leg>" key by RefundTxid: the payer counts the leg settled
 // once both are on chain, at the settlement less the refund. With seq 0 the
 // refund returns credit an earlier roll carried as this leg's base (a payer
 // gone before it signed on the leg): the leg ends at its base less the
@@ -120,7 +120,7 @@ type LegSettled struct {
 // once that transaction is mined to the contract's confirmation depth, and
 // again on every new connection; the transaction on chain is what counts.
 // Late: the return was mined only after the payee counter-signed the next
-// leg on the old base (it waited past its bound, R308): the payee keeps
+// leg on the old base (it waited past its bound): the payee keeps
 // the leg's net where it is and takes the return off the next credit due
 // back (LegSettled.LateSat), and the payer does the same.
 type CreditReturned struct {
@@ -155,7 +155,7 @@ type NetRefused struct {
 	Reason string
 }
 
-// Close is CLOSE {reason} (design 3.11). On a net-settle half-channel a
+// Close is CLOSE {reason}. On a net-settle half-channel a
 // CLOSE with FinalPeriod set is a sovereign close notice: the payer closes
 // once every period through FinalPeriod is paid, and the peer adopts that
 // final period (station net.go). FinalPeriod 0 (absent on the wire) is the

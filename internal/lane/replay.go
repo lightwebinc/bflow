@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Replay defaults (PoC parameters, design section 7; not frozen).
+// Replay defaults (PoC parameters, not frozen).
 const (
 	// DefaultNonceWindow is the nonces remembered per (channel, sender).
 	DefaultNonceWindow = 1024
@@ -32,8 +32,7 @@ var (
 	ErrFull   = errors.New("lane: replay state full")
 )
 
-// ReplayState is one (channel, sender) window, persisted with channel state
-// (design 3.15).
+// ReplayState is one (channel, sender) window, persisted with channel state.
 type ReplayState struct {
 	LastSeq uint64   `json:"last_seq"`
 	Nonces  []string `json:"nonces"`
@@ -43,7 +42,7 @@ type ReplayState struct {
 // strictly increasing by at most MaxSeqStep, a bounded window of remembered
 // nonces, and a freshness window on ts. Check does not change state; Commit advances it,
 // and callers commit only a message whose envelope signature verified (or,
-// for a COMMITMENT, whose payer_sig verified, design 3.4), so an unsigned
+// for a COMMITMENT, whose payer_sig verified), so an unsigned
 // flood cannot move a sender's window. Safe for concurrent use.
 type Replay struct {
 	mu        sync.Mutex

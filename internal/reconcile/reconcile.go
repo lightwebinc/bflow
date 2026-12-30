@@ -1,5 +1,5 @@
-// Package reconcile is bflow's two-sided reconciliation (pay-per-flow
-// docs/metering.md "Two-sided reconciliation", bflow design 3.7).
+// Package reconcile is bflow's two-sided reconciliation (docs/protocol.md
+// "Metering").
 //
 // Each period both parties send a METER_SUMMARY from their own meter. The
 // reconciler runs on cumulatives, per leaf key and per unit field:
@@ -38,7 +38,7 @@
 // is flagged and the lower value still settles. A key one side omits counts
 // zero on that side, so omitting or zeroing a priced class or field is
 // flagged like any other divergence. Consecutive flagged periods reaching a local
-// threshold (default 3, a PoC parameter, design section 7) raise a Dispute
+// threshold (default 3, a PoC parameter) raise a Dispute
 // carrying both signed summaries, both parties' own usage roots and Merkle
 // disclosure proofs of the most divergent leaves from each party's own
 // tree. The dispute workflow beyond the record is a commercial seam.
@@ -60,7 +60,7 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
-// PoC parameters (design section 7; not frozen, not commercial terms).
+// PoC parameters (not frozen, not commercial terms).
 const (
 	DefaultDisputeThreshold = 3
 	DefaultMaxDisputeProofs = 8
@@ -106,7 +106,7 @@ type Side struct {
 	// Signed is the signed lane envelope that carried it, canonical JSON,
 	// kept only as dispute evidence (the lane verifies the signature). May
 	// be nil. It must carry the summary under its top-level member "body"
-	// (the lane envelope, design: claim's sign API {type, channel_id,
+	// (the lane envelope, as claim's sign API: {type, channel_id,
 	// body}), byte-identical to Summary.Encode(); an envelope that does not
 	// is dropped and recorded as a whole-summary fault, so evidence always
 	// binds the summary the reconciler used.
@@ -171,8 +171,7 @@ type settled struct {
 }
 
 // Reconciler holds a channel's settled cumulatives. It is not safe for
-// concurrent use. State is in memory; persisting it is an operations seam
-// (design section 7).
+// concurrent use. State is in memory; persisting it is an operations seam.
 type Reconciler struct {
 	cfg      Config
 	c        *contract.Contract
@@ -240,7 +239,7 @@ func (r *Reconciler) Last() uint64 { return r.last }
 // Latest is the last reconciled summary (nil before the first).
 func (r *Reconciler) Latest() *summary.Summary { return r.prev }
 
-// UpdateContract adopts a contract with one segment appended (design 3.2),
+// UpdateContract adopts a contract with one segment appended,
 // checked by contract.CheckSegmentAppend against the end of the last
 // reconciled period.
 func (r *Reconciler) UpdateContract(next *contract.Contract) error {
@@ -1076,7 +1075,7 @@ func (r *Reconciler) capClasses(stage map[string]*settled, ps, pe string) error 
 
 // unattributed derives, per (consumer_id, edge_id) whose egress "all" key
 // reconciled this period, unattributed_cum = settled(all) - sum over classes
-// of settled(class), floored at its previous value (design 3.5, 3.7), into
+// of settled(class), floored at its previous value, into
 // stage. After capClasses the floor never binds: classes plus the previous
 // unattributed never exceed settled(all). Both parties build identical
 // bytes from reconciled data.
@@ -1156,7 +1155,7 @@ func (r *Reconciler) unattributed(stage map[string]*settled, ps, pe string) erro
 	return nil
 }
 
-// Dispute is the evidence a persistent divergence raises (design 3.7): both
+// Dispute is the evidence a persistent divergence raises: both
 // parties' signed summaries of the period that crossed the threshold, their
 // own usage roots, and disclosure proofs of the most divergent leaves from
 // each party's own tree (each verifies against that party's usage root).

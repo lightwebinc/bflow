@@ -1,11 +1,11 @@
-// Command bflow-agent is bound mode's verify-only edge agent (DESIGN "Bound
-// mode", bflow design 3.8, 3.14): it reads its own meter adapter, follows
-// each of its channels through the payee key holder's tee (every record signed by the
-// payer or the pinned payee), verifies envelopes, leg descriptors, key
-// windows and commitments with public keys only, reconciles the two signed
-// METER_SUMMARY streams itself, and exposes its gate as the funded-state
-// feed (GET /v1/funded, GET /v1/funded?payer=<key>, and a file). It holds no
-// private key and has no flag to load one.
+// Command bflow-agent is bound mode's verify-only edge agent
+// (docs/protocol.md "Bound mode"): it reads its own meter adapter, follows
+// each of its channels through the payee key holder's tee (every record
+// signed by the payer or the pinned payee), verifies envelopes, leg
+// descriptors, key windows and commitments with public keys only, reconciles
+// the two signed METER_SUMMARY streams itself, and exposes its gate as the
+// funded-state feed (GET /v1/funded, GET /v1/funded?payer=<key>, and a file).
+// It holds no private key and has no flag to load one.
 //
 //	bflow-agent -payee-key <33-byte hex> -channel <id> [-channel <id> ...] \
 //	    -tee 127.0.0.1:9601 -http 127.0.0.1:9602 -meter usagerecord:records.jsonl
@@ -16,7 +16,7 @@
 // adapter (the adapter keeps only its own channel's records). The feed is
 // held until every channel has settled once: read the tee to its end, or
 // found unknown to the tee (listed nowhere, so the edge refuses it, and
-// asked again every tick), or found past the tee ring (held throttled). A
+// asked again every tick), or found with records missing from the tee (held throttled). A
 // channel whose meter cannot be built is held throttled. Channels are
 // followed one after another each tick, each bounded by -follow-timeout.
 //

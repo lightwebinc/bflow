@@ -8,7 +8,7 @@ import (
 	"github.com/lightwebinc/bflow/core/canon"
 )
 
-// Proof is a single-leaf disclosure proof (design 3.5): the leaf bytes, its
+// Proof is a single-leaf disclosure proof: the leaf bytes, its
 // index and its direction's leaf count (which shape the RFC 6962 path), its
 // sibling path, and the other metered directions' tree roots. It verifies
 // against the on-chain usage_root alone (the MCH payload of a mined

@@ -231,7 +231,7 @@ func TestBgatewayChannelSeam(t *testing.T) { runBgwSeam(t, true) }
 // -trust-any-root.
 //
 // PoC simplification: the payer meters by the same router tap (in
-// production it is the publisher gateway's own count, bgateway design 1.2);
+// production it is the publisher gateway's own count);
 // the run is two-sided in protocol, one-sided in measurement.
 func runBgwSeam(t *testing.T, byChannel bool) {
 	routerBin, pubBin := bgwBinaries(t)

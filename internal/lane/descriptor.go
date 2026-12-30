@@ -18,14 +18,14 @@ import (
 	"github.com/lightwebinc/bflow/internal/labchain"
 )
 
-// Descriptor document types (design 3.8; PoC names, not frozen: the
-// descriptor signature triple is frozen, design section 10 item 3).
+// Descriptor document types (PoC names, not frozen: the
+// descriptor signature triple is frozen).
 const (
 	TypeLegDescriptor = "LEG_DESCRIPTOR"
 	TypeKeyWindow     = "KEY_WINDOW"
 )
 
-// Descriptor bounds (PoC parameters, design section 7).
+// Descriptor bounds (PoC parameters).
 const (
 	// DefaultKeyWindow is how many settlement keys one window carries.
 	DefaultKeyWindow = 1024
@@ -52,7 +52,7 @@ type LegKeysDoc struct {
 }
 
 // LegDescriptor is a funded leg as the payee key holder vouches for it to a
-// verify-only agent (design 3.8, 3.12 R2). All public.
+// verify-only agent. All public.
 type LegDescriptor struct {
 	ChannelID      string     `json:"channel_id"`
 	Counter        uint64     `json:"counter"`
@@ -70,7 +70,7 @@ type LegDescriptor struct {
 // KeyWindow is a run of the payee's settlement keys "<channel_id> <seq>" for
 // seqs FirstSeq, FirstSeq+1, ..., and its close key "<channel_id> close":
 // what a verify-only agent needs to rebuild a commitment's sighash, the
-// close's included (design decision F9), without the payee's private key.
+// close's included, without the payee's private key.
 // Every window carries the close key, so an agent that has any window can
 // verify a close.
 type KeyWindow struct {

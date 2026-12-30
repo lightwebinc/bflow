@@ -12,10 +12,10 @@ import (
 
 // Broadcaster submits a completed transaction. It is the seam where ARC
 // (status callbacks and BUMP receipts) or the operator's fabric-native
-// transaction ingress lane attach (DESIGN "Broadcast & proofs", design
-// section 7). This package ships the lab chain's, in process and over
-// loopback; the stations submit through station.Chain, which realchain
-// implements for a real chain.
+// transaction ingress lane attach (docs/protocol.md "Broadcast and proofs").
+// This package ships the lab chain's, in process and over loopback; the
+// stations submit through station.Chain, which realchain implements for a
+// real chain.
 type Broadcaster interface {
 	Broadcast(ctx context.Context, tx *transaction.Transaction) (chainhash.Hash, error)
 }
