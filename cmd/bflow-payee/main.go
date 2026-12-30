@@ -71,7 +71,7 @@ func run(args []string) int {
 	throttleBps := fs.Uint64("throttle-bps", 8_333, "the feed's throttle, bytes per second (an example default)")
 	noReanchor := fs.Bool("no-reanchor", false, "sign no cooperative re-anchor: every leg is settled once the payer funds the next one with new coin")
 	escalations := fs.String("escalations", "", "append escalation records (the durable-path seam) to this file")
-	settleDelay := fs.Duration("settle-delay", 30*time.Second, "how long after its end (plus -meter-lag periods) a period waits for the meter's record before it closes without it; above the meter path's delay (an aggregator tee scraped every 15 s). With the record in, the period closes 2 s after its end. The gate is not delayed. Must be under the contract's period (settlement.interval_sec); a channel whose period is not longer is refused")
+	settleDelay := fs.Duration("settle-delay", 30*time.Second, "how long after its end (plus -meter-lag periods) a period waits for the meter's record before it closes without it; above the meter path's delay (an aggregator tee scraped every 15 s). With the record in, the period closes 2 s after its end. The gate is not delayed. Unset, a channel whose period (settlement.interval_sec) is under 60 s gets half its period. Set, it must be under the contract's period; a channel whose period is not longer is refused")
 	meterLag := fs.Int("meter-lag", -1, "whole periods after its end the meter's source ships a period's record; a period waits this many periods plus -settle-delay for it. -1: 1 for usage-tee, else 0. The 1BSV listener in channel mode ships each period's record at its end plus its -meter-grace (10 s); releases before that ship it at the next period's end. 1 is safe for both: the wait ends as soon as the record is in")
 	closedGrace := fs.Duration("closed-grace", enforce.DefaultClosedGrace, "how long a closed channel stays listed in the feed (0: the default)")
 	var real realchain.Flags
@@ -80,6 +80,7 @@ func run(args []string) int {
 	fs.Uint64Var(&real.WalletBudget, "wallet-budget", 0, "with -wallet: the most satoshis each channel may take from the wallet for owed credit returns, counted in its state file across restarts (required with -wallet)")
 	fs.StringVar(&real.WalletClearHold, "wallet-clear-hold", "", "with -wallet and -state-dir: the key id of a wallet hold to drop, as the wallet_held log line names it; cleared in the one channel whose state file holds it. The hold was left by a payment the wallet may have made and this payee does not hold; look into that payment first. Refused when no channel's state file holds it. What was asked so far stays counted against the budget")
 	_ = fs.Parse(args)
+	settleDelaySet := flagSet(fs, "settle-delay")
 
 	if *settleDelay < 0 {
 		fmt.Fprintf(os.Stderr, "bflow-payee: -settle-delay %s is negative\n", *settleDelay)
@@ -166,7 +167,7 @@ func run(args []string) int {
 		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board, Session: *session, Wallet: labWallet, NewWallet: newWallet,
 		ClearWalletHold: real.WalletClearHold,
 		Escalator:       &enforce.RecordEscalator{Path: *escalations},
-		Policy:          station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, MeterLagPeriods: lag},
+		Policy:          station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, SettleDelayCapped: !settleDelaySet, MeterLagPeriods: lag},
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
 		},
@@ -248,4 +249,11 @@ func install(name string) error {
 		return err
 	}
 	return sigbackend.Install(b)
+}
+
+// flagSet reports whether name was given on the command line.
+func flagSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }
