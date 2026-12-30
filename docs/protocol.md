@@ -804,6 +804,15 @@ message without `page` or `pages`, byte for byte as before.
   (`<state>.pages/`), and the state and the journal hold only the reference
   `"pages:<sha256>:<bytes>"`. A reference is checked against its hash when
   read. A summary of one message stays inline, as before.
+- What the side files keep: every summary the journal names (each
+  reconciled period's two, and each large reading's leaves) stays as long
+  as the state file, since a restart and the audit replay the journal from
+  the channel's start, and the evidence of every period is kept until
+  every period's dispute window has passed ([Disputes](#disputes)). This
+  evidence grows with the periods (up to about 67 MB a period at the
+  largest pages); bounding it needs a journal checkpoint. A side file the
+  state no longer names (an own summary rebuilt, a peer's summary replaced
+  or set aside) is removed once its period's dispute window has passed.
 - A kept own summary sent again (a resend or an echo, each page re-sealed)
   is not written to the tee again. While reconciliation does not move, the
   unreconciled own summaries are sent again after 2 steps, then 4, doubling
@@ -986,7 +995,8 @@ once: one credit per try of a period (at most 3), kept while the period is
 held, so a repeated proof gets the same answer and a further version of a
 credited try is refused. A try that is no credit (a version of the paying
 try, a version of a try credited already, or a period no longer held) is
-answered `NET_REFUSED` and no longer sent. The payer's next payment, in a
+answered `NET_REFUSED` (`paid_by_this_try`, `try_credited`, `not_held`)
+and no longer sent. The payer's next payment, in a
 period where it is the net payer, pays `net_sat` less the credit it was
 told of, at least 1 sat at output 0 (`net_credit_used`). The payee checks
 output 0 against its own credit, which is never lower than what the payer
@@ -997,7 +1007,7 @@ is final is returned, never kept (`netcredit.go`):
 
 | Step | Detail |
 | --- | --- |
-| Statement | The station that owes it sends `NET_CREDIT_OWED {final_period, credit_sat, used_sat, returned_sat}`: all the credit it counted for the peer, what the peer's payments used, what it returned. The owed station keeps the latest signed envelope as evidence. When the statement shows more credit than it counts (a lost `NET_ACK`), it takes the statement's word; less is logged as a fault (`net_credit_disagrees`) and both are kept. Sent once the final period is final, after each credit or return, and again with the proofs' backoff while any is open. |
+| Statement | The station that owes it sends `NET_CREDIT_OWED {final_period, credit_sat, used_sat, returned_sat}`: all the credit it counted for the peer, what the peer's payments used, what it returned. The owed station keeps the latest signed envelope as evidence. When the statement shows more credit than it counts (a lost `NET_ACK`), it takes the statement's word; less is logged as a fault (`net_credit_disagrees`) and both are kept. Sent once the final period is final, after each credit or return, on every new connection, and again with the proofs' backoff while any is open. |
 | Return | A transaction from the owing station's wallet: output 0 pays the open credit to the owed station's key `"<channel_id> net-return <n>"` (n from 1; the channel is the half on which the owed station pays), change to the wallet. The owing station pays the fee. It is on file before it leaves and is put to the chain every step. |
 | Announce | Mined to `confirmation_depth`, it is taken off the open credit and `NET_CREDIT_RETURNED {n, txid, return_sat}` goes to the peer, again with each statement. |
 | Check | The owed station verifies it by SPV on its own chain to the same depth: output 0 pays exactly `return_sat` to its key of return n, each txid once, never more than the credit it counts open. A return not yet on its chain, or above that credit, waits and is checked again each step. |
@@ -1043,6 +1053,25 @@ in all. Each step:
 | No proof | Dropped without a word. |
 | Bad proof or not Atomic BEEF of the named transaction | `NET_REFUSED` and dropped (garbage without a txid is only logged). |
 
+`NET_REFUSED` carries a reason code, never text (the detail goes to the
+payee's log):
+
+| Reason | When | The payer |
+| --- | --- | --- |
+| `malformed` | not Atomic BEEF of the named transaction; no input, an input not final, or outputs not one or two within the money supply | stops sending it |
+| `proof_failed` | the proof's block has another root in the payee's headers, is more than 144 above its tip, or left its headers after it was acknowledged | sends it again with the backoff |
+| `not_this_period` | output 0 is not the token of the period's key and payload | stops sending it |
+| `underpaid` | output 0 pays less than owed | sends it again with the backoff |
+| `paid_by_this_try`, `try_credited`, `not_held` | a late try that is no credit | stops sending it |
+
+A payer that stops sending the transaction that pays a period still in
+its ledger pays the period again at once with its next try (re-pay),
+while tries are left. The protocol makes `proof_failed` final; bflow
+sends the proof again instead, because a proof fails while the payee's
+headers follow another branch, and the transaction may be mined in the
+branch that wins: stopping would drop an honest payer, or pay the period
+twice without credit.
+
 A proof for a final period with the same transaction is acked again (the
 first ack was lost). One for a paid, not-final period is checked again; if
 it checks in another block, the period moves there. One for a paid period
@@ -1052,11 +1081,11 @@ period is final.
 **Re-checking.** Each step, the payee re-checks every paid, not-final
 proof. Buried 6 blocks, the period is final. If its block left the headers,
 the period returns to awaiting payment, its deadline restarted from the
-current tip, and `NET_REFUSED` tells the payer. The payee repeats that
+current tip, and `NET_REFUSED` (`proof_failed`) tells the payer. The payee repeats that
 refusal, with the backoff and at most 8 a step, until a proof checks again.
 A header source error changes nothing. On `NET_REFUSED {period, txid,
-reason}` the payer clears the ack and resends at once, at most once per
-half credit window per period; extra refusals are counted and ignored.
+proof_failed}` the payer clears the ack and resends at once, at most once
+per half credit window per period; extra refusals are counted and ignored.
 
 **Deadlines in blocks.** For each period the payee records `h_p`, its tip
 at its first step after the period ends, reconciled or not.

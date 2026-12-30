@@ -1203,7 +1203,11 @@ tests.
   channel; under versions 3 and 4, 1,024. Use on further keys is not
   metered (`meter_full`). Paged summaries are kept beside the state file,
   in `<state>.pages/`, one file per summary named by its SHA-256: back it
-  up and move it with the state file.
+  up and move it with the state file. It keeps every summary the journal
+  names for the life of the state file (up to about 67 MB a period at the
+  largest pages; size the disk for the contract's periods); a file the
+  state no longer names is removed once its period's dispute window has
+  passed.
 - **Period length.** The period must be long compared with the block time.
   Otherwise periods pile up unpaid to the 256-period cap and the link
   throttles.
