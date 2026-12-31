@@ -561,7 +561,7 @@ func TestOrphanPagesPruned(t *testing.T) {
 
 // TestNetCreditReturnDeadline: credit open for this station past
 // settle_blocks x (1 + stale_windows) blocks after the final period is
-// final is recorded unpaid, a fault of the peer, once; the credit stays
+// final, or after a later grant, is recorded unpaid, a fault of the peer, once; the credit stays
 // open.
 func TestNetCreditReturnDeadline(t *testing.T) {
 	t.Parallel()
@@ -569,7 +569,7 @@ func TestNetCreditReturnDeadline(t *testing.T) {
 	s := l.stA.Pays
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	due := contract.SettleBlocksOf(s.c)*(1+contract.StaleWindowsOf(s.c)) + netBury
+	due := contract.SettleBlocksOf(s.c) * (1 + contract.StaleWindowsOf(s.c))
 	s.snap.NetBase = &netBase{Period: s.finalPeriodLocked()}
 	s.snap.NetCreditOwn = 500
 	s.snap.NetEnd = &netEnd{Period: s.finalPeriodLocked(), Seen: due - 1}
@@ -582,5 +582,36 @@ func TestNetCreditReturnDeadline(t *testing.T) {
 	s.creditDueLocked()
 	if countEventsLocked(s, "net_credit_unpaid", "500 sat") != 1 || s.snap.NetCreditOwn != 500 {
 		t.Fatalf("fault said %d times, credit %d", countEventsLocked(s, "net_credit_unpaid", ""), s.snap.NetCreditOwn)
+	}
+	// Credit granted late: the deadline counts from the grant.
+	l2 := newNetLink(t, nil)
+	q := l2.stA.Pays
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.snap.NetBase = &netBase{Period: q.finalPeriodLocked()}
+	q.snap.NetEnd = &netEnd{Period: q.finalPeriodLocked(), Seen: 10}
+	q.snap.NetCreditOwn = 500
+	q.creditGrantedLocked()
+	q.snap.NetEnd.Seen = due + 9
+	q.creditDueLocked()
+	if countEventsLocked(q, "net_credit_unpaid", "") != 0 {
+		t.Fatal("a fault before the deadline counted from a late grant")
+	}
+	q.snap.NetEnd.Seen = due + 10
+	q.creditDueLocked()
+	if countEventsLocked(q, "net_credit_unpaid", "") != 1 {
+		t.Fatal("no fault at the deadline counted from a late grant")
+	}
+}
+
+// TestSharesInput: a try whose coin shares an outpoint with the paying
+// try's coin is never ended.
+func TestSharesInput(t *testing.T) {
+	t.Parallel()
+	a := &openRec{Inputs: []inputRec{{Tx: "aa", Vout: 0}, {Tx: "bb", Vout: 1}}}
+	b := &openRec{Inputs: []inputRec{{Tx: "bb", Vout: 1}}}
+	c := &openRec{Inputs: []inputRec{{Tx: "bb", Vout: 2}}}
+	if !sharesInput(a, b) || sharesInput(a, c) || sharesInput(nil, a) || sharesInput(a, nil) {
+		t.Fatal("sharesInput")
 	}
 }

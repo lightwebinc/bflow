@@ -1017,7 +1017,7 @@ is final is returned, never kept (`netcredit.go`):
 | Announce | Mined to `confirmation_depth`, it is taken off the open credit and `NET_CREDIT_RETURNED {n, txid, return_sat}` goes to the peer, again with each statement. |
 | Check | The owed station verifies it by SPV on its own chain to the same depth: output 0 pays exactly `return_sat` to its key of return n, each txid once, never more than the credit it counts open. A return not yet on its chain, or above that credit, waits and is checked again each step. |
 | Dust | Open credit below 20 sat is stated once and then written off by both stations (`net_credit_written_off`): the owing station once its statement says so, the owed station once it holds the statement. Written-off credit stays in the statement's open amount, is never returned, and no longer holds back collection. |
-| Deadline | Credit of 20 sat or more still open `settle_blocks` x (1 + `stale_windows`) blocks after the final period is final (plus the 6 blocks of finality) is recorded by the owed station as unpaid, a fault of the peer (`net_credit_unpaid`), once. The credit stays open and its evidence is kept. |
+| Deadline | Credit of 20 sat or more still open `settle_blocks` x (1 + `stale_windows`) blocks after the final period is final, or after credit was last granted when that is later, is recorded by the owed station as unpaid, a fault of the peer (`net_credit_unpaid`), once. The credit stays open and its evidence is kept. A try that shares a coin with the try that paid is never ended, only watched. |
 
 Each station's credit is returned on its own: credit owed each way is
 never netted. Late credit after a return adds to the open credit and gets a

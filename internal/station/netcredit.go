@@ -276,6 +276,7 @@ func (s *Station) onNetCreditOwedLocked(body, raw []byte) {
 	stated, counted := m.CreditSat-m.UsedSat, s.snap.NetCreditOwn+s.snap.NetCreditReturned+s.snap.NetWrittenOffOwn
 	if stated > counted {
 		s.snap.NetCreditOwn += stated - counted
+		s.creditGrantedLocked()
 		s.logLocked("net_credit_adopted", "the peer states %d sat of credit for this station not yet used (credit %d, used %d); this station counted %d: the statement is taken, %d sat open", stated, m.CreditSat, m.UsedSat, counted, s.snap.NetCreditOwn)
 	}
 	// Written-off dust stays in the statement's open credit (it was stated
@@ -309,7 +310,8 @@ func (s *Station) writeOffOwnLocked() {
 
 // creditDueLocked records, once, the fault of credit open for this station
 // (owed station) past the return deadline: settle_blocks x (1 +
-// stale_windows) blocks after the final period is final. The credit stays
+// stale_windows) blocks after the final period is final, or after credit was
+// last granted when that is later. The credit stays
 // open and its evidence is kept.
 func (s *Station) creditDueLocked() {
 	if s.snap.NetCreditOwn < channel.DustSat {
@@ -320,11 +322,20 @@ func (s *Station) creditDueLocked() {
 	if !done || e == nil {
 		return
 	}
-	due := contract.SettleBlocksOf(s.c)*(1+contract.StaleWindowsOf(s.c)) + netBury
-	if e.Seen < due {
+	due := contract.SettleBlocksOf(s.c) * (1 + contract.StaleWindowsOf(s.c))
+	if e.Seen < s.snap.NetCreditGrantSeen+due {
 		return
 	}
 	s.logOnceLocked("net credit unpaid", "net_credit_unpaid", "%d sat of credit open for this station is not returned %d blocks after final period %d: recorded unpaid, a fault of the peer", s.snap.NetCreditOwn, due, final)
+}
+
+// creditGrantedLocked notes when credit for this station was granted, in
+// blocks seen after the final period was final: the return deadline counts
+// from then when that is later (BRC-287 section 5, Deadline).
+func (s *Station) creditGrantedLocked() {
+	if e := s.snap.NetEnd; e != nil {
+		s.snap.NetCreditGrantSeen = e.Seen
+	}
 }
 
 // onNetCreditReturnedLocked takes NET_CREDIT_RETURNED (paying station):

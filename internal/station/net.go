@@ -648,6 +648,7 @@ func (s *Station) onNetCreditLocked(m *channel.NetAck) {
 	}
 	credit := min(m.CreditSat, sat)
 	s.snap.NetCreditOwn += credit
+	s.creditGrantedLocked()
 	s.snap.NetCreditTaken = append(s.pruneCreditsLocked(s.snap.NetCreditTaken), netCredit{Period: m.Period, Txid: txid, Sat: credit, Try: try})
 	s.logLocked("net_credit", "period %d: the peer credits %s (try %d), a further mined try, with %d sat; credit at the peer now %d sat",
 		m.Period, short(txid), try, credit, s.snap.NetCreditOwn)
@@ -1471,6 +1472,16 @@ func (s *Station) watchLateLocked(r *netRec) {
 			l.Coin = r.TryCoins[t]
 			if t == tryOf(r.Try) {
 				l.Coin = r.Coin
+			}
+			// Never end a try whose coin shares an input with the try that
+			// paid: that would spend the payment's own coin.
+			payCoin := r.TryCoins[paid]
+			if paid == tryOf(r.Try) {
+				payCoin = r.Coin
+			}
+			if sharesInput(l.Coin, payCoin) {
+				s.logLocked("net_try_end", "period %d: try %d shares a coin with try %d, which paid; it is only watched", r.Period, t, paid)
+				l.Coin = nil
 			}
 		}
 		s.snap.NetLate = append(s.snap.NetLate, l)
@@ -2803,4 +2814,19 @@ func (q *Station) closePaidHalf(reason string) {
 	q.gate.Close(q.now())
 	q.logLocked("close", "net-settle half closed (%s): this station's close completed", reason)
 	q.boardLocked()
+}
+
+// sharesInput reports whether coins a and b spend a common outpoint.
+func sharesInput(a, b *openRec) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	for _, x := range a.Inputs {
+		for _, y := range b.Inputs {
+			if x.Tx == y.Tx && x.Vout == y.Vout {
+				return true
+			}
+		}
+	}
+	return false
 }

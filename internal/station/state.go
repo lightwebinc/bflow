@@ -830,10 +830,14 @@ type snapshot struct {
 	// (paying station): earlier tries of paid periods, watched for a late
 	// mine. NetCredited (holding station): the tries credited, at most one
 	// per try of a period, kept while the period is held.
-	NetCreditOwn  uint64      `json:"net_credit_own,omitempty"`
-	NetCreditPeer uint64      `json:"net_credit_peer,omitempty"`
-	NetLate       []*netLate  `json:"net_late,omitempty"`
-	NetCredited   []netCredit `json:"net_credited,omitempty"`
+	NetCreditOwn uint64 `json:"net_credit_own,omitempty"`
+	// NetCreditGrantSeen is the count of blocks seen after the final
+	// period was final (netEnd.Seen) when credit for this station was last
+	// granted: a return is due that many blocks plus the deadline.
+	NetCreditGrantSeen uint64      `json:"net_credit_grant_seen,omitempty"`
+	NetCreditPeer      uint64      `json:"net_credit_peer,omitempty"`
+	NetLate            []*netLate  `json:"net_late,omitempty"`
+	NetCredited        []netCredit `json:"net_credited,omitempty"`
 	// NetCreditTaken (paying station): the tries whose credit it took, at
 	// most one per try of a period, kept while the period is held.
 	NetCreditTaken []netCredit `json:"net_credit_taken,omitempty"`
