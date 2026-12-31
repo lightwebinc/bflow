@@ -31,7 +31,7 @@ func dropCloses(s Sovereign, on *atomic.Bool) {
 // every period final.
 func (l *netLink) closedThrough(want uint64) {
 	l.t.Helper()
-	for i := 0; i < 80 && !(l.stA.Pays.Info().Closed && l.stB.Pays.Info().Closed); i++ {
+	for i := 0; i < 80 && (!l.stA.Pays.Info().Closed || !l.stB.Pays.Info().Closed); i++ {
 		l.clock.Set(l.clock.Now().Add(30 * time.Second))
 		l.step()
 	}
