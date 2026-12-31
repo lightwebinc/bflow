@@ -33,9 +33,8 @@ import (
 // at most answerKeep old. A service that answers in time is never answered
 // for. A tip read this way can be answerKeep behind, no more: past it the
 // call fails, and the gate follows its rule for a header source that cannot
-// be read. When the station's steps are further apart than that, an answer
-// is kept through the step after the one it came in (Pass), so that the
-// caller who asked for it always has a chance to take it.
+// be read. When the station's steps are far apart, an answer is kept for
+// answerPasses steps (Pass) instead.
 type Paced struct {
 	c    *Chain
 	life context.Context // the daemon's: no caller's context ends a call
@@ -56,8 +55,21 @@ const (
 	// callTimeout ends a call (a Chain bounds most of its own sooner).
 	callTimeout = 30 * time.Second
 	// answerKeep is how old an answer may be when it is used, unless it
-	// came since the step before this one began.
+	// came in one of the last answerPasses steps.
 	answerKeep = time.Minute
+	// answerPasses is how many steps after the one it came in an answer may
+	// be used, whatever its age. A question asked at every step of a slow
+	// service is asked in step n, and its answer is taken in n+1; in n+2 it
+	// is asked again, and the old answer stands in until the new one is
+	// there. A call outlasts one step at most when steps are more than
+	// callTimeout/2 apart (closer ones are covered by answerKeep), so the
+	// answer comes in n or n+1, and the next one one step later still: three
+	// steps, and a question once answered always has an answer. That is
+	// what lets a chain of questions, each asked only once the one before
+	// is answered, get to its end whatever its length: the longest here is
+	// four, a proof (AtomicBEEF), its root, the tip and the blocks on top
+	// (ProveDepth).
+	answerPasses = 3
 	// maxCalls is the most calls out to one service at a time.
 	maxCalls = 64
 	// maxAnswers bounds the answers kept.
@@ -117,9 +129,9 @@ func (p *Paced) Pass() {
 }
 
 // usableLocked reports whether a's last answer may be used: it is at most
-// answerKeep old, or it came since the step before this one began.
+// answerKeep old, or it came in one of the last answerPasses steps.
 func (p *Paced) usableLocked(a *ask) bool {
-	return !a.at.IsZero() && (time.Since(a.at) <= answerKeep || (a.in > 0 && a.in+1 >= p.pass))
+	return !a.at.IsZero() && (time.Since(a.at) <= answerKeep || (a.in > 0 && a.in+answerPasses >= p.pass))
 }
 
 // call asks service svc the question key names, by running f.

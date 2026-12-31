@@ -141,8 +141,9 @@ func age(p *Paced, d time.Duration) {
 
 // TestPacedLongSteps: a service slower than a caller waits is read by the
 // step after the one that asked, however far apart the steps are, also
-// when one step asks many questions; an answer from an older step, more
-// than answerKeep old, is not used.
+// when one step asks many questions or each question needs the answer to
+// the one before; an answer more than answerPasses steps and answerKeep old
+// is not used.
 func TestPacedLongSteps(t *testing.T) {
 	life, stop := context.WithCancel(context.Background())
 	defer stop()
@@ -190,9 +191,32 @@ func TestPacedLongSteps(t *testing.T) {
 	}
 	settled()
 	age(p, answerKeep+time.Second)
-	p.Pass() // a step that asked nothing
+	for i := 0; i < answerPasses; i++ {
+		p.Pass() // steps that asked nothing
+	}
 	if tip, got := step(); tip || got != 0 {
 		t.Fatalf("answers of an older step are used: %v, %d", tip, got)
+	}
+	// A chain of questions as long as the longest there is, each asked only
+	// when the one before is answered: every step gets one link further, and
+	// from the end of the chain on every step has all of it.
+	for _, apart := range []time.Duration{10 * time.Second, 30 * time.Second, 31 * time.Second, 35 * time.Second, 40 * time.Second, answerKeep + time.Second} {
+		const links = 4
+		for i := 0; i < 3*links; i++ {
+			settled()
+			age(p, apart)
+			p.Pass()
+			got := 0
+			for got < links {
+				if _, err := p.HeaderTime(life, uint32(apart/time.Second)*links+uint32(got)); errors.Is(err, ErrNoAnswer) {
+					break
+				}
+				got++
+			}
+			if got < min(i, links) {
+				t.Fatalf("steps %s apart: step %d gets %d of %d links", apart, i, got, links)
+			}
+		}
 	}
 }
 
