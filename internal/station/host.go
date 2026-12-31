@@ -603,16 +603,16 @@ func (h *Host) Run(ctx context.Context, every time.Duration, onErr func(error)) 
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
-	for {
-		if err := h.Step(ctx); err != nil && onErr != nil {
+	for ctx.Err() == nil { // the select may take a tick after the end
+		if err := h.Step(ctx); err != nil && onErr != nil && ctx.Err() == nil {
 			onErr(err)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
 		case <-t.C:
 		}
 	}
+	return ctx.Err()
 }
 
 // Link returns a net-settle neighbor's sovereign link once paired.
