@@ -537,9 +537,8 @@ type Station struct {
 	// (flushOwnLocked). In memory: a restart or a new link starts from the
 	// last reconciled period.
 	sentThrough uint64
-	// noticeConn: the connection this station's close notice last left on
-	// (net.go).
-	noticeConn *lane.Conn
+	// noticed: attaches when this station's close notice last left (net.go).
+	noticed uint64
 	// peerPages holds the peer's pages of periods not all in yet (in
 	// memory: the peer sends them again on a new link or a stall).
 	peerPages pageCollector
@@ -1628,6 +1627,9 @@ func (s *Station) closeDelayLocked(n uint64) time.Duration {
 // sends this side's signed METER_SUMMARY for each, reconciles what it can,
 // and sends again what the peer has not reconciled.
 func (s *Station) closePeriodsLocked(ctx context.Context) {
+	if s.snap.Closed && s.netSettleLocked() {
+		return // nothing past the final period is reconciled any more
+	}
 	now := s.now()
 	limit := s.closeBoundLocked()
 	defer s.resendAheadLocked()

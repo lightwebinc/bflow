@@ -251,6 +251,13 @@ type fakeWallet struct {
 	// otherLock pays another locking script; otherTxid answers the txid of
 	// another transaction than the one in the BEEF.
 	otherLock, otherTxid bool
+	paid                 []chainhash.Hash // every payment made
+}
+
+func (w *fakeWallet) paidTxids() []chainhash.Hash {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]chainhash.Hash(nil), w.paid...)
 }
 
 func (w *fakeWallet) CreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, originator string) (*sdkwallet.CreateActionResult, error) {
@@ -283,6 +290,7 @@ func (w *fakeWallet) CreateAction(ctx context.Context, args sdkwallet.CreateActi
 	if err != nil {
 		return nil, err
 	}
+	w.paid = append(w.paid, *tx.TxID())
 	res := &sdkwallet.CreateActionResult{Txid: *tx.TxID()}
 	if w.otherTxid {
 		res.Txid[0] ^= 1

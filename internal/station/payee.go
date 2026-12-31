@@ -1577,7 +1577,9 @@ func (s *Station) resendLocked() {
 	last := s.rec.Last()
 	ns := make([]uint64, 0, len(s.snap.Own))
 	for n := range s.snap.Own {
-		if n+2 > last {
+		// A closed net-settle half sends nothing past what it reconciled:
+		// the peer would go on past the final period with it.
+		if n+2 > last && (n <= last || !s.snap.Closed || !s.netSettleLocked()) {
 			ns = append(ns, n)
 		}
 	}

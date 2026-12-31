@@ -540,5 +540,12 @@ func TestFlagsCheck(t *testing.T) {
 		if (err == nil) != tc.ok || f.Real() != tc.real {
 			t.Errorf("%s: err %v, real %v", tc.name, err, f.Real())
 		}
+		// The same settings from a config file, where only what is set
+		// counts: a chain not named and mining turned off are not given.
+		set := map[string]string{}
+		fs.Visit(func(x *flag.Flag) { set[x.Name] = x.Value.String() })
+		if err := f.CheckConfig(tc.submits, tc.pays, tc.labKey, set["chain"], set["lab-mine"] == "true"); (err == nil) != tc.ok {
+			t.Errorf("%s, from a config file: err %v", tc.name, err)
+		}
 	}
 }

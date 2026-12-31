@@ -152,7 +152,7 @@ func TestNetNoWholePeriodRefused(t *testing.T) {
 
 // TestCloseNoticeAfterLongOutage: the lanes drop with the close and come
 // back only after the station stopped sending its notice every step. The
-// peer is told on the new connection, once, and closes.
+// peer is told on the new connection, and closes.
 func TestCloseNoticeAfterLongOutage(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
@@ -180,12 +180,27 @@ func TestCloseNoticeAfterLongOutage(t *testing.T) {
 		l.clock.Set(l.clock.Now().Add(time.Second))
 		l.step()
 	}
-	if notices != 1 {
-		t.Fatalf("%d notices on the new connection", notices)
+	if notices == 0 {
+		t.Fatal("no notice on the new connection")
 	}
 	for name, st := range map[string]*Station{"a pays": l.stA.Pays, "a is paid": l.stA.Paid, "b pays": l.stB.Pays, "b is paid": l.stB.Paid} {
 		if !st.Info().Closed {
 			t.Fatalf("%s: not closed: %+v", name, st.Events())
+		}
+	}
+	// Past the bound, once on each new connection and no more.
+	bound, _ := l.stA.Pays.netResendBoundLocked()
+	l.clock.Set(bound.Add(time.Minute))
+	l.step()
+	for i := 0; i < 2; i++ {
+		l.ab.link.Close()
+		l.ba.link.Close()
+		l.up()
+		before := notices
+		l.step()
+		l.step()
+		if notices != before+1 {
+			t.Fatalf("%d notices on a connection after the bound", notices-before)
 		}
 	}
 	a, _ := l.stA.NetThrough()

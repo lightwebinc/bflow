@@ -150,15 +150,17 @@ type netLate struct {
 }
 
 // maxNetLate bounds the earlier tries watched for a late mine; the oldest
-// is dropped first (said).
-const maxNetLate = 64
+// is dropped first (said). The ledger records nothing while maxNetOpen are
+// watched (record), and the periods open then add at most this many less
+// that, so only a close comes near it.
+const maxNetLate = maxNetOpen * keys.MaxNetTries
 
 // netCredit is a further try of a period credited: to the peer (holding
 // station, NetCredited) or by the peer (paying station, NetCreditTaken).
 // A period has at most keys.MaxNetTries-1 of them, one per try; they are
-// kept while the period is held (in the ledger or NetDone), so a repeated
-// proof is answered with the same credit and a further version of a
-// credited try is never credited again.
+// kept while the period is held (in the ledger, NetDone or NetSettled), so
+// a repeated proof is answered with the same credit and a further version of
+// a credited try is never credited again.
 type netCredit struct {
 	Period uint64 `json:"period"`
 	Txid   string `json:"txid"`
@@ -187,7 +189,7 @@ func creditTaken(list []netCredit, txid string) bool {
 func (s *Station) pruneCreditsLocked(list []netCredit) []netCredit {
 	keep := list[:0]
 	for _, c := range list {
-		if s.netRecAtLocked(c.Period) != nil {
+		if s.netRecAtLocked(c.Period) != nil || s.snap.NetSettled[c.Period] != "" {
 			keep = append(keep, c)
 		}
 	}
@@ -312,12 +314,24 @@ type netBase struct {
 // netClose is a sovereign close under way: the station's paying half closes
 // once every period through Period (the one holding the close time) is
 // recorded and paid. At is when Period was last set. Own: this station's
-// own Close asked for it (not only a peer's notice adopted).
+// own Close asked for it (not only a peer's notice adopted). Told is when
+// the notice naming Period first left on a connection: with the lanes down
+// the peer cannot answer, and its two credit windows count from Told.
 type netClose struct {
 	At     string `json:"at"`
 	Reason string `json:"reason"`
 	Period uint64 `json:"period"`
 	Own    bool   `json:"own,omitempty"`
+	Told   string `json:"told,omitempty"`
+}
+
+// since is when the peer's time to answer the close started: Told, or At
+// when the notice never left.
+func (cl *netClose) since() string {
+	if cl.Told != "" {
+		return cl.Told
+	}
+	return cl.At
 }
 
 // netMeter is a payee half's own meter of the peer's use at the close of
@@ -1075,7 +1089,8 @@ func (s *Station) finalPeriodLocked() uint64 {
 // is written off by both (nothing is paid, the period is final), and a
 // change at or above the minimum is paid. The final period of a close is recorded
 // once the peer's close notice names it too, so both stations make it
-// final, or two credit windows after this station set it (a peer that
+// final, or two credit windows after this station's notice of it first left
+// (after it was set, when none could: a peer that
 // never answers does not hold the close open; the two windows leave room
 // for the round trip of a peer that names a later period, which this
 // station adopts first, adoptClose).
@@ -1109,12 +1124,12 @@ func (sv Sovereign) record() {
 		past := next > last || (cl != nil && next > cl.Period)
 		agreed := cl == nil || next != cl.Period || next >= last || notice == cl.Period
 		if !agreed {
-			if at, err := canon.ParseTime(cl.At); err == nil && sv.Pays.now().After(at.Add(2*cw)) {
+			if at, err := canon.ParseTime(cl.since()); err == nil && sv.Pays.now().After(at.Add(2*cw)) {
 				agreed = true
 			}
 		}
 		if !past && !agreed {
-			sv.Pays.logOnceLocked("net close agree", "net_close", "period %d is this close's final period: it is recorded once the peer's close notice names it too, or two credit windows after it was set", next)
+			sv.Pays.logOnceLocked("net close agree", "net_close", "period %d is this close's final period: it is recorded once the peer's close notice names it too, or two credit windows after the peer was told", next)
 		}
 		open := len(sv.Pays.snap.Net)
 		if cl == nil {
@@ -1122,9 +1137,9 @@ func (sv Sovereign) record() {
 			// ends whatever the peer acknowledges.
 			open += sv.Pays.netUnackedLocked()
 		}
-		full := open >= maxNetOpen
+		full := open >= maxNetOpen || (cl == nil && len(sv.Pays.snap.NetLate) >= maxNetOpen)
 		if full {
-			sv.Pays.logOnceLocked("net open", "net_full", "%d periods are not final yet, or paid and not acknowledged by the peer: no later period is recorded until one is", maxNetOpen)
+			sv.Pays.logOnceLocked("net open", "net_full", "%d periods are not final yet, or paid and not acknowledged by the peer, or have tries still watched: no later period is recorded until one is", maxNetOpen)
 		}
 		sv.Pays.mu.Unlock()
 		if past || !agreed || full {
@@ -1599,9 +1614,9 @@ func (s *Station) lateLocked(ctx context.Context, now time.Time, budget int) {
 	keep := s.snap.NetLate[:0]
 	sent := 0
 	for _, l := range s.snap.NetLate {
-		if l.Mined == "" && s.netRecAtLocked(l.Period) == nil {
-			// The period left NetDone: the peer no longer holds it either
-			// (not_held), so an unmined try is no longer looked for.
+		if l.Mined == "" && l.Coin == nil && l.End == "" && s.netRecAtLocked(l.Period) == nil {
+			// The period left NetDone and the try cannot be ended: an
+			// unmined one is no longer looked for.
 			s.logLocked("net_late_expired", "period %d: try %d is no longer watched for a late mine (the period is no longer held)", l.Period, l.Try)
 			continue
 		}
@@ -1952,9 +1967,11 @@ func (s *Station) resendNetLocked(ctx context.Context, now time.Time) int {
 			continue
 		}
 		tried++
-		// Looked up again no sooner than a first resend, so one the chain
-		// does not show never keeps the others from their turn.
-		b.next = now.Add(cw / 16)
+		if len(due) > netTriesPerStep {
+			// Not all fit in a step: one its chain does not show waits, so
+			// that it never keeps the others from their turn.
+			b.next = now.Add(cw / 16)
+		}
 		beef, err := s.cfg.Chain.AtomicBEEF(ctx, *id)
 		if err != nil {
 			continue
@@ -1980,7 +1997,7 @@ func (s *Station) resendNetLocked(ctx context.Context, now time.Time) int {
 // netResendBoundLocked is when this station stops sending its close
 // notices: stale_windows plus one credit window after the end of the final
 // period, or after the latest time a close records its final period (two
-// credit windows after it was set), whichever is later. A close naming the
+// credit windows after the peer was told), whichever is later. A close naming the
 // contract's last period needs no agreement (record takes the last period
 // as final either way), so a close set after the contract ended does not
 // move the bound. ok is false when there is no such period.
@@ -1995,7 +2012,7 @@ func (s *Station) netResendBoundLocked() (time.Time, bool) {
 	}
 	terms := enforce.TermsOf(s.c)
 	if cl := s.snap.NetClose; cl != nil && cl.Period < lastPeriod(s.c) {
-		if at, err := canon.ParseTime(cl.At); err == nil && at.Add(2*terms.CreditWindow()).After(end) {
+		if at, err := canon.ParseTime(cl.since()); err == nil && at.Add(2*terms.CreditWindow()).After(end) {
 			end = at.Add(2 * terms.CreditWindow())
 		}
 	}
@@ -2189,9 +2206,28 @@ func (sv Sovereign) receive(ctx context.Context) {
 			continue // not recorded here yet: kept
 		case r == nil:
 			done = append(done, e)
-			if s.snap.NetSettled[p] == txid {
+			switch paid := s.snap.NetSettled[p]; paid {
+			case "":
+			case txid:
 				ack(p, txid) // the payment, no longer in NetDone: an acknowledgment was lost
 				continue
+			default:
+				// A further try, its proof late (many periods paid at once
+				// after an outage): credit as long as the payment is on file.
+				old, retry := s.settledRecLocked(ctx, q, p, paid)
+				if old != nil {
+					retry = s.creditLateLocked(ctx, q, old, beef, id, func(credit uint64) {
+						if m, ok := netAckMsg(p, txid, credit); ok {
+							msgs = append(msgs, m)
+						}
+					}, func(reason, why string) { refuse(p, txid, reason, why) })
+				}
+				if retry {
+					done = done[:len(done)-1] // kept for the next step
+				}
+				if old != nil || retry {
+					continue
+				}
 			}
 			// A period no longer held here (past the final periods kept):
 			// said, so a payer following a late try stops.
@@ -2330,6 +2366,37 @@ func (s *Station) checkNetLocked(rec netRec, tx *transaction.Transaction, least 
 		}
 	}
 	return 0, first
+}
+
+// settledRecLocked is final period p as its payment txid, on file past the
+// final periods kept, shows it (holding station): the payload of its token
+// commits to the period's document and usage root, and its key names the
+// try. nil when the peer did not pay it; retry when this station's chain
+// does not give the payment now.
+func (s *Station) settledRecLocked(ctx context.Context, q *Station, p uint64, txid string) (rec *netRec, retry bool) {
+	id, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return nil, false
+	}
+	beef, err := s.cfg.Chain.AtomicBEEF(ctx, *id)
+	if err != nil {
+		return nil, true
+	}
+	tx, _, _, err := settle.MinedProof(ctx, beef, id, q.cfg.Chain)
+	if err != nil || len(tx.Outputs) == 0 {
+		return nil, true
+	}
+	_, pl, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
+	if err != nil {
+		return nil, false
+	}
+	r := &netRec{Period: p, State: netSettled, Txid: txid, Doc: hex.EncodeToString(pl.SummaryHash[:]), Root: hex.EncodeToString(pl.UsageRoot[:])}
+	try, err := q.checkNetLocked(*r, tx, 1)
+	if err != nil {
+		return nil, false
+	}
+	r.Try = try
+	return r, false
 }
 
 // creditLateLocked takes a further try of period r, which is paid already
@@ -2710,7 +2777,8 @@ func (s *Station) setCloseLocked(reason string) {
 		case n < cl.Period && s.closeFitsLocked(n):
 			// A peer's notice adopted before names a later period: this
 			// station's own close names its own, and the notices converge.
-			cl.At, cl.Reason, cl.Period, cl.Own = canon.FormatTime(now), reason, n, true
+			*cl = netClose{At: canon.FormatTime(now), Reason: reason, Period: n, Own: true}
+			s.writeOffCarryLocked()
 		default:
 			cl.Own, n = true, cl.Period
 		}
@@ -2750,20 +2818,35 @@ func (s *Station) noticeUnpaired() {
 
 // closeFitsLocked reports whether period p can become the final period of
 // a close on this station: within the contract, and not recorded yet, or
-// the last period recorded with a document that being final would not
-// change (it carried no change below the minimum).
+// the last period recorded: its document is the same final or not (a
+// change below the minimum pays nothing either way), and a change it
+// carried is written off once it is final (writeOffCarryLocked).
 func (s *Station) closeFitsLocked(p uint64) bool {
 	if p == 0 || p > lastPeriod(s.c) {
 		return false
 	}
+	next, _, _ := s.netNextLocked()
+	return p+1 >= next
+}
+
+// writeOffCarryLocked makes the last period recorded, now the close's final
+// one, write off the change below the minimum it carried forward when it
+// was recorded, as the peer that recorded it as final did (version 5).
+func (s *Station) writeOffCarryLocked() {
+	cl := s.snap.NetClose
 	next, pos, paidPos := s.netNextLocked()
-	switch {
-	case p >= next:
-		return true
-	case p+1 != next:
-		return false
+	if cl == nil || cl.Period+1 != next || pos == paidPos || !pagedContract(s.c) {
+		return
 	}
-	return pos == paidPos
+	r := s.netRecAtLocked(cl.Period)
+	if r == nil {
+		return
+	}
+	r.PaidPos, r.WrittenOff = pos, pos-paidPos
+	if b := s.snap.NetBase; b != nil && b.Period == r.Period {
+		b.PaidPos = pos
+	}
+	s.logLocked("net_summary", "period %d, recorded before the close made it final: its carried change of %d sat is written off", r.Period, r.WrittenOff)
 }
 
 // closeMovableLocked reports whether this station's final period p can
@@ -2840,7 +2923,7 @@ func (sv Sovereign) adoptClose() {
 			return
 		}
 		s.logLocked("net_close", "the peer's close names period %d, before this station's %d: both close through %d", n.Period, cl.Period, n.Period)
-		cl.Period, cl.At = n.Period, canon.FormatTime(now)
+		cl.Period, cl.At, cl.Told = n.Period, canon.FormatTime(now), ""
 	default:
 		at, err := canon.ParseTime(cl.At)
 		if err == nil && !now.After(at.Add(enforce.TermsOf(s.c).CreditWindow())) {
@@ -2851,8 +2934,9 @@ func (sv Sovereign) adoptClose() {
 			return
 		}
 		s.logLocked("net_close", "the peer's close names period %d, after this station's %d, and the peer cannot honor the earlier one: both close through %d", n.Period, cl.Period, n.Period)
-		cl.Period, cl.At = n.Period, canon.FormatTime(now)
+		cl.Period, cl.At, cl.Told = n.Period, canon.FormatTime(now), ""
 	}
+	s.writeOffCarryLocked()
 	s.finishLocked()
 }
 
@@ -2870,7 +2954,7 @@ func (sv Sovereign) noticeClose() {
 	if cl == nil || cl.Period == 0 {
 		return
 	}
-	if bound, ok := s.netResendBoundLocked(); ok && s.now().After(bound) && (s.conn == nil || s.conn == s.noticeConn) {
+	if bound, ok := s.netResendBoundLocked(); ok && s.now().After(bound) && s.attaches == s.noticed {
 		return
 	}
 	if s.durableLocked() != nil {
@@ -2878,7 +2962,14 @@ func (sv Sovereign) noticeClose() {
 	}
 	if b, err := (&channel.Close{Reason: cl.Reason, FinalPeriod: cl.Period}).Encode(); err == nil {
 		if s.sendLocked(channel.TypeClose, b) == nil {
-			s.noticeConn = s.conn
+			// A notice may leave on a connection that is dead already, so
+			// the peer's time to answer starts again on a new one, until
+			// the final period is recorded.
+			next, _, _ := s.netNextLocked()
+			if cl.Told == "" || (s.attaches != s.noticed && next <= cl.Period) {
+				cl.Told = canon.FormatTime(s.now())
+			}
+			s.noticed = s.attaches
 		}
 	}
 }

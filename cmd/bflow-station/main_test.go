@@ -798,3 +798,77 @@ func TestCloseTokenFile(t *testing.T) {
 		t.Fatalf("directory: %v", err)
 	}
 }
+
+// realRig is newRig's config on a real chain: a header source that serves
+// one tip, and a broadcaster, a chain view and a wallet that nothing
+// answers for.
+func realRig(t *testing.T) *rig {
+	t.Helper()
+	r := newRig(t)
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.URL.Path != "/v1/tip" {
+			http.NotFound(w, q)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"hash":"%064x","height":900,"known":true}`, 7)
+	}))
+	t.Cleanup(hs.Close)
+	r.cfg.Chain, r.cfg.LabMine = "", false
+	r.cfg.HeaderSource, r.cfg.Regtest = hs.URL, true // lab_key needs regtest
+	r.cfg.Settle, r.cfg.ChainView = "arcade:http://127.0.0.1:1", "asset:http://127.0.0.1:1"
+	r.cfg.Wallet, r.cfg.WalletBudget = "json+http://127.0.0.1:1", 100_000
+	return r
+}
+
+// TestStationRealChain: on a real chain the daemon proposes and steps a
+// net-settle channel with its broadcaster, chain view and wallet all down,
+// spends nothing, stops, and resumes the channel.
+func TestStationRealChain(t *testing.T) {
+	r := realRig(t)
+	path := r.write("host.json", r.cfg)
+	for _, want := range []string{"proposing channel ", "resumed channel "} {
+		d := start(t, path)
+		d.waitFor("listening on 127.0.0.1:")
+		d.waitFor("no open net channel to this station")
+		d.stop()
+		if !strings.Contains(d.log.String(), want) {
+			t.Fatalf("no %q: %s", want, d.log.String())
+		}
+	}
+	b, err := os.ReadFile(r.stPath)
+	if err != nil || strings.Contains(string(b), `"asked_sat"`) {
+		t.Fatalf("the wallet was asked: %v", err)
+	}
+}
+
+// TestStationRealChainRefusals: a config that mixes the chains, lacks a
+// part of a real one, or names a wallet hold nobody has exits 2 before
+// anything is proposed.
+func TestStationRealChainRefusals(t *testing.T) {
+	r := realRig(t)
+	for i, tc := range []struct {
+		edit func(*Config)
+		hold string
+		want string
+	}{
+		{func(c *Config) { c.Chain = r.chain }, "", "chain is a local test chain"},
+		{func(c *Config) { c.LabMine = true }, "", "lab_mine is for a local test chain"},
+		{func(c *Config) { c.Regtest = false }, "", "lab_key is a key anyone can derive"},
+		{func(c *Config) { c.Settle = "" }, "", "header_source needs settle and chain_view"},
+		{func(c *Config) { c.ChainView = "" }, "", "header_source needs settle and chain_view"},
+		{func(c *Config) { c.Wallet = "" }, "", "header_source needs wallet and wallet_budget"},
+		{func(c *Config) { c.WalletBudget = 0 }, "", "header_source needs wallet and wallet_budget"},
+		{func(c *Config) { c.HeaderSource = "" }, "", "header_source (a real chain) is required"},
+		{func(c *Config) { c.HeaderSource, c.Regtest, c.Chain = "", false, r.chain }, "", "settle needs header_source"},
+		{func(c *Config) { c.Wallet = "json+http://192.0.2.1:3321" }, "", "loopback"},
+		{func(*Config) {}, "net 1", "hold"},
+	} {
+		cfg := r.cfg
+		tc.edit(&cfg)
+		var log syncBuf
+		code := run(context.Background(), r.write(fmt.Sprintf("bad%d.json", i), cfg), tc.hold, &log)
+		if code != 2 || !strings.Contains(log.String(), tc.want) || strings.Contains(log.String(), "proposing") {
+			t.Errorf("case %d (%s): exit %d: %s", i, tc.want, code, log.String())
+		}
+	}
+}
