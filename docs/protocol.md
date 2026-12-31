@@ -679,9 +679,9 @@ closed channel:
 | Fee bump | Unmined after 6 blocks: once, a child spends the change to `"<channel_id> credit-owed-bump <leg> <n>"`, raising the pair to 1000 sat/kB with at most the change above 20 sat. |
 | Announcing | Mined to depth: the payee lowers the leg's net (journaled) and the owed amount, and sends `CREDIT_RETURNED` on each connection. |
 | Next leg | Until announced, the payee holds back the next leg's `CHANNEL_OPEN` (its base would move): at most 144 blocks, and never past the open's refund window plus one block. |
-| Lapsed | Unmined after 144 blocks: the open is no longer held and the operator may write the credit off. The return is still sent. |
+| Lapsed | Unmined 144 blocks after it was sent, or after it was built when the chain never took it: the open is no longer held and the operator may write the credit off. The return is still sent. |
 | Late | Mined after the payee signed the next leg on the old base (`late: true`). No net moves. Both add it to the late total (`late_sat`): later settlements except rolls pay floor plus that total, and the payee signs no re-anchor while it is not 0. A payer that closes below the floor plus the late total, before it has verified the return, is refused (`close_not_final`) and closes again once it has. A covered write-off is reversed. |
-| Refused | Dropped and rebuilt, same n, without inputs shown spent (all, with no spend view); a wallet coin among them is given up. While the chain view cannot say, the return stays on file. |
+| Refused | Dropped and rebuilt, same n, without inputs shown spent (all, with no spend view); a wallet coin among them is given up. While the chain view has not answered which are spent, the return stays on file. When the view fails to say 60 steps in a row, all are left out. |
 | Limits | One build per step; at most 4 wallet coins per credit. With no inputs and no wallet, the credit stays owed and is an audit finding. |
 | Dust | Owed credit under 20 sat is recorded (`dust_sat`), not returned. |
 | Write-off | Operator only (`bflow-claim -write-off-owed <leg> -why ...`). Recorded as `unreturned_sat`, still an audit finding. Refused while a return of the leg is in flight and not lapsed. |
@@ -1061,7 +1061,7 @@ really tried to pay count:
 
 | In this step | The period's count |
 | --- | --- |
-| The wallet answered and gave no coin: denied, on hold, over its budget, any other error of its own | goes on |
+| The wallet answered and gave no coin: denied, on hold, over its budget, on another network, any other error of its own | goes on |
 | The network definitely refused the transaction: invalid, or an input is spent. So does a broadcaster that answers 400, 409, 413, 422 or 460 to 475, unless it says it holds the transaction | goes on |
 | The step had no turn for it (at most 8 payments are built a step), or was stopped | starts again |
 | The wallet could not be reached, or has not answered yet | starts again |
@@ -1163,7 +1163,8 @@ at it, and later periods get their own.
   proven; no limit or payer give-up clears it.
 - After the final period, the gate is closed for good.
 - The control input is as fresh as the last sovereign step that read a
-  header tip. When steps stop or no tip can be read, it goes stale: the gate
+  header tip, or as the first start after it: the time a station was down does
+  not count. When steps stop or no tip can be read, it goes stale: the gate
   is held `stale_windows` credit windows, then throttled. While
   the state file cannot be saved, the gate only tightens.
 

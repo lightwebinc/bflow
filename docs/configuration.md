@@ -688,15 +688,18 @@ forms and the rules of the flag of the same name.
   long for each channel's wallet that it asks for a payment. The call goes
   on by itself (30 s at most, 2 minutes for the wallet), and a later step
   takes its answer. Until then, the last answer to the same question may be
-  used, if it is less than 1 minute old or came since the step before began.
-  A payment that waits for a service
-  waits alone.
+  used while it is less than 1 minute old, or for 3 steps when steps are
+  further apart. A payment that waits for a service waits alone.
 - A header source that cannot be read changes no gate at once. What is
-  counted in blocks (overdue payments, stale periods) stands still, and each
-  gate stays as it is for `stale_windows` credit windows. After that it
-  throttles, until a tip is read again. Under version 5 a gate also
-  throttles when the tip is read and has not moved for the contract's
-  `header_stale_sec`. Versions 3 and 4 have no such limit.
+  counted in blocks (overdue payments, stale periods) stands still. The gate
+  of a net-settle neighbor stays as it is for `stale_windows` credit
+  windows, then throttles until a tip is read again. The gate of a prepay
+  customer follows the customer's payments and does not wait for a tip.
+  Under version 5 every gate also throttles when the tip has not moved for
+  the contract's `header_stale_sec`. Versions 3 and 4 have no such limit.
+- The time a station was down does not count as time without a tip. After a
+  start the `stale_windows` credit windows count from the start, once:
+  another start before a tip was read does not begin them again.
 - One payment at a time is asked of each channel's wallet, so a user who
   takes his time holds up only that channel's later payments. A payment the
   wallet makes after the need for it is gone is kept in the state file
@@ -982,7 +985,9 @@ wallet wire. The host must be a loopback IP literal. A wallet on another
 machine (`auth+https://...`) is refused at start. The wallet may ask its
 user to approve each payment. At start it is asked which network it is on
 (`getNetwork`) and must say `mainnet`, or `testnet` with `-regtest`. A
-wallet that does not answer within 15 seconds is refused: start it first.
+wallet that does not answer within 15 seconds does not stop the program: the
+log says so, and the wallet is asked again before its first payment. No
+payment is asked of a wallet that has not named the right network.
 
 **`-wallet-budget`** has no default.
 
@@ -1023,8 +1028,7 @@ Refused at start, exit `2`:
 - a header source of a network with no work floor (`woc:test`) without
   `-regtest`;
 - `-regtest` with a header source whose tip header carries mainnet's work;
-- a wallet that is not on this host, is on another network, or does not say
-  which network it is on;
+- a wallet that is not on this host, or that says it is on another network;
 - a `step` above `30s` (station);
 - `-wallet-clear-hold` with a config on the local test chain (station);
 - a `-wallet-budget` below one leg's need.
@@ -1066,9 +1070,10 @@ that starts with `WARNING: regtest is set`. Check the chain yourself.
   Nothing was spent, so the amount goes back to the budget. The payer waits
   30 seconds before asking again, doubling after each further denial in a
   row, up to 10 minutes. A payment resets the wait.
-- **A wallet that is down.** When no connection to it can be made, nothing
-  was asked: the amount goes back to the budget, no hold is set, and the
-  wallet is asked again at the next step.
+- **A wallet that is down.** When no connection to it can be made, or it
+  does not say which network it is on, it was asked for nothing: the amount
+  goes back to the budget, no hold is set, and it is asked again at a later
+  step.
 - **Other wallet failures** may mean the wallet paid: a broken connection,
   any other error (other texts with "denied" included), a payment it could
   not finish sending, the 2-minute wait ending, or an answer that is not
