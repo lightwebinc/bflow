@@ -1042,7 +1042,7 @@ never netted. Late credit after a return adds to the open credit and gets a
 further return. `Info`, the audit report and the close log (`net_close_credit`)
 show the credit open each way and what was returned.
 
-State written by v0.11.0 lacks two records. On its first start this version
+State written by v0.11.0 lacks two records. At every start this version
 rebuilds the list of credited tries from the tokens it kept, so no late try
 is credited twice. It also takes the tries it still watches as counted in
 the peer's last statement. A close that v0.11.0 already returned credit for
@@ -1062,10 +1062,10 @@ really tried to pay count:
 | In this step | The period's count |
 | --- | --- |
 | The wallet answered and gave no coin: denied, on hold, over its budget, any other error of its own | goes on |
-| The network definitely refused the transaction: invalid, or an input is spent | goes on |
+| The network definitely refused the transaction: invalid, or an input is spent. So does a broadcaster that answers 400, 409, 413, 422 or 460 to 475, unless it says it holds the transaction | goes on |
 | The step had no turn for it (at most 8 payments are built a step), or was stopped | starts again |
 | The wallet could not be reached, or has not answered yet | starts again |
-| The broadcaster gave no verdict: down, a broken connection, a timeout, an HTTP error such as 429 or 503, no answer yet | starts again |
+| The broadcaster gave no verdict: down, a broken connection, a timeout, any other HTTP error (401, 403, 404, 408, 425, 429, every 5xx), no answer yet | starts again |
 | No header tip could be read, or the state file could not be saved | stands still |
 
 So a broadcaster that never comes back gives nothing up. A close stays open,
@@ -1142,10 +1142,10 @@ That holds for a period past the final ones it keeps too: after an outage
 many periods become final at once, while the payee's headers may be behind.
 
 **Deadlines in blocks.** For each period the payee records `h_p`, its tip
-at its first step after the period ends, reconciled or not. A header source
-may name a tip that is far too high for a moment. An `h_p` more than
-`settle_blocks * (1 + stale_windows)` blocks above the tip is lowered to
-the tip, and so is the block a shortfall was marked at. A smaller fall, such as a reorganization, leaves it.
+at its first step after the period ends, reconciled or not. It never
+moves, so a header source that dips for a moment costs an honest peer
+nothing. One falsely high tip delays the deadline of the periods first seen
+at it, and later periods get their own.
 
 | Tip reaches | Unpaid period becomes |
 | --- | --- |

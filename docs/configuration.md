@@ -1455,8 +1455,8 @@ tests.
   a coin (denied, on hold, over its budget) or the network definitely
   refused the transaction. The count starts again when the payment had no
   turn, when the wallet is down or has not answered, and when the
-  broadcaster gives no verdict (down, a timeout, an error such as 429 or
-  503). So nothing is given up to a dead broadcaster: the payments stay on
+  broadcaster gives no verdict (down, a timeout, an error such as 401, 429
+  or 503). So nothing is given up to a dead broadcaster: the payments stay on
   file and are sent once it is back
   ([protocol.md](protocol.md#net-settle-sovereign-links)).
 - **Close notices** are sent until the end of the final period, plus the
