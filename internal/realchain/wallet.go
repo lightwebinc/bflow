@@ -294,8 +294,10 @@ type walletNetwork struct {
 
 // ready is nil once the wallet has named the chain's network. It asks when
 // no question is out, and waits as Inputs does: with w.Life set callWait at
-// most, else until the answer. A question that ended badly is reported once
-// and then asked again: the wallet may be up, or on its network, by then.
+// most, else until the answer. With w.Life set only the caller that asks
+// waits: the others, one for each payment of a step, do not. A question that
+// ended badly is reported once and then asked again: the wallet may be up, or
+// on its network, by then.
 func (n *walletNetwork) ready(ctx context.Context, w *Wallet) error {
 	if n == nil {
 		return nil
@@ -309,17 +311,22 @@ func (n *walletNetwork) ready(ctx context.Context, w *Wallet) error {
 	if w.Life != nil {
 		life, wait = w.Life, callWait
 	}
-	if n.out == nil {
+	switch {
+	case n.out == nil:
 		n.out = make(chan struct{})
 		go n.ask(life, w.W, n.out)
+	case w.Life != nil:
+		wait = 0
 	}
 	out := n.out
 	n.mu.Unlock()
-	t := time.NewTimer(wait)
-	defer t.Stop()
-	select {
-	case <-out:
-	case <-t.C:
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case <-out:
+		case <-t.C:
+		}
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()

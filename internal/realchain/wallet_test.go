@@ -382,3 +382,26 @@ func TestWalletNetwork(t *testing.T) {
 		t.Errorf("another channel's wallet: %+v", x)
 	}
 }
+
+// muteWallet takes the connection and does not answer getNetwork (locked).
+type muteWallet struct{ sdkwallet.Interface }
+
+func (muteWallet) GetNetwork(ctx context.Context, _ any, _ string) (*sdkwallet.GetNetworkResult, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestWalletMute: one step that asks a mute wallet for many payments waits
+// once, not once for each.
+func TestWalletMute(t *testing.T) {
+	w := &Wallet{D: keys.LabDeriver("payer"), W: muteWallet{}, Budget: 1 << 40, Life: t.Context(), net: &walletNetwork{want: sdkwallet.NetworkMainnet}}
+	from := time.Now()
+	for i := 0; i < 40; i++ {
+		if _, _, err := w.Inputs(t.Context(), 1_000); !errors.Is(err, ErrWalletNoNetwork) || !errors.Is(err, station.ErrNotAnswered) {
+			t.Fatal(err)
+		}
+	}
+	if d := time.Since(from); d > 8*callWait {
+		t.Fatalf("40 asks in one step held the caller %s", d)
+	}
+}
