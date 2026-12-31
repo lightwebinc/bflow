@@ -153,11 +153,66 @@ type half struct {
 	addr string
 	st   *station.Station
 	link *station.Link
+	dial chan dialed // the dial out; nil for none
+}
+
+type dialed struct {
+	link *station.Link
+	err  error
+}
+
+// redial keeps the half's lane up without waiting for the neighbor: a dial
+// runs on its own, one at a time, and a later call takes its result.
+func (x *half) redial(ctx context.Context, say func(string, ...any)) {
+	if x.link != nil {
+		select {
+		case <-x.link.Done():
+			x.link.Close()
+			x.link = nil
+			say("neighbor %s: lane closed, redialing", x.name)
+		default:
+			return
+		}
+	}
+	if x.dial != nil {
+		select {
+		case d := <-x.dial:
+			x.dial = nil
+			if d.err == nil {
+				x.link = d.link
+				say("neighbor %s: connected to %s", x.name, x.addr)
+				return
+			}
+			say("neighbor %s: connect: %v", x.name, d.err)
+		default:
+			return
+		}
+	}
+	x.dial = make(chan dialed, 1)
+	go func(out chan<- dialed) {
+		l, err := x.st.Connect(ctx, x.addr)
+		out <- dialed{l, err}
+	}(x.dial)
+}
+
+// close ends the half's lane, and a dial still out (its context has ended).
+func (x *half) close() {
+	if x.dial != nil {
+		if d := <-x.dial; d.err == nil {
+			d.link.Close()
+		}
+		x.dial = nil
+	}
+	if x.link != nil {
+		x.link.Close()
+	}
 }
 
 // chainOf is the station's chain and the wallet each channel gets, one a
 // channel (nil for none): on a real chain each keeps its own record of
-// what it was asked, in that channel's state file.
+// what it was asked, in that channel's state file. Neither a real chain nor
+// a wallet makes a step wait (realchain.Paced, Wallet.Life): their calls
+// are the daemon's own and end with ctx.
 func chainOf(ctx context.Context, cfg *Config, real *realchain.Flags, d keys.Deriver, say func(string, ...any)) (chain station.Chain, wallet func() station.Wallet, err error) {
 	if !real.Real() {
 		client, err := labchain.NewClient(cfg.Chain)
@@ -172,14 +227,19 @@ func chainOf(ctx context.Context, cfg *Config, real *realchain.Flags, d keys.Der
 	}
 	real.Note = say
 	rc, err := realchain.Open(ctx, real.Config)
-	if err != nil || real.WalletURL == "" {
-		return rc, nil, err
+	if err != nil {
+		return nil, nil, err
+	}
+	paced := realchain.Pace(ctx, rc)
+	if real.WalletURL == "" {
+		return paced, nil, nil
 	}
 	if _, err := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, say); err != nil {
 		return nil, nil, err
 	}
-	return rc, func() station.Wallet {
+	return paced, func() station.Wallet {
 		w, _ := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, say) // checked above
+		w.Life = ctx
 		return w
 	}, nil
 }
@@ -301,11 +361,11 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 	defer h.Close()
 	board.Ready()
 	var halves []*half
+	ctx, stop := context.WithCancel(ctx)
 	defer func() {
+		stop() // a dial still out ends
 		for _, x := range halves {
-			if x.link != nil {
-				x.link.Close()
-			}
+			x.close()
 		}
 	}()
 	for _, n := range cfg.Neighbors {
@@ -390,27 +450,18 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 	lastErr := map[string]string{}
 	mt := newMeters(cfg.Neighbors, say)
 	for {
+		// Looked at before each pass: the select below may take a tick
+		// although the context has ended too.
+		if ctx.Err() != nil {
+			h.CollectWallets(stopWait)
+			say("stopped")
+			return 0
+		}
 		mt.feed(ctx, h.Server().Stations(), halves)
 		for _, x := range halves {
-			if x.link != nil {
-				select {
-				case <-x.link.Done():
-					x.link.Close()
-					x.link = nil
-					say("neighbor %s: lane closed, redialing", x.name)
-				default:
-				}
-			}
-			if x.link == nil {
-				if x.link, err = x.st.Connect(ctx, x.addr); err != nil {
-					say("neighbor %s: connect: %v", x.name, err)
-					x.link = nil
-				} else {
-					say("neighbor %s: connected to %s", x.name, x.addr)
-				}
-			}
+			x.redial(ctx, say)
 		}
-		if err := h.Step(ctx); err != nil {
+		if err := h.Step(ctx); err != nil && ctx.Err() == nil {
 			say("%v", err)
 		}
 		for _, v := range h.Neighbors() {
@@ -425,12 +476,15 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 		}
 		select {
 		case <-ctx.Done():
-			say("stopped")
-			return 0
 		case <-t.C:
 		}
 	}
 }
+
+// stopWait is how long a stopping daemon waits for what its wallets answer
+// to a payment they were asked for. The calls end with the daemon, so a
+// payment that was not answered is on file as held.
+const stopWait = 2 * time.Second
 
 // unsettled refuses to start while a payer state file to this neighbor
 // other than pays.state still has a period not final: the daemon steps
@@ -631,8 +685,9 @@ type closeReply struct {
 // constant time; a body other than application/json, a Host that is not a
 // loopback IP literal and any Origin header are refused before it is
 // read, so a web page cannot fire it (cross-site request forgery). The
-// close runs with the request's context bounded by closeTimeout, so a
-// hung peer cannot hold the host's steps.
+// request only puts the close on file and tells the neighbor: it pays
+// nothing and asks no wallet, so closeTimeout bounds no more than its wait
+// for a step to end.
 func closeHandler(h *station.Host, token string, say func(string, ...any)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodPost {
