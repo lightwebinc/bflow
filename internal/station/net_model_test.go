@@ -110,6 +110,8 @@ package station
 //     one station record that period final (paying the change carried below
 //     the minimum) while the other recorded it as an ordinary period, and
 //     their documents differ (seed 11918).
+//   - In a quarter of the seeds the broadcaster takes a transaction and
+//     answers an error, or nothing (tookBut).
 //   - A restarted station is held to the gate invariants once it has
 //     stepped (the final period) and read a header tip (the deadlines):
 //     until then its gate is the one on file, as it was when it last
@@ -317,7 +319,21 @@ func (v *mView) Submit(_ context.Context, raw []byte) (chainhash.Hash, error) {
 	case v.m.parks(id):
 		return id, nil
 	}
-	return v.m.truth.SubmitRaw(raw)
+	got, err := v.m.truth.SubmitRaw(raw)
+	if err == nil && v.m.seed%4 == 2 && v.m.w.IntN(4) == 0 {
+		v.m.tracef("%s's broadcaster takes %s and answers an error", v.p.name, short(s))
+		return got, tookBut[v.m.w.IntN(len(tookBut))]
+	}
+	return got, err
+}
+
+// tookBut is what a broadcaster answers for a transaction it took: an ARC
+// answers 409 for any error behind it, and an answer may be lost.
+var tookBut = []error{
+	errors.New("realchain: submit x: publish: arcade answered 409: Transaction could not be processed"),
+	errors.New("realchain: submit x: publish: arcade answered 400: bad request"),
+	errors.New("realchain: submit x: publish: arcade answered 500: internal"),
+	ErrNotAnswered,
 }
 
 func (v *mView) AtomicBEEF(_ context.Context, txid chainhash.Hash) ([]byte, error) {
@@ -641,6 +657,7 @@ type model struct {
 	// passed on to nobody yet; parkAll ends it (the drain). z draws these
 	// and the seeds' other late additions.
 	z      *rand.Rand
+	w      *rand.Rand // the answers of a broadcaster that took a transaction
 	parkP  float64
 	parked map[[2]uint64]*mPark
 	// fault stretches: remaining steps per proc
@@ -1092,7 +1109,7 @@ func (m *model) checkAckOnFile(p *mProc, body []byte) error {
 func runModel(t *testing.T, seed uint64, verbose bool) (err error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	m := &model{t: t, seed: seed, asks: map[*mProc]time.Time{}, parked: map[[2]uint64]*mPark{}, z: rand.New(rand.NewPCG(seed, 0x6c617465)), x: rand.New(rand.NewPCG(seed, 0x6f7574)), walletDown: map[*mProc]int{}, r: rand.New(rand.NewPCG(seed, 0x6e6574)), ctx: ctx, verbose: verbose,
+	m := &model{t: t, seed: seed, asks: map[*mProc]time.Time{}, parked: map[[2]uint64]*mPark{}, z: rand.New(rand.NewPCG(seed, 0x6c617465)), w: rand.New(rand.NewPCG(seed, 0x746f6f6b)), x: rand.New(rand.NewPCG(seed, 0x6f7574)), walletDown: map[*mProc]int{}, r: rand.New(rand.NewPCG(seed, 0x6e6574)), ctx: ctx, verbose: verbose,
 		txs: map[chainhash.Hash]mTx{}, ever: map[chainhash.Hash]bool{}, proofs: map[[2]uint64][]mProof{}, stretch: map[*mProc]int{},
 		endTip: map[*mProc]map[uint64]uint32{}, lastSt: map[*mProc]map[uint64]string{}, shortTip: map[*mProc]uint32{}}
 	dir, derr := os.MkdirTemp(modelTmp(), "bflow-model-")
