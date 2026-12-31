@@ -627,7 +627,8 @@ real chain. It runs:
   {"name":"c","key":"<33-byte hex>","relation":"customer","standing":false}]}
 ```
 
-- `step` is how often the daemon steps its channels (default `1s`).
+- `step` is how often the daemon steps its channels (default `1s`, at most
+  `30s` on a real chain).
 - `relation` is `customer`, `provider` or `peer`. A customer without
   `standing` prepays. Every other neighbor net-settles and names `pays`,
   the payer half.
@@ -678,20 +679,24 @@ forms and the rules of the flag of the same name.
 - Without `chain`, `header_source` is required. A config that names both is
   refused.
 - Use a longer `step` than on the local test chain, such as `10s`. Every
-  period not yet mined costs a few HTTP requests per step.
+  period not yet mined costs a few HTTP requests per step. A `step` above
+  `30s` is refused at start: the header tip, the payments and the gates are
+  looked at once a step.
 - A service that does not answer never holds up the station. Steps, gates,
   meters and redials go on for every neighbor. A step waits at most 250 ms
   for each of the broadcaster, the chain view and the header source, and as
   long for each channel's wallet that it asks for a payment. The call goes
   on by itself (30 s at most, 2 minutes for the wallet), and a later step
   takes its answer. Until then, the last answer to the same question may be
-  used, if it is less than 1 minute old. A payment that waits for a service
+  used, if it is less than 1 minute old or came since the step before began.
+  A payment that waits for a service
   waits alone.
 - A header source that cannot be read changes no gate at once. What is
-  counted in blocks (overdue payments, stale periods) stands still, so each
-  gate stays as it is. Under version 5, once the tip has not moved for the
-  contract's `header_stale_sec`, the gate treats its inputs as stale and
-  throttles. Versions 3 and 4 have no such limit.
+  counted in blocks (overdue payments, stale periods) stands still, and each
+  gate stays as it is for `stale_windows` credit windows. After that it
+  throttles, until a tip is read again. Under version 5 a gate also
+  throttles when the tip is read and has not moved for the contract's
+  `header_stale_sec`. Versions 3 and 4 have no such limit.
 - One payment at a time is asked of each channel's wallet, so a user who
   takes his time holds up only that channel's later payments. A payment the
   wallet makes after the need for it is gone is kept in the state file
@@ -975,7 +980,9 @@ owed credit return the channel's tokens do not cover (payee). Use `json+http://1
 a desktop wallet's JSON interface, or `http://127.0.0.1:<port>` for the
 wallet wire. The host must be a loopback IP literal. A wallet on another
 machine (`auth+https://...`) is refused at start. The wallet may ask its
-user to approve each payment.
+user to approve each payment. At start it is asked which network it is on
+(`getNetwork`) and must say `mainnet`, or `testnet` with `-regtest`. A
+wallet that does not answer within 15 seconds is refused: start it first.
 
 **`-wallet-budget`** has no default.
 
@@ -1016,7 +1023,10 @@ Refused at start, exit `2`:
 - a header source of a network with no work floor (`woc:test`) without
   `-regtest`;
 - `-regtest` with a header source whose tip header carries mainnet's work;
-- a wallet that is not on this host;
+- a wallet that is not on this host, is on another network, or does not say
+  which network it is on;
+- a `step` above `30s` (station);
+- `-wallet-clear-hold` with a config on the local test chain (station);
 - a `-wallet-budget` below one leg's need.
 
 ### What is trusted
@@ -1056,6 +1066,9 @@ that starts with `WARNING: regtest is set`. Check the chain yourself.
   Nothing was spent, so the amount goes back to the budget. The payer waits
   30 seconds before asking again, doubling after each further denial in a
   row, up to 10 minutes. A payment resets the wait.
+- **A wallet that is down.** When no connection to it can be made, nothing
+  was asked: the amount goes back to the budget, no hold is set, and the
+  wallet is asked again at the next step.
 - **Other wallet failures** may mean the wallet paid: a broken connection,
   any other error (other texts with "denied" included), a payment it could
   not finish sending, the 2-minute wait ending, or an answer that is not
@@ -1438,9 +1451,14 @@ tests.
   `settle_blocks` × (1 + `stale_windows`) + 6 blocks since the final
   period's end (or since the period was recorded or left mined, if later).
   It counts at most one block per step. A tip that does not move gives
-  nothing up. A payment the station had no chance to try, or whose wallet
-  or broadcaster has not answered yet, is not given up; a wallet that
-  denies, holds or is over its budget does count.
+  nothing up. A block counts only when the wallet answered without giving
+  a coin (denied, on hold, over its budget) or the network definitely
+  refused the transaction. The count starts again when the payment had no
+  turn, when the wallet is down or has not answered, and when the
+  broadcaster gives no verdict (down, a timeout, an error such as 429 or
+  503). So nothing is given up to a dead broadcaster: the payments stay on
+  file and are sent once it is back
+  ([protocol.md](protocol.md#net-settle-sovereign-links)).
 - **Close notices** are sent until the end of the final period, plus the
   stale hold and one credit window. If the close names a period earlier
   than the contract's last, the count starts from the later of that end and

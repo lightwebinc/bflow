@@ -281,6 +281,8 @@ Rules of this path:
   back only when the wallet says its user denied the payment or it lacks
   funds. After a denial the payer asks again after 30 seconds, then doubles
   the wait up to 10 minutes.
+- **A wallet that is down was asked nothing.** When no connection can be
+  made, the amount comes back and no hold is set. The payer asks again.
 - **Uncertain payments hold.** After any other failure the wallet may have
   paid: a broken connection, another error, an unfinished send, a wrong
   answer, or a timeout. The payer then holds, asks for nothing more, and
