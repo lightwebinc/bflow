@@ -1,14 +1,21 @@
 // Command bflow-station runs a station with many channels (station.Host):
 // one payee lane for every channel its neighbors pay it on, its own payer
 // half for each net-settle neighbor, and the net settlement step of every
-// net-settle link each period. Lab chain only.
+// net-settle link each period.
 //
-// The host config file (JSON) names the station's key, the lab chain, the
-// lane address, the state directory and the neighbors; a net-settle
+// The host config file (JSON) names the station's key, the chain, the lane
+// address, the state directory and the neighbors; a net-settle
 // neighbor names the payer half: its contract (proposed when there is no
 // state file yet), its state file and the neighbor's lane address. A
 // neighbor's meter, when named, feeds every channel with that neighbor; the
 // funded-state feed of the channels it is paid on is served on http.
+//
+// The chain is a local test chain (chain), or a real one (header_source):
+// then the station submits through a broadcaster with an answer (settle),
+// reads transactions and proofs from a chain view (chain_view), checks
+// every proof against the header source, and pays each net-settle neighbor
+// from a BRC-100 wallet on this host (wallet, wallet_budget). The settings
+// are the flags of bflow-payer and bflow-payee under the same names.
 package main
 
 import (
@@ -29,6 +36,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -39,15 +47,27 @@ import (
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/realchain"
 	"github.com/lightwebinc/bflow/internal/station"
 )
 
 // Config is the host config file.
 type Config struct {
-	LabKey    string   `json:"lab_key"`  // tests only: a deterministic lab identity by label
-	KeyFile   string   `json:"key_file"` // or a 32-byte private key as hex
-	Chain     string   `json:"chain"`    // lab chain API and faucet (loopback)
-	Listen    string   `json:"listen"`   // the station's payment lane
+	LabKey  string `json:"lab_key"`  // tests only: a deterministic lab identity by label
+	KeyFile string `json:"key_file"` // or a 32-byte private key as hex
+	Chain   string `json:"chain"`    // local test chain API and faucet (loopback)
+	Listen  string `json:"listen"`   // the station's payment lane
+	// HeaderSource and the settings after it run the station on a real
+	// chain instead of Chain (internal/realchain.Flags, under the flags'
+	// names). WalletBudget is the most satoshis each channel may take from
+	// the wallet, counted in the channel's state file.
+	HeaderSource string `json:"header_source"`
+	Regtest      bool   `json:"regtest"`
+	Settle       string `json:"settle"`
+	ChainView    string `json:"chain_view"`
+	Wallet       string `json:"wallet"`
+	WalletBudget uint64 `json:"wallet_budget"`
+
 	StateDir  string   `json:"state_dir"`
 	Step      string   `json:"step"` // step interval (default 1s)
 	Session   string   `json:"session"`
@@ -108,6 +128,12 @@ type Pays struct {
 	Addr     string `json:"addr"` // the neighbor's payment lane
 }
 
+// holds reports whether the neighbor's payer half has the wallet hold at
+// keyID in its state file.
+func (n Neighbor) holds(keyID string) bool {
+	return keyID != "" && n.Pays != nil && station.HoldsWalletHold(n.Pays.State, keyID)
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -116,8 +142,9 @@ func main() {
 	}
 	fs := flag.NewFlagSet("bflow-station", flag.ExitOnError)
 	path := fs.String("config", "", "host config file (JSON)")
+	clearHold := fs.String("wallet-clear-hold", "", "for one start, on a real chain: the key id of a wallet hold to drop, as the wallet_held log line names it, from the one channel whose state file holds it. The hold was left by a payment the wallet may have made and this station does not hold; look into that payment first. Refused when no state file holds it. What was asked so far stays counted against the budget")
 	_ = fs.Parse(os.Args[1:])
-	os.Exit(run(ctx, *path, os.Stderr))
+	os.Exit(run(ctx, *path, *clearHold, os.Stderr))
 }
 
 // half is an attached payer half and its lane.
@@ -128,11 +155,53 @@ type half struct {
 	link *station.Link
 }
 
-func run(ctx context.Context, path string, log io.Writer) int {
+// chainOf is the station's chain and the wallet each channel gets, one a
+// channel (nil for none): on a real chain each keeps its own record of
+// what it was asked, in that channel's state file.
+func chainOf(ctx context.Context, cfg *Config, real *realchain.Flags, d keys.Deriver, say func(string, ...any)) (chain station.Chain, wallet func() station.Wallet, err error) {
+	if !real.Real() {
+		client, err := labchain.NewClient(cfg.Chain)
+		if err != nil {
+			return nil, nil, err
+		}
+		faucet, err := station.NewFaucetClient(cfg.Chain)
+		if err != nil {
+			return nil, nil, err
+		}
+		return client, func() station.Wallet { return &station.LabWallet{D: d, F: faucet} }, nil
+	}
+	real.Note = say
+	rc, err := realchain.Open(ctx, real.Config)
+	if err != nil || real.WalletURL == "" {
+		return rc, nil, err
+	}
+	if _, err := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, say); err != nil {
+		return nil, nil, err
+	}
+	return rc, func() station.Wallet {
+		w, _ := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, say) // checked above
+		return w
+	}, nil
+}
+
+func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 	say := func(format string, a ...any) { _, _ = fmt.Fprintf(log, "bflow-station: "+format+"\n", a...) }
 	cfg, err := load(path)
 	if err != nil {
 		say("%v", err)
+		return 2
+	}
+	real := realchain.Flags{
+		Config:    realchain.Config{HeaderSource: cfg.HeaderSource, Regtest: cfg.Regtest, Settle: cfg.Settle, View: cfg.ChainView},
+		WalletURL: cfg.Wallet, WalletBudget: cfg.WalletBudget, WalletClearHold: clearHold,
+	}
+	pays := slices.ContainsFunc(cfg.Neighbors, func(n Neighbor) bool { return n.Pays != nil })
+	if err := real.CheckConfig(true, pays, cfg.LabKey, cfg.Chain, cfg.LabMine); err != nil {
+		say("config: %v", err)
+		return 2
+	}
+	if clearHold != "" && cfg.Wallet == "" {
+		say("-wallet-clear-hold names a hold of the config's wallet, and it names none")
 		return 2
 	}
 	sigbackend.InstallBest()
@@ -169,12 +238,7 @@ func run(ctx context.Context, path string, log io.Writer) int {
 		say("%v", err)
 		return 2
 	}
-	client, err := labchain.NewClient(cfg.Chain)
-	if err != nil {
-		say("%v", err)
-		return 2
-	}
-	faucet, err := station.NewFaucetClient(cfg.Chain)
+	chain, wallet, err := chainOf(ctx, cfg, &real, d, say)
 	if err != nil {
 		say("%v", err)
 		return 2
@@ -202,9 +266,17 @@ func run(ctx context.Context, path string, log io.Writer) int {
 		say("reorg_margin %d: want 6 to 1000", m)
 		return 2
 	}
-	base := station.Config{Deriver: d, Schedules: sch, Chain: client, Session: cfg.Session, Terms: terms,
+	base := station.Config{Deriver: d, Schedules: sch, Chain: chain, Session: cfg.Session, Terms: terms,
 		Policy: pol, Log: logEv}
 	hc := station.HostConfig{StateDir: payeeDir, Payee: base}
+	if real.Real() {
+		hc.Payee.NewWallet = wallet // owed credit returns, as bflow-payee
+		// The hold to clear is one channel's: a payer half's, or else one
+		// the payee server must find (it refuses a hold no channel has).
+		if !slices.ContainsFunc(cfg.Neighbors, func(n Neighbor) bool { return n.holds(clearHold) }) {
+			hc.Payee.ClearWalletHold = clearHold
+		}
+	}
 	board := enforce.NewBoard(cfg.Throttle, time.Now)
 	// No feed until every channel is restored: a feed served before would
 	// read restored channels as unfunded.
@@ -242,7 +314,10 @@ func run(ctx context.Context, path string, log io.Writer) int {
 		}
 		pc := base
 		pc.Role, pc.NetSettle = contract.RolePayer, true
-		pc.Wallet = &station.LabWallet{D: d, F: faucet}
+		pc.Wallet = wallet()
+		if n.holds(clearHold) {
+			pc.ClearWalletHold = clearHold
+		}
 		pc.StatePath = n.Pays.State
 		// The payer half's state file is this process's alone while it
 		// runs (as for bflow-payer and bflow-claim): two processes on one
@@ -453,8 +528,8 @@ func load(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	switch {
-	case cfg.Chain == "":
-		return nil, errors.New("config: chain (a local test chain) is required")
+	case cfg.Chain == "" && cfg.HeaderSource == "":
+		return nil, errors.New("config: chain (a local test chain) or header_source (a real chain) is required")
 	case cfg.Listen == "":
 		return nil, errors.New("config: listen is required")
 	case cfg.StateDir == "":
@@ -549,7 +624,7 @@ type closeReply struct {
 // period and settles the net position through it; the link closes once
 // that period is recorded and paid, in the daemon's later steps. 404 for
 // an unknown neighbor, 409 for one that cannot close (a prepay neighbor,
-// a link not paired yet, a link already closed).
+// a payer half the neighbor has not accepted yet, a link already closed).
 //
 // Only the operator may close: the request must carry the token in the
 // 0600 file next to the config (<config>.token) as a bearer, compared in

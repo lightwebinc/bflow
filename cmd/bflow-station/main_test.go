@@ -111,7 +111,7 @@ func start(t *testing.T, path string) *daemon {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &daemon{t: t, done: make(chan int, 1), cancel: cancel}
-	go func() { d.done <- run(ctx, path, &d.log) }()
+	go func() { d.done <- run(ctx, path, "", &d.log) }()
 	return d
 }
 
@@ -181,7 +181,7 @@ func TestStationLocksPayerHalf(t *testing.T) {
 	other := r.cfg
 	other.StateDir = filepath.Join(r.dir, "state2")
 	var log syncBuf
-	if code := run(context.Background(), r.write("host2.json", other), &log); code != 2 || !strings.Contains(log.String(), "in use") {
+	if code := run(context.Background(), r.write("host2.json", other), "", &log); code != 2 || !strings.Contains(log.String(), "in use") {
 		t.Fatalf("second daemon: exit %d: %s", code, log.String())
 	}
 	if _, err := station.LockState(r.stPath); !errors.Is(err, station.ErrLocked) {
@@ -210,7 +210,7 @@ func TestStationPaysStateRefusals(t *testing.T) {
 	pays.State = filepath.Join(in.StateDir, "payee", "x-p.json")
 	in.Neighbors[0].Pays = &pays
 	var log syncBuf
-	if code := run(context.Background(), r.write("in.json", in), &log); code != 2 || !strings.Contains(log.String(), "inside") {
+	if code := run(context.Background(), r.write("in.json", in), "", &log); code != 2 || !strings.Contains(log.String(), "inside") {
 		t.Fatalf("inside payee: exit %d: %s", code, log.String())
 	}
 	loop := filepath.Join(r.dir, "loop.json")
@@ -223,7 +223,7 @@ func TestStationPaysStateRefusals(t *testing.T) {
 	p2.State = loop
 	bad.Neighbors[0].Pays = &p2
 	log = syncBuf{}
-	if code := run(context.Background(), r.write("loop-host.json", bad), &log); code != 1 || strings.Contains(log.String(), "proposing") {
+	if code := run(context.Background(), r.write("loop-host.json", bad), "", &log); code != 1 || strings.Contains(log.String(), "proposing") {
 		t.Fatalf("stat error: exit %d: %s", code, log.String())
 	}
 }
@@ -274,7 +274,7 @@ func TestStationChangeGuards(t *testing.T) {
 	change.Neighbors[0].Pays = &pays
 	editState(t, r.stPath, true, true)
 	var log syncBuf
-	if code := run(context.Background(), r.write("change.json", change), &log); code != 2 || !strings.Contains(log.String(), "wait until that channel settles") || strings.Contains(log.String(), "proposing") {
+	if code := run(context.Background(), r.write("change.json", change), "", &log); code != 2 || !strings.Contains(log.String(), "wait until that channel settles") || strings.Contains(log.String(), "proposing") {
 		t.Fatalf("old channel not final: exit %d: %s", code, log.String())
 	}
 	if _, err := os.Stat(pays.State); !errors.Is(err, os.ErrNotExist) {
@@ -319,7 +319,7 @@ func TestStationInsideSymlink(t *testing.T) {
 	pays.State = filepath.Join(link, "x-p.json")
 	cfg.Neighbors[0].Pays = &pays
 	var log syncBuf
-	if code := run(context.Background(), r.write("alias.json", cfg), &log); code != 2 || !strings.Contains(log.String(), "inside") {
+	if code := run(context.Background(), r.write("alias.json", cfg), "", &log); code != 2 || !strings.Contains(log.String(), "inside") {
 		t.Fatalf("exit %d: %s", code, log.String())
 	}
 }
@@ -366,7 +366,7 @@ func TestStationConfigRefused(t *testing.T) {
 	_ = os.WriteFile(unknown, []byte(`{"chian":"x"}`), 0o600)
 	for _, p := range []string{"", filepath.Join(dir, "none.json"), bad, unknown} {
 		var log syncBuf
-		if code := run(context.Background(), p, &log); code != 2 {
+		if code := run(context.Background(), p, "", &log); code != 2 {
 			t.Fatalf("%q: exit %d", p, code)
 		}
 	}
@@ -386,7 +386,7 @@ func TestStationOldPayerOpen(t *testing.T) {
 	change.Neighbors[0].Pays = &pays
 	editState(t, r.stPath, false, false)
 	var log syncBuf
-	if code := run(context.Background(), r.write("change.json", change), &log); code != 2 || !strings.Contains(log.String(), "is not closed") {
+	if code := run(context.Background(), r.write("change.json", change), "", &log); code != 2 || !strings.Contains(log.String(), "is not closed") {
 		t.Fatalf("old channel open: exit %d: %s", code, log.String())
 	}
 }
@@ -489,7 +489,7 @@ func TestStationFeedAndMeter(t *testing.T) {
 	bad.Neighbors = append([]Neighbor(nil), cfg.Neighbors...)
 	bad.Neighbors[0].Meter = "carrier-pigeon:x"
 	var log syncBuf
-	if code := run(context.Background(), r.write("bad.json", bad), &log); code != 2 || !strings.Contains(log.String(), "unknown meter") {
+	if code := run(context.Background(), r.write("bad.json", bad), "", &log); code != 2 || !strings.Contains(log.String(), "unknown meter") {
 		t.Fatalf("unknown meter: exit %d: %s", code, log.String())
 	}
 
@@ -761,7 +761,7 @@ func TestStationCloseCommand(t *testing.T) {
 		t.Fatalf("loose token: exit %d %q", code, errb.String())
 	}
 	var log syncBuf
-	if code := run(ctx, path, &log); code != 2 || !strings.Contains(log.String(), "0600") {
+	if code := run(ctx, path, "", &log); code != 2 || !strings.Contains(log.String(), "0600") {
 		t.Fatalf("loose token at start: exit %d %s", code, log.String())
 	}
 }

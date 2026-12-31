@@ -221,28 +221,49 @@ func (f *Flags) Real() bool { return f.HeaderSource != "" }
 func (f *Flags) Check(fs *flag.FlagSet, submits, pays bool, labKey string) error {
 	set := map[string]bool{}
 	fs.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
+	if fl := fs.Lookup("lab-mine"); fl == nil || fl.Value.String() != "true" {
+		delete(set, "lab-mine")
+	}
+	return f.check(set, submits, pays, labKey, func(name string) string { return "-" + name })
+}
+
+// CheckConfig is Check for a daemon that takes the same settings in a config
+// file, each named as its flag with underscores (header_source): chain is
+// the file's test chain, labMine its lab_mine.
+func (f *Flags) CheckConfig(submits, pays bool, labKey, chain string, labMine bool) error {
+	set := map[string]bool{
+		"regtest": f.Regtest, "settle": f.Settle != "", "chain-view": f.View != "",
+		"wallet": f.WalletURL != "", "wallet-budget": f.WalletBudget != 0, "wallet-clear-hold": f.WalletClearHold != "",
+		"chain": chain != "", "lab-mine": labMine,
+	}
+	return f.check(set, submits, pays, labKey, func(name string) string { return strings.ReplaceAll(name, "-", "_") })
+}
+
+// check is Check over the names of the flags set; say spells a flag's name
+// as the operator gave it.
+func (f *Flags) check(set map[string]bool, submits, pays bool, labKey string, say func(string) string) error {
 	if !f.Real() {
 		for _, name := range []string{"regtest", "settle", "chain-view", "wallet", "wallet-budget", "wallet-clear-hold"} {
 			if set[name] {
-				return fmt.Errorf("-%s needs -header-source", name)
+				return fmt.Errorf("%s needs %s", say(name), say("header-source"))
 			}
 		}
 		return nil
 	}
 	if set["chain"] {
-		return errors.New("-chain is a local test chain; give it or -header-source, not both")
+		return fmt.Errorf("%s is a local test chain; give it or %s, not both", say("chain"), say("header-source"))
 	}
-	if fl := fs.Lookup("lab-mine"); fl != nil && set["lab-mine"] && fl.Value.String() == "true" {
-		return errors.New("-lab-mine is for a local test chain; a real chain is not mined on demand")
+	if set["lab-mine"] {
+		return fmt.Errorf("%s is for a local test chain; a real chain is not mined on demand", say("lab-mine"))
 	}
 	if labKey != "" && !f.Regtest {
-		return errors.New("-lab-key is a key anyone can derive; on a real chain it is allowed only with -regtest")
+		return fmt.Errorf("%s is a key anyone can derive; on a real chain it is allowed only with %s", say("lab-key"), say("regtest"))
 	}
 	if submits && (f.Settle == "" || f.View == "") {
-		return errors.New("-header-source needs -settle and -chain-view")
+		return fmt.Errorf("%s needs %s and %s", say("header-source"), say("settle"), say("chain-view"))
 	}
 	if pays && (f.WalletURL == "" || f.WalletBudget == 0) {
-		return errors.New("-header-source needs -wallet and -wallet-budget")
+		return fmt.Errorf("%s needs %s and %s", say("header-source"), say("wallet"), say("wallet-budget"))
 	}
 	return nil
 }
