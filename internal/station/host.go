@@ -572,6 +572,9 @@ func ledgerFinal(s *Station) bool {
 func (h *Host) Step(ctx context.Context) error {
 	h.stepMu.Lock()
 	defer h.stepMu.Unlock()
+	if p, ok := h.sv.cfg.Chain.(Passer); ok {
+		p.Pass()
+	}
 	h.StepChannels(ctx)
 	var errs []error
 	for _, name := range h.names() {

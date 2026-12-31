@@ -60,7 +60,7 @@ var (
 	ErrWalletAsked = fmt.Errorf("realchain: the wallet was asked: %w", station.ErrNotAnswered)
 	// ErrWalletDown is a wallet that could not be reached: nothing was
 	// asked of it. Ask again.
-	ErrWalletDown = fmt.Errorf("realchain: the wallet cannot be reached: %w", station.ErrNotAnswered)
+	ErrWalletDown = fmt.Errorf("realchain: the wallet cannot be reached: %w", station.ErrNotReached)
 	// ErrPayment is a payment that is not what was asked for.
 	ErrPayment = errors.New("realchain: the wallet's payment is not the one asked for")
 )

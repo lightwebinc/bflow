@@ -33,7 +33,9 @@ import (
 // at most answerKeep old. A service that answers in time is never answered
 // for. A tip read this way can be answerKeep behind, no more: past it the
 // call fails, and the gate follows its rule for a header source that cannot
-// be read.
+// be read. When the station's steps are further apart than that, an answer
+// is kept through the step after the one it came in (Pass), so that the
+// caller who asked for it always has a chance to take it.
 type Paced struct {
 	c    *Chain
 	life context.Context // the daemon's: no caller's context ends a call
@@ -41,6 +43,7 @@ type Paced struct {
 	mu   sync.Mutex
 	svcs [services]service
 	asks map[string]*ask
+	pass uint64 // the station's steps so far (Pass)
 }
 
 // Bounds of a Paced chain.
@@ -52,7 +55,8 @@ const (
 	waitEvery = 2 * time.Second
 	// callTimeout ends a call (a Chain bounds most of its own sooner).
 	callTimeout = 30 * time.Second
-	// answerKeep is how old an answer may be when it is used.
+	// answerKeep is how old an answer may be when it is used, unless it
+	// came since the step before this one began.
 	answerKeep = time.Minute
 	// maxCalls is the most calls out to one service at a time.
 	maxCalls = 64
@@ -94,6 +98,7 @@ func (s *service) waitLocked() time.Duration {
 type ask struct {
 	out chan struct{} // closed when the call out has ended; nil for none
 	at  time.Time     // when the last answer came; zero for none
+	in  uint64        // the step it came in
 	new bool          // no caller has had it
 	val any
 	err error
@@ -102,6 +107,19 @@ type ask struct {
 // Pace is c for a station that must not wait; its calls end with life.
 func Pace(life context.Context, c *Chain) *Paced {
 	return &Paced{c: c, life: life, asks: map[string]*ask{}}
+}
+
+// Pass implements station.Passer: a step of the station begins.
+func (p *Paced) Pass() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pass++
+}
+
+// usableLocked reports whether a's last answer may be used: it is at most
+// answerKeep old, or it came since the step before this one began.
+func (p *Paced) usableLocked(a *ask) bool {
+	return !a.at.IsZero() && (time.Since(a.at) <= answerKeep || (a.in > 0 && a.in+1 >= p.pass))
 }
 
 // call asks service svc the question key names, by running f.
@@ -116,7 +134,7 @@ func (p *Paced) call(ctx context.Context, svc int, key string, f func(context.Co
 		p.dropLocked()
 		p.asks[key] = a
 	}
-	if a.new && time.Since(a.at) <= answerKeep {
+	if a.new && p.usableLocked(a) {
 		defer p.mu.Unlock()
 		a.new = false
 		return a.val, a.err
@@ -153,7 +171,7 @@ func (p *Paced) call(ctx context.Context, svc int, key string, f func(context.Co
 			s.slow = s.slow || waited >= callWait
 		}
 	}
-	if !a.at.IsZero() && time.Since(a.at) <= answerKeep {
+	if p.usableLocked(a) {
 		return a.val, a.err
 	}
 	return nil, fmt.Errorf("%w: %s", ErrNoAnswer, serviceName[svc])
@@ -175,7 +193,7 @@ func (p *Paced) run(svc int, a *ask, out chan struct{}, f func(context.Context) 
 	if time.Since(from) <= callWait {
 		s.slow = false
 	}
-	a.val, a.err, a.at, a.new, a.out = val, err, time.Now(), true, nil
+	a.val, a.err, a.at, a.in, a.new, a.out = val, err, time.Now(), p.pass, true, nil
 	close(out)
 }
 
@@ -186,7 +204,7 @@ func (p *Paced) dropLocked() {
 		return
 	}
 	for k, a := range p.asks {
-		if a.out == nil && time.Since(a.at) > answerKeep {
+		if a.out == nil && !p.usableLocked(a) {
 			delete(p.asks, k)
 		}
 	}
@@ -277,4 +295,5 @@ var (
 	_ station.HeaderTimer = (*Paced)(nil)
 	_ station.SpendView   = (*Paced)(nil)
 	_ station.Rememberer  = (*Paced)(nil)
+	_ station.Passer      = (*Paced)(nil)
 )

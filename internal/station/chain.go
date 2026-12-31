@@ -222,6 +222,17 @@ type RecordedWallet interface {
 // caller asks again. A period that waits for one is not given up (pay).
 var ErrNotAnswered = errors.New("station: no answer yet")
 
+// ErrNotReached is a wallet or a chain service that could not be asked at
+// all: as ErrNotAnswered, and nothing of the question is still out.
+var ErrNotReached = fmt.Errorf("station: not reached: %w", ErrNotAnswered)
+
+// Passer is an optional part of a Chain: one that answers from what it was
+// asked in an earlier step (realchain.Paced). A Host tells it when each of
+// its steps begins.
+type Passer interface {
+	Pass()
+}
+
 // LateWallet is a RecordedWallet that does not wait for its user: a payment
 // it was asked for may be answered after Inputs has returned. Collect takes
 // that answer, waiting at most wait for it, and puts it on record; it
