@@ -7,14 +7,12 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
-	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
@@ -419,7 +417,7 @@ func (s *Station) addCreditLocked(r CreditRec) {
 // carried as a base): returned in full, or used up (nothing above the
 // floor to return), or, for a re-anchor, carried in its output 1 to the
 // payer's next 2-of-2. Credit still owed on an earlier leg is reckoned
-// with it, unless a return of it is on its way.
+// with it, unless the chain took a return of it.
 func (s *Station) reckonOwedLocked(leg uint32) {
 	for _, r := range s.snap.Credits {
 		if r.Leg == leg && r.OwedSat > 0 {
@@ -428,7 +426,7 @@ func (s *Station) reckonOwedLocked(leg uint32) {
 	}
 	for i := range s.snap.Credits {
 		e := &s.snap.Credits[i]
-		if e.Leg >= leg || e.OwedSat == 0 || s.owedPendingLocked(e.Leg) {
+		if e.Leg >= leg || e.OwedSat == 0 || s.owedSentLocked(e.Leg) {
 			continue
 		}
 		s.logLocked("credit", "leg %d: the %d sat of credit owed back is reckoned with leg %d's settlement", e.Leg, e.OwedSat, leg)
@@ -453,24 +451,176 @@ func (s *Station) sendCreditLocked(ctx context.Context, p *pendingTx) bool {
 		return false
 	}
 	err = s.broadcastLocked(ctx, tx)
-	if err != nil && !chainHolds(err) && !strings.Contains(err.Error(), labchain.ErrKnown.Error()) {
-		if chainRefuses(err) {
-			return s.creditRefusedLocked(ctx, p, tx, err)
+	if err != nil && !chainHolds(err) {
+		held, gone := s.fateLocked(ctx, tx, err)
+		switch {
+		case len(gone) > 0:
+			return s.creditDeadLocked(ctx, p, gone, err)
+		case !held && !s.atDepthLocked(ctx, r.Txid):
+			if s.giveUpRefundLocked(ctx, p, err) {
+				return true
+			}
+			s.logOnceLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq), "error", "credit refund of leg %d seq %d (%d sat) not taken by the chain, kept and sent again: %v", p.Leg, p.Seq, r.RefundSat, err)
+			return false
 		}
-		s.logOnceLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq), "error", "credit refund of leg %d seq %d (%d sat) failed, kept for retry: %v", p.Leg, p.Seq, r.RefundSat, err)
-		return false
 	}
 	s.forgetLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq))
 	r.Sent = true
 	return true
 }
 
-// creditRefusedLocked answers the chain's definite refusal of p's credit
-// refund tx (an input spent elsewhere: an earlier token swept by hand, say),
-// so a refund never holds a settlement back for good. The refund is built
-// again without the earlier tokens the chain shows spent (all the earlier
-// tokens it spent, with no view of spends), every token left out so far
-// kept on the record (Tried) so no rebuild tries one again, at most
+// One credit is paid once. A transaction that pays a credit back (a credit
+// refund, an owed return) and that a broadcaster refused may still be with
+// the network: a broadcaster answers an error of its own for a transaction it
+// took. So another transaction for the same credit is built only when
+//
+//   - the chain view shows an input of the earlier one spent by a different
+//     transaction, mined to the contract's confirmation depth: the earlier
+//     one is dead (fateLocked); or
+//   - it spends an input of the earlier one, so that the chain takes only
+//     one of the two (openTokensLocked).
+//
+// No status, no text and no count of failed reads frees an input. Until then
+// the earlier one is kept and sent again at every step.
+
+// fateLocked is what the chain view shows of tx, which the broadcaster did
+// not take (why): held, an input is spent by tx itself, so the network has
+// it; gone, the transactions whose outputs it spends and a different
+// transaction, mined to depth, spent: tx never mines. Neither, when the view
+// does not say.
+func (s *Station) fateLocked(ctx context.Context, tx *transaction.Transaction, why error) (held bool, gone map[string]bool) {
+	sv, ok := s.cfg.Chain.(SpendView)
+	if !ok || errors.Is(why, ErrNotAnswered) {
+		return false, nil
+	}
+	for _, in := range tx.Inputs {
+		if in.SourceTXID == nil {
+			continue
+		}
+		by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *in.SourceTXID, Index: in.SourceTxOutIndex})
+		switch {
+		case err != nil || by == nil:
+		case *by.TxID() == *tx.TxID():
+			return true, nil
+		case s.atDepthLocked(ctx, by.TxID().String()):
+			if gone == nil {
+				gone = map[string]bool{}
+			}
+			gone[in.SourceTXID.String()] = true
+		}
+	}
+	return false, gone
+}
+
+// giveUpRefundLocked stops waiting for p's credit refund, which the chain
+// has not taken maxReturnWaitBlocks after it was first sent: the settlement
+// is announced without it, and the whole credit is owed. The refund may still
+// be mined: it stays on the credit's record (CreditRec.Open). A leg that a
+// next leg was opened on already is not given up: that leg's base counts on
+// the refund.
+func (s *Station) giveUpRefundLocked(ctx context.Context, p *pendingTx, why error) bool {
+	r := p.Refund
+	h, err := s.cfg.Chain.CurrentHeight(ctx)
+	if err != nil || h == 0 {
+		return false
+	}
+	if r.TriedHeight == 0 {
+		r.TriedHeight = h
+	}
+	if h < r.TriedHeight+maxReturnWaitBlocks || (!p.Close && s.snap.Legs[p.Leg+1] != nil) {
+		return false
+	}
+	rec := *r
+	rec.Open = &OpenRefund{Txid: r.Txid, Raw: r.Raw, RefundSat: r.RefundSat, ChangeSat: r.ChangeSat, Inputs: r.Inputs}
+	rec.Raw, rec.Txid, rec.RefundSat, rec.ChangeSat, rec.Inputs = "", "", 0, 0, nil
+	rec.OwedSat = rec.DueSat
+	rec.Why = fmt.Sprintf("the refund %s was not taken by the chain in %d blocks: %v", r.Txid, maxReturnWaitBlocks, why)
+	s.logLocked("credit", "leg %d: the credit refund %s was not taken by the chain in %d blocks (%v); the settlement is announced without it and %d sat is owed back", p.Leg, r.Txid, maxReturnWaitBlocks, why, rec.OwedSat)
+	s.forgetLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq))
+	s.rebaseCreditLocked(p, 0)
+	s.setRefundLocked(p, nil)
+	s.addCreditLocked(rec)
+	return true
+}
+
+// openRefundLocked reports whether a credit refund of leg was given up and
+// may still be mined, or was mined after all: the payer was told of none, so
+// the leg's end is not agreed and no next leg opens on it.
+func (s *Station) openRefundLocked(leg uint32) bool {
+	return slices.ContainsFunc(s.snap.Credits, func(r CreditRec) bool { return r.Leg == leg && r.Open != nil })
+}
+
+// progressOpenLocked follows the given up refund of the credit r. Mined to
+// depth after all, it returned the credit. Dead, it is dropped. Else it is
+// sent again while no owed return takes its place, and wait is true when the
+// network has it, or may: then no owed return is built.
+func (s *Station) progressOpenLocked(ctx context.Context, r *CreditRec) (wait bool) {
+	o := r.Open
+	if o == nil || o.Mined {
+		return false
+	}
+	raw, err := hex.DecodeString(o.Raw)
+	if err != nil {
+		return true
+	}
+	tx, err := transaction.NewTransactionFromBytes(raw)
+	if err != nil {
+		return true
+	}
+	if s.atDepthLocked(ctx, o.Txid) {
+		took := min(o.RefundSat, r.OwedSat)
+		r.OwedSat -= took
+		r.UnreturnedSat -= min(o.RefundSat-took, r.UnreturnedSat)
+		r.Txid, r.RefundSat, r.ChangeSat, r.Inputs, r.Sent = o.Txid, o.RefundSat, o.ChangeSat, o.Inputs, true
+		r.Why = joinWhy(r.Why, "mined after all")
+		o.Mined, o.Raw = true, ""
+		if r.Seq == settle.SeqClose {
+			r.Open = nil // no leg follows a close
+		}
+		s.logLocked("credit_returned", "leg %d: the credit refund %s, given up before, is mined: %d sat is with the payer's %q key (%d sat still owed)", r.Leg, r.Txid, r.RefundSat, keys.CreditRefundKeyID(s.ch, r.Leg), r.OwedSat)
+		_ = s.durableLocked()
+		return false
+	}
+	held, gone := s.fateLocked(ctx, tx, nil)
+	switch {
+	case held:
+		return true
+	case len(gone) > 0:
+		s.logLocked("credit", "leg %d: the credit refund %s, given up before, is dead: an input of it is spent", r.Leg, o.Txid)
+		r.Open = nil
+		_ = s.durableLocked()
+		return false
+	case r.OwedSat == 0 || s.owedPendingLocked(r.Leg):
+		return false
+	}
+	err = s.broadcastLocked(ctx, tx)
+	return chainHolds(err) || errors.Is(err, ErrNotAnswered)
+}
+
+// openTokensLocked is the tokens the given up refund of r spends, for an owed
+// return of the same credit: it spends at least one, so the chain takes only
+// one of the two. ok is false when none can be read now.
+func (s *Station) openTokensLocked(ctx context.Context, r *CreditRec) (out []settle.WalletInput, in uint64, ok bool) {
+	if r.Open == nil || r.Open.Mined {
+		return nil, 0, true
+	}
+	for _, e := range s.snap.Settlements {
+		if len(out) >= settle.MaxWalletInputs/2 || !slices.Contains(r.Open.Inputs, e.Txid) {
+			continue
+		}
+		if tx, _ := s.readOutputLocked(ctx, e.Txid, 0); tx != nil {
+			out = append(out, s.tokenIn(tx, e.Seq))
+			in += tx.Outputs[0].Satoshis
+		}
+	}
+	return out, in, len(out) > 0
+}
+
+// creditDeadLocked answers a credit refund that never mines: the chain shows
+// the tokens gone spent by another transaction mined to depth (an earlier
+// token swept by hand, say). So a refund never holds a settlement back for
+// good. The refund is built again without those tokens, every token left out
+// so far kept on the record (Tried) so no rebuild tries one again, at most
 // maxCreditRebuilds times and one per step (the next step sends it: no
 // recursion). The leg's net, what the payee keeps, is moved to match
 // (Rebase, journaled) before LEG_SETTLED names the refund: the payee core,
@@ -478,7 +628,7 @@ func (s *Station) sendCreditLocked(ctx context.Context, p *pendingTx) bool {
 // credit is recorded as owed back (OwedSat: the owed return sends it later,
 // unless a later leg carries it) and the net is the settlement's whole
 // cumulative (with nothing settled, the leg's base).
-func (s *Station) creditRefusedLocked(ctx context.Context, p *pendingTx, refused *transaction.Transaction, why error) bool {
+func (s *Station) creditDeadLocked(ctx context.Context, p *pendingTx, gone map[string]bool, why error) bool {
 	r := p.Refund
 	s.forgetLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq))
 	s.setRefundLocked(p, nil) // its tokens are free to choose again
@@ -493,13 +643,10 @@ func (s *Station) creditRefusedLocked(ctx context.Context, p *pendingTx, refused
 	for _, id := range r.Tried {
 		skip[id] = true
 	}
-	gone, ok := s.refusedTokensLocked(ctx, refused, own)
-	if !ok {
-		s.setRefundLocked(p, r)
-		s.logOnceLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq), "error", "credit refund of leg %d seq %d was refused (%v), and which of its tokens are spent cannot be read yet", p.Leg, p.Seq, why)
-		return false
-	}
 	for id := range gone {
+		if own != nil && id == own.Tx.TxID().String() {
+			continue
+		}
 		skip[id] = true
 	}
 	tried := make([]string, 0, len(skip))
@@ -579,49 +726,6 @@ func (s *Station) rebaseCreditLocked(p *pendingTx, refund uint64) {
 	s.journal(op{K: opRebase, Leg: p.Leg, Cum: net})
 }
 
-// refusedTokensLocked is the earlier settlement tokens (not own) the refused
-// refund spent that the chain shows spent elsewhere, or all of them when it
-// shows none (or has no view of spends): a refund built again leaves them
-// out, so each refusal leaves fewer to try. ok is false when it shows none
-// and which are gone is not known yet: the view has not answered for one, or
-// it failed for one, at most maxCreditWaitSteps times in a row (it may never
-// say: an output it does not know, one frozen).
-func (s *Station) refusedTokensLocked(ctx context.Context, refused *transaction.Transaction, own *settle.WalletInput) (tokens map[string]bool, ok bool) {
-	unread, failed := false, false
-	all, gone := map[string]bool{}, map[string]bool{}
-	sv, spends := s.cfg.Chain.(SpendView)
-	for _, in := range refused.Inputs {
-		if in.SourceTXID == nil || (own != nil && *in.SourceTXID == *own.Tx.TxID()) {
-			continue
-		}
-		id := in.SourceTXID.String()
-		all[id] = true
-		if spends {
-			by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *in.SourceTXID, Index: in.SourceTxOutIndex})
-			switch {
-			case errors.Is(err, ErrNotAnswered):
-				unread = true
-			case err != nil:
-				failed = true
-			case by != nil && *by.TxID() != *refused.TxID():
-				gone[id] = true
-			}
-		}
-	}
-	switch {
-	case len(gone) > 0:
-		return gone, true
-	case unread:
-		return nil, false
-	case !failed:
-		s.spendFails = 0
-	case s.spendFails < maxCreditWaitSteps:
-		s.spendFails++
-		return nil, false
-	}
-	return all, true
-}
-
 // closeCreditLocked is the credit the close returns: what the channel paid
 // in all (cum, the close's cumulative, out0 of it to the close token) above
 // the final settled floor, the close token excepted when the close is the
@@ -655,7 +759,7 @@ func (s *Station) closeCreditLocked(ctx context.Context, leg uint32, floor, cum,
 // the token of the settlement txid.
 func (s *Station) creditSpentLocked(txid string) bool {
 	for _, r := range s.snap.Credits {
-		if r.Txid != "" && slices.Contains(r.Inputs, txid) {
+		if (r.Txid != "" && slices.Contains(r.Inputs, txid)) || (r.Open != nil && slices.Contains(r.Open.Inputs, txid)) {
 			return true
 		}
 	}

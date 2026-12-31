@@ -479,9 +479,6 @@ type Station struct {
 	// sendTap, when set, takes each message instead of the lane (tests: a
 	// model lane); true means it was taken.
 	sendTap func(typ string, body []byte) bool
-	// spendFails: how often in a row the chain view failed to say which
-	// inputs of a refused credit refund or return are spent.
-	spendFails int
 	// tipRead: this process has read a header tip.
 	tipRead bool
 	// netBackoff (net-settle payer half): each period's NET_SETTLEMENT

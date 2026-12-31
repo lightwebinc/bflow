@@ -614,14 +614,15 @@ type CreditRec struct {
 	// DustSat: payee, credit owed below dust (channel.DustSat), not worth an
 	// output of its own: recorded, not returned (the dust rule).
 	DustSat uint64 `json:"dust_sat,omitempty"`
-	// Tried and Rebuilds: payee, the settlements whose tokens refused
-	// refunds spent, left out of the next build, and how many times the
-	// refund was built again (at most maxCreditRebuilds).
+	// Tried and Rebuilds: payee, the settlements whose tokens dead refunds
+	// spent and the chain shows spent elsewhere, left out of the next build,
+	// and how many times the refund was built again (at most
+	// maxCreditRebuilds).
 	Tried    []string `json:"tried,omitempty"`
 	Rebuilds int      `json:"rebuilds,omitempty"`
-	// OwedTried and OwedRebuilds: payee, the inputs refused owed returns of
-	// this credit spent that the chain shows spent elsewhere (or all of
-	// them), left out of the next return, and how many were refused.
+	// OwedTried and OwedRebuilds: payee, the inputs of dead owed returns of
+	// this credit that the chain shows spent elsewhere, left out of the next
+	// return, and how many were dead.
 	OwedTried    []string `json:"owed_tried,omitempty"`
 	OwedRebuilds int      `json:"owed_rebuilds,omitempty"`
 	// OwedN: payee, the owed returns of this leg numbered so far (each its
@@ -632,7 +633,23 @@ type CreditRec struct {
 	OwedN     uint32   `json:"owed_n,omitempty"`
 	OwedCoin  *openRec `json:"owed_coin,omitempty"`
 	OwedCoins int      `json:"owed_coins,omitempty"`
-	At        string   `json:"at"`
+	// TriedHeight: payee, the tip when the refund was first not taken by the
+	// chain. Open: a refund given up maxReturnWaitBlocks later
+	// (giveUpRefundLocked).
+	TriedHeight uint32      `json:"tried_height,omitempty"`
+	Open        *OpenRefund `json:"open_refund,omitempty"`
+	At          string      `json:"at"`
+}
+
+// OpenRefund is a credit refund LEG_SETTLED does not name, that may still be
+// mined. Mined: it was.
+type OpenRefund struct {
+	Txid      string   `json:"txid"`
+	Raw       string   `json:"raw,omitempty"`
+	RefundSat uint64   `json:"refund_sat"`
+	ChangeSat uint64   `json:"change_sat,omitempty"`
+	Inputs    []string `json:"inputs,omitempty"`
+	Mined     bool     `json:"mined,omitempty"`
 }
 
 // same reports whether q and p are one entry: the same settlement, or the

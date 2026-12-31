@@ -35,8 +35,8 @@ import (
 //     what is short; the payee pays the fee;
 //   - it is put on file, then broadcast every step until the chain has it
 //     to the contract's confirmation depth (an evicted return goes back in;
-//     one the chain refuses is dropped and built again without the inputs
-//     the chain shows spent elsewhere);
+//     one that can never mine, an input spent elsewhere and that mined to
+//     depth, is dropped and built again without those inputs: fateLocked);
 //   - not mined owedBumpBlocks after it went to the chain, it is bumped
 //     once: a child spends its change at a higher fee rate (OwedBump);
 //   - only once mined to depth is the leg's net (what the payee kept, the
@@ -76,7 +76,7 @@ func (s *Station) stepOwedLocked(ctx context.Context) {
 	}
 	for i := range s.snap.Credits {
 		r := &s.snap.Credits[i]
-		if r.OwedSat == 0 || s.owedPendingLocked(r.Leg) || s.carriedLocked(r.Leg, h) {
+		if s.progressOpenLocked(ctx, r) || r.OwedSat == 0 || s.owedPendingLocked(r.Leg) || s.carriedLocked(r.Leg, h) {
 			continue // nothing owed, on its way, or carried by a later leg
 		}
 		s.returnOwedLocked(ctx, i, h)
@@ -104,6 +104,12 @@ func (s *Station) owedPendingLocked(leg uint32) bool {
 		}
 	}
 	return false
+}
+
+// owedSentLocked reports whether an owed return of leg was taken by the chain
+// and is not yet announced.
+func (s *Station) owedSentLocked(leg uint32) bool {
+	return slices.ContainsFunc(s.snap.Owed, func(o OwedReturn) bool { return o.Leg == leg && o.Sent && !o.Announced })
 }
 
 // carriedLocked reports whether a later leg carries leg's net as its base:
@@ -153,10 +159,16 @@ func (s *Station) returnOwedLocked(ctx context.Context, i int, h uint32) {
 		skip[id] = true
 	}
 	target := owed + channel.ReturnFee(4, 2, 2, perKB) + channel.DustSat
-	tokens, in, read := s.owedTokensLocked(ctx, target, skip)
+	open, oin, read := s.openTokensLocked(ctx, r)
+	if !read {
+		s.logOnceLocked(site+" open", "credit", "leg %d: %d sat of credit owed back waits: the refund %s may still be mined, and no token it spends can be read to take its place", r.Leg, owed, r.Open.Txid)
+		return
+	}
+	tokens, in, read := s.owedTokensLocked(ctx, target-min(target, oin), skip)
 	if !read {
 		return // what is there is not known: ask no wallet, build nothing
 	}
+	tokens, in = append(open, tokens...), in+oin
 	coins, cin, read := s.owedChangeLocked(ctx, target-min(target, in), skip)
 	if !read {
 		return
@@ -437,8 +449,8 @@ func (s *Station) unknownLocked(ctx context.Context, tx *transaction.Transaction
 // progressOwedLocked moves the owed return Owed[i] on at tip h: announced
 // once the chain has it to depth, else broadcast (again: an evicted return
 // goes back in), bumped once owedBumpBlocks after it went to the chain, and
-// lapsed maxReturnWaitBlocks after. It reports whether the chain refused it
-// for good and it was dropped.
+// lapsed maxReturnWaitBlocks after. It reports whether it was dead and
+// dropped.
 func (s *Station) progressOwedLocked(ctx context.Context, i int, h uint32) bool {
 	o := &s.snap.Owed[i]
 	if o.Sent && s.atDepthLocked(ctx, o.Txid) {
@@ -456,14 +468,26 @@ func (s *Station) progressOwedLocked(ctx context.Context, i int, h uint32) bool 
 	if o.BuiltHeight == 0 {
 		o.BuiltHeight = h // the tip was unknown when it was built
 	}
-	s.lapseOwedLocked(o, h) // also one the chain never took
+	s.lapseOwedLocked(ctx, o, h) // also one the chain never took
+	if !o.Sent && s.carriedLocked(o.Leg, h) {
+		// A later leg carries the credit now and the chain never took this
+		// return: it is not offered again, only watched.
+		if s.atDepthLocked(ctx, o.Txid) {
+			s.announceOwedLocked(ctx, i, h)
+		}
+		return false
+	}
 	site := fmt.Sprintf("owed send %d %d", o.Leg, o.N)
 	if err := s.broadcastLocked(ctx, tx); err != nil && !chainHolds(err) {
-		if chainRefuses(err) && s.unknownLocked(ctx, tx) && s.owedRefusedLocked(ctx, i, tx, err) {
+		held, gone := s.fateLocked(ctx, tx, err)
+		if len(gone) > 0 {
+			s.owedDeadLocked(i, gone, err)
 			return true
 		}
-		s.logOnceLocked(site, "error", "owed credit return %d of leg %d (%d sat) not taken by the chain, kept and sent again: %v", o.N, o.Leg, o.RefundSat, err)
-		return false
+		if !held {
+			s.logOnceLocked(site, "error", "owed credit return %d of leg %d (%d sat) not taken by the chain, kept and sent again: %v", o.N, o.Leg, o.RefundSat, err)
+			return false
+		}
 	}
 	s.forgetLocked(site)
 	if !o.Sent {
@@ -490,9 +514,9 @@ func (s *Station) progressOwedLocked(ctx context.Context, i int, h uint32) bool 
 
 // lapseOwedLocked lapses the owed return o at tip h, maxReturnWaitBlocks
 // after it went to the chain, or after it was built when the chain never
-// took it.
-func (s *Station) lapseOwedLocked(o *OwedReturn, h uint32) {
-	if since := max(o.SentHeight, o.BuiltHeight); !o.Lapsed && h != 0 && since != 0 && h >= since+maxReturnWaitBlocks {
+// took it, once the chain says it is not mined.
+func (s *Station) lapseOwedLocked(ctx context.Context, o *OwedReturn, h uint32) {
+	if since := max(o.SentHeight, o.BuiltHeight); !o.Lapsed && h != 0 && since != 0 && h >= since+maxReturnWaitBlocks && s.unminedLocked(ctx, o.Txid) {
 		o.Lapsed = true
 		s.logLocked("credit_return_lapsed", "leg %d: owed credit return %d (%d sat, txid %s) is not mined %d blocks after it was built or went to the chain: leg %d's CHANNEL_OPEN is no longer deferred for it and the operator may write the credit off; it is still sent, and if mined after leg %d opens it is taken off the next credit due back", o.Leg, o.N, o.RefundSat, o.Txid, maxReturnWaitBlocks, o.Leg+1, o.Leg+1)
 		_ = s.durableLocked()
@@ -597,21 +621,15 @@ func (s *Station) progressBumpLocked(ctx context.Context, i int) {
 	}
 }
 
-// owedRefusedLocked answers the chain's definite refusal of Owed[i]: it is
-// dropped (the net never moved for it), and the inputs the chain shows
-// spent elsewhere (all of them, with no view of spends) are left out of the
-// next return; a wallet coin among them is given up. While which are spent is
-// not known yet (refusedTokensLocked) it does nothing and reports false.
-func (s *Station) owedRefusedLocked(ctx context.Context, i int, refused *transaction.Transaction, why error) bool {
-	gone, ok := s.refusedTokensLocked(ctx, refused, nil)
-	if !ok {
-		return false
-	}
+// owedDeadLocked drops Owed[i], which never mines (the net never moved for
+// it): the inputs gone, which the chain shows spent elsewhere, are left out
+// of the next return; a wallet coin among them is given up.
+func (s *Station) owedDeadLocked(i int, gone map[string]bool, why error) {
 	o := s.snap.Owed[i]
 	s.snap.Owed = append(s.snap.Owed[:i:i], s.snap.Owed[i+1:]...)
-	s.logLocked("credit", "leg %d: owed credit return %d (%s) was refused by the chain (%v); it is built again without the inputs found spent", o.Leg, o.N, o.Txid, why)
+	s.logLocked("credit", "leg %d: owed credit return %d (%s) is dead, an input of it is spent elsewhere (%v); it is built again without it", o.Leg, o.N, o.Txid, why)
 	if o.Rec < 0 || o.Rec >= len(s.snap.Credits) {
-		return true
+		return
 	}
 	r := &s.snap.Credits[o.Rec]
 	skip := map[string]bool{}
@@ -633,7 +651,6 @@ func (s *Station) owedRefusedLocked(ctx context.Context, i int, refused *transac
 		}
 	}
 	_ = s.durableLocked()
-	return true
 }
 
 // announceOwedLocked takes the owed return Owed[i], on chain to depth at

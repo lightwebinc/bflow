@@ -169,18 +169,9 @@ func (w errWallet) Inputs(context.Context, uint64) ([]settle.WalletInput, *scrip
 // no input is given up until it does.
 func TestOwedRefusedSlowView(t *testing.T) {
 	t.Parallel()
-	r, _, _, _ := owedSlow(t)
+	r, v, _, _ := owedSlow(t)
 	q := r.payee()
 	rf := &refuseFirst{Chain: q.cfg.Chain, scripts: r.returnScripts(2, false)}
-	rf.left.Store(-1)
-	setChain(q, func(Chain) Chain { return rf })
-	q.Step(r.ctx) // built, refused, dropped: the view answers
-	if qi := q.Info(); qi.Credits[0].OwedRebuilds == 0 {
-		t.Fatalf("not refused: %+v", qi)
-	}
-	r, v, _, _ := owedSlow(t)
-	q = r.payee()
-	rf = &refuseFirst{Chain: q.cfg.Chain, scripts: r.returnScripts(2, false)}
 	rf.left.Store(-1)
 	setChain(q, func(c Chain) Chain { return muteLater{rf, v} })
 	for i := 0; i < 5; i++ {
@@ -358,33 +349,29 @@ func (c blindSpends) SpentBy(context.Context, transaction.Outpoint) (*transactio
 	return nil, c.err
 }
 
-// TestRefusedSpendUnknown: the chain refuses every owed return. A chain view
-// that fails to say which inputs are spent holds the return back
-// maxCreditWaitSteps steps; then it is dropped as with no view of spends. One
-// that never answers holds it back for good, and the return lapses all the
-// same. Either way the operator can write the credit off.
+// TestRefusedSpendUnknown: the chain refuses every owed return, and the chain
+// view never says which inputs are spent, with an error or no answer: the
+// return is kept however often it fails, lapses, and the operator can write
+// the credit off.
 func TestRefusedSpendUnknown(t *testing.T) {
-	for _, tc := range []struct {
-		err   error
-		drops bool
-	}{{errors.New("the node does not say whether the output is spent"), true}, {ErrNotAnswered, false}} {
+	for _, unread := range []error{errors.New("the node does not say whether the output is spent"), ErrNotAnswered} {
 		r, _, _, _ := owedSlow(t)
 		q := r.payee()
 		rf := &refuseFirst{Chain: q.cfg.Chain, scripts: r.returnScripts(2, false)}
 		rf.left.Store(-1)
-		setChain(q, func(Chain) Chain { return blindSpends{rf, tc.err} })
+		setChain(q, func(Chain) Chain { return blindSpends{rf, unread} })
 		for i := 0; i < maxCreditWaitSteps+15; i++ {
 			q.Step(r.ctx)
 		}
-		if n := q.Info().Credits[0].OwedRebuilds; (n > 0) != tc.drops {
-			t.Fatalf("%v: dropped %d times after %d steps", tc.err, n, maxCreditWaitSteps+15)
+		if n := q.Info().Credits[0].OwedRebuilds; n != 0 {
+			t.Fatalf("%v: dropped %d times after %d steps", unread, n, maxCreditWaitSteps+15)
 		}
 		for i := 0; i < maxReturnWaitBlocks+2; i++ {
 			q.Step(r.ctx)
 			r.mine()
 		}
 		if _, err := q.WriteOffOwed(2, "test"); err != nil {
-			t.Fatalf("%v: %v", tc.err, err)
+			t.Fatalf("%v: %v", unread, err)
 		}
 	}
 }
