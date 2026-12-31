@@ -1115,6 +1115,8 @@ refusal, with the backoff and at most 8 a step, until a proof checks again.
 A header source error changes nothing. On `NET_REFUSED {period, txid,
 proof_failed}` the payer clears the ack and resends at once, at most once
 per half credit window per period; extra refusals are counted and ignored.
+That holds for a period past the final ones it keeps too: after an outage
+many periods become final at once, while the payee's headers may be behind.
 
 **Deadlines in blocks.** For each period the payee records `h_p`, its tip
 at its first step after the period ends, reconciled or not.

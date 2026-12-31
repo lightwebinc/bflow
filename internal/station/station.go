@@ -490,6 +490,9 @@ type Station struct {
 	netRefusedAt      map[uint64]time.Time
 	netRefusedN       map[uint64]int
 	netRefusedIgnored uint64
+	// netAsked: paid periods past NetDone whose proof the peer asked for
+	// again (askedAgainLocked).
+	netAsked map[uint64]bool
 	// recCfg is the reconciler's config (a checkpoint's reconciler is
 	// built from it).
 	recCfg reconcile.Config

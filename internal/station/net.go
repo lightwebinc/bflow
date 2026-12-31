@@ -861,6 +861,10 @@ func (s *Station) onNetRefusedLocked(body []byte) {
 		return
 	}
 	r := s.netRecAtLocked(m.Period)
+	if r == nil && m.Reason == channel.NetProofFailed && s.snap.NetSettled[m.Period] == m.Txid.String() {
+		s.askedAgainLocked(m.Period)
+		return
+	}
 	if r == nil || !r.Self || r.Txid != m.Txid.String() || (r.State != netMined && r.State != netSettled) {
 		return
 	}
@@ -902,12 +906,7 @@ func (s *Station) onNetRefusedLocked(body []byte) {
 			s.netRefusedAt = map[uint64]time.Time{}
 			s.netRefusedN = map[uint64]int{}
 		}
-		for p := range s.netRefusedAt {
-			if s.netRecAtLocked(p) == nil {
-				delete(s.netRefusedAt, p) // no longer kept: nothing to resend
-				delete(s.netRefusedN, p)
-			}
-		}
+		s.forgetRefusedLocked(now)
 		s.netRefusedAt[m.Period] = now
 		s.netRefusedN[m.Period] = 1
 	}
@@ -915,6 +914,58 @@ func (s *Station) onNetRefusedLocked(body []byte) {
 		m.Period, short(r.Txid), m.Reason)
 	r.Acked = false
 	delete(s.netBackoff, m.Period)
+}
+
+// forgetRefusedLocked forgets the refusals of periods no longer kept, past
+// the half credit window in which another is ignored.
+func (s *Station) forgetRefusedLocked(now time.Time) {
+	for p, at := range s.netRefusedAt {
+		if s.netRecAtLocked(p) == nil && !now.Before(at.Add(enforce.TermsOf(s.c).CreditWindow()/2)) {
+			delete(s.netRefusedAt, p)
+			delete(s.netRefusedN, p)
+		}
+	}
+}
+
+// askedAgainLocked notes that the peer's headers left the block of the
+// payment of period p, acknowledged and past the final periods kept here
+// (many periods paid at once after an outage, and a peer whose headers were
+// behind): the proof goes once more for each refusal, at most once each
+// half credit window (proveAgainLocked).
+func (s *Station) askedAgainLocked(p uint64) {
+	now := s.now()
+	s.forgetRefusedLocked(now)
+	if _, ok := s.netRefusedAt[p]; ok {
+		s.netRefusedIgnored++
+		return
+	}
+	if s.netRefusedAt == nil {
+		s.netRefusedAt = map[uint64]time.Time{}
+		s.netRefusedN = map[uint64]int{}
+	}
+	if s.netAsked == nil {
+		s.netAsked = map[uint64]bool{}
+	}
+	s.netRefusedAt[p], s.netAsked[p] = now, true
+	s.logOnceLocked(fmt.Sprintf("net refused by peer %d", p), "net_peer_refused", "period %d: the peer does not hold net transaction %s as paid any more; its proof is sent again", p, short(s.snap.NetSettled[p]))
+}
+
+// proveAgainLocked sends the proofs askedAgainLocked noted, at most budget
+// tries this step, and returns how many it sent.
+func (s *Station) proveAgainLocked(ctx context.Context, budget int) int {
+	sent := 0
+	for p := range s.netAsked {
+		if budget--; budget < 0 {
+			break
+		}
+		txid := s.snap.NetSettled[p]
+		if txid != "" && !s.sendNetProofLocked(ctx, p, txid) {
+			continue // its chain does not give it now
+		}
+		delete(s.netAsked, p)
+		sent++
+	}
+	return sent
 }
 
 // evaluateNetLocked runs a net-settle payee half's gate from the input the
@@ -1573,6 +1624,7 @@ func (sv Sovereign) pay(ctx context.Context) {
 		}
 	}
 	sent := s.resendNetLocked(ctx, now)
+	sent += s.proveAgainLocked(ctx, netSendsPerStep-sent)
 	s.lateLocked(ctx, now, netSendsPerStep-sent)
 }
 

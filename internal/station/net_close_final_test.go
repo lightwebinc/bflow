@@ -523,3 +523,51 @@ func TestNetLateCreditedOnceFromSettled(t *testing.T) {
 	l.step()
 	replay("after a restart")
 }
+
+// TestNetProofAskedAgainPastDone: the payee's headers leave the block of a
+// payment it had acknowledged, after the period left the payer's NetDone:
+// the proof goes again, at most once each half credit window.
+func TestNetProofAskedAgainPastDone(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	if !l.stA.SideA() {
+		t.Skip("lab keys")
+	}
+	l.next(900_000, 300_000)
+	l.mine(netBury)
+	a := l.stA.Pays
+	var proofs atomic.Int32
+	a.mu.Lock()
+	txid := a.snap.NetSettled[1]
+	a.snap.NetDone = nil
+	a.sendDrop = func(typ string) bool {
+		if typ == channel.TypeNetSettlement {
+			proofs.Add(1)
+		}
+		return false
+	}
+	a.mu.Unlock()
+	if txid == "" {
+		t.Fatal("period 1 is not settled")
+	}
+	refuse := func(txid string, want int32) {
+		t.Helper()
+		b, err := (&channel.NetRefused{Period: 1, Txid: l.txid(txid), Reason: channel.NetProofFailed}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 3; i++ {
+			a.mu.Lock()
+			a.onNetRefusedLocked(b)
+			a.mu.Unlock()
+			l.stA.pay(l.ctx)
+		}
+		if n := proofs.Load(); n != want {
+			t.Fatalf("%d proofs sent, want %d", n, want)
+		}
+	}
+	refuse(chainhash.HashH([]byte("other")).String(), 0)
+	refuse(txid, 1)
+	l.clock.Set(l.clock.Now().Add(enforce.TermsOf(l.ab.c).CreditWindow()))
+	refuse(txid, 2)
+}
