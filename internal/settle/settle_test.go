@@ -863,12 +863,16 @@ type viewTracker struct {
 	t      *labchain.HeaderStore
 	cap    uint32
 	tipErr error
+	err    error // IsValidRootForHeight answers it
 	asked  [][2]uint32
 	roots  []chainhash.Hash
 	prove  error
 }
 
 func (v *viewTracker) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, h uint32) (bool, error) {
+	if v.err != nil {
+		return false, v.err
+	}
 	if v.cap != 0 && h > v.cap {
 		return false, nil
 	}
@@ -932,6 +936,13 @@ func TestVerifyTxTipIsNotProof(t *testing.T) {
 	v := &viewTracker{t: c.Tracker(), cap: blk.Height - 1, tipErr: errors.New("header source down")}
 	if _, err := VerifyAtomicBEEF(ctx, beef, &txid, v, 1); !errors.Is(err, ErrSPV) || Retryable(err) {
 		t.Fatalf("no tip: %v", err)
+	}
+
+	// It cannot answer for the root at all: nothing is known of the proof,
+	// and it waits.
+	late := errors.New("no answer yet")
+	if _, err := VerifyAtomicBEEF(ctx, beef, &txid, &viewTracker{t: c.Tracker(), err: late}, 1); !errors.Is(err, ErrUnread) || !errors.Is(err, late) || !Retryable(err) {
+		t.Fatalf("no answer for the root: %v", err)
 	}
 
 	// A tracker that can show depth is asked for exactly the blocks counted.
