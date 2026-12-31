@@ -54,6 +54,10 @@ func (s *sim) sovereignLink() error {
 	half := func(label string, from, to *keys.LocalDeriver, seed uint64) (*sovHalf, error) {
 		c := summary.ExampleContractV4(label, contract.SchemaFlow5V1, []string{sovLink}, []string{contract.DirEgress})
 		c.Arrangement.Discipline = contract.DisciplineNetSettle
+		// Version 5: summary pages, the net re-pay and the final period's
+		// write-off of a change below the minimum.
+		c.Version = contract.Version5
+		contract.SetDefaultPartyLimits(c)
 		ch, err := keys.NewChannelID()
 		if err != nil {
 			return nil, err
@@ -271,12 +275,16 @@ func (s *sim) sovereignLink() error {
 		}
 	}
 	through, pos := stA.NetThrough() // side a to side b
+	var off int64                    // written off in the final period, side a to side b
+	for _, v := range stA.Ledger() {
+		off += v.WrittenOff
+	}
 	if !stA.SideA() {
-		pos = -pos // A to B
+		pos, off = -pos, -off // A to B
 	}
 	r.check(sameTx == final, "sovereign net transactions agreed", "%d of %d periods: %d net transactions, the same txid and height on both stations, each settled to a fresh key; %d periods paid nothing (netted to zero, or a change below the %d sat minimum carried forward)",
 		sameTx, final, paid, zero, ab.payer.Contract().Pricing.MinimumSettlementSat)
-	r.check(through == final && signed == pos, "sovereign net payments sum", "net payments through period %d sum to %d sat A to B, the reconciled difference is %d sat", through, signed, pos)
+	r.check(through == final && signed+off == pos, "sovereign net payments sum", "net payments through period %d sum to %d sat A to B and %d sat below the minimum was written off in the final period: the reconciled difference is %d sat", through, signed, off, pos)
 	return nil
 }
 

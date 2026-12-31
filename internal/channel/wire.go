@@ -435,13 +435,14 @@ func DecodeNetSettlement(b []byte) (*NetSettlement, error) {
 }
 
 type netAckWire struct {
-	Period uint64 `json:"period"`
-	Txid   string `json:"txid"`
+	CreditSat uint64 `json:"credit_sat,omitempty"`
+	Period    uint64 `json:"period"`
+	Txid      string `json:"txid"`
 }
 
-// Encode writes NET_ACK's canonical body.
+// Encode writes NET_ACK's canonical body (credit_sat absent when 0).
 func (n *NetAck) Encode() ([]byte, error) {
-	return canon.Marshal(netAckWire{Period: n.Period, Txid: n.Txid.String()})
+	return canon.Marshal(netAckWire{CreditSat: n.CreditSat, Period: n.Period, Txid: n.Txid.String()})
 }
 
 // DecodeNetAck reads a canonical NET_ACK body.
@@ -457,7 +458,10 @@ func DecodeNetAck(b []byte) (*NetAck, error) {
 	if w.Period < 1 {
 		return nil, wireErr("net ack period 0")
 	}
-	return &NetAck{Period: w.Period, Txid: txid}, nil
+	if w.CreditSat > contract.MaxMoneySat {
+		return nil, wireErr("net ack credit_sat above the money supply")
+	}
+	return &NetAck{Period: w.Period, Txid: txid, CreditSat: w.CreditSat}, nil
 }
 
 // MaxNetRefusedReason bounds NET_REFUSED's reason (UTF-8 bytes).
@@ -499,4 +503,56 @@ func DecodeNetRefused(b []byte) (*NetRefused, error) {
 		return nil, wireErr("net refused reason")
 	}
 	return &NetRefused{Period: w.Period, Txid: txid, Reason: w.Reason}, nil
+}
+
+type netCreditOwedWire struct {
+	CreditSat   uint64 `json:"credit_sat"`
+	FinalPeriod uint64 `json:"final_period"`
+	ReturnedSat uint64 `json:"returned_sat"`
+	UsedSat     uint64 `json:"used_sat"`
+}
+
+// Encode writes NET_CREDIT_OWED's canonical body.
+func (n *NetCreditOwed) Encode() ([]byte, error) {
+	return canon.Marshal(netCreditOwedWire{CreditSat: n.CreditSat, FinalPeriod: n.FinalPeriod, ReturnedSat: n.ReturnedSat, UsedSat: n.UsedSat})
+}
+
+// DecodeNetCreditOwed reads a canonical NET_CREDIT_OWED body: used and
+// returned together are at most the credit.
+func DecodeNetCreditOwed(b []byte) (*NetCreditOwed, error) {
+	var w netCreditOwedWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("net credit owed: %v", err)
+	}
+	if w.FinalPeriod < 1 || w.CreditSat > contract.MaxMoneySat || w.UsedSat > w.CreditSat || w.ReturnedSat > w.CreditSat-w.UsedSat {
+		return nil, wireErr("net credit owed: a final period, and used and returned within the credit")
+	}
+	return &NetCreditOwed{FinalPeriod: w.FinalPeriod, CreditSat: w.CreditSat, UsedSat: w.UsedSat, ReturnedSat: w.ReturnedSat}, nil
+}
+
+type netCreditReturnedWire struct {
+	N         uint32 `json:"n"`
+	ReturnSat uint64 `json:"return_sat"`
+	Txid      string `json:"txid"`
+}
+
+// Encode writes NET_CREDIT_RETURNED's canonical body.
+func (n *NetCreditReturned) Encode() ([]byte, error) {
+	return canon.Marshal(netCreditReturnedWire{N: n.N, ReturnSat: n.ReturnSat, Txid: n.Txid.String()})
+}
+
+// DecodeNetCreditReturned reads a canonical NET_CREDIT_RETURNED body.
+func DecodeNetCreditReturned(b []byte) (*NetCreditReturned, error) {
+	var w netCreditReturnedWire
+	if err := canon.Unmarshal(b, smallLimits, &w); err != nil {
+		return nil, wireErr("net credit returned: %v", err)
+	}
+	txid, err := txidField("txid", w.Txid)
+	if err != nil {
+		return nil, err
+	}
+	if w.N == 0 || txid == (chainhash.Hash{}) || w.ReturnSat == 0 || w.ReturnSat > contract.MaxMoneySat {
+		return nil, wireErr("net credit returned names a return number, a transaction and an amount")
+	}
+	return &NetCreditReturned{N: w.N, Txid: txid, ReturnSat: w.ReturnSat}, nil
 }

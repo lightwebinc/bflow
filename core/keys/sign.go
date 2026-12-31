@@ -20,6 +20,9 @@ const (
 	LaneDomain = "channel-lane-v1"
 	// DescDomain prefixes a canonical LegDescriptor or key window.
 	DescDomain = "bflow-desc-v1"
+	// CheckpointDomain prefixes the canonical head of a station's journal
+	// checkpoint (not a protocol message: a station's own record).
+	CheckpointDomain = "bflow-ckpt-v1"
 )
 
 // Signature refusals.
@@ -73,6 +76,18 @@ func SignDescriptor(d Deriver, c ChannelID, doc []byte) ([]byte, error) {
 // VerifyDescriptor checks a descriptor signature from the payee identity key.
 func VerifyDescriptor(payee *ec.PublicKey, c ChannelID, doc, sigDER []byte) error {
 	return verify(payee, c, DescDomain, doc, sigDER)
+}
+
+// SignCheckpoint signs the canonical head of a journal checkpoint as the
+// station's identity, same key as the lane, domain CheckpointDomain.
+func SignCheckpoint(d Deriver, c ChannelID, doc []byte) ([]byte, error) {
+	return sign(d, c, CheckpointDomain, doc)
+}
+
+// VerifyCheckpoint checks a checkpoint signature from the signer's identity
+// key.
+func VerifyCheckpoint(signer *ec.PublicKey, c ChannelID, doc, sigDER []byte) error {
+	return verify(signer, c, CheckpointDomain, doc, sigDER)
 }
 
 // LaneKey is sender's lane signing key for channel c, derivable by anyone

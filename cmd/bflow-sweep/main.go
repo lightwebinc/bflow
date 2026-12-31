@@ -136,18 +136,20 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 	sigbackend.InstallBest()
 	if *periods != "" && len(txids) == 0 {
 		for n := pa; n <= pb; n++ {
-			keyID, payer, err := station.NetTokenKey(states[0], n)
-			if err != nil {
-				say("%v", err)
-				return 1
+			for t := 1; t <= keys.MaxNetTries; t++ {
+				keyID, payer, err := station.NetTokenKey(states[0], n, t)
+				if err != nil {
+					say("%v", err)
+					return 1
+				}
+				pk, _ := keys.ParsePubKeyHex(payer)
+				pub, err := d.DerivePublicKey(keyID, keys.Other(pk), true)
+				if err != nil {
+					say("%v", err)
+					return 1
+				}
+				_, _ = fmt.Fprintf(out, "%d %s %s\n", n, keyID, keys.PubKeyHex(pub))
 			}
-			pk, _ := keys.ParsePubKeyHex(payer)
-			pub, err := d.DerivePublicKey(keyID, keys.Other(pk), true)
-			if err != nil {
-				say("%v", err)
-				return 1
-			}
-			_, _ = fmt.Fprintf(out, "%d %s %s\n", n, keyID, keys.PubKeyHex(pub))
 		}
 		return 0
 	}
@@ -155,13 +157,17 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 		var refs []station.TokenRef
 		if *periods != "" {
 			for n := pa; n <= pb; n++ {
-				keyID, payer, err := station.NetTokenKey(states[0], n)
-				if err != nil {
-					say("%v", err)
-					return 1
-				}
-				for _, id := range txids {
-					refs = append(refs, station.TokenRef{Txid: id, KeyID: keyID, Payer: payer, Kind: "net", Period: n})
+				for t := 1; t <= keys.MaxNetTries; t++ {
+					// Every try's key: the sweep spends a token under the
+					// one its lock matches.
+					keyID, payer, err := station.NetTokenKey(states[0], n, t)
+					if err != nil {
+						say("%v", err)
+						return 1
+					}
+					for _, id := range txids {
+						refs = append(refs, station.TokenRef{Txid: id, KeyID: keyID, Payer: payer, Kind: "net", Period: n})
+					}
 				}
 			}
 		} else {

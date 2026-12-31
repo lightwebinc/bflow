@@ -394,6 +394,10 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		s.onNetAckLocked(e.Body)
 	case channel.TypeNetRefused:
 		s.onNetRefusedLocked(e.Body)
+	case channel.TypeNetCreditOwed:
+		s.onNetCreditOwedLocked(e.Body, raw)
+	case channel.TypeNetCreditReturned:
+		s.onNetCreditReturnedLocked(ctx, e.Body)
 	default:
 		s.logLocked("lane_refused", "unexpected %s from the payee", e.Type)
 	}

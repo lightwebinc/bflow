@@ -72,8 +72,19 @@ type Config struct {
 	// keeps its lapse_action (for example throttled), never the
 	// delinquency_action; a prepay channel then stays there until a new
 	// commitment, as with it.
-	Escalations string     `json:"escalations"`
-	Neighbors   []Neighbor `json:"neighbors"`
+	Escalations string `json:"escalations"`
+	// EvidenceRetain is how long a period's evidence is kept past the
+	// floor of the channel's specification (station.ParseRetention: "0"
+	// or empty collects at the floor, "144b" adds blocks of burial, "720h"
+	// or "30d" time after the dispute window, "forever" keeps everything).
+	// EvidenceCollectEvery is how often the collector runs (a duration;
+	// empty: 1h; negative: never). ReorgMargin is the blocks past
+	// confirmation_depth a settling transaction is buried first (0: 6; at
+	// least 6).
+	EvidenceRetain       string     `json:"evidence_retain"`
+	EvidenceCollectEvery string     `json:"evidence_collect_every"`
+	ReorgMargin          uint32     `json:"reorg_margin"`
+	Neighbors            []Neighbor `json:"neighbors"`
 }
 
 // Neighbor is one neighbor in the host config file.
@@ -176,8 +187,23 @@ func run(ctx context.Context, path string, log io.Writer) int {
 		say("%v", err)
 		return 2
 	}
+	pol := station.Policy{MineOnBroadcast: cfg.LabMine, StepInterval: every, ReorgMargin: cfg.ReorgMargin}
+	if pol.Retain, err = station.ParseRetention(cfg.EvidenceRetain); err != nil {
+		say("evidence_retain: %v", err)
+		return 2
+	}
+	if cfg.EvidenceCollectEvery != "" {
+		if pol.CollectEvery, err = time.ParseDuration(cfg.EvidenceCollectEvery); err != nil {
+			say("evidence_collect_every: %v", err)
+			return 2
+		}
+	}
+	if m := cfg.ReorgMargin; m != 0 && (m < station.MinReorgMargin || m > 1_000) {
+		say("reorg_margin %d: want 6 to 1000", m)
+		return 2
+	}
 	base := station.Config{Deriver: d, Schedules: sch, Chain: client, Session: cfg.Session, Terms: terms,
-		Policy: station.Policy{MineOnBroadcast: cfg.LabMine, StepInterval: every}, Log: logEv}
+		Policy: pol, Log: logEv}
 	hc := station.HostConfig{StateDir: payeeDir, Payee: base}
 	board := enforce.NewBoard(cfg.Throttle, time.Now)
 	// No feed until every channel is restored: a feed served before would

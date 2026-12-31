@@ -87,6 +87,7 @@ func run(args []string) int {
 	fs.StringVar(&real.WalletClearHold, "wallet-clear-hold", "", "with -wallet and -state-dir: the key id of a wallet hold to drop, as the wallet_held log line names it; cleared in the one channel whose state file holds it. The hold was left by a payment the wallet may have made and this payee does not hold; look into that payment first. Refused when no channel's state file holds it. What was asked so far stays counted against the budget")
 	ownersSrc := fs.String("subject-owners", "", "the subject owners document: a file, or an https URL (token, CA and client certificate from BFLOW_OWNERS_TOKEN, BFLOW_OWNERS_CA, BFLOW_OWNERS_CERT, BFLOW_OWNERS_KEY). A proposal naming a subject not listed for its payer is refused (subject_not_owned). Reloaded on SIGHUP; a file also when it changes, a URL every -subject-owners-refresh. Empty: first come, first held")
 	ownersRefresh := fs.Duration("subject-owners-refresh", station.DefaultOwnersRefresh, "with an https -subject-owners: how often it is fetched again")
+	retention := station.RetentionFlags(fs)
 	_ = fs.Parse(args)
 	settleDelaySet := flagSet(fs, "settle-delay")
 
@@ -197,6 +198,10 @@ func run(args []string) int {
 	pol := station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, SettleDelayCapped: !settleDelaySet, MeterLagPeriods: lag}
 	if owners != nil {
 		pol.SubjectAllowed = owners.Allowed
+	}
+	if err := retention(&pol); err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
+		return 2
 	}
 	cfg := station.Config{
 		Role: contract.RolePayee, Deriver: d, Schedules: sch, Chain: chain, Board: board, Session: *session, Wallet: labWallet, NewWallet: newWallet, Terms: terms,

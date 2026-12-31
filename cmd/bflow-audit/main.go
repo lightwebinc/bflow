@@ -162,6 +162,9 @@ func run(args []string) int {
 		}
 	} else {
 		fmt.Printf("channel %s (%s state file), contract %s\n", rep.Channel, rep.Role, rep.ContractHash)
+		if rep.CollectedThrough > 0 {
+			fmt.Printf("periods 1 to %d collected by the station: their evidence is discarded; their roots and floors are checked against its signed checkpoint\n", rep.CollectedThrough)
+		}
 		fmt.Printf("%d periods rebuilt from the signed summaries (%d flagged), metered floor %d sat, prepay cap %d sat\n", rep.Periods, rep.Flagged, rep.FloorSat, rep.PrepayCapSat)
 		for _, l := range rep.Settlements {
 			fmt.Println(settlementLine(l))

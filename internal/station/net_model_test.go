@@ -535,8 +535,11 @@ type model struct {
 	cw      time.Duration
 	hold    time.Duration
 	sb, sw  uint64
-	minSat  uint64
-	ackErr  error
+	// v4: the seed runs version 4 contracts (one payment a period, no
+	// write-off), else version 5.
+	v4     bool
+	minSat uint64
+	ackErr error
 	// fault stretches: remaining steps per proc
 	stretch map[*mProc]int
 }
@@ -813,6 +816,10 @@ func modelDeliver(st *Station, typ string, body []byte) {
 		st.onNetAckLocked(body)
 	case channel.TypeNetRefused:
 		st.onNetRefusedLocked(body)
+	case channel.TypeNetCreditOwed:
+		st.onNetCreditOwedLocked(body, body)
+	case channel.TypeNetCreditReturned:
+		st.onNetCreditReturnedLocked(context.Background(), body)
 	case channel.TypeClose:
 		cl, err := channel.DecodeClose(body)
 		if err != nil || st.role != contract.RolePayee || cl.FinalPeriod == 0 {
@@ -832,6 +839,16 @@ func (m *model) checkAckOnFile(p *mProc, body []byte) error {
 		return m.fail("%s acks period %d but its ledger file does not read: %v", p.name, a.Period, err)
 	}
 	id := a.Txid.String()
+	if a.CreditSat > 0 {
+		// A credit acknowledgment names a further try this station
+		// credited, at its output 0 value.
+		for _, c := range sf.Snap.NetCredited {
+			if c.Txid == id && c.Period == a.Period && c.Sat == a.CreditSat {
+				return nil
+			}
+		}
+		return m.fail("%s credits period %d tx %s with %d sat, not credited on its state file", p.name, a.Period, short(id), a.CreditSat)
+	}
 	paid := func(r *netRec) bool { return r.Txid == id && (r.State == netMined || r.State == netSettled) }
 	if r := sf.Snap.Net[a.Period]; r != nil && paid(r) {
 		return nil
@@ -882,6 +899,7 @@ func (m *model) setup(dir string) error {
 	periods := 20 + r.IntN(21)
 	lookahead := uint64(1 + r.IntN(3))
 	m.sw = uint64(1 + r.IntN(4))
+	m.v4 = m.seed%3 == 0
 	m.sb = uint64(1 + r.IntN(6))
 	expires := start.Add(time.Duration(periods) * time.Minute)
 	if r.IntN(2) == 0 {
@@ -903,6 +921,9 @@ func (m *model) setup(dir string) error {
 		c.Enforcement.SettleBlocks = m.sb
 		if drop {
 			c.Enforcement.LapseAction = contract.LapseDrop
+		}
+		if !m.v4 {
+			netV5(c)
 		}
 		return c
 	}
@@ -966,7 +987,7 @@ func (m *model) setup(dir string) error {
 		}
 		p.view = &mView{m: m, p: p, h: mHeaders{stall: -1}}
 		p.wallet = &mWallet{d: d}
-		for i := 0; i < periods+8; i++ {
+		for i := 0; i < periods*keys.MaxNetTries+8; i++ { // a coin per try
 			id := fmt.Sprintf("model %s coin %d", name, i)
 			pub, err := d.DerivePublicKey(id, keys.Anyone(), true)
 			if err != nil {
@@ -1492,6 +1513,17 @@ func (m *model) bounded(p *mProc) error {
 	}
 	p.pays.mu.Lock()
 	nNet, nDone, nTips := len(p.pays.snap.Net), len(p.pays.snap.NetDone), len(p.pays.snap.NetTips)
+	nLate, nCredited := len(p.pays.snap.NetLate), len(p.pays.snap.NetCredited)
+	perTry := map[[2]uint64]int{}
+	for _, c := range append(append([]netCredit(nil), p.pays.snap.NetCredited...), p.pays.snap.NetCreditTaken...) {
+		if c.Try > 0 {
+			perTry[[2]uint64{c.Period, uint64(c.Try)}]++
+		}
+	}
+	twice := 0
+	for _, n := range perTry {
+		twice = max(twice, n)
+	}
 	maxVers := 0
 	for _, r := range p.pays.snap.Net {
 		maxVers = max(maxVers, len(r.Vers))
@@ -1500,10 +1532,27 @@ func (m *model) bounded(p *mProc) error {
 	p.paid.mu.Lock()
 	nIn := len(p.paid.snap.NetInbox)
 	p.paid.mu.Unlock()
-	if nNet > int(m.last)+2 || nDone > maxNetDone || nTips > int(m.last)+2 || maxVers > 1+netMaxBumps || nIn > maxNetInbox {
+	if nLate > maxNetLate || nCredited > (nNet+nDone)*(keys.MaxNetTries-1) || twice > 2 {
+		return m.fail("%s state grows: late %d credited %d (a try credited %d times)", p.name, nLate, nCredited, twice)
+	}
+	if nNet > int(m.last)+2 || nDone > maxNetDone || nTips > int(m.last)+2 || maxVers > keys.MaxNetTries*(1+netMaxBumps) || nIn > maxNetInbox {
 		return m.fail("%s state grows: net %d done %d tips %d vers %d inbox %d", p.name, nNet, nDone, nTips, maxVers, nIn)
 	}
 	return nil
+}
+
+// outKey is the key output 0 of x pays, in hex ("" when it does not
+// parse).
+func outKey(x mTx) string {
+	tx, err := transaction.NewTransactionFromBytes(x.raw)
+	if err != nil || len(tx.Outputs) == 0 || tx.Outputs[0].LockingScript == nil {
+		return ""
+	}
+	k, _, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
+	if err != nil {
+		return ""
+	}
+	return keys.PubKeyHex(k)
 }
 
 // minedBy is every net transaction mined on the truth now, by direction
@@ -1535,8 +1584,15 @@ func (m *model) safety() error {
 		return m.ackErr
 	}
 	for k, xs := range m.minedBy() {
-		if len(xs) > 1 {
-			return m.fail("DOUBLE PAYMENT: period %d direction %d: %d transactions mined", k[1], k[0], len(xs))
+		// More than one mined is a re-pay whose earlier try mined late:
+		// each must be a try of its own (its own key), the excess credit.
+		keysSeen := map[string]bool{}
+		for _, x := range xs {
+			k0 := outKey(x)
+			if keysSeen[k0] {
+				return m.fail("DOUBLE PAYMENT: period %d direction %d: %d transactions of one try mined", k[1], k[0], len(xs))
+			}
+			keysSeen[k0] = true
 		}
 		payer := m.a
 		if k[0] == 1 {
@@ -1545,8 +1601,12 @@ func (m *model) safety() error {
 		if payer.hostile != nil {
 			continue
 		}
-		if r := recOf(payer, k[1]); r != nil && r.Sat != xs[0].sat {
-			return m.fail("period %d direction %d: mined %d sat, the document says %d", k[1], k[0], xs[0].sat, r.Sat)
+		if r := recOf(payer, k[1]); r != nil && r.State != netUnsettled {
+			for _, x := range xs {
+				if x.sat != r.out0() {
+					return m.fail("period %d direction %d: mined %d sat, the document says %d less %d credit", k[1], k[0], x.sat, r.Sat, r.Used)
+				}
+			}
 		}
 	}
 	docs := map[uint64]string{}
@@ -1706,21 +1766,25 @@ func (m *model) paysPeriod(p *mProc, id chainhash.Hash, dir int, r netRec) strin
 	if err != nil || len(tx.Outputs) == 0 || tx.Outputs[0].LockingScript == nil {
 		return "does not parse"
 	}
-	key, err := keys.PayeeNetKey(p.paid.cfg.Deriver, p.paid.peer, p.paid.ch, r.Period)
-	if err != nil {
-		return err.Error()
-	}
 	got, _, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
 	if err != nil {
 		return err.Error()
 	}
+	ofPeriod := false
+	for t := 1; t <= keys.MaxNetTries; t++ {
+		key, err := keys.PayeeNetTryKey(p.paid.cfg.Deriver, p.paid.peer, p.paid.ch, r.Period, t)
+		if err != nil {
+			return err.Error()
+		}
+		ofPeriod = ofPeriod || got.IsEqual(key)
+	}
 	switch {
 	case x.dir != dir:
 		return "pays the other way"
-	case !got.IsEqual(key):
+	case !ofPeriod:
 		return fmt.Sprintf("pays another key (it is period %d's)", x.period)
-	case tx.Outputs[0].Satoshis < r.Sat:
-		return fmt.Sprintf("pays %d sat, the document says %d", tx.Outputs[0].Satoshis, r.Sat)
+	case tx.Outputs[0].Satoshis < r.out0():
+		return fmt.Sprintf("pays %d sat, the document says %d less %d credit", tx.Outputs[0].Satoshis, r.Sat, r.Used)
 	}
 	return ""
 }
@@ -1755,12 +1819,13 @@ func (m *model) liveness(subs, msgs int) error {
 	if fa != fb {
 		return m.fail("final periods differ: A %d B %d", fa, fb)
 	}
-	var pos int64
+	var pos, off int64
 	for i := range la {
 		a, b := la[i], lb[i]
 		if a.Period != b.Period || a.Doc != b.Doc {
 			return m.fail("period %d/%d: documents differ", a.Period, b.Period)
 		}
+		off += a.WrittenOff
 		for _, v := range []NetView{a, b} {
 			if v.State != netNone && v.State != netSettled {
 				return m.fail("period %d is %s at the end", v.Period, v.State)
@@ -1790,18 +1855,66 @@ func (m *model) liveness(subs, msgs int) error {
 	}
 	var paid int64
 	for _, xs := range m.minedBy() {
-		if xs[0].period > fa {
-			return m.fail("a payment for period %d past the final %d", xs[0].period, fa)
+		for _, x := range xs {
+			if x.period > fa {
+				return m.fail("a payment for period %d past the final %d", x.period, fa)
+			}
+			if x.dir == 0 {
+				paid += int64(x.sat) //nolint:gosec // lab amounts
+			} else {
+				paid -= int64(x.sat) //nolint:gosec // lab amounts
+			}
 		}
-		if xs[0].dir == 0 {
-			paid += int64(xs[0].sat) //nolint:gosec // lab amounts
-		} else {
-			paid -= int64(xs[0].sat) //nolint:gosec // lab amounts
+	}
+	// What was paid above the position is credit still open: A's at B
+	// (B holds it) less B's at A; the final period's change below the
+	// minimum is written off (in the frame of the position).
+	credit := func(p *mProc) int64 {
+		p.pays.mu.Lock()
+		defer p.pays.mu.Unlock()
+		return int64(p.pays.snap.NetCreditPeer) //nolint:gosec // lab amounts
+	}
+	open := credit(m.b) - credit(m.a)
+	// Credit returned on chain after the final period goes back to its
+	// payer: B's returns to A take from what A paid, A's to B from B's.
+	returned := func(p *mProc) int64 {
+		p.pays.mu.Lock()
+		defer p.pays.mu.Unlock()
+		return int64(p.pays.snap.NetReturnedSat) //nolint:gosec // lab amounts
+	}
+	paid -= returned(m.b) - returned(m.a)
+	// Both ledgers of the credit agree: what one counts open at the peer
+	// the peer counts open for it, and so with what was returned.
+	for _, pq := range [][2]*mProc{{m.a, m.b}, {m.b, m.a}} {
+		o, h := pq[0].pays, pq[1].pays
+		o.mu.Lock()
+		own, got := o.snap.NetCreditOwn, o.snap.NetCreditReturned
+		o.mu.Unlock()
+		h.mu.Lock()
+		peer, ret := h.snap.NetCreditPeer, h.snap.NetReturnedSat
+		h.mu.Unlock()
+		if own != peer || got != ret {
+			return m.fail("%s counts %d sat open at %s (%d returned), %s counts %d open (%d returned)", pq[0].name, own, pq[1].name, got, pq[1].name, peer, ret)
 		}
 	}
 	want := int64(m.floors[0][fa]) - int64(m.floors[1][fa]) //nolint:gosec // lab amounts
-	if pos != want || paid != want {
-		return m.fail("position %d, mined %d, reconciled %d through period %d", pos, paid, want, fa)
+	if m.v4 {
+		// Version 4: no re-pay and no credit, and the final period's
+		// change below the minimum is carried, not written off: what was
+		// paid is the position paid through.
+		m.a.pays.mu.Lock()
+		var paidPos int64
+		if b := m.a.pays.snap.NetBase; b != nil {
+			paidPos = b.PaidPos
+		}
+		m.a.pays.mu.Unlock()
+		if pos != want || off != 0 || open != 0 || paid != paidPos {
+			return m.fail("version 4: position %d, mined %d, paid through %d, reconciled %d, written off %d, credit open %d through period %d", pos, paid, paidPos, want, off, open, fa)
+		}
+		return nil
+	}
+	if pos != want || paid != want-off+open {
+		return m.fail("position %d, mined %d (less returns), reconciled %d, written off %d, credit open %d through period %d", pos, paid, want, off, open, fa)
 	}
 	if subs != 0 || msgs != 0 {
 		return m.fail("still busy at the end: %d submits, %d messages", subs, msgs)

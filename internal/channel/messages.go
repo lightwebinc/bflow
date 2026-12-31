@@ -31,7 +31,34 @@ const (
 	TypeNetSettlement = "NET_SETTLEMENT"
 	TypeNetAck        = "NET_ACK"
 	TypeNetRefused    = "NET_REFUSED"
+	// TypeNetCreditOwed and TypeNetCreditReturned settle credit still open
+	// once a version 5 channel's final period is final: the station that
+	// owes it states what it owes (a signed statement the owed station
+	// keeps as evidence) and returns it on chain to the owed station's
+	// "<channel_id> net-return <n>" key, announcing each return once mined
+	// to depth.
+	TypeNetCreditOwed     = "NET_CREDIT_OWED"
+	TypeNetCreditReturned = "NET_CREDIT_RETURNED"
 )
+
+// NetCreditOwed is NET_CREDIT_OWED {final_period, credit_sat, used_sat,
+// returned_sat}: all the credit the sender counted for the receiver, what
+// the receiver's payments used of it, and what the sender returned on
+// chain. The rest is open.
+type NetCreditOwed struct {
+	FinalPeriod uint64
+	CreditSat   uint64
+	UsedSat     uint64
+	ReturnedSat uint64
+}
+
+// NetCreditReturned is NET_CREDIT_RETURNED {n, txid, return_sat}: return n
+// of open credit, mined to depth, pays return_sat at output 0.
+type NetCreditReturned struct {
+	N         uint32
+	Txid      chainhash.Hash
+	ReturnSat uint64
+}
 
 // Open is CHANNEL_OPEN (the protocol's, plus leg and settle_fee_sat): the
 // payer's proposal of a funding leg. The funding transaction is signed but
@@ -138,11 +165,14 @@ type NetSettlement struct {
 	Beef   []byte
 }
 
-// NetAck is NET_ACK {period, txid}: the net payee holds period as paid by
-// the mined net transaction txid.
+// NetAck is NET_ACK {period, txid, credit_sat}: the net payee holds period
+// as paid by the mined net transaction txid; or, with CreditSat, holds
+// txid, a further try of a period already paid, as that much credit of the
+// net payer, used against its later payments.
 type NetAck struct {
-	Period uint64
-	Txid   chainhash.Hash
+	Period    uint64
+	Txid      chainhash.Hash
+	CreditSat uint64
 }
 
 // NetRefused is NET_REFUSED {period, txid, reason}: the net payee does not
@@ -153,6 +183,28 @@ type NetRefused struct {
 	Period uint64
 	Txid   chainhash.Hash
 	Reason string
+}
+
+// NET_REFUSED reasons. A net payer stops sending a transaction refused
+// with a final reason (NetRefusalFinal); underpaid is the one that is not.
+const (
+	NetMalformed     = "malformed"        // step 1, 3 or 4 fails
+	NetProofFailed   = "proof_failed"     // step 2 fails
+	NetNotThisPeriod = "not_this_period"  // step 5 fails
+	NetUnderpaid     = "underpaid"        // step 6 fails
+	NetPaidByThisTry = "paid_by_this_try" // a credit proof of a version of the try that paid
+	NetNotHeld       = "not_held"         // a credit proof past the period's evidence retention
+	NetTryCredited   = "try_credited"     // a credit proof of another transaction of a credited try
+)
+
+// NetRefusalFinal reports whether reason is final: the payer stops sending
+// the transaction. A reason outside the table is not final.
+func NetRefusalFinal(reason string) bool {
+	switch reason {
+	case NetMalformed, NetProofFailed, NetNotThisPeriod, NetPaidByThisTry, NetNotHeld, NetTryCredited:
+		return true
+	}
+	return false
 }
 
 // Close is CLOSE {reason}. On a net-settle half-channel a

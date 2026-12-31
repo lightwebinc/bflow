@@ -89,8 +89,9 @@ var ErrRetry = errors.New("station: restore needs the chain; retry later")
 // settlement records) is plain data in the snapshot. The whole file is
 // rewritten atomically (temporary file, fsync, rename) after every step and
 // every handled message; an accepted commitment is answered only once the
-// file holding it is written. Compaction, replication and HA are the
-// operations seam; the journal grows with the channel.
+// file holding it is written. The evidence collector (collect.go) bounds
+// the journal: it folds what the collected periods built into a signed
+// checkpoint and drops them. Replication and HA are the operations seam.
 
 // op is one journalled core call.
 type op struct {
@@ -406,6 +407,10 @@ type readingRec struct {
 	RecordID    string      `json:"record_id"`
 	Leaves      []sampleRec `json:"leaves"`
 	Off         bool        `json:"off,omitempty"`
+	// LeavesRef: a reading of more than summary.MaxMeterLeaves leaves keeps
+	// them beside the state file, as paged summaries are (pages.go), and
+	// this names them; Leaves is then empty.
+	LeavesRef json.RawMessage `json:"leaves_ref,omitempty"`
 }
 
 func readingRecOf(r meter.Reading) *readingRec {
@@ -681,18 +686,38 @@ type snapshot struct {
 	AcceptedAt   string `json:"accepted_at,omitempty"` // when the contract was accepted (payee: unfunded expiry; payer: the first leg's window)
 	// AcceptSigned is the signed CONTRACT_ACCEPT envelope (payer: as
 	// received; payee: as sent): evidence of the agreement, kept with the
-	// contract until every period's dispute window has passed.
-	AcceptSigned   json.RawMessage             `json:"accept_signed,omitempty"`
-	OutSeq         uint64                      `json:"out_seq"`
-	Replay         map[string]lane.ReplayState `json:"replay"`
-	Own            map[uint64]json.RawMessage  `json:"own"`  // own signed METER_SUMMARY envelopes by period
-	Peer           map[uint64]json.RawMessage  `json:"peer"` // the peer's, awaiting reconciliation
-	Spend          enforce.Spend               `json:"spend"`
-	Legs           map[uint32]*legInfo         `json:"legs"`
-	Signed         map[uint32]uint64           `json:"signed"`                    // payer: recent seq -> cumulative signed
-	SeqPeriod      map[uint32]uint64           `json:"seq_period"`                // recent seq -> reconciled period hashed
-	Pending        json.RawMessage             `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
-	PendingSettled json.RawMessage             `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
+	// contract for the channel's life.
+	AcceptSigned json.RawMessage             `json:"accept_signed,omitempty"`
+	OutSeq       uint64                      `json:"out_seq"`
+	Replay       map[string]lane.ReplayState `json:"replay"`
+	Own          map[uint64]json.RawMessage  `json:"own"`  // own signed METER_SUMMARY envelopes by period
+	Peer         map[uint64]json.RawMessage  `json:"peer"` // the peer's, awaiting reconciliation
+	// SumOrphans: paged summaries (side files, by hash) that Own or Peer
+	// named and no longer name, with their period: removed once nothing
+	// names them and the period's dispute window has passed (pruneSums).
+	SumOrphans map[string]uint64 `json:"sum_orphans,omitempty"`
+	// Ckpt names the journal checkpoint (collect.go): the periods through
+	// Ckpt.Through are collected, and the journal holds nothing of them.
+	Ckpt *ckptRef `json:"ckpt,omitempty"`
+	// NetSettled: a net-settle payer half, the mined net transaction of
+	// each final period not yet collected (the transaction that settled
+	// it, for the floor's burial check).
+	NetSettled map[uint64]string `json:"net_settled,omitempty"`
+	// NetSettledAt: when this station first saw each NetSettled
+	// transaction at confirmation_depth (RFC 3339): the dispute window of
+	// every period at or before it opens no earlier (dispute.go).
+	NetSettledAt map[uint64]string `json:"net_settled_at,omitempty"`
+	// NetWrittenOffPeer and NetWrittenOffOwn: open credit below dust after
+	// the final period, stated once and written off by both stations
+	// (owing: for the peer; owed: for this station).
+	NetWrittenOffPeer uint64              `json:"net_written_off_peer,omitempty"`
+	NetWrittenOffOwn  uint64              `json:"net_written_off_own,omitempty"`
+	Spend             enforce.Spend       `json:"spend"`
+	Legs              map[uint32]*legInfo `json:"legs"`
+	Signed            map[uint32]uint64   `json:"signed"`                    // payer: recent seq -> cumulative signed
+	SeqPeriod         map[uint32]uint64   `json:"seq_period"`                // recent seq -> reconciled period hashed
+	Pending           json.RawMessage     `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
+	PendingSettled    json.RawMessage     `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
 	// PendingSettledNext: payer, a LEG_SETTLED of a later leg that arrived
 	// while PendingSettled waits (a re-anchored leg's settlement still short
 	// of depth when the next leg is settled or closed).
@@ -797,8 +822,44 @@ type snapshot struct {
 	NetDone []*netRec          `json:"net_done,omitempty"` // the recent final periods
 	// NetTokens: a net-settle payer half's periods the peer paid that left
 	// NetDone, kept for the sweeper (bflow-sweep) up to maxNetTokens.
-	NetTokens []netToken        `json:"net_tokens,omitempty"`
-	NetTips   map[uint64]uint32 `json:"net_tips,omitempty"`
+	NetTokens []netToken `json:"net_tokens,omitempty"`
+	// NetCreditOwn (paying station): credit the peer told this station of
+	// (NET_ACK credit_sat for a further try of its own that mined) and that
+	// no payment of this station has used yet. NetCreditPeer: the peer's
+	// credit this station holds, from the further tries it proved. NetLate
+	// (paying station): earlier tries of paid periods, watched for a late
+	// mine. NetCredited (holding station): the tries credited, at most one
+	// per try of a period, kept while the period is held.
+	NetCreditOwn uint64 `json:"net_credit_own,omitempty"`
+	// NetCreditGrantSeen is the count of blocks seen after the final
+	// period was final (netEnd.Seen) when credit for this station was last
+	// granted: a return is due that many blocks plus the deadline.
+	NetCreditGrantSeen uint64      `json:"net_credit_grant_seen,omitempty"`
+	NetCreditPeer      uint64      `json:"net_credit_peer,omitempty"`
+	NetLate            []*netLate  `json:"net_late,omitempty"`
+	NetCredited        []netCredit `json:"net_credited,omitempty"`
+	// NetCreditTaken (paying station): the tries whose credit it took, at
+	// most one per try of a period, kept while the period is held.
+	NetCreditTaken []netCredit `json:"net_credit_taken,omitempty"`
+	// NetCreditTotal (holding station): all the credit counted for the
+	// peer. NetReturns: its returns of credit still open after the final
+	// period (netcredit.go), NetReturnedSat what they returned once mined,
+	// NetOwedSent the last NET_CREDIT_OWED body sent (hex).
+	NetCreditTotal uint64      `json:"net_credit_total,omitempty"`
+	NetReturns     []netReturn `json:"net_returns,omitempty"`
+	NetReturnedSat uint64      `json:"net_returned_sat,omitempty"`
+	NetOwedSent    string      `json:"net_owed_sent,omitempty"`
+	// NetStatement (paying station): the peer's latest signed
+	// NET_CREDIT_OWED envelope, evidence of what it owes this station.
+	// NetReturnsTaken: the peer's returns verified on chain, and
+	// NetCreditReturned what they returned.
+	NetStatement      json.RawMessage  `json:"net_statement,omitempty"`
+	NetReturnsTaken   []netReturnTaken `json:"net_returns_taken,omitempty"`
+	NetCreditReturned uint64           `json:"net_credit_returned,omitempty"`
+	// NetReturnsWait: NET_CREDIT_RETURNED bodies (hex) checked again each
+	// step until they verify or are refused.
+	NetReturnsWait []string          `json:"net_returns_wait,omitempty"`
+	NetTips        map[uint64]uint32 `json:"net_tips,omitempty"`
 	// NetClose: the sovereign close under way (net.go).
 	NetClose *netClose `json:"net_close,omitempty"`
 	// NetCloseNotice: a net-settle payee half, the peer's close notice (a
@@ -809,10 +870,10 @@ type snapshot struct {
 	// are never pruned, and a NET_SETTLEMENT far past it is refused.
 	NetNext uint64 `json:"net_next,omitempty"`
 	// NetInbox: a net-settle payee half, NET_SETTLEMENT Atomic BEEF (hex)
-	// by period, not yet checked. NetFresh (the last sovereign step),
+	// by "<period> <txid>" (netInboxKey), not yet checked. NetFresh (the last sovereign step),
 	// NetStale, NetOverdue and NetLapse are its gate's net control input,
 	// set by the sovereign step.
-	NetInbox   map[uint64]string `json:"net_inbox,omitempty"`
+	NetInbox   map[string]string `json:"net_inbox,omitempty"`
 	NetFresh   string            `json:"net_fresh,omitempty"`
 	NetStale   bool              `json:"net_stale,omitempty"`
 	NetOverdue uint64            `json:"net_overdue,omitempty"`

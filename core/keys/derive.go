@@ -151,6 +151,45 @@ func NetKeyID(c ChannelID, period uint64) string {
 	return c.String() + " net " + strconv.FormatUint(period, 10)
 }
 
+// MaxNetTries bounds the tries (coins) of one net period: the first and
+// at most three re-pays (docs/protocol.md "Net settlement (sovereign)").
+const MaxNetTries = 4
+
+// NetTryKeyID is the net payee's key for output 0 of try t of a net period:
+// NetKeyID for the first try (t 0 or 1), "<channel_id> net <period> <t>"
+// for a re-pay (t 2 to MaxNetTries), so two tries that both mine never pay
+// one address.
+func NetTryKeyID(c ChannelID, period uint64, t int) string {
+	if t <= 1 {
+		return NetKeyID(c, period)
+	}
+	return NetKeyID(c, period) + " " + strconv.Itoa(t)
+}
+
+// NetReturnKeyID is "<channel_id> net-return <n>": the owed station's key
+// for the n-th return (n from 1) of credit still open after a version 5
+// channel's final period, the channel id being that of the half on which
+// the owed station pays. Only a credit return pays it.
+func NetReturnKeyID(c ChannelID, n uint32) string {
+	return c.String() + " net-return " + strconv.FormatUint(uint64(n), 10)
+}
+
+// NetReturnKey is the owed station's own key of return n (NetReturnKeyID).
+func NetReturnKey(owed Deriver, owing *ec.PublicKey, c ChannelID, n uint32) (*ec.PublicKey, error) {
+	if owing == nil {
+		return nil, errors.New("keys: nil owing key")
+	}
+	return owed.DerivePublicKey(NetReturnKeyID(c, n), Other(owing), true)
+}
+
+// NetReturnKeyByOwing is that key as the owing station computes it.
+func NetReturnKeyByOwing(owing Deriver, owed *ec.PublicKey, c ChannelID, n uint32) (*ec.PublicKey, error) {
+	if owed == nil {
+		return nil, errors.New("keys: nil owed key")
+	}
+	return owing.DerivePublicKey(NetReturnKeyID(c, n), Other(owed), false)
+}
+
 // LaneKeyID is "<channel_id> lane": the sender's lane and descriptor signing
 // key, counterparty anyone.
 func LaneKeyID(c ChannelID) string { return c.String() + " lane" }
@@ -323,6 +362,23 @@ func PayeeNetKeyByPayer(payer Deriver, payee *ec.PublicKey, c ChannelID, period 
 		return nil, errors.New("keys: nil payee key")
 	}
 	return payer.DerivePublicKey(NetKeyID(c, period), Other(payee), false)
+}
+
+// PayeeNetTryKeyByPayer is the net payee's key of try t (NetTryKeyID) as
+// the net payer computes it.
+func PayeeNetTryKeyByPayer(payer Deriver, payee *ec.PublicKey, c ChannelID, period uint64, t int) (*ec.PublicKey, error) {
+	if payee == nil {
+		return nil, errors.New("keys: nil payee key")
+	}
+	return payer.DerivePublicKey(NetTryKeyID(c, period, t), Other(payee), false)
+}
+
+// PayeeNetTryKey is the net payee's own key of try t (NetTryKeyID).
+func PayeeNetTryKey(payee Deriver, payer *ec.PublicKey, c ChannelID, period uint64, t int) (*ec.PublicKey, error) {
+	if payer == nil {
+		return nil, errors.New("keys: nil payer key")
+	}
+	return payee.DerivePublicKey(NetTryKeyID(c, period, t), Other(payer), true)
 }
 
 // PayeeNetKey is the net payee's own key "<channel_id> net <period>".

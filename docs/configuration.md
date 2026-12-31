@@ -787,7 +787,9 @@ Each `-state` is one of:
   - a mined bump of an owed return: output 0 at
     `"<channel_id> credit-owed-bump <leg> <n>"`.
 - **a net-settle payer half.** Its tokens are the periods the neighbor
-  paid: output 0 at `"<paid half's channel_id> net <period>"`. The file
+  paid: output 0 at `"<paid half's channel_id> net <period>"`, or for a
+  re-pay's try c (2 to 4) `"<paid half's channel_id> net <period> <c>"`,
+  and the neighbor's late tries credited to it. The file
   keeps these after they leave its recent final periods (`net_tokens`, the
   latest 4096), so a sweep missed for a while loses none.
 
@@ -1305,9 +1307,18 @@ tests.
 
 - **Minimum settlement.** A period's net change below
   `pricing.minimum_settlement_sat` is carried forward. It is paid once the
-  carried change reaches the minimum. It is always paid in the contract's
-  last period (the last whole period ending at or before `expires_at`) and
-  in the final period of a close.
+  carried change reaches the minimum. Under a version 5 contract a change
+  still below the minimum in the final period (the contract's last whole
+  period ending at or before `expires_at`, or a close's final period) is
+  written off by both sides; under versions 3 and 4 it stays carried.
+- **Re-pay (version 5).** A net transaction the network holds and never
+  mines is paid again from a fresh coin `settle_blocks` blocks after the
+  chain first held it, at most 4 tries a period; earlier tries stay with
+  the chain. A try that mines late is credit of the payer once the period
+  is final: its next net payment pays that much less (at least 1 sat).
+  Credit still open after the final period is returned on chain to the
+  payer's `"<channel_id> net-return <n>"` key from the owing station's
+  wallet (`Info`: `net_credit_open`, `net_credit_owed`).
 - **`settle_blocks`** is how many blocks the payee's own headers move past
   a period's end before an unproven period throttles the gate. Both halves
   of a sovereign link must carry the same value. The funded-state feed
@@ -1325,6 +1336,14 @@ tests.
   `settle_blocks` × (1 + `stale_windows`) blocks after that.
 - **A lagging header source** shortens the deadline. The payee reads the
   period's end at its own lagging tip and counts from there.
+- **Flows per period.** Under a version 5 contract a period's
+  `METER_SUMMARY` goes in pages of 1,024 leaves when it has more, at most
+  65,536 leaves (64 pages), and a meter tracks at most 65,536 keys per
+  channel; under versions 3 and 4, 1,024. Use on further keys is not
+  metered (`meter_full`). Paged summaries are kept beside the state file,
+  in `<state>.pages/`, one file per summary named by its SHA-256, with the
+  station's checkpoint: back it up and move it with the state file. See
+  [Evidence retention](#evidence-retention) for how long it keeps them.
 - **Period length.** The period must be long compared with the block time.
   Otherwise periods pile up unpaid to the 256-period cap and the link
   throttles.
@@ -1392,6 +1411,48 @@ Never delete a payee's state file: it holds the best commitment, which
 One process writes a state file at a time. `bflow-payee` holds a lock on
 `<state-dir>/.bflow.lock`. `bflow-payer` and `bflow-claim` hold
 `<state>.lock` beside their file. A second process is refused at start.
+
+## Evidence retention
+
+| Setting | `bflow-payer`, `bflow-payee` | `bflow-station` config | Default |
+| --- | --- | --- | --- |
+| Retention past the floor | `-evidence-retain` | `evidence_retain` | `0` |
+| Collector interval | `-evidence-collect-every` | `evidence_collect_every` | `1h` (negative: never) |
+| Reorg margin | `-reorg-margin` | `reorg_margin` | `6` (at least 6) |
+
+A period's evidence (both signed summaries, every page, the readings
+behind them) is collected once it is past the specification's floor: its
+dispute window has passed, its settling transaction is buried at
+`confirmation_depth` plus the reorg margin in blocks of the station's own
+headers, and nothing open cites it
+([protocol.md](protocol.md#evidence-retention-and-collection)). Under
+`net-settle` a period's dispute window opens when a net transaction of it
+or a later period reaches `confirmation_depth`, so a long contract
+collects as it goes, not only after `expires_at`. The reorg margin is the
+station's own: one settling large amounts should set more than 6 blocks,
+well inside `dispute_window_sec`.
+`-evidence-retain` keeps it longer: `144b` asks that many more blocks of
+burial, `720h` or `30d` that long after the dispute window closed, and
+`forever` collects nothing. The audit still verifies what is kept and
+names the periods collected.
+
+Sizing. Disk is about the periods not yet collected, times both parties'
+summaries of a period, plus the checkpoint and, on a payee, the tee:
+
+| Term | Size |
+| --- | --- |
+| Periods held | the last 4 reconciled, plus those whose dispute window, burial or retention has not passed: about (`dispute_window_sec` + retention) / `interval_sec`, plus the blocks of `confirmation_depth` + reorg margin in periods, plus the periods between settlements |
+| A period's summaries | both parties', about 1 KB a flow each (about 67 MB a period at 65,536 flows); a large reading adds about the same once more until the next collection |
+| The checkpoint | the reconciler and the meter: about 1.5 KB a flow, plus the meter's late off-mark record of up to 64 periods |
+| A payee's tee | the commitments and descriptors of the channel, and the summaries not yet collected |
+
+Measured on the test chain with retention 0, a 60 s dispute window and a
+collection every second, both stations of one version 5 channel
+together, 65,536 flows a period: 178 MB after period 1, 816 MB at period
+5 when collection begins, 859 MB at period 10, 886 MB at period 20. The
+small rise after period 5 (about 2.5 MB a period) is the meter's late
+off-mark record in the checkpoint, which stops at 64 periods. Without
+collection the same channel grows by about 180 MB a period (periods 1 to 4).
 
 ## Container image
 

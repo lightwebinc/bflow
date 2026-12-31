@@ -148,9 +148,9 @@ Every envelope must come from the session's peer.
 | --- | --- |
 | contract | `CONTRACT_PROPOSE`, `CONTRACT_ACCEPT`, `CONTRACT_REJECT` |
 | legs | `CHANNEL_OPEN`, `CHANNEL_OPEN_ACK`, `CHANNEL_FUNDED`, `SETTLE_INTENT`, `LEG_SETTLED`, `CREDIT_RETURNED`, `CLOSE` |
-| payment | `METER_SUMMARY`, `COMMITMENT`, `COMMITMENT_RESULT` |
+| payment | `METER_SUMMARY` (version 5: in pages past 1,024 leaves), `COMMITMENT`, `COMMITMENT_RESULT` |
 | re-anchor | `REANCHOR_PROPOSE`, `REANCHOR_SIGNED`, `REANCHOR_COMPLETE` |
-| net settlement | `NET_SETTLEMENT`, `NET_ACK`, `NET_REFUSED` |
+| net settlement | `NET_SETTLEMENT`, `NET_ACK`, `NET_REFUSED`, `NET_CREDIT_OWED`, `NET_CREDIT_RETURNED` |
 | tee only | `LEG_DESCRIPTOR`, `KEY_WINDOW` (payee-signed, for the agent) |
 
 ## Channel lifecycle
@@ -472,7 +472,13 @@ from the tee instead.
   cannot save holds its gate.
 - A payee server restores each channel separately. One that fails stays
   held at its snapshot and is retried.
-- The journal is limited to 256 MiB.
+- The journal is limited to 256 MiB. The evidence collector bounds it: a
+  period past the specification's floor plus the operator's retention is
+  folded into a checkpoint signed by the station (the reconciler and the
+  meter as of the collection), and its journal entries, summaries and
+  tee records are dropped (the tee only after the state naming the
+  checkpoint is saved). Restart, audit and the agent start from the
+  checkpoint ([protocol.md](protocol.md#evidence-retention-and-collection)).
 - The agent keeps no state file. It rebuilds from the tee.
 
 

@@ -201,6 +201,10 @@ func TestKeyIDs(t *testing.T) {
 		CloseKeyID(c):                  h + " close",
 		NetKeyID(c, 1):                 h + " net 1",
 		NetKeyID(c, 1<<40):             h + " net 1099511627776",
+		NetTryKeyID(c, 5, 1):           h + " net 5",
+		NetTryKeyID(c, 5, 2):           h + " net 5 2",
+		NetTryKeyID(c, 5, MaxNetTries): h + " net 5 4",
+		NetReturnKeyID(c, 1):           h + " net-return 1",
 	} {
 		if got != want {
 			t.Errorf("got %q want %q", got, want)

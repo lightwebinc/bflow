@@ -80,6 +80,7 @@ func run(args []string) int {
 	fs.Var(&counterRefs, "accept-counter-schedule", "take a counter-proposal that only switches to this rate schedule ref (repeatable; default: refuse counters that change pricing, segments or enforcement)")
 	var real realchain.Flags
 	real.Register(fs, true, true)
+	retention := station.RetentionFlags(fs)
 	_ = fs.Parse(args)
 	payeeSettleSet := flagSet(fs, "payee-settle-delay")
 
@@ -182,6 +183,10 @@ func run(args []string) int {
 		Log: func(role contract.Role, ch string, e station.Event) {
 			fmt.Fprintf(os.Stderr, "%s %s %.8s %-20s %s\n", e.At, role, ch, e.Kind, e.Detail)
 		},
+	}
+	if err := retention(&cfg.Policy); err != nil {
+		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+		return 2
 	}
 	if len(counterRefs) > 0 {
 		cfg.Policy.AcceptCounter = station.AcceptScheduleCounter(counterRefs...)

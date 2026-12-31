@@ -76,18 +76,28 @@ type NetParams struct {
 	Payer     keys.Deriver
 	Recipient *ec.PublicKey // recipient identity key, already through keys.ParsePubKey
 	Channel   keys.ChannelID
-	Period    uint64  // 1 to MaxSeq
-	Payload   Payload // Payload.Seq must equal Period
-	NetSat    uint64
-	FeeSat    uint64
-	Inputs    []WalletInput
+	Period    uint64 // 1 to MaxSeq
+	// Try is the period's try (its coin): 0 or 1 the first, 2 to
+	// keys.MaxNetTries a re-pay, paying keys.NetTryKeyID.
+	Try     int
+	Payload Payload // Payload.Seq must equal Period
+	NetSat  uint64
+	FeeSat  uint64
+	Inputs  []WalletInput
 	// ChangeLock is output 1's lock, the payer wallet's change (required
 	// when the inputs exceed the net amount and the fee).
 	ChangeLock *script.Script
 }
 
-// Net settlement refusals.
-var ErrNet = errors.New("settle: invalid net settlement")
+// Net settlement refusals. ErrNet wraps every one; CheckNetTx's also wrap
+// the step that failed: ErrNetShape (inputs and outputs), ErrNetToken
+// (output 0 is not the token expected) or ErrNetUnderpaid (it pays less).
+var (
+	ErrNet          = errors.New("settle: invalid net settlement")
+	ErrNetShape     = errors.New("net transaction shape")
+	ErrNetToken     = errors.New("not the period's token")
+	ErrNetUnderpaid = errors.New("underpaid")
+)
 
 // BuildNetTx builds and signs the net payer's settlement transaction:
 // out 0 the commitment token, NetSat locked to the recipient's derived net
@@ -103,8 +113,10 @@ func BuildNetTx(p NetParams) (*transaction.Transaction, error) {
 		return nil, fmt.Errorf("%w: payload seq %d, want period %d", ErrNet, p.Payload.Seq, p.Period)
 	case p.NetSat < 1 || p.NetSat > contract.MaxMoneySat || p.FeeSat > contract.MaxMoneySat:
 		return nil, fmt.Errorf("%w: amount", ErrNet)
+	case p.Try < 0 || p.Try > keys.MaxNetTries:
+		return nil, fmt.Errorf("%w: try %d", ErrNet, p.Try)
 	}
-	recipKey, err := keys.PayeeNetKeyByPayer(p.Payer, p.Recipient, p.Channel, p.Period)
+	recipKey, err := keys.PayeeNetTryKeyByPayer(p.Payer, p.Recipient, p.Channel, p.Period, p.Try)
 	if err != nil {
 		return nil, err
 	}
@@ -146,20 +158,20 @@ func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat 
 		return ErrNilTx
 	}
 	if len(tx.Inputs) == 0 {
-		return fmt.Errorf("%w: no inputs", ErrNet)
+		return fmt.Errorf("%w: %w: no inputs", ErrNet, ErrNetShape)
 	}
 	for i, in := range tx.Inputs {
 		if in.SequenceNumber != transaction.DefaultSequenceNumber {
-			return fmt.Errorf("%w: input %d is not final (sequence %#x)", ErrNet, i, in.SequenceNumber)
+			return fmt.Errorf("%w: %w: input %d is not final (sequence %#x)", ErrNet, ErrNetShape, i, in.SequenceNumber)
 		}
 	}
 	if len(tx.Outputs) < 1 || len(tx.Outputs) > 2 {
-		return fmt.Errorf("%w: %d outputs", ErrNet, len(tx.Outputs))
+		return fmt.Errorf("%w: %w: %d outputs", ErrNet, ErrNetShape, len(tx.Outputs))
 	}
 	var sum uint64
 	for _, o := range tx.Outputs {
 		if o.Satoshis > contract.MaxMoneySat-sum {
-			return fmt.Errorf("%w: outputs sum past the money supply", ErrNet)
+			return fmt.Errorf("%w: %w: outputs sum past the money supply", ErrNet, ErrNetShape)
 		}
 		sum += o.Satoshis
 	}
@@ -169,10 +181,10 @@ func CheckNetTx(tx *transaction.Transaction, recipientKey *ec.PublicKey, netSat 
 	}
 	o0 := tx.Outputs[0]
 	if o0.LockingScript == nil || !bytes.Equal(*o0.LockingScript, *lock) {
-		return fmt.Errorf("%w: output 0 is not the commitment token expected", ErrNet)
+		return fmt.Errorf("%w: %w: output 0 is not the commitment token expected", ErrNet, ErrNetToken)
 	}
 	if o0.Satoshis < netSat {
-		return fmt.Errorf("%w: output 0 pays %d, want at least %d", ErrNet, o0.Satoshis, netSat)
+		return fmt.Errorf("%w: %w: output 0 pays %d, want at least %d", ErrNet, ErrNetUnderpaid, o0.Satoshis, netSat)
 	}
 	return nil
 }

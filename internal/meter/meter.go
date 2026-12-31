@@ -80,8 +80,9 @@ type Adapter interface {
 // Bounds and defaults (not frozen; policy parameters).
 const (
 	// DefaultMaxKeys is also the most a Meter takes: a period's leaves are
-	// its touched keys, and a METER_SUMMARY carries no more than this.
-	DefaultMaxKeys     = summary.MaxMeterLeaves
+	// its touched keys, and a period's METER_SUMMARY pages carry no more
+	// than this.
+	DefaultMaxKeys     = summary.MaxPeriodLeaves
 	DefaultDedupWindow = 1 << 16
 	DefaultMaxAhead    = 4
 	MaxRecordIDLen     = 256

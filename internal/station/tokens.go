@@ -33,10 +33,11 @@ type TokenRef struct {
 }
 
 // NetTokenKey is the token key id of a net-settle payer half's period
-// paid by the peer, and the peer's identity key: what bflow-sweep -periods
-// tries against a transaction named by id when the state file no longer
-// lists the period.
-func NetTokenKey(path string, period uint64) (keyID, payer string, err error) {
+// paid by the peer on try t (keys.NetTryKeyID: 1 the first, 2 to
+// keys.MaxNetTries a re-pay), and the peer's identity key: what
+// bflow-sweep -periods tries against a transaction named by id when the
+// state file no longer lists the period.
+func NetTokenKey(path string, period uint64, t int) (keyID, payer string, err error) {
 	sf, err := readState(path)
 	if err != nil {
 		return "", "", err
@@ -52,7 +53,7 @@ func NetTokenKey(path string, period uint64) (keyID, payer string, err error) {
 	if err != nil {
 		return "", "", fmt.Errorf("%w: net_paid: %v", ErrState, err)
 	}
-	return keys.NetKeyID(paid, period), c.Parties.Payee.IdentityKey, nil
+	return keys.NetTryKeyID(paid, period, t), c.Parties.Payee.IdentityKey, nil
 }
 
 // Tokens lists the commitment tokens a station's state file records as paid
@@ -197,16 +198,17 @@ func Tokens(path string) ([]TokenRef, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: net_paid: %v", ErrState, err)
 		}
-		add := func(period uint64, txid string, sat uint64) {
+		add := func(period uint64, txid string, sat uint64, try int) {
 			out = append(out, TokenRef{Channel: ch.String(), Txid: txid, Payer: c.Parties.Payee.IdentityKey, Sat: sat, Kind: "net",
-				KeyID: keys.NetKeyID(paid, period), Period: period})
+				KeyID: keys.NetTryKeyID(paid, period, try), Period: period})
 		}
+		// A try credited late is a token too (net_tokens, its own try).
 		for _, t := range sf.Snap.NetTokens {
-			add(t.Period, t.Txid, t.Sat)
+			add(t.Period, t.Txid, t.Sat, t.Try)
 		}
 		for _, r := range sf.Snap.NetDone {
 			if r.tokenToSelf() {
-				add(r.Period, r.Txid, r.Sat)
+				add(r.Period, r.Txid, r.out0(), r.Try)
 			}
 		}
 	}

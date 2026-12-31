@@ -90,6 +90,9 @@ type AuditLine struct {
 	Period    uint64 `json:"period"`
 	FloorSat  uint64 `json:"floor_sat"`
 	UsageRoot string `json:"usage_root"`
+	// Collected: the period was collected; its root and floor were checked
+	// against the station's signed checkpoint.
+	Collected bool `json:"collected,omitempty"`
 }
 
 // AuditReport is the result of Audit.
@@ -100,9 +103,15 @@ type AuditReport struct {
 	Depth        uint32 `json:"confirmation_depth"`
 	// Periods is the count of periods reconciled again from the signed
 	// summaries, and Flagged how many of them diverged beyond tolerance.
-	Periods     uint64      `json:"periods"`
-	Flagged     uint64      `json:"flagged"`
-	Settlements []AuditLine `json:"settlements"`
+	// CollectedThrough: the periods 1 to it were collected by the station
+	// (their evidence discarded past the floor of section 4.6): they are
+	// not reconciled again; their usage roots and floors come from the
+	// station's signed checkpoint, and the reconciliation of the later
+	// periods starts from its state.
+	CollectedThrough uint64      `json:"collected_through,omitempty"`
+	Periods          uint64      `json:"periods"`
+	Flagged          uint64      `json:"flagged"`
+	Settlements      []AuditLine `json:"settlements"`
 	// PaidSat is what the settlements paid, net of the credit returned
 	// (ReturnedSat).
 	PaidSat     uint64 `json:"paid_sat"`
@@ -117,6 +126,13 @@ type AuditReport struct {
 	// file, so the audit follows none (their deposit went back to the payer
 	// by refund, which the audit does not look for).
 	UnsettledLegs []uint32 `json:"unsettled_legs,omitempty"`
+	// Net credit (a net-settle paying half's state file): the credit open
+	// at the peer and what it returned, and the peer's credit open here
+	// and what was returned of it.
+	NetCreditOpenSat         uint64 `json:"net_credit_open_sat,omitempty"`
+	NetCreditReturnedSat     uint64 `json:"net_credit_returned_sat,omitempty"`
+	NetCreditOwedSat         uint64 `json:"net_credit_owed_sat,omitempty"`
+	NetCreditReturnedPeerSat uint64 `json:"net_credit_returned_peer_sat,omitempty"`
 	// Findings is everything that did not check. Empty: the settlements
 	// match what was metered.
 	Findings []string `json:"findings"`
@@ -144,6 +160,11 @@ type auditState struct {
 	results map[uint64]*reconcile.Result
 	last    uint64
 	flagged uint64
+	// collected: periods 1 to it were collected; ckpt what the station's
+	// checkpoint says each settled.
+	collected uint64
+	ckpt      map[uint64]ckptPeriod
+	ckptFloor uint64
 }
 
 func loadAudit(path string, schedules map[string]*summary.Schedule) (*auditState, error) {
@@ -190,24 +211,48 @@ func loadAudit(path string, schedules map[string]*summary.Schedule) (*auditState
 		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
 	}
 	a := &auditState{sf: sf, c: c, hash: hash, sched: sched, results: map[uint64]*reconcile.Result{}}
-	var v lane.Verifier
-	side := func(env json.RawMessage, who string, key []byte) (reconcile.Side, error) {
-		e, err := lane.Decode(env, 0)
+	if ref := sf.Snap.Ckpt; ref != nil {
+		signer, err := signerKey(c, sf.Role)
 		if err != nil {
-			return reconcile.Side{}, err
+			return nil, fmt.Errorf("%w: %w", ErrAudit, err)
 		}
-		pub, err := v.Verify(e)
+		ch, err := c.Channel()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+		}
+		body, err := readCkpt(sumDir(path), ref, ch, signer)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrAudit, err)
+		}
+		if err := rec.Import(body.Rec); err != nil {
+			return nil, fmt.Errorf("%w: checkpoint: %w", ErrAudit, err)
+		}
+		a.collected, a.last, a.ckpt = body.Through, body.Through, map[uint64]ckptPeriod{}
+		for _, p := range body.Periods {
+			a.ckpt[p.N] = p
+		}
+		if p, ok := a.ckpt[body.Through]; ok {
+			a.ckptFloor = p.Floor
+		}
+	}
+	var v lane.Verifier
+	// Every page of a summary that came in pages is checked the same way.
+	sums := sumStore{dir: sumDir(path)}
+	side := func(env json.RawMessage, who string, key []byte) (reconcile.Side, error) {
+		env, err := sums.get(env)
 		if err != nil {
 			return reconcile.Side{}, fmt.Errorf("the %s's summary: %w", who, err)
 		}
-		if e.Type != lane.TypeMeterSummary || e.ChannelID != c.ChannelID || hex.EncodeToString(pub.Compressed()) != hex.EncodeToString(key) {
-			return reconcile.Side{}, fmt.Errorf("the %s's summary is not a METER_SUMMARY of this channel signed by the %s", who, who)
-		}
-		ms, err := summary.DecodeMeterSummary(e.Body)
-		if err != nil {
-			return reconcile.Side{}, err
-		}
-		return reconcile.Side{Summary: ms, Signed: env}, nil
+		return storedSide(env, func(e *lane.Envelope) error {
+			pub, err := v.Verify(e)
+			if err != nil {
+				return fmt.Errorf("the %s's summary: %w", who, err)
+			}
+			if e.Type != lane.TypeMeterSummary || e.ChannelID != c.ChannelID || hex.EncodeToString(pub.Compressed()) != hex.EncodeToString(key) {
+				return fmt.Errorf("the %s's summary is not a METER_SUMMARY of this channel signed by the %s", who, who)
+			}
+			return nil
+		})
 	}
 	for _, o := range sf.Ops {
 		if o.K != opReconcile {
@@ -245,7 +290,7 @@ func (a *auditState) summaryOf(seq uint32, want [32]byte) (*summary.Summary, uin
 		h, err := w.Hash()
 		return w, err == nil && h == want
 	}
-	for n := a.last; n > 0; n-- {
+	for n := a.last; n > a.collected; n-- {
 		if w, ok := try(a.results[n].Summary); ok {
 			return w, n, true
 		}
@@ -278,9 +323,13 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	depth := uint32(a.c.Settlement.ConfirmationDepth)
 	r := &AuditReport{
 		Channel: a.c.ChannelID, Role: a.sf.Role, ContractHash: hex.EncodeToString(a.hash[:]), Depth: depth,
-		Periods: a.last, Flagged: a.flagged, PrepayCapSat: a.c.Settlement.PrepayCapSat, Findings: []string{},
+		Periods: a.last - a.collected, CollectedThrough: a.collected, Flagged: a.flagged, PrepayCapSat: a.c.Settlement.PrepayCapSat, Findings: []string{},
+		NetCreditOpenSat: a.sf.Snap.NetCreditOwn, NetCreditReturnedSat: a.sf.Snap.NetCreditReturned,
+		NetCreditOwedSat: a.sf.Snap.NetCreditPeer, NetCreditReturnedPeerSat: a.sf.Snap.NetReturnedSat,
 	}
-	if a.last > 0 {
+	if a.last > 0 && a.last == a.collected {
+		r.FloorSat = a.ckptFloor
+	} else if a.last > 0 {
 		if r.FloorSat, err = a.rate(a.results[a.last].Summary); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrAudit, err)
 		}
@@ -453,7 +502,23 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		// The payload against the signed summaries.
 		line.UsageRoot = hex.EncodeToString(p.UsageRoot[:])
 		sm, period, ok := a.summaryOf(p.Seq, p.SummaryHash)
-		if !ok {
+		if cp, held := a.ckpt[st.Period]; !ok && held && st.Period <= a.collected {
+			// A collected period: its summaries are gone; the checkpoint
+			// says what it settled.
+			line.Period, line.FloorSat, line.Collected = st.Period, cp.Floor, true
+			if hex.EncodeToString(p.UsageRoot[:]) != cp.Root {
+				r.find("%s: the payload's usage root is not collected period %d's", name, st.Period)
+			}
+			if h, ok := cp.Seqs[p.Seq]; !ok || h != hex.EncodeToString(p.SummaryHash[:]) {
+				r.find("%s: the payload's summary hash %x is not collected period %d's under seq %d", name, p.SummaryHash[:6], st.Period, p.Seq)
+			}
+			switch {
+			case r.PaidSat < cp.Floor:
+				r.find("%s: %d sat paid through it, below the %d sat metered through period %d", name, r.PaidSat, cp.Floor, st.Period)
+			case r.PaidSat-cp.Floor > a.c.Settlement.PrepayCapSat+a.lateBefore(st.Leg) && !zeroOwedCloseLine(p.Seq, r.PaidSat, line.Out0Sat, cp.Floor):
+				r.find("%s: %d sat paid through it, more than the %d sat metered through period %d plus the prepay cap %d and %d sat of late owed returns", name, r.PaidSat, cp.Floor, st.Period, a.c.Settlement.PrepayCapSat, a.lateBefore(st.Leg))
+			}
+		} else if !ok {
 			r.find("%s: the payload's summary hash %x is no reconciled period's", name, p.SummaryHash[:6])
 		} else {
 			line.Period = period
@@ -603,6 +668,9 @@ func AuditProve(statePath string, schedules map[string]*summary.Schedule, n uint
 		return nil, err
 	}
 	res := a.results[n]
+	if res == nil && n <= a.collected {
+		return nil, fmt.Errorf("%w: period %d was collected: its evidence is no longer held", ErrAudit, n)
+	}
 	if res == nil {
 		return nil, fmt.Errorf("%w: period %d is not reconciled", ErrAudit, n)
 	}

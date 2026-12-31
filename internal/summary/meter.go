@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/bits"
 	"time"
 
@@ -13,14 +14,23 @@ import (
 	"github.com/lightwebinc/bflow/internal/leaf"
 )
 
-// MaxMeterLeaves bounds the leaves in one METER_SUMMARY (a bound,
-// not frozen, so a full message fits the lane's 1 MiB frame with room
-// for the envelope). The largest leaf of the three schemas encodes in under
-// 700 bytes inside a summary (measured: flow5-v1 with a 128-character link
-// and full counters is 637), so MaxMeterLeaves of them stay under
-// MaxMeterBytes. A meter tracks no more keys than this (meter.DefaultMaxKeys).
-// Larger leaf sets are a seam (leaves by reference).
+// MaxMeterLeaves bounds the leaves in one METER_SUMMARY message, one page
+// (so a full message fits the lane's 1 MiB frame with room for the
+// envelope). The largest leaf of the three schemas encodes in under 700
+// bytes inside a summary (measured: flow5-v1 with a 128-character link and
+// full counters is 637), so MaxMeterLeaves of them stay under
+// MaxMeterBytes. A period with more leaves goes in pages (Paginate).
 const MaxMeterLeaves = 1024
+
+// MaxPeriodLeaves bounds the leaves of one party's summary of a period,
+// over all its pages and directions: the tree bound (leaf.MaxTreeLeaves),
+// so a disclosure path keeps to 16 hashes however the leaves divide
+// between directions. A meter tracks no more keys than this
+// (meter.DefaultMaxKeys).
+const MaxPeriodLeaves = leaf.MaxTreeLeaves
+
+// MaxPages bounds the pages of one period's summary.
+const MaxPages = MaxPeriodLeaves / MaxMeterLeaves
 
 // MaxMeterBytes bounds a METER_SUMMARY body: the 1 MiB lane frame less room
 // for the envelope.
@@ -66,9 +76,16 @@ type MeterSummary struct {
 	// that period at the payee's leaves for it (none: nothing). It can only
 	// lower what the payee is paid. Absent when empty, so a summary without
 	// it is unchanged.
-	OffChannel  []OffMark `json:"off_channel,omitempty"`
-	PeriodEnd   string    `json:"period_end"`
-	PeriodStart string    `json:"period_start"`
+	OffChannel []OffMark `json:"off_channel,omitempty"`
+	// Page and Pages: this message is page Page of Pages (2 to MaxPages)
+	// of a period with more than MaxMeterLeaves leaves; both 0 (absent)
+	// for a period that fits one message, so such a message is unchanged.
+	// Every page carries the same channel, schema, seq, bounds, Pages and
+	// Directions (over the whole period); OffChannel rides on page 1 only.
+	Page        uint64 `json:"page,omitempty"`
+	Pages       uint64 `json:"pages,omitempty"`
+	PeriodEnd   string `json:"period_end"`
+	PeriodStart string `json:"period_start"`
 	// Seq is the period number n >= 1 (PeriodBounds).
 	Seq uint64 `json:"seq"`
 }
@@ -83,12 +100,12 @@ type MeterDirection struct {
 }
 
 // BuildMeterSummary builds a party's own summary of period n from its
-// meter's leaves. It refuses a leaf of another schema, subject or unmetered
-// direction, a leaf of another period, duplicate keys, and more than
-// MaxMeterLeaves leaves.
+// meter's leaves, whole (Paginate cuts it into the messages sent). It
+// refuses a leaf of another schema, subject or unmetered direction, a leaf
+// of another period, duplicate keys, and more than MaxPeriodLeaves leaves.
 func BuildMeterSummary(c *contract.Contract, n uint64, leaves []leaf.Leaf) (*MeterSummary, error) {
-	if len(leaves) > MaxMeterLeaves {
-		return nil, fmt.Errorf("%w: %d leaves, at most %d", ErrInvalid, len(leaves), MaxMeterLeaves)
+	if len(leaves) > MaxPeriodLeaves {
+		return nil, fmt.Errorf("%w: %d leaves, at most %d", ErrInvalid, len(leaves), MaxPeriodLeaves)
 	}
 	start, end, err := PeriodBounds(c, n)
 	if err != nil {
@@ -167,8 +184,79 @@ func PrimaryTotals(leaves []leaf.Leaf) (delta, cum uint64, err error) {
 	return delta, cum, nil
 }
 
-// DecodeMeterSummary parses a canonical METER_SUMMARY body. The byte bound is
-// checked before anything is read and the leaf count before the leaves are
+// Paginate is the messages that carry a whole summary m: m itself when its
+// leaves fit one message, else pages of MaxMeterLeaves leaves (the last
+// holds the rest), each with Page and Pages set, the same Directions, and
+// the off marks on page 1 only. m is not changed.
+func (m *MeterSummary) Paginate() []*MeterSummary {
+	if len(m.Leaves) <= MaxMeterLeaves {
+		return []*MeterSummary{m}
+	}
+	pages := uint64((len(m.Leaves) + MaxMeterLeaves - 1) / MaxMeterLeaves)
+	out := make([]*MeterSummary, 0, pages)
+	for k := uint64(0); k < pages; k++ {
+		p := *m
+		p.Page, p.Pages = k+1, pages
+		p.Leaves = m.Leaves[k*MaxMeterLeaves : min(uint64(len(m.Leaves)), (k+1)*MaxMeterLeaves)]
+		if k > 0 {
+			p.OffChannel = nil
+		}
+		out = append(out, &p)
+	}
+	return out
+}
+
+// JoinPages is the whole summary carried by every page of one period, in
+// page order: it refuses a missing, repeated or out-of-order page, pages
+// that differ in a member every page must share, and pages for a period
+// that fits one message. The result has no Page or Pages.
+func JoinPages(pages []*MeterSummary) (*MeterSummary, error) {
+	if len(pages) == 0 {
+		return nil, invalid("no pages")
+	}
+	if len(pages) == 1 && pages[0].Pages == 0 {
+		return pages[0], nil
+	}
+	first := pages[0]
+	if first.Pages != uint64(len(pages)) {
+		return nil, invalid("%d pages of %d", len(pages), first.Pages)
+	}
+	var leaves []json.RawMessage
+	for i, p := range pages {
+		if err := p.Validate(); err != nil {
+			return nil, err
+		}
+		if p.Page != uint64(i+1) {
+			return nil, invalid("page %d where page %d belongs", p.Page, i+1)
+		}
+		if !SamePeriodMembers(first, p) {
+			return nil, invalid("page %d differs from page 1 in a shared member", p.Page)
+		}
+		leaves = append(leaves, p.Leaves...)
+	}
+	if len(leaves) <= MaxMeterLeaves {
+		return nil, invalid("%d leaves in %d pages: the period fits one message", len(leaves), len(pages))
+	}
+	w := *first
+	w.Page, w.Pages, w.Leaves = 0, 0, leaves
+	if err := w.Validate(); err != nil {
+		return nil, err
+	}
+	return &w, nil
+}
+
+// SamePeriodMembers reports whether two pages agree in every member all the
+// pages of a period share: channel, schema, seq, bounds, pages and
+// directions.
+func SamePeriodMembers(a, b *MeterSummary) bool {
+	return a.ChannelID == b.ChannelID && a.LeafSchema == b.LeafSchema && a.Seq == b.Seq &&
+		a.PeriodStart == b.PeriodStart && a.PeriodEnd == b.PeriodEnd && a.Pages == b.Pages &&
+		maps.Equal(a.Directions, b.Directions)
+}
+
+// DecodeMeterSummary parses a canonical METER_SUMMARY body, one message
+// (a whole summary or one page). The byte bound is checked before anything
+// is read and the leaf count (MaxMeterLeaves) before the leaves are
 // decoded. Leaves stay raw: the reconciler judges them one by one.
 func DecodeMeterSummary(data []byte) (*MeterSummary, error) {
 	if len(data) > MaxMeterBytes {
@@ -188,6 +276,9 @@ func DecodeMeterSummary(data []byte) (*MeterSummary, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
+	if len(m.Leaves) > MaxMeterLeaves {
+		return nil, invalid("%d leaves in one message", len(m.Leaves))
+	}
 	return &m, nil
 }
 
@@ -199,7 +290,10 @@ func (m *MeterSummary) Encode() ([]byte, error) {
 	return canon.Marshal(m)
 }
 
-// Validate checks the body's own fields (not the leaves).
+// Validate checks the body's own fields (not the leaves). A whole summary
+// without Pages may hold up to MaxPeriodLeaves leaves (as built, or joined
+// from its pages); a message on the wire holds at most MaxMeterLeaves
+// (DecodeMeterSummary), and a page exactly that many unless it is the last.
 func (m *MeterSummary) Validate() error {
 	if _, err := keys.ParseChannelID(m.ChannelID); err != nil {
 		return invalid("channel_id: %v", err)
@@ -226,8 +320,30 @@ func (m *MeterSummary) Validate() error {
 	if m.Leaves == nil {
 		return invalid("leaves must be an array")
 	}
-	if len(m.Leaves) > MaxMeterLeaves {
+	if len(m.Leaves) > MaxPeriodLeaves {
 		return invalid("%d leaves", len(m.Leaves))
+	}
+	switch {
+	case m.Page == 0 && m.Pages == 0:
+	case m.Pages < 2 || m.Pages > MaxPages || m.Page < 1 || m.Page > m.Pages:
+		return invalid("page %d of %d", m.Page, m.Pages)
+	case len(m.Leaves) > MaxMeterLeaves:
+		return invalid("%d leaves in page %d", len(m.Leaves), m.Page)
+	case m.Page < m.Pages && len(m.Leaves) != MaxMeterLeaves:
+		return invalid("page %d of %d holds %d leaves, not %d", m.Page, m.Pages, len(m.Leaves), MaxMeterLeaves)
+	case m.Page == m.Pages && len(m.Leaves) == 0:
+		// pages is the least number that holds the leaves: the last page
+		// carries 1 to MaxMeterLeaves.
+		return invalid("the last page, %d, holds no leaves", m.Page)
+	case m.Page > 1 && len(m.OffChannel) > 0:
+		return invalid("off_channel on page %d", m.Page)
+	}
+	var declared uint64
+	for _, d := range m.Directions {
+		if d.LeafCount > MaxPeriodLeaves || declared+d.LeafCount > MaxPeriodLeaves {
+			return invalid("leaf_count above %d over the directions", MaxPeriodLeaves)
+		}
+		declared += d.LeafCount
 	}
 	if len(m.OffChannel) > MaxOffMarks {
 		return invalid("%d off_channel marks", len(m.OffChannel))
@@ -256,7 +372,7 @@ func (m *MeterSummary) Validate() error {
 		if dir.UnitsDelta > dir.UnitsCumulative {
 			return invalid("directions.%s units_delta above units_cumulative", d)
 		}
-		if dir.LeafCount > MaxMeterLeaves {
+		if dir.LeafCount > MaxPeriodLeaves {
 			return invalid("directions.%s leaf_count %d", d, dir.LeafCount)
 		}
 		if err := canon.ValidHex(dir.LeafRoot, 32); err != nil {
