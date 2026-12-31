@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
@@ -497,6 +498,15 @@ type Station struct {
 	// found past the floor, which bounds its own collection.
 	lastCollect time.Time
 	netThrough  uint64
+	// netWindowAt: a net-settle paid half, NetSettledAt of its payer half
+	// (copied each sovereign step), for its dispute windows.
+	netWindowAt map[uint64]string
+	// inboxFrom: a net-settle paid half, the lowest period of a proof in
+	// its NetInbox (0: none); peerInbox: on the payer half, the paid
+	// half's inboxFrom, linked by the first sovereign step. The payer half
+	// collects nothing at or after a proof not yet judged.
+	inboxFrom atomic.Uint64
+	peerInbox *atomic.Uint64
 	// collectHook, when set, is called between the checkpoint's write and
 	// the state's save (tests: a crash there).
 	collectHook func() error

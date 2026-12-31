@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/contract"
 )
 
 // Dispute windows (docs/protocol.md "Disputes and what each party keeps").
@@ -13,6 +14,11 @@ import (
 // A period's window opens when the first channel transaction mined after
 // the period's end reaches the confirmation depth; when none ever is, at
 // expires_at. Like a flag, a dispute moves no payment and no gate.
+//
+// Under net-settle the window of period n opens when this station first
+// saw the earliest net transaction of a period at or after n at the
+// confirmation depth (NetSettledAt, recorded by the collector and copied to
+// the paid half each sovereign step): no earlier than the protocol says.
 //
 // bflow takes the first settlement on file (snapshot.Settlements) that pays
 // for the period or a later one and that this station has seen at the
@@ -56,6 +62,23 @@ func (s *Station) disputeWindowLocked(n uint64, now time.Time) (time.Time, bool)
 		}
 		if first.IsZero() || at.Before(first) {
 			first = at
+		}
+	}
+	// Under net-settle: the earliest net transaction at depth for a
+	// period at or after n (spec 4.6), as this station first saw it at
+	// depth (the payer half's NetSettledAt; a paid half's copy).
+	if s.c.NetSettle() {
+		at := s.snap.NetSettledAt
+		if s.role == contract.RolePayee {
+			at = s.netWindowAt
+		}
+		for p, when := range at {
+			if p < n {
+				continue
+			}
+			if t, err := canon.ParseTime(when); err == nil && (first.IsZero() || t.Before(first)) {
+				first = t
+			}
 		}
 	}
 	if first.IsZero() {

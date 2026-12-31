@@ -2,14 +2,18 @@ package station
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/reconcile"
@@ -156,6 +160,15 @@ func TestFloorConditions(t *testing.T) {
 	p.snap.NetSettled = map[uint64]string{st.Period: st.Txid}
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); p.c = orig; p.mu.Unlock() }()
+	// Not linked to a paid half yet: nothing is collected.
+	if ok, why := floor(p, r.ctx, n, later); ok || why != "the paid half is not linked yet" {
+		t.Fatalf("net, unlinked: %v %q", ok, why)
+	}
+	// The payee station stands in for the paid half, whose inbox the
+	// payer half reads.
+	p.mu.Lock()
+	p.peerInbox = &q.inboxFrom
+	p.mu.Unlock()
 	pexpect := func(name string, want bool) {
 		t.Helper()
 		if ok, why := floor(p, r.ctx, n, later); ok != want {
@@ -187,12 +200,121 @@ func TestFloorConditions(t *testing.T) {
 		p.snap.NetCreditOwn = 700
 		p.snap.NetCreditTaken = append(p.snap.NetCreditTaken, netCredit{Period: n, Sat: 700, Try: 2})
 	}, func() { p.snap.NetCreditOwn, p.snap.NetCreditTaken = 0, nil })
-	pwith("proof not judged", func() { p.snap.NetInbox = map[string]string{netInboxKey(n, st.Txid): "00"} },
-		func() { p.snap.NetInbox = nil })
+	// A proof waits in the paid half's inbox (planted there, not on the
+	// payer half).
+	pwith("proof not judged", func() {
+		q.mu.Lock()
+		q.snap.NetInbox = map[string]string{netInboxKey(n, st.Txid): "00"}
+		q.noteInboxLocked()
+		q.mu.Unlock()
+	}, func() {
+		q.mu.Lock()
+		q.snap.NetInbox = nil
+		q.noteInboxLocked()
+		q.mu.Unlock()
+	})
+	pwith("credited try not buried", func() {
+		p.snap.NetCredited = append(p.snap.NetCredited, netCredit{Period: n, Sat: 700, Try: 2, Txid: strings.Repeat("ab", 32)})
+	}, func() { p.snap.NetCredited = nil })
+	pwith("dust credit not written off", func() { p.snap.NetCreditPeer = 10 }, func() { p.snap.NetCreditPeer = 0 })
 	pwith("credit return not announced", func() { p.snap.NetReturns = []netReturn{{N: 1, Sat: 700, Txid: st.Txid}} },
 		func() { p.snap.NetReturns = nil })
 	pwith("no net transaction", func() { p.snap.NetSettled = nil },
 		func() { p.snap.NetSettled = map[uint64]string{st.Period: st.Txid} })
+	// No settling transaction at all: past expires_at plus the dispute
+	// window, nothing can settle the period any more.
+	p.mu.Lock()
+	p.snap.NetSettled = nil
+	end := p.c.End().Add(time.Duration(p.c.Enforcement.DisputeWindowSec) * time.Second)
+	p.mu.Unlock()
+	if ok, why := floor(p, r.ctx, n, end.Add(-time.Second)); ok {
+		t.Fatalf("net, no settling transaction, before expiry: past the floor (%s)", why)
+	}
+	if ok, why := floor(p, r.ctx, n, end); !ok {
+		t.Fatalf("net, no settling transaction, past expiry: %s", why)
+	}
+}
+
+// TestCollectKeepsRecent: the last collectKeepRecent reconciled periods
+// are never collected, whatever the floor says: with a dispute window of
+// 0 and every period past the floor, collection stops short of them.
+func TestCollectKeepsRecent(t *testing.T) {
+	t.Parallel()
+	r, _ := collectRig(t, func(c *contract.Contract) { c.Enforcement.DisputeWindowSec = 0 })
+	if err := r.chain.MineEmpty(int(DefaultReorgMargin)); err != nil {
+		t.Fatal(err)
+	}
+	q := r.payee()
+	q.mu.Lock()
+	far := q.c.End().Add(time.Hour)
+	q.cfg.Now = func() time.Time { return far }
+	q.mu.Unlock()
+	through, err := q.Collect(r.ctx)
+	last := q.Info().Reconciled
+	if err != nil || through == 0 || through+collectKeepRecent > last {
+		t.Fatalf("collected through %d of %d (keep %d): %v", through, last, collectKeepRecent, err)
+	}
+	for n := through + 1; n <= last; n++ {
+		if ok, why := floor(q, r.ctx, n, far); !ok {
+			t.Fatalf("period %d is not past the floor (%s): the test does not isolate the rule", n, why)
+		}
+	}
+}
+
+// tamperCkptSeqs copies the state at path with its checkpoint's
+// recorded summary hashes changed, signed again with d, and returns the
+// copy's path.
+func tamperCkptSeqs(t *testing.T, path string, d keys.Deriver, ch keys.ChannelID) string {
+	t.Helper()
+	sf, err := readState(path)
+	if err != nil || sf.Snap.Ckpt == nil {
+		t.Fatalf("state: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(sumDir(path), sf.Snap.Ckpt.Hash))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f ckptFile
+	var body ckptBody
+	if json.Unmarshal(b, &f) != nil || json.Unmarshal(f.Body, &body) != nil {
+		t.Fatal("checkpoint")
+	}
+	n := 0
+	for i := range body.Periods {
+		for k := range body.Periods[i].Seqs {
+			body.Periods[i].Seqs[k] = strings.Repeat("00", 32)
+			n++
+		}
+	}
+	if n == 0 {
+		t.Fatal("the checkpoint records no summary hash")
+	}
+	bb, _ := json.Marshal(body)
+	bs := sha256.Sum256(bb)
+	var head ckptHead
+	if json.Unmarshal(f.Head, &head) != nil {
+		t.Fatal("head")
+	}
+	head.BodyBytes, head.BodySHA256 = len(bb), hex.EncodeToString(bs[:])
+	hb, err := canon.Marshal(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := keys.SignCheckpoint(d, ch, hb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, _ := json.Marshal(ckptFile{Head: hb, Sig: hex.EncodeToString(sig), Body: bb})
+	fs := sha256.Sum256(fb)
+	ref := map[string]any{"hash": hex.EncodeToString(fs[:]), "bytes": len(fb), "through": sf.Snap.Ckpt.Through}
+	out := editState(t, path, func(m map[string]any) { m["snap"].(map[string]any)["ckpt"] = ref })
+	if err := os.MkdirAll(sumDir(out), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sumDir(out), ref["hash"].(string)), fb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // stateOps is the journal of a state file.
@@ -282,6 +404,12 @@ func collectRestoreAuditAgent(t *testing.T, mutate func(*contract.Contract)) {
 		if !rep.OK() || rep.CollectedThrough == 0 || rep.Periods+rep.CollectedThrough != n {
 			t.Fatalf("%s audit: collected %d periods %d findings %v", name, rep.CollectedThrough, rep.Periods, rep.Findings)
 		}
+	}
+	// A checkpoint whose recorded summary hash is not what a settlement's
+	// payload names is found, though the usage root still matches.
+	if rep := r.audit(tamperCkptSeqs(t, r.payeeState(), r.qcfg.Deriver, r.payee().Channel())); rep.OK() ||
+		!strings.Contains(strings.Join(rep.Findings, " "), "summary hash") || strings.Contains(strings.Join(rep.Findings, " "), "usage root is not collected") {
+		t.Fatalf("a tampered checkpoint audits clean: %v", rep.Findings)
 	}
 	if _, err := AuditProve(r.payeeState(), r.qcfg.Schedules, 1, "egress"); err == nil {
 		t.Fatal("a proof of a collected period")
@@ -381,6 +509,36 @@ func TestCollectCrashBetween(t *testing.T) {
 	p.mu.Unlock()
 	if kept != opsBefore || ref == nil || ref.Through != through {
 		t.Fatalf("a failed save changed the station: %d ops (was %d), checkpoint %+v", kept, opsBefore, ref)
+	}
+}
+
+// TestCollectSaveFailLeavesTee: the payee's tee is compacted only after
+// the state naming the checkpoint is saved, so a failed save leaves the
+// tee whole.
+func TestCollectSaveFailLeavesTee(t *testing.T) {
+	t.Parallel()
+	r, _ := collectRig(t, nil)
+	if err := r.chain.MineEmpty(int(DefaultReorgMargin)); err != nil {
+		t.Fatal(err)
+	}
+	r.wait(10 * time.Minute)
+	q := r.payee()
+	q.mu.Lock()
+	q.saveFail = func() bool { return true }
+	q.mu.Unlock()
+	if _, err := q.Collect(r.ctx); err == nil {
+		t.Fatal("collected with a failing save")
+	}
+	q.mu.Lock()
+	q.saveFail = nil
+	q.mu.Unlock()
+	for _, rc := range q.Tee(0, 0).Records {
+		if rc.Kind == teeCkpt || rc.Kind == teeGone {
+			t.Fatalf("the tee was compacted (%s) by a collection whose save failed", rc.Kind)
+		}
+	}
+	if got, err := q.Collect(r.ctx); err != nil || got == 0 {
+		t.Fatalf("collected through %d after the save works: %v", got, err)
 	}
 }
 

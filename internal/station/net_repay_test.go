@@ -6,6 +6,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/lightwebinc/bflow/core/contract"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -120,5 +123,92 @@ func TestNetRepayCreditsLateMine(t *testing.T) {
 	}
 	if _, peer := credit(l.stB.Pays); peer != 1 {
 		t.Fatalf("B's credit of A left: %d", peer)
+	}
+}
+
+// TestNetRepayEndsEarlierTry: once try 2 pays the period and the period is
+// final, A spends try 1's coin back to its wallet in a transaction that
+// pays no try key. Buried, it ends the try: the try is no longer watched,
+// and its held version can no longer mine.
+func TestNetRepayEndsEarlierTry(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	if !l.stA.SideA() {
+		t.Skip("lab keys")
+	}
+	var on atomic.Bool
+	on.Store(true)
+	var mu sync.Mutex
+	var held [][]byte
+	var coin string
+	setChain(l.stA.Pays, func(c Chain) Chain { return holdSubmit{c, &on, &mu, &held, &coin} })
+	l.next(900_000, 300_000) // A pays 600; try 1 is held
+	for i := 0; i < 20 && tryOf(netRecOf(t, l.stA, 1).Try) < 2; i++ {
+		l.mine(1)
+	}
+	// From here the chain takes what spends try 1's coin.
+	mu.Lock()
+	coin = "none"
+	mu.Unlock()
+	l.mine(netBury)
+	if va := l.view(l.stA, 1); va.Try != 2 || va.State != netSettled {
+		t.Fatalf("re-paid: %+v", va)
+	}
+	for i := 0; i < 20 && countEvents(l.stA.Pays, "net_try_ended", "try 1") == 0; i++ {
+		l.mine(1)
+	}
+	if countEvents(l.stA.Pays, "net_try_end", "try 1 is ended by") != 1 || countEvents(l.stA.Pays, "net_try_ended", "try 1") != 1 {
+		t.Fatal("try 1 not ended")
+	}
+	s := l.stA.Pays
+	s.mu.Lock()
+	for _, x := range s.snap.NetLate {
+		if x.Period == 1 {
+			s.mu.Unlock()
+			t.Fatalf("try %d of period 1 still watched", x.Try)
+		}
+	}
+	s.mu.Unlock()
+	mu.Lock()
+	first, err := transaction.NewTransactionFromBytes(held[0])
+	mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.chain.Submit(first); err == nil {
+		t.Fatal("the ended try was taken by the chain")
+	}
+}
+
+// TestNetSettleCollectsBeforeExpiry: under net-settle a period's dispute
+// window opens when a net transaction of it or a later period reaches the
+// confirmation depth (spec 4.6), so a long contract collects its early
+// periods long before expires_at, and both halves collect the same.
+func TestNetSettleCollectsBeforeExpiry(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, func(c *contract.Contract) { c.Enforcement.DisputeWindowSec = 60 })
+	for i := 0; i < collectKeepRecent+4; i++ {
+		l.next(900_000, 300_000)
+	}
+	l.mine(netBury + int(DefaultReorgMargin))
+	l.clock.Set(l.clock.Now().Add(2 * time.Minute))
+	l.step()
+	p, q := l.stA.Pays, l.stA.Paid
+	if !l.clock.Now().Before(p.Contract().End()) {
+		t.Fatal("the test runs past expires_at")
+	}
+	through, err := p.Collect(l.ctx)
+	if err != nil || through == 0 {
+		t.Fatalf("payer half collected through %d before expires_at: %v", through, err)
+	}
+	p.mu.Lock()
+	at := len(p.snap.NetSettledAt)
+	p.mu.Unlock()
+	if at == 0 {
+		t.Fatal("no net transaction recorded at depth")
+	}
+	l.step()
+	if got, err := q.Collect(l.ctx); err != nil || got != through {
+		t.Fatalf("paid half collected through %d, payer half %d: %v", got, through, err)
 	}
 }

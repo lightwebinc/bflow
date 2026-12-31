@@ -43,17 +43,18 @@ import (
 //     state as of the last collected period, the meter's state now, what
 //     each collected period settled (its usage root and floor), and the
 //     net ledger's base and credit counts;
-//  2. on a payee, rewrites its tee with the collected periods' summaries
-//     cut (teeCompactLocked);
-//  3. saves the state naming the checkpoint, with the journal's meter
+//  2. saves the state naming the checkpoint, with the journal's meter
 //     entries and the collected periods' reconcile entries dropped;
+//  3. on a payee, rewrites its tee with the collected periods' summaries
+//     cut (teeCompactLocked);
 //  4. removes every file of the pages directory the state does not name.
 //
-// A crash before 3 leaves the old state, which names the old checkpoint (or
-// none) and the whole journal: it restores as before, and the new
-// checkpoint is an unnamed file that step 4 of the next run, or the next
-// restore, removes. A crash after 3 leaves files nothing names, removed
-// the same way.
+// A crash or failed save before 2 leaves the old state, which names the old
+// checkpoint (or none) and the whole journal, and a whole tee: it restores
+// as before, and the new checkpoint is an unnamed file that step 4 of the
+// next run, or the next restore, removes. A crash after 2 leaves files
+// nothing names, removed the same way, and possibly a tee not yet
+// compacted, which holds more than the checkpoint, never less.
 
 // Collection defaults.
 const (
@@ -148,6 +149,10 @@ type ckptPeriod struct {
 	Hash  string `json:"hash"`
 	Root  string `json:"root"`
 	Floor uint64 `json:"floor"`
+	// Seqs: for each settlement on file for the period, by seq, the hash
+	// of the reconciled summary under that seq, as its payload names it
+	// (the audit compares it once the summary is gone).
+	Seqs map[uint32]string `json:"seqs,omitempty"`
 }
 
 // ckptBody is the checkpoint itself.
@@ -340,11 +345,35 @@ func (s *Station) pastFloorLocked(fc *floorCheck, n uint64) (bool, string) {
 	if s.c.NetSettle() && s.role == contract.RolePayee {
 		return true, ""
 	}
-	// No settling transaction at depth ("") is never buried.
-	if txid := s.settlingTxLocked(n); !s.buriedLocked(fc, txid) {
+	// A period with no settling transaction on file (a carried change, a
+	// write-off, no later payment): past expires_at plus the dispute
+	// window, nothing can settle it any more (spec 4.6 "Buried").
+	txid := s.settlingTxLocked(n)
+	if txid == "" {
+		if !fc.now.Before(s.c.End().Add(time.Duration(s.c.Enforcement.DisputeWindowSec) * time.Second)) {
+			return true, ""
+		}
+		return false, "not buried"
+	}
+	if !s.buriedLocked(fc, txid) {
 		return false, "not buried"
 	}
 	return true, ""
+}
+
+// noteNetDepthLocked records when this station first sees each NetSettled
+// transaction at confirmation_depth (payer half): it opens the dispute
+// windows of the periods at or before it.
+func (s *Station) noteNetDepthLocked(ctx context.Context) {
+	for p, txid := range s.snap.NetSettled {
+		if _, ok := s.snap.NetSettledAt[p]; ok || !s.atDepthLocked(ctx, txid) {
+			continue
+		}
+		if s.snap.NetSettledAt == nil {
+			s.snap.NetSettledAt = map[uint64]string{}
+		}
+		s.snap.NetSettledAt[p] = fmtTime(s.now())
+	}
 }
 
 // dependsLocked is why something still depends on period n ("" when
@@ -395,9 +424,18 @@ func (s *Station) dependsLocked(fc *floorCheck, n uint64) string {
 				return "a late try is watched"
 			}
 		}
-		for k := range sn.NetInbox {
-			if p, ok := netInboxPeriod(k); ok && p <= n {
-				return "a proof is not yet judged"
+		// Proofs wait in the paid half's inbox (the slow-block case).
+		if s.peerInbox == nil {
+			return "the paid half is not linked yet"
+		}
+		if from := s.peerInbox.Load(); from > 0 && from <= n {
+			return "a proof is not yet judged"
+		}
+		// Every try of the peer's this station counted (the payment is
+		// the settling transaction, below) is buried: spec 4.6.
+		for _, c := range sn.NetCredited {
+			if c.Period == n && !s.buriedLocked(fc, c.Txid) {
+				return "a credited try is not buried"
 			}
 		}
 		if sn.NetCreditOwn > 0 || sn.NetCreditPeer > 0 || len(sn.NetReturnsWait) > 0 {
@@ -533,6 +571,9 @@ func (s *Station) buriedNowLocked(ctx context.Context, txid string) bool {
 
 // collectLocked runs one collection.
 func (s *Station) collectLocked(ctx context.Context) (uint64, error) {
+	if s.c.NetSettle() && s.role == contract.RolePayer {
+		s.noteNetDepthLocked(ctx)
+	}
 	old := s.ckptThroughLocked()
 	fc := &floorCheck{ctx: ctx, now: s.now(), buried: map[string]bool{}}
 	through := old
@@ -557,7 +598,7 @@ func (s *Station) collectLocked(ctx context.Context) (uint64, error) {
 	return through, nil
 }
 
-// checkpointLocked collects the periods through: checkpoint, tee, state,
+// checkpointLocked collects the periods through: checkpoint, state, tee,
 // sweep (in that order).
 func (s *Station) checkpointLocked(through uint64) error {
 	prevRef := s.snap.Ckpt
@@ -607,7 +648,19 @@ func (s *Station) checkpointLocked(through uint64) error {
 			return fmt.Errorf("checkpoint: period %d: %w", o.N, err)
 		}
 		floor, _ := s.rateLocked(res.Summary)
-		body.Periods = append(body.Periods, ckptPeriod{N: o.N, Hash: hex.EncodeToString(res.Hash[:]), Root: hex.EncodeToString(res.UsageRoot[:]), Floor: floor})
+		cp := ckptPeriod{N: o.N, Hash: hex.EncodeToString(res.Hash[:]), Root: hex.EncodeToString(res.UsageRoot[:]), Floor: floor}
+		for _, st := range s.snap.Settlements {
+			if st.Period != o.N {
+				continue
+			}
+			if h, err := res.Summary.WithSeq(st.Seq).Hash(); err == nil {
+				if cp.Seqs == nil {
+					cp.Seqs = map[uint32]string{}
+				}
+				cp.Seqs[st.Seq] = hex.EncodeToString(h[:])
+			}
+		}
+		body.Periods = append(body.Periods, cp)
 	}
 	if rec.Last() != through {
 		return fmt.Errorf("checkpoint: the journal reconciles through %d, not %d", rec.Last(), through)
@@ -650,11 +703,6 @@ func (s *Station) checkpointLocked(through uint64) error {
 			return err
 		}
 	}
-	if s.tee != nil {
-		if err := s.teeCompactLocked(through, body.Rec); err != nil {
-			return err
-		}
-	}
 	// The journal without what the checkpoint holds: every meter entry (the
 	// meter's state is in it, as of now) and the collected periods'
 	// reconciliations.
@@ -668,7 +716,7 @@ func (s *Station) checkpointLocked(through uint64) error {
 			kept = append(kept, o)
 		}
 	}
-	oldNet := s.snap.NetSettled
+	oldNet, oldNetAt := s.snap.NetSettled, s.snap.NetSettledAt
 	// Own summaries of collected periods: kept to send again to a peer
 	// that has not reconciled them (ownKeep), and a settlement at depth
 	// for a later period says the peer has.
@@ -688,9 +736,26 @@ func (s *Station) checkpointLocked(through uint64) error {
 			}
 		}
 	}
+	if len(oldNetAt) > 0 {
+		s.snap.NetSettledAt = map[uint64]string{}
+		for p, t := range oldNetAt {
+			if p > through {
+				s.snap.NetSettledAt[p] = t
+			}
+		}
+	}
 	if err := s.durableLocked(); err != nil {
-		s.ops, s.snap.Ckpt, s.snap.NetSettled, s.snap.Own = oldOps, prevRef, oldNet, oldOwn
+		s.ops, s.snap.Ckpt, s.snap.NetSettled, s.snap.NetSettledAt, s.snap.Own = oldOps, prevRef, oldNet, oldNetAt, oldOwn
 		return err
+	}
+	// The tee is compacted only once the state names the checkpoint: a
+	// failed save leaves the tee whole. A failed compaction (or a crash
+	// before it) leaves the tee holding more than the checkpoint, never
+	// less; the next collection compacts it.
+	if s.tee != nil {
+		if err := s.teeCompactLocked(through, body.Rec); err != nil {
+			s.logOnceLocked("tee compact", "error", "tee compaction through period %d: %v (the tee keeps the periods until the next collection)", through, err)
+		}
 	}
 	for p := range s.results {
 		if p < through {

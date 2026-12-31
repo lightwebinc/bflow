@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
+	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/enforce"
@@ -37,7 +38,17 @@ import (
 //     checks it by SPV on its own chain (exactly return_sat to its key,
 //     each txid once, never more than the credit it counts open) and takes
 //     it off its own;
-//   - open credit below dust after the fee is stated, not sent.
+//   - output 0 pays the open credit in full; the owing station pays the fee
+//     from its own coins, and the return is complete when the returns sum
+//     to the open credit;
+//   - open credit below dust is stated once in NET_CREDIT_OWED and then
+//     written off by both stations (NetWrittenOffPeer, NetWrittenOffOwn):
+//     written-off credit is closed for the evidence floor;
+//   - each station's credit is returned on its own: NetCreditPeer and
+//     NetCreditOwn are never netted against each other;
+//   - the owed station records a fault when credit of at least dust is
+//     still open settle_blocks x (1 + stale_windows) blocks after the
+//     final period is final; the credit stays open, and its evidence kept.
 
 // netReturn is one return of open credit (owing station).
 type netReturn struct {
@@ -68,7 +79,9 @@ func (s *Station) netFinalDoneLocked() (uint64, bool) {
 // owes the peer.
 func (s *Station) netCreditStatementLocked(final uint64) channel.NetCreditOwed {
 	total, open, ret := s.snap.NetCreditTotal, s.snap.NetCreditPeer, s.snap.NetReturnedSat
-	used := total - min(total, open+ret)
+	// Written-off dust counts as open in the statement: it was stated
+	// once as open and is never returned.
+	used := total - min(total, open+ret+s.snap.NetWrittenOffPeer)
 	return channel.NetCreditOwed{FinalPeriod: final, CreditSat: total, UsedSat: used, ReturnedSat: min(ret, total-used)}
 }
 
@@ -80,6 +93,8 @@ func (sv Sovereign) creditReturn(ctx context.Context) {
 	q.mu.Unlock()
 	s.mu.Lock()
 	s.retryReturnsLocked(ctx)
+	s.writeOffOwnLocked()
+	s.creditDueLocked()
 	final, done := s.netFinalDoneLocked()
 	if done && pagedContract(s.c) {
 		s.logOnceLocked("net final credit", "net_close_credit", "final period %d is final: credit open at the peer %d sat (%d returned to this station), credit open for the peer %d sat (%d returned to it)",
@@ -156,7 +171,14 @@ func (s *Station) buildNetReturnLocked(ctx context.Context, q *Station) {
 	open := s.snap.NetCreditPeer
 	fee := s.cfg.Policy.SettleFeeSat
 	if open < channel.DustSat {
-		s.logOnceLocked("net return dust", "net_credit_unsent", "%d sat of credit open for the peer is below dust (%d sat): stated, not returned", open, channel.DustSat)
+		// Stated once (the statement on file says so), then written off.
+		stm := s.netCreditStatementLocked(s.finalPeriodLocked())
+		st, err := stm.Encode()
+		if err == nil && hex.EncodeToString(st) == s.snap.NetOwedSent {
+			s.snap.NetWrittenOffPeer += open
+			s.snap.NetCreditPeer = 0
+			s.logLocked("net_credit_written_off", "%d sat of credit open for the peer is below dust (%d sat): stated, and written off", open, channel.DustSat)
+		}
 		return
 	}
 	if s.cfg.Wallet == nil {
@@ -251,19 +273,58 @@ func (s *Station) onNetCreditOwedLocked(body, raw []byte) {
 	// with credit lost on the way): the statement is the peer's own word,
 	// so the credit is taken as stated. Less is a fault: this station's
 	// count stands, and both are kept.
-	stated, counted := m.CreditSat-m.UsedSat, s.snap.NetCreditOwn+s.snap.NetCreditReturned
+	stated, counted := m.CreditSat-m.UsedSat, s.snap.NetCreditOwn+s.snap.NetCreditReturned+s.snap.NetWrittenOffOwn
 	if stated > counted {
 		s.snap.NetCreditOwn += stated - counted
 		s.logLocked("net_credit_adopted", "the peer states %d sat of credit for this station not yet used (credit %d, used %d); this station counted %d: the statement is taken, %d sat open", stated, m.CreditSat, m.UsedSat, counted, s.snap.NetCreditOwn)
 	}
+	// Written-off dust stays in the statement's open credit (it was stated
+	// open, and is never returned).
 	open := m.CreditSat - m.UsedSat - m.ReturnedSat
-	if open != s.snap.NetCreditOwn {
+	if open != s.snap.NetCreditOwn+s.snap.NetWrittenOffOwn {
 		s.logOnceLocked(fmt.Sprintf("net credit owed %d %d", open, s.snap.NetCreditOwn), "net_credit_disagrees",
 			"the peer states %d sat of credit open for this station (credit %d, used %d, returned %d); this station counts %d: both are kept",
 			open, m.CreditSat, m.UsedSat, m.ReturnedSat, s.snap.NetCreditOwn)
 		return
 	}
 	s.logOnceLocked(fmt.Sprintf("net credit owed ok %d %d", open, m.ReturnedSat), "net_credit_owed", "the peer states %d sat of credit open for this station (credit %d, used %d, returned %d), as counted here", open, m.CreditSat, m.UsedSat, m.ReturnedSat)
+	s.writeOffOwnLocked()
+}
+
+// writeOffOwnLocked writes off credit open for this station below dust
+// (owed station), once the final period is final and the peer has stated
+// it: it is never returned.
+func (s *Station) writeOffOwnLocked() {
+	own := s.snap.NetCreditOwn
+	if own == 0 || own >= channel.DustSat || s.snap.NetStatement == nil {
+		return
+	}
+	if _, done := s.netFinalDoneLocked(); !done {
+		return
+	}
+	s.snap.NetWrittenOffOwn += own
+	s.snap.NetCreditOwn = 0
+	s.logLocked("net_credit_written_off", "%d sat of credit open for this station is below dust (%d sat): stated by the peer, and written off", own, channel.DustSat)
+}
+
+// creditDueLocked records, once, the fault of credit open for this station
+// (owed station) past the return deadline: settle_blocks x (1 +
+// stale_windows) blocks after the final period is final. The credit stays
+// open and its evidence is kept.
+func (s *Station) creditDueLocked() {
+	if s.snap.NetCreditOwn < channel.DustSat {
+		return
+	}
+	final, done := s.netFinalDoneLocked()
+	e := s.snap.NetEnd
+	if !done || e == nil {
+		return
+	}
+	due := contract.SettleBlocksOf(s.c)*(1+contract.StaleWindowsOf(s.c)) + netBury
+	if e.Seen < due {
+		return
+	}
+	s.logOnceLocked("net credit unpaid", "net_credit_unpaid", "%d sat of credit open for this station is not returned %d blocks after final period %d: recorded unpaid, a fault of the peer", s.snap.NetCreditOwn, due, final)
 }
 
 // onNetCreditReturnedLocked takes NET_CREDIT_RETURNED (paying station):

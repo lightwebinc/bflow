@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -138,6 +139,14 @@ type netLate struct {
 	Vers   []netTx `json:"vers"`
 	Mined  string  `json:"mined,omitempty"`
 	Sends  int     `json:"sends,omitempty"`
+	// Coin: the wallet coin every version of the try spends; End and
+	// EndRaw: the transaction that spends it back to the wallet, paying no
+	// try key, so the try can no longer mine (spec 5 "Earlier tries").
+	// Once End is buried at confirmation_depth plus the reorg margin the
+	// try is ended and no longer watched.
+	Coin   *openRec `json:"coin,omitempty"`
+	End    string   `json:"end,omitempty"`
+	EndRaw string   `json:"end_raw,omitempty"`
 }
 
 // maxNetLate bounds the earlier tries watched for a late mine; the oldest
@@ -272,6 +281,10 @@ type netRec struct {
 	// it is not Txid: parked out of NetLate while the peer holds it so,
 	// and back in NetLate if the peer moves the payment again.
 	PaidLate *netLate `json:"paid_late,omitempty"`
+	// TryCoins (payer): the coin of each try before the current one (by
+	// try number), kept so that an earlier try can be ended once the
+	// period is final.
+	TryCoins map[int]*openRec `json:"try_coins,omitempty"`
 }
 
 // out0 is what the period's output 0 pays: net_sat less the credit used.
@@ -550,6 +563,18 @@ func (s *Station) onNetSettlementLocked(body []byte) {
 		}
 	}
 	s.snap.NetInbox[key] = hex.EncodeToString(m.Beef)
+	s.noteInboxLocked()
+}
+
+// noteInboxLocked sets inboxFrom from NetInbox (paid half).
+func (s *Station) noteInboxLocked() {
+	from := uint64(0)
+	for k := range s.snap.NetInbox {
+		if p, ok := netInboxPeriod(k); ok && (from == 0 || p < from) {
+			from = p
+		}
+	}
+	s.inboxFrom.Store(from)
 }
 
 // onNetAckLocked marks this station's mined net transaction acknowledged
@@ -955,6 +980,12 @@ func (sv Sovereign) Step(ctx context.Context) error {
 	if !sv.Pays.Contract().NetSettle() || !sv.Paid.Contract().NetSettle() {
 		return fmt.Errorf("%w: both halves must have the net-settle discipline", ErrConfig)
 	}
+	sv.Paid.mu.Lock()
+	sv.Paid.noteInboxLocked()
+	sv.Paid.mu.Unlock()
+	sv.Pays.mu.Lock()
+	sv.Pays.peerInbox = &sv.Paid.inboxFrom
+	sv.Pays.mu.Unlock()
 	sv.adoptClose()
 	sv.noticeClose()
 	sv.record()
@@ -964,13 +995,22 @@ func (sv Sovereign) Step(ctx context.Context) error {
 	sv.control(ctx)
 	sv.closeIfPaid(ctx)
 	sv.creditReturn(ctx)
+	sv.Pays.mu.Lock()
+	sv.Pays.noteNetDepthLocked(ctx)
+	sv.Pays.mu.Unlock()
 	// The paid half collects only what the payer half, which holds the
 	// ledger, found past the floor (collect.go).
 	sv.Pays.mu.Lock()
 	through := sv.Pays.netThrough
+	at := maps.Clone(sv.Pays.snap.NetSettledAt)
 	sv.Pays.mu.Unlock()
 	sv.Paid.mu.Lock()
+	// Never at or past a proof the paid half holds unjudged.
+	if from := sv.Paid.inboxFrom.Load(); from > 0 && through >= from {
+		through = from - 1
+	}
 	sv.Paid.netThrough = through
+	sv.Paid.netWindowAt = at
 	sv.Paid.mu.Unlock()
 	return nil
 }
@@ -1167,7 +1207,7 @@ func (s *Station) netPutLocked(rec *netRec) {
 			}
 			s.snap.NetSettled[r.Period] = r.Txid // until collected (collect.go)
 		}
-		r.Vers, r.Coin = nil, nil // nothing more is done with them
+		r.Vers, r.Coin, r.TryCoins = nil, nil, nil // nothing more is done with them
 		s.snap.NetDone = append(s.snap.NetDone, r)
 		if len(s.snap.NetDone) > maxNetDone {
 			cut := len(s.snap.NetDone) - maxNetDone
@@ -1364,6 +1404,12 @@ func (sv Sovereign) pay(ctx context.Context) {
 // of the new try, with the same document and amount.
 func (s *Station) repayLocked(r *netRec, tip uint32) {
 	from, since := tryOf(r.Try), r.TryTip
+	if r.Coin != nil {
+		if r.TryCoins == nil {
+			r.TryCoins = map[int]*openRec{}
+		}
+		r.TryCoins[from] = r.Coin
+	}
 	r.Try, r.TryTip, r.Coin, r.Fee, r.Bumps, r.Out = from+1, 0, nil, 0, 0, false
 	r.State = netOwe
 	s.logLocked("net_repay", "period %d: no try mined by tip %d (try %d out since tip %d, settle_blocks %d): it is paid again from a fresh coin, try %d to key %q",
@@ -1420,7 +1466,14 @@ func (s *Station) watchLateLocked(r *netRec) {
 	}
 	sort.Ints(tries)
 	for _, t := range tries {
-		s.snap.NetLate = append(s.snap.NetLate, &netLate{Period: r.Period, Try: t, Sat: r.out0(), Vers: byTry[t]})
+		l := &netLate{Period: r.Period, Try: t, Sat: r.out0(), Vers: byTry[t]}
+		if paid >= 0 { // a settled period: its other tries are ended
+			l.Coin = r.TryCoins[t]
+			if t == tryOf(r.Try) {
+				l.Coin = r.Coin
+			}
+		}
+		s.snap.NetLate = append(s.snap.NetLate, l)
 	}
 	if n := len(s.snap.NetLate); n > maxNetLate {
 		for _, l := range s.snap.NetLate[:n-maxNetLate] {
@@ -1461,6 +1514,9 @@ func (s *Station) lateLocked(ctx context.Context, now time.Time, budget int) {
 				}
 			}
 		}
+		if l.Mined == "" && s.endTryLocked(ctx, l) {
+			continue // ended: it can no longer mine
+		}
 		if l.Mined != "" && sent < budget {
 			b := s.netLateBack[l.Mined]
 			if b == nil || !now.Before(b.next) {
@@ -1479,6 +1535,72 @@ func (s *Station) lateLocked(ctx context.Context, now time.Time, budget int) {
 		keep = append(keep, l)
 	}
 	s.snap.NetLate = keep
+}
+
+// endTryLocked ends earlier try l of a settled period: a transaction that
+// spends its coin back to the wallet, paying no try key, is built, put on
+// file and put to the chain every step until it is buried at
+// confirmation_depth plus the reorg margin; then it reports true. A try
+// whose coin is not on file (or whose version mined first) is only
+// watched.
+func (s *Station) endTryLocked(ctx context.Context, l *netLate) bool {
+	if l.End == "" {
+		if l.Coin == nil {
+			return false
+		}
+		raw, id, err := s.buildTryEndLocked(l.Coin)
+		if err != nil {
+			s.logOnceLocked(fmt.Sprintf("net end %d %d", l.Period, l.Try), "error", "period %d: try %d cannot be ended: %v", l.Period, l.Try, err)
+			return false
+		}
+		l.End, l.EndRaw = id, hex.EncodeToString(raw)
+		s.logLocked("net_try_end", "period %d: try %d is ended by %s, which spends its coin back to the wallet", l.Period, l.Try, short(id))
+		if err := s.durableLocked(); err != nil {
+			return false
+		}
+	}
+	if s.minedToLocked(ctx, l.End, uint32(s.c.Settlement.ConfirmationDepth)+s.reorgMargin()) {
+		s.logLocked("net_try_ended", "period %d: try %d is ended (%s buried); it is no longer watched", l.Period, l.Try, short(l.End))
+		return true
+	}
+	if raw, err := hex.DecodeString(l.EndRaw); err == nil {
+		if err := s.submitNetLocked(ctx, raw); err != nil && !chainHolds(err) {
+			s.logOnceLocked("net end send "+l.End, "net_try_out", "period %d: the end of try %d (%s) is not with the chain (%v); it is sent again", l.Period, l.Try, short(l.End), err)
+		}
+	}
+	return false
+}
+
+// buildTryEndLocked is a transaction spending coin back to its change
+// lock, less the settle fee.
+func (s *Station) buildTryEndLocked(coin *openRec) ([]byte, string, error) {
+	o, err := coin.params()
+	if err != nil {
+		return nil, "", err
+	}
+	if o.ChangeLock == nil {
+		return nil, "", errors.New("the coin has no change lock")
+	}
+	var in uint64
+	for _, w := range o.Inputs {
+		if int(w.Vout) < len(w.Tx.Outputs) {
+			in += w.Tx.Outputs[w.Vout].Satoshis
+		}
+	}
+	fee := max(s.cfg.Policy.SettleFeeSat, 1)
+	if in < fee+channel.DustSat {
+		return nil, "", fmt.Errorf("the coin holds %d sat, too little to spend", in)
+	}
+	tx := transaction.NewTransaction()
+	_, pubs, err := settle.AddWalletInputs(tx, s.cfg.Deriver, o.Inputs)
+	if err != nil {
+		return nil, "", err
+	}
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: in - fee, LockingScript: o.ChangeLock})
+	if err := settle.SignWalletInputs(tx, s.cfg.Deriver, o.Inputs, pubs); err != nil {
+		return nil, "", err
+	}
+	return tx.Bytes(), tx.TxID().String(), nil
 }
 
 // sendNetProofLocked sends NET_SETTLEMENT for txid of period p when its
@@ -2066,6 +2188,7 @@ func (sv Sovereign) receive(ctx context.Context) {
 			delete(q.snap.NetInbox, e.key)
 		}
 	}
+	q.noteInboxLocked()
 	q.finishLocked()
 	q.mu.Unlock()
 	sv.tellPeer(msgs)

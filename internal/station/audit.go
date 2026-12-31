@@ -509,6 +509,9 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 			if hex.EncodeToString(p.UsageRoot[:]) != cp.Root {
 				r.find("%s: the payload's usage root is not collected period %d's", name, st.Period)
 			}
+			if h, ok := cp.Seqs[p.Seq]; !ok || h != hex.EncodeToString(p.SummaryHash[:]) {
+				r.find("%s: the payload's summary hash %x is not collected period %d's under seq %d", name, p.SummaryHash[:6], st.Period, p.Seq)
+			}
 			switch {
 			case r.PaidSat < cp.Floor:
 				r.find("%s: %d sat paid through it, below the %d sat metered through period %d", name, r.PaidSat, cp.Floor, st.Period)

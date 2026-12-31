@@ -702,13 +702,22 @@ type snapshot struct {
 	// NetSettled: a net-settle payer half, the mined net transaction of
 	// each final period not yet collected (the transaction that settled
 	// it, for the floor's burial check).
-	NetSettled     map[uint64]string   `json:"net_settled,omitempty"`
-	Spend          enforce.Spend       `json:"spend"`
-	Legs           map[uint32]*legInfo `json:"legs"`
-	Signed         map[uint32]uint64   `json:"signed"`                    // payer: recent seq -> cumulative signed
-	SeqPeriod      map[uint32]uint64   `json:"seq_period"`                // recent seq -> reconciled period hashed
-	Pending        json.RawMessage     `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
-	PendingSettled json.RawMessage     `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
+	NetSettled map[uint64]string `json:"net_settled,omitempty"`
+	// NetSettledAt: when this station first saw each NetSettled
+	// transaction at confirmation_depth (RFC 3339): the dispute window of
+	// every period at or before it opens no earlier (dispute.go).
+	NetSettledAt map[uint64]string `json:"net_settled_at,omitempty"`
+	// NetWrittenOffPeer and NetWrittenOffOwn: open credit below dust after
+	// the final period, stated once and written off by both stations
+	// (owing: for the peer; owed: for this station).
+	NetWrittenOffPeer uint64              `json:"net_written_off_peer,omitempty"`
+	NetWrittenOffOwn  uint64              `json:"net_written_off_own,omitempty"`
+	Spend             enforce.Spend       `json:"spend"`
+	Legs              map[uint32]*legInfo `json:"legs"`
+	Signed            map[uint32]uint64   `json:"signed"`                    // payer: recent seq -> cumulative signed
+	SeqPeriod         map[uint32]uint64   `json:"seq_period"`                // recent seq -> reconciled period hashed
+	Pending           json.RawMessage     `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
+	PendingSettled    json.RawMessage     `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
 	// PendingSettledNext: payer, a LEG_SETTLED of a later leg that arrived
 	// while PendingSettled waits (a re-anchored leg's settlement still short
 	// of depth when the next leg is settled or closed).

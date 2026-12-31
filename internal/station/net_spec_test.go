@@ -165,7 +165,8 @@ func TestNetCreditOwedOnNewConnection(t *testing.T) {
 	q.mu.Unlock()
 	s.mu.Lock()
 	s.snap.NetBase = &netBase{Period: s.finalPeriodLocked()}
-	s.snap.NetCreditPeer, s.snap.NetCreditTotal = 10, 10 // below dust: stated, not returned
+	s.snap.NetCreditPeer, s.snap.NetCreditTotal = 500, 500
+	s.cfg.Wallet = nil // the return waits: the credit stays open
 	s.mu.Unlock()
 	l.stA.creditReturn(l.ctx)
 	l.stA.creditReturn(l.ctx)
@@ -179,6 +180,68 @@ func TestNetCreditOwedOnNewConnection(t *testing.T) {
 	l.stA.creditReturn(l.ctx)
 	if got := n.Load(); got != 2 {
 		t.Fatalf("%d statements after a new connection, want 2", got)
+	}
+}
+
+// TestNetCreditDustWrittenOff: open credit below dust is stated once and
+// then written off by both stations: the owing station sends no further
+// statement, even on a new connection, and the owed station, holding the
+// statement, closes its own count. Neither is then held back from the
+// floor by it.
+func TestNetCreditDustWrittenOff(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	s, q := l.stA.Pays, l.stA.Paid
+	var n atomic.Int64
+	var last []byte
+	q.mu.Lock()
+	q.sendTap = func(typ string, body []byte) bool {
+		if typ == channel.TypeNetCreditOwed {
+			n.Add(1)
+			last = append([]byte(nil), body...)
+		}
+		return true
+	}
+	q.mu.Unlock()
+	s.mu.Lock()
+	s.snap.NetBase = &netBase{Period: s.finalPeriodLocked()}
+	s.snap.NetCreditPeer, s.snap.NetCreditTotal = 10, 10
+	s.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		l.stA.creditReturn(l.ctx)
+	}
+	q.mu.Lock()
+	q.attaches++ // a new connection
+	q.mu.Unlock()
+	l.stA.creditReturn(l.ctx)
+	if got := n.Load(); got != 1 {
+		t.Fatalf("%d statements, want 1", got)
+	}
+	s.mu.Lock()
+	peer, off := s.snap.NetCreditPeer, s.snap.NetWrittenOffPeer
+	st := s.netCreditStatementLocked(s.finalPeriodLocked())
+	s.mu.Unlock()
+	if peer != 0 || off != 10 || st.CreditSat-st.UsedSat-st.ReturnedSat != 10 {
+		t.Fatalf("owing station: open %d, written off %d, statement %+v", peer, off, st)
+	}
+	// The owed station (B's payer half) takes the statement and writes off.
+	b := l.stB.Pays
+	b.mu.Lock()
+	b.snap.NetBase = &netBase{Period: b.finalPeriodLocked()}
+	b.snap.NetCreditOwn = 10
+	b.onNetCreditOwedLocked(last, last)
+	own, offOwn := b.snap.NetCreditOwn, b.snap.NetWrittenOffOwn
+	b.mu.Unlock()
+	if own != 0 || offOwn != 10 {
+		t.Fatalf("owed station: open %d, written off %d", own, offOwn)
+	}
+	// The same statement again changes nothing.
+	b.mu.Lock()
+	b.onNetCreditOwedLocked(last, last)
+	own, offOwn = b.snap.NetCreditOwn, b.snap.NetWrittenOffOwn
+	b.mu.Unlock()
+	if own != 0 || offOwn != 10 || countEvents(b, "net_credit_disagrees", "") != 0 {
+		t.Fatalf("owed station after a repeat: open %d, written off %d", own, offOwn)
 	}
 }
 
@@ -493,5 +556,31 @@ func TestOrphanPagesPruned(t *testing.T) {
 	}
 	if len(s.snap.SumOrphans) != 0 {
 		t.Fatalf("orphans left: %v", s.snap.SumOrphans)
+	}
+}
+
+// TestNetCreditReturnDeadline: credit open for this station past
+// settle_blocks x (1 + stale_windows) blocks after the final period is
+// final is recorded unpaid, a fault of the peer, once; the credit stays
+// open.
+func TestNetCreditReturnDeadline(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	s := l.stA.Pays
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	due := contract.SettleBlocksOf(s.c)*(1+contract.StaleWindowsOf(s.c)) + netBury
+	s.snap.NetBase = &netBase{Period: s.finalPeriodLocked()}
+	s.snap.NetCreditOwn = 500
+	s.snap.NetEnd = &netEnd{Period: s.finalPeriodLocked(), Seen: due - 1}
+	s.creditDueLocked()
+	if countEventsLocked(s, "net_credit_unpaid", "") != 0 {
+		t.Fatal("a fault before the deadline")
+	}
+	s.snap.NetEnd.Seen = due
+	s.creditDueLocked()
+	s.creditDueLocked()
+	if countEventsLocked(s, "net_credit_unpaid", "500 sat") != 1 || s.snap.NetCreditOwn != 500 {
+		t.Fatalf("fault said %d times, credit %d", countEventsLocked(s, "net_credit_unpaid", ""), s.snap.NetCreditOwn)
 	}
 }
