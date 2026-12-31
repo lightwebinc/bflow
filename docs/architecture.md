@@ -54,7 +54,10 @@ has the rules):
   unrecorded period throttles the gate `settle_blocks` blocks after it ends
   and lapses it `settle_blocks * stale_windows` blocks later. A stalled tip
   lapses nothing.
-- A close notice settles one final period on both stations.
+- A close notice settles one final period on both stations. It goes out
+  even when the link closes before period 1 ends.
+- After an outage the two sides exchange the summaries they missed, in
+  order, and pay every period once ([protocol.md](protocol.md#after-an-outage)).
 
 Only a process that runs the net step accepts a net-settle contract
 (`station.Config.NetSettle`). That is a `Host` (the `bflow-station` daemon),

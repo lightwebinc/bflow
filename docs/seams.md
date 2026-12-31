@@ -28,7 +28,7 @@ defaults. An operator sets its own.
 | Scale | one agent per channel; many channels per payee server or `station.Host` | the feed, the tee, descriptors, key windows | operator-wide evaluation, claim batching, sharding |
 | BRC-103/104 sessions | mutual authentication on the loopback lane | `lane.Session`, `lane.Auth`, `station.Config.Session`, `station.SessionWalleter` | certificate policy, allow lists, links off the host |
 | Broadcast and receipts | an ARC-interface broadcaster, a chain view and a header source ([A real chain](#a-real-chain)) | `station.Chain`, `settle.Broadcaster` | mined-status callbacks, a native ingress lane, the BRC-135 header lane |
-| Net-settle | built for sovereign links on the test chain | `station.Sovereign`, `settle.BuildNetTx`, `settle.CheckNetTx`, `station.Host` | net settlement on a real chain |
+| Net-settle | built for sovereign links, on the local test chain or a real chain | `station.Sovereign`, `settle.BuildNetTx`, `settle.CheckNetTx`, `station.Host` | deposits as security, escalation of an unpaid net |
 
 Details by area:
 
@@ -77,7 +77,9 @@ Details by area:
   settlement the network later drops.
 - **Net-settle.** `bflow-station` runs a `station.Host` from a JSON host
   file ([architecture.md](architecture.md#a-station-with-many-channels)).
-  Not built: net settlement on a real chain, replacing a neighbor's channel
+  It runs on a real chain with the payer's and payee's settings
+  ([configuration.md](configuration.md#a-real-chain)).
+  Not built: replacing a neighbor's channel
   in place, a deposit both ways as security, and a durable escalation path
   for an unpaid net.
 
