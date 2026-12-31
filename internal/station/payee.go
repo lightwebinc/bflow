@@ -169,7 +169,7 @@ func NewServer(ctx context.Context, cfg Config, stateDir string) (*Server, error
 		c.StatePath = filepath.Join(stateDir, name)
 		st, err := Restore(ctx, c)
 		if err != nil {
-			if cfg.ClearWalletHold != "" && holdsWalletHold(c.StatePath, cfg.ClearWalletHold) {
+			if cfg.ClearWalletHold != "" && HoldsWalletHold(c.StatePath, cfg.ClearWalletHold) {
 				cleared = true // cleared when its restore is retried
 			}
 			sv.restoreFailed(name[:64], c.StatePath, err)
@@ -185,9 +185,9 @@ func NewServer(ctx context.Context, cfg Config, stateDir string) (*Server, error
 	return sv, nil
 }
 
-// holdsWalletHold reports whether the state file at path holds a wallet
+// HoldsWalletHold reports whether the state file at path holds a wallet
 // hold at keyID.
-func holdsWalletHold(path, keyID string) bool {
+func HoldsWalletHold(path, keyID string) bool {
 	sf, err := readState(path)
 	return err == nil && sf.Snap.Wallet.Hold != nil && sf.Snap.Wallet.Hold.KeyID == keyID
 }
@@ -1586,7 +1586,10 @@ func (s *Station) resendLocked() {
 		if n > s.sendLimitLocked() {
 			break // past what the peer keeps: flushOwnLocked sends it later
 		}
-		if s.sendStoredLocked(s.snap.Own[n]) == nil && n > last {
+		if s.sendStoredLocked(s.snap.Own[n]) != nil {
+			break // flushOwnLocked goes on from here
+		}
+		if n > last {
 			s.sentThrough = max(s.sentThrough, n) // not sent again by flushOwnLocked
 		}
 	}

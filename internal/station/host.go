@@ -438,9 +438,13 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 	defer n.stepMu.Unlock()
 	h.mu.Lock()
 	sv, err := h.pair(n)
+	pays := n.pays
 	h.mu.Unlock()
-	if err == nil {
+	switch {
+	case err == nil:
 		err = sv.Step(ctx)
+	case errors.Is(err, ErrNotYet) && pays != nil:
+		pays.noticeUnpaired() // a close asked for before the pairing
 	}
 	h.mu.Lock()
 	h.recoverClose(n)
@@ -462,8 +466,11 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 // flight (a period sent and not yet proven) stays on the ledger and
 // settles in later steps, and the close only fixes which period is final.
 // A prepay neighbor pays this station on a prepay channel this station
-// does not pay, so its close is the payer's (ErrConfig); a link not yet
-// paired is ErrNotYet.
+// does not pay, so its close is the payer's (ErrConfig). A link not yet
+// paired (the neighbor has not proposed its half) is closed by its payer
+// half alone: the neighbor is sent the close notice at once, and the link
+// closes once it is paired and settled; ErrNotYet when there is no payer
+// half or the neighbor has not accepted it.
 func (h *Host) CloseNeighbor(ctx context.Context, name, reason string) error {
 	if reason == "" {
 		reason = "operator"
@@ -494,7 +501,11 @@ func (h *Host) CloseNeighbor(ctx context.Context, name, reason string) error {
 	defer n.stepMu.Unlock()
 	h.mu.Lock()
 	sv, err := h.pair(n)
+	pays := n.pays
 	h.mu.Unlock()
+	if errors.Is(err, ErrNotYet) && pays != nil {
+		return pays.closeUnpaired(reason)
+	}
 	if err != nil {
 		return err
 	}

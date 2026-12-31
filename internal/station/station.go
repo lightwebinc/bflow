@@ -531,13 +531,15 @@ type Station struct {
 	pendingSeen bool
 	// behindSteps counts consecutive steps taken while behind (payer).
 	behindSteps int
-	// peerHigh: the highest period of a METER_SUMMARY the peer sent (it
-	// has closed that far). sentThrough: this side's summaries are sent on
-	// this connection through it. A summary goes out only up to
-	// sendLimitLocked, inside what the peer keeps, the rest as the peer
-	// moves (flushOwnLocked). In memory: a restart or a new link starts
-	// from the last reconciled period.
-	peerHigh, sentThrough uint64
+	// sentThrough: this side's summaries are sent on this connection
+	// through it. A summary goes out only up to sendLimitLocked, inside
+	// what the peer keeps, the rest as this side reconciles
+	// (flushOwnLocked). In memory: a restart or a new link starts from the
+	// last reconciled period.
+	sentThrough uint64
+	// noticeConn: the connection this station's close notice last left on
+	// (net.go).
+	noticeConn *lane.Conn
 	// peerPages holds the peer's pages of periods not all in yet (in
 	// memory: the peer sends them again on a new link or a stall).
 	peerPages pageCollector
@@ -666,7 +668,7 @@ func newStation(cfg Config, c *contract.Contract) (*Station, error) {
 	}
 	s.own = cfg.Policy
 	s.cfg.Policy.defaults(c)
-	if b, need := cfg.WalletBudgetSat, s.cfg.Policy.LegNeedSat(); cfg.Role == contract.RolePayer && b != 0 && b < need {
+	if b, need := cfg.WalletBudgetSat, s.cfg.Policy.LegNeedSat(); cfg.Role == contract.RolePayer && !c.NetSettle() && b != 0 && b < need {
 		return nil, fmt.Errorf("%w: wallet budget %d sat is below one leg's need of %d sat (deposit %d, funding fee %d, change floor %d)",
 			ErrConfig, b, need, s.cfg.Policy.DepositSat, s.cfg.Policy.FundingFeeSat, ChangeFloorSat)
 	}
@@ -1020,6 +1022,15 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 	s.rememberLocked(s.snap.WalletCoin)
 	for _, r := range s.snap.Net {
 		s.rememberLocked(r.Coin)
+		for _, c := range r.TryCoins {
+			s.rememberLocked(c)
+		}
+	}
+	for _, l := range s.snap.NetLate {
+		s.rememberLocked(l.Coin)
+	}
+	for _, r := range s.snap.NetReturns {
+		s.rememberLocked(r.Coin)
 	}
 	if s.role == contract.RolePayee {
 		// A payee server restores every channel with the same config: the
@@ -1062,7 +1073,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 				s.logLocked("wallet_held", "the wallet is not asked for anything: %d sat asked at %s to key id %q may have been paid (%s); look into it, then restart once with the hold cleared", h.Sat, h.At, h.KeyID, h.Why)
 			}
 		}
-		if b, need := cfg.WalletBudgetSat, s.cfg.Policy.LegNeedSat(); b != 0 && (b < s.snap.Wallet.AskedSat || b-s.snap.Wallet.AskedSat < need) {
+		if b, need := cfg.WalletBudgetSat, s.cfg.Policy.LegNeedSat(); b != 0 && !s.c.NetSettle() && (b < s.snap.Wallet.AskedSat || b-s.snap.Wallet.AskedSat < need) {
 			s.logLocked("wallet_budget", "the wallet budget of %d sat has %d sat asked already: what is left does not cover another leg (%d sat); the channel runs on the legs it has", b, s.snap.Wallet.AskedSat, need)
 		}
 		s.recordWalletLocked()
@@ -1472,6 +1483,15 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 	// A CLOSE too: a close notice may arrive after the close itself.
 	netMsg := e.Type == channel.TypeNetSettlement || e.Type == channel.TypeNetAck || e.Type == channel.TypeNetRefused || e.Type == channel.TypeClose ||
 		e.Type == channel.TypeNetCreditOwed || e.Type == channel.TypeNetCreditReturned
+	if s.snap.Closed && !s.gone && s.netSettleLocked() && e.Type == lane.TypeMeterSummary {
+		// The peer closes too only once it has reconciled its final period:
+		// it is sent this side's own summaries of the periods reconciled
+		// here, which it may lack. Nothing of it is kept.
+		if ms, err := summary.DecodeMeterSummary(e.Body); err == nil && ms.ChannelID == s.ch.String() && ms.Seq <= s.rec.Last() {
+			s.echoOwnLocked(ms.Seq)
+		}
+		return
+	}
 	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && e.Type != channel.TypeCreditReturned && !(netMsg && s.netSettleLocked())) {
 		return
 	}
@@ -1535,8 +1555,8 @@ const DefaultCatchUpPeriods = 64
 
 // maxPeerAhead is how far past its last reconciled period a station keeps
 // the peer's METER_SUMMARY; one further ahead is dropped (said). A side
-// sends its own summaries only that far past what the peer has closed or
-// it has reconciled (sendLimitLocked), so none it sends is dropped.
+// sends its own summaries only that far past what it has reconciled itself
+// (sendLimitLocked).
 const maxPeerAhead = 64
 
 // closeBoundLocked is how many periods this step may close: the policy's
@@ -1557,12 +1577,13 @@ func (s *Station) closeBoundLocked() int {
 }
 
 // sendLimitLocked is the last period whose summary this side sends now.
-// The peer keeps one up to maxPeerAhead past its last reconciled period,
-// which is at least the lesser of what it has closed (at least peerHigh)
-// and what this side has sent it: so sending up to peerHigh (or this
-// side's own reconciled period) plus maxPeerAhead is always kept.
+// The peer keeps one up to maxPeerAhead past its own last reconciled
+// period. Counting from this side's keeps the two together: a side
+// reconciles only what the other sent, so neither is ever more than
+// maxPeerAhead past the other, and this side still holds (ownKeep) every
+// own summary the peer may lack, however many periods wait.
 func (s *Station) sendLimitLocked() uint64 {
-	return satAdd(max(s.peerHigh, s.rec.Last()), maxPeerAhead)
+	return satAdd(s.rec.Last(), maxPeerAhead)
 }
 
 // flushOwnLocked sends this side's closed summaries not yet sent on this
@@ -1718,7 +1739,11 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		// Sent now unless it is further ahead than the peer keeps (then
 		// flushOwnLocked sends it as the peer moves; this side cannot
 		// reconcile it before, the peer's own for it not being here).
-		if s.conn != nil && n <= s.sendLimitLocked() {
+		// One before it not sent holds it back too, so sentThrough never
+		// passes a summary the peer was not sent.
+		_, before := s.snap.Own[n-1]
+		held := before && n-1 > max(s.sentThrough, s.rec.Last())
+		if s.conn != nil && !held && n <= s.sendLimitLocked() {
 			sentAll := true
 			for _, env := range envs {
 				if s.sendClosedLocked(env) != nil {
@@ -2163,13 +2188,10 @@ func (s *Station) onPeerSummaryLocked(ctx context.Context, e *lane.Envelope, raw
 			s.teeLocked(teeEnv, r)
 		}
 	}
-	if ms.Seq > s.peerHigh {
-		// Kept, so inside the window and at most maxPeerAhead past this
-		// side's reconciled period: the peer has closed this far.
-		s.peerHigh = ms.Seq
-		defer s.flushOwnLocked()
-	}
 	s.reconcileLocked(ctx)
+	if s.rec.Last() > last {
+		s.flushOwnLocked() // the window moved: the next ones go at once
+	}
 }
 
 // setAsideNull is the peer's summary of a period set aside: held as if the

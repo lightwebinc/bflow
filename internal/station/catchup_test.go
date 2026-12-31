@@ -499,11 +499,11 @@ func TestPeerSummaryHugeSeq(t *testing.T) {
 		}
 		p.mu.Lock()
 		p.onPeerSummaryLocked(r.ctx, &lane.Envelope{Body: body}, nil)
-		high, limit := p.peerHigh, p.sendLimitLocked()
+		limit := p.sendLimitLocked()
 		_, held := p.snap.Peer[seq]
 		p.mu.Unlock()
-		if high > 1+maxPeerAhead || limit < p.Info().Reconciled+maxPeerAhead || held {
-			t.Fatalf("seq %d: peer high %d, send limit %d, kept %v", seq, high, limit, held)
+		if limit != p.Info().Reconciled+maxPeerAhead || held {
+			t.Fatalf("seq %d: send limit %d, kept %v", seq, limit, held)
 		}
 	}
 	for n := uint64(2); n <= 4; n++ {

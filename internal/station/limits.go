@@ -238,6 +238,11 @@ func (cfg *Config) assent(c *contract.Contract, role contract.Role, limits bool)
 	if err := cfg.checkTerms(c); err != nil {
 		return err
 	}
+	if c.NetSettle() && lastPeriod(c) == 0 {
+		// Nothing is ever settled on it, and no close notice can name a
+		// final period.
+		return fmt.Errorf("%w: the net-settle contract ends before its first period does", ErrConfig)
+	}
 	if role == contract.RolePayer {
 		p := cfg.Policy
 		p.defaults(c)
