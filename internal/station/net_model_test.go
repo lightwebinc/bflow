@@ -45,6 +45,16 @@ package station
 // while the rest passes (a quarter); expires_at on and off a period boundary; lookahead 1..3, stale_windows
 // 1..4, settle_blocks 1..6.
 //
+// In three tenths of the seeds some payments are parked: a chain view takes
+// the first try of a period and passes it on only once a further try is
+// mined, so it mines late and is credit. A tenth has both stations close
+// around the same time, their notices held up, so the final period moves
+// while credit is open. A tenth has one station's broadcaster, or its
+// wallet, down from shortly before the final period ends until past the
+// distance at which a payment is given up: nothing is given up, and all is
+// paid once it is back. A tenth has a hostile peer whose close notices name
+// one period after another, on both sides of the honest station's.
+//
 // A third of the seeds make one station hostile, with a random set of:
 // withholding its payments; sending a close notice and then nothing at
 // all; never acknowledging; sending NET_REFUSED for the honest station's
@@ -78,6 +88,11 @@ package station
 //     hold (whatever the payee's header stalls before), and an honest peer
 //     is never held short of the payee's meter.
 //   - Acknowledgments leave only for what is on file.
+//   - Credit an honest station returned on chain, with the credit it
+//     counts used by the peer's payments, never exceeds the credit it
+//     counted.
+//   - An honest station gives no payment up in a step in which its
+//     broadcaster or wallet was down.
 //   - Every station's state (open periods, final periods kept, with the
 //     unacknowledged ones past them bounded with the open ones, deadline
 //     bases, versions per period, inbox) and the messages it sends in one
@@ -119,12 +134,14 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -150,6 +167,8 @@ var modelRegressions = map[string]uint64{
 	"close notice lost after the peer closed":      89,
 	"credit acked after the peer's statement":      344,
 	"credit return announced into an outage":       50011,
+	"credit returned while the close could move":   155,
+	"given up with the broadcaster down":           239,
 	"proof refused after the payer let it go":      60177,
 	"paid while the state file could not be saved": 172,
 	"closes answered forever":                      407,
@@ -256,6 +275,15 @@ type mView struct {
 
 var errModelDown = errors.New("model view: connection reset")
 
+// modelDead is what a broadcaster that is down gives: never a verdict.
+var modelDead = []error{
+	&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+	&net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET},
+	errors.New("broadcaster: HTTP 503"),
+	errors.New("broadcaster: HTTP 429"),
+	ErrNotAnswered,
+}
+
 func (v *mView) Submit(_ context.Context, raw []byte) (chainhash.Hash, error) {
 	tx, err := transaction.NewTransactionFromBytes(raw)
 	if err != nil {
@@ -274,6 +302,9 @@ func (v *mView) Submit(_ context.Context, raw []byte) (chainhash.Hash, error) {
 	}
 	v.m.track(tx, raw)
 	s := id.String()
+	if v.p.dead == deadChain && v.m.isDead(v.p) {
+		return id, modelDead[v.m.submits%len(modelDead)]
+	}
 	switch {
 	case v.f.submit:
 		return id, errModelDown
@@ -282,6 +313,8 @@ func (v *mView) Submit(_ context.Context, raw []byte) (chainhash.Hash, error) {
 	case v.f.conflict[s]:
 		return id, errors.New("realchain: the network refused the transaction: an input is spent by another transaction")
 	case v.f.fakeHold[s] && !v.m.truth.TxStatus(id).Known:
+		return id, nil
+	case v.m.parks(id):
 		return id, nil
 	}
 	return v.m.truth.SubmitRaw(raw)
@@ -341,9 +374,13 @@ type mWallet struct {
 	ids  []string
 	next int
 	deny func() bool // no coin now
+	dead func() bool // not reached now
 }
 
 func (w *mWallet) Inputs(_ context.Context, sats uint64) ([]settle.WalletInput, *script.Script, error) {
+	if w.dead() {
+		return nil, nil, fmt.Errorf("model wallet: connection refused: %w", ErrNotAnswered)
+	}
 	if w.deny != nil && w.deny() {
 		return nil, nil, errors.New("model wallet: denied")
 	}
@@ -372,6 +409,11 @@ const (
 	crashRefused = 3 // after the save, as NET_REFUSED leaves
 )
 
+const (
+	deadChain  = 1 // its broadcaster
+	deadWallet = 2
+)
+
 // mHostile is what a hostile station does.
 type mHostile struct {
 	withhold, silent, noAck, spamRefused, wrongPeriod bool
@@ -386,12 +428,17 @@ type mHostile struct {
 	sumHalf     int
 	sumFrom     uint64
 	sumUntil    time.Time
+	// flap: its close notices name one period after another (flapTo, until
+	// flapAt), and it takes none.
+	flap   bool
+	flapTo uint64
+	flapAt time.Time
 }
 
 func (h *mHostile) String() string {
 	var s []string
 	for name, on := range map[string]bool{"withhold": h.withhold, "silent": h.silent, "noAck": h.noAck, "spamRefused": h.spamRefused, "wrongPeriod": h.wrongPeriod,
-		"lowReport": h.lowReport, "withholdSummary": h.withholdSum} {
+		"lowReport": h.lowReport, "withholdSummary": h.withholdSum, "flap": h.flap} {
 		if on {
 			s = append(s, name)
 		}
@@ -421,6 +468,12 @@ type mProc struct {
 	handed     []mProof       // proofs handed to it, not yet on file
 	stepped    bool           // stepped since it was last restarted
 	sends      map[string]int // this step's messages by type
+	// dead: the service that is down across the final end, once deadAt has
+	// come within deadLead, through height deadTo (0: not yet).
+	dead     int
+	deadLead time.Duration
+	deadTo   uint32
+	used     map[uint64]uint64 // the peer's credit each period used, as last held here
 }
 
 func (p *mProc) sv() Sovereign { return Sovereign{Pays: p.pays, Paid: p.paid} }
@@ -497,6 +550,11 @@ type mMsg struct {
 	at     int // the step it is delivered at
 }
 
+type mPark struct {
+	id   chainhash.Hash
+	hold bool
+}
+
 type mTx struct {
 	dir    int // 0: A pays B (contract a-b); 1: B pays A
 	period uint64
@@ -563,13 +621,12 @@ type model struct {
 	v4     bool
 	minSat uint64
 	ackErr error
-	// The whole lane is out from outFrom to outTo (zero: never); early, when
-	// set, closes at closeAt. walletDown: per proc, the step its wallet
-	// answers again at. x draws these, apart from r's schedule.
+	// The whole lane is out from outFrom to outTo (zero: never).
+	// walletDown: per proc, the step its wallet answers again at. x draws
+	// these, apart from r's schedule.
 	x              *rand.Rand
 	outFrom, outTo time.Time
-	early          *mProc
-	closeAt        time.Time
+	asks           map[*mProc]time.Time // when a station closes
 	// over: the outage has ended. through, when not zero, is the final
 	// period of a station that closed in it: that station sends no
 	// METER_SUMMARY of a later period, so none is reconciled.
@@ -580,6 +637,12 @@ type model struct {
 	// closeGap, when set: every close notice in a direction is lost but one
 	// each so long, more than a credit window.
 	closeGap [2]time.Duration
+	// parked: by direction and period, the first try a chain view took and
+	// passed on to nobody yet; parkAll ends it (the drain). z draws these
+	// and the seeds' other late additions.
+	z      *rand.Rand
+	parkP  float64
+	parked map[[2]uint64]*mPark
 	// fault stretches: remaining steps per proc
 	stretch map[*mProc]int
 }
@@ -693,7 +756,8 @@ func (m *model) setupOutage(start time.Time, periods int) {
 		m.outFrom = start.Add(time.Duration(from)*time.Minute + time.Duration(m.x.IntN(60))*time.Second)
 		m.outTo = m.outFrom.Add(time.Duration(70+m.x.IntN(modelOutage-69)) * time.Minute)
 		if m.x.IntN(2) == 0 {
-			m.early, m.closeAt = pick(), m.outFrom.Add(time.Duration(m.x.IntN(modelOutage*60)-120)*time.Second)
+			p := pick()
+			m.asks[p] = m.outFrom.Add(time.Duration(m.x.IntN(modelOutage*60)-120) * time.Second)
 		}
 		m.holdLags()
 		m.tracef("lane out from %s to %s", m.outFrom.Format("15:04:05"), m.outTo.Format("15:04:05"))
@@ -702,11 +766,78 @@ func (m *model) setupOutage(start time.Time, periods int) {
 		// each other's notice, up to four credit windows.
 		m.outFrom = start.Add(time.Duration(60+m.x.IntN((periods-15)*60)) * time.Second)
 		m.outTo = m.outFrom.Add(m.cw + time.Duration(m.x.Int64N(int64(3*m.cw))))
-		m.early, m.closeAt = pick(), m.outFrom.Add(time.Duration(m.x.Int64N(int64(2*m.cw)))-m.cw)
+		p := pick()
+		m.asks[p] = m.outFrom.Add(time.Duration(m.x.Int64N(int64(2*m.cw))) - m.cw)
 		m.holdLags()
 		m.tracef("lane out from %s to %s", m.outFrom.Format("15:04:05"), m.outTo.Format("15:04:05"))
 	case m.seed%10 == 3:
-		m.early, m.closeAt = pick(), start.Add(time.Duration(m.x.IntN(60))*time.Second)
+		p := pick()
+		m.asks[p] = start.Add(time.Duration(m.x.IntN(60)) * time.Second)
+	}
+}
+
+// setupLate draws parked payments, closes from both sides, and a service
+// that is down across the final end.
+func (m *model) setupLate(start time.Time, periods int) {
+	switch m.seed % 10 {
+	case 2:
+		at := start.Add(time.Duration(180+m.z.IntN((periods-8)*60)) * time.Second)
+		m.asks[m.a] = at
+		m.asks[m.b] = at.Add(time.Duration(m.z.Int64N(int64(2*m.cw))) - m.cw)
+		m.closeGap[m.z.IntN(2)] = m.cw * 5 / 4
+	case 5: // a hostile peer's notices (setup)
+	case 9:
+		p := []*mProc{m.a, m.b}[m.z.IntN(2)]
+		p.dead, p.deadLead = deadChain+m.z.IntN(2), time.Duration(m.z.IntN(180))*time.Second
+		m.tracef("%s's service %d goes down %s before the final end", p.name, p.dead, p.deadLead)
+	default:
+		return
+	}
+	m.parkP = 0.3 + 0.5*m.z.Float64()
+}
+
+// isDead reports whether p's service is down now.
+func (m *model) isDead(p *mProc) bool {
+	return p.dead != 0 && p.deadTo != 0 && m.truth.Height() < p.deadTo
+}
+
+// kill takes p's service down once the final end is near.
+func (m *model) kill(p *mProc) {
+	if p.dead == 0 || p.deadTo != 0 || m.clock.Now().Before(m.finalEnd().Add(-p.deadLead)) {
+		return
+	}
+	give := uint32(m.sb*(1+m.sw)) + netBury                     //nolint:gosec // lab
+	p.deadTo = m.truth.Height() + 2*give + uint32(m.z.IntN(10)) //nolint:gosec // lab
+	m.tracef("%s's service %d is down to height %d", p.name, p.dead, p.deadTo)
+}
+
+// parks reports whether a view takes transaction id and passes it on to
+// nobody: the first try of a period drawn to be, until another is mined.
+func (m *model) parks(id chainhash.Hash) bool {
+	x, ok := m.txs[id]
+	if !ok || m.parkP == 0 || m.quiet {
+		return false
+	}
+	k := [2]uint64{uint64(x.dir), x.period} //nolint:gosec // 0 or 1
+	pk := m.parked[k]
+	if pk == nil {
+		pk = &mPark{id: id, hold: m.z.Float64() < m.parkP}
+		m.parked[k] = pk
+	}
+	return pk.hold && outKey(m.txs[pk.id]) == outKey(x)
+}
+
+// unpark passes a parked transaction on once another try of its period is
+// mined, and every one in the drain.
+func (m *model) unpark() {
+	mined := m.minedBy()
+	for k, pk := range m.parked {
+		if pk.hold && (m.quiet || len(mined[k]) > 0) {
+			pk.hold = false
+			if _, err := m.truth.SubmitRaw(m.txs[pk.id].raw); err == nil {
+				m.tracef("truth: %s, parked, is passed on", short(pk.id.String()))
+			}
+		}
 	}
 }
 
@@ -753,6 +884,9 @@ func (m *model) sent(p *mProc, st *Station, typ string, body []byte) {
 		return
 	}
 	if h := p.hostile; h != nil {
+		if h.flap && typ == channel.TypeClose {
+			return // it says others (hostileStep)
+		}
 		if h.noAck && typ == channel.TypeNetAck {
 			return
 		}
@@ -823,7 +957,7 @@ func (m *model) deliver() {
 		m.r.Shuffle(len(due), func(i, j int) { due[i], due[j] = due[j], due[i] })
 	}
 	for _, x := range due {
-		if x.toP.crashed {
+		if x.toP.crashed || (x.typ == channel.TypeClose && x.toP.hostile != nil && x.toP.hostile.flap) {
 			continue
 		}
 		st := x.toP.pays
@@ -958,7 +1092,7 @@ func (m *model) checkAckOnFile(p *mProc, body []byte) error {
 func runModel(t *testing.T, seed uint64, verbose bool) (err error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	m := &model{t: t, seed: seed, x: rand.New(rand.NewPCG(seed, 0x6f7574)), walletDown: map[*mProc]int{}, r: rand.New(rand.NewPCG(seed, 0x6e6574)), ctx: ctx, verbose: verbose,
+	m := &model{t: t, seed: seed, asks: map[*mProc]time.Time{}, parked: map[[2]uint64]*mPark{}, z: rand.New(rand.NewPCG(seed, 0x6c617465)), x: rand.New(rand.NewPCG(seed, 0x6f7574)), walletDown: map[*mProc]int{}, r: rand.New(rand.NewPCG(seed, 0x6e6574)), ctx: ctx, verbose: verbose,
 		txs: map[chainhash.Hash]mTx{}, ever: map[chainhash.Hash]bool{}, proofs: map[[2]uint64][]mProof{}, stretch: map[*mProc]int{},
 		endTip: map[*mProc]map[uint64]uint32{}, lastSt: map[*mProc]map[uint64]string{}, shortTip: map[*mProc]uint32{}}
 	dir, derr := os.MkdirTemp(modelTmp(), "bflow-model-")
@@ -1077,13 +1211,14 @@ func (m *model) setup(dir string) error {
 		skew = time.Duration(r.IntN(31)-15) * time.Second
 	}
 	mkProc := func(name string, dirn int, d *keys.LocalDeriver, pays, paid *contract.Contract) (*mProc, error) {
-		p := &mProc{m: m, name: name, dir: dirn, d: d, lag: map[[2]uint64]time.Time{}}
+		p := &mProc{m: m, name: name, dir: dirn, d: d, lag: map[[2]uint64]time.Time{}, used: map[uint64]uint64{}}
 		now := m.clock.Now
 		if name == "B" && skew != 0 {
 			now = func() time.Time { return m.clock.Now().Add(skew) }
 		}
 		p.view = &mView{m: m, p: p, h: mHeaders{stall: -1}}
-		p.wallet = &mWallet{d: d, deny: func() bool { return m.stepN < m.walletDown[p] }}
+		p.wallet = &mWallet{d: d, deny: func() bool { return m.stepN < m.walletDown[p] },
+			dead: func() bool { return p.dead == deadWallet && m.isDead(p) }}
 		for i := 0; i < periods*keys.MaxNetTries+8; i++ { // a coin per try
 			id := fmt.Sprintf("model %s coin %d", name, i)
 			pub, err := d.DerivePublicKey(id, keys.Anyone(), true)
@@ -1148,6 +1283,13 @@ func (m *model) setup(dir string) error {
 		i := m.x.IntN(2)
 		m.closeGap[i] = m.cw/2 + time.Duration(m.x.Int64N(int64(m.cw*3/4)))
 		m.tracef("close notices of %s get through once in %s", []string{"A", "B"}[i], m.closeGap[i])
+	}
+	m.setupLate(start, periods)
+	if m.seed%10 == 5 {
+		if hostile == nil {
+			hostile = &mHostile{}
+		}
+		hostile.flap = true
 	}
 	if hostile != nil {
 		h := m.a
@@ -1377,6 +1519,40 @@ func (m *model) hostileStep(p *mProc) {
 			}
 		}
 	}
+	if h.flap {
+		if now := m.clock.Now(); !now.Before(h.flapAt) {
+			honest.pays.mu.Lock()
+			next, _, _ := honest.pays.netNextLocked()
+			cl, credit := honest.pays.snap.NetClose, honest.pays.snap.NetCreditPeer
+			honest.pays.mu.Unlock()
+			// Once it owes credit: the last period recorded there, while it
+			// closes through a later one; then the later one again.
+			switch {
+			case next <= 2, cl == nil && credit == 0:
+				h.flapTo = 0 // nothing yet
+			case m.z.IntN(8) == 0:
+				h.flapTo = next - 1 + uint64(m.z.IntN(3)) //nolint:gosec // 0..2
+			case cl == nil:
+				h.flapTo = next + 1
+			case cl.Period >= next:
+				h.flapTo = next - 1
+			default:
+				h.flapTo = next
+			}
+			h.flapTo = min(h.flapTo, m.last)
+			h.flapAt = now.Add(time.Duration(m.z.Int64N(int64(2 * m.cw))))
+			if h.flapTo == 0 {
+				h.flapAt = now
+			}
+			if h.flapTo > 0 {
+				m.tracef("hostile %s: its close notices name period %d", p.name, h.flapTo)
+			}
+		}
+		if h.flapTo > 0 {
+			b, _ := (&channel.Close{Reason: "hostile", FinalPeriod: h.flapTo}).Encode()
+			modelDeliver(honest.paid, channel.TypeClose, b)
+		}
+	}
 	if h.wrongPeriod && r.Float64() < 0.5 && len(m.own[p.dir]) > 0 {
 		x := m.own[p.dir][r.IntN(len(m.own[p.dir]))]
 		per := uint64(1 + r.IntN(int(m.last)))
@@ -1454,6 +1630,7 @@ func (m *model) run() error {
 				p.paid.mu.Unlock()
 			}
 		}
+		m.unpark()
 		m.top = max(m.top, m.truth.Height())
 		for id := range m.txs {
 			if m.truth.TxStatus(id).Height > 0 {
@@ -1461,7 +1638,9 @@ func (m *model) run() error {
 			}
 		}
 		for _, p := range []*mProc{m.a, m.b} {
-			asks := p == m.early && !m.clock.Now().Before(m.closeAt)
+			m.kill(p)
+			at, asks := m.asks[p]
+			asks = asks && !m.clock.Now().Before(at)
 			chance := 0.006
 			if m.outage() {
 				chance = 0 // a close of its own, drawn (setupOutage)
@@ -1494,8 +1673,12 @@ func (m *model) run() error {
 			m.deliver()
 			p.sends = map[string]int{}
 			m.dropRefused(p)
+			gave := p.gaveUp()
 			if err := p.sv().Step(m.ctx); err != nil {
 				return m.fail("%s step: %v", p.name, err)
+			}
+			if p.hostile == nil && m.isDead(p) && !p.crashed && p.gaveUp() > gave {
+				return m.fail("%s gave a payment up with its service %d down", p.name, p.dead)
 			}
 			if err := m.bounded(p); err != nil {
 				return err
@@ -1621,7 +1804,7 @@ func (m *model) observe(p *mProc, saved bool) {
 }
 
 // settled: every period on both stations is final, and no transaction that
-// ends an earlier try is on its way.
+// ends an earlier try, and no credit return, is on its way.
 func (m *model) settled() bool {
 	for _, p := range []*mProc{m.a, m.b} {
 		p.pays.mu.Lock()
@@ -1629,6 +1812,11 @@ func (m *model) settled() bool {
 		for _, l := range p.pays.snap.NetLate {
 			if l.End != "" {
 				n++
+			}
+		}
+		for _, r := range p.pays.snap.NetReturns {
+			if !r.Announced {
+				n++ // a credit return on its way
 			}
 		}
 		p.pays.mu.Unlock()
@@ -1770,6 +1958,53 @@ func (m *model) safety() error {
 		if err := m.payeeSafe(p); err != nil {
 			return err
 		}
+		if err := m.creditOnce(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// gaveUp is how many periods p has given up, of those it holds.
+func (p *mProc) gaveUp() int {
+	p.pays.mu.Lock()
+	defer p.pays.mu.Unlock()
+	n := 0
+	for _, r := range append(p.pays.netRecsLocked(), derefRecs(p.pays.snap.NetDone)...) {
+		if r.State == netUnsettled {
+			n++
+		}
+	}
+	return n
+}
+
+func derefRecs(rs []*netRec) []netRec {
+	out := make([]netRec, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, *r)
+	}
+	return out
+}
+
+// creditOnce: what honest station p returned, announced or not, with what
+// the peer's payments used, is no more than the credit it counted.
+func (m *model) creditOnce(p *mProc) error {
+	p.pays.mu.Lock()
+	defer p.pays.mu.Unlock()
+	for _, r := range append(p.pays.netRecsLocked(), derefRecs(p.pays.snap.NetDone)...) {
+		if !r.Self {
+			p.used[r.Period] = r.Used
+		}
+	}
+	var used, returned uint64
+	for _, n := range p.used {
+		used += n
+	}
+	for _, r := range p.pays.snap.NetReturns {
+		returned += r.Sat
+	}
+	if total := p.pays.snap.NetCreditTotal; used+returned > total {
+		return m.fail("CREDIT TWICE: %s returned %d sat, and the peer used %d, of %d counted", p.name, returned, used, total)
 	}
 	return nil
 }
