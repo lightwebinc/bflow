@@ -1966,12 +1966,13 @@ func (m *model) liveness(subs, msgs int) error {
 		}
 	}
 	// What was paid above the position is credit still open: A's at B
-	// (B holds it) less B's at A; the final period's change below the
-	// minimum is written off (in the frame of the position).
+	// (B holds it) less B's at A, credit below dust written off at the
+	// close included; the final period's change below the minimum is
+	// written off (in the frame of the position).
 	credit := func(p *mProc) int64 {
 		p.pays.mu.Lock()
 		defer p.pays.mu.Unlock()
-		return int64(p.pays.snap.NetCreditPeer) //nolint:gosec // lab amounts
+		return int64(p.pays.snap.NetCreditPeer + p.pays.snap.NetWrittenOffPeer) //nolint:gosec // lab amounts
 	}
 	open := credit(m.b) - credit(m.a)
 	// Credit returned on chain after the final period goes back to its
