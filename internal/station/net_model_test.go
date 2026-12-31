@@ -39,8 +39,10 @@ package station
 // of the whole lane, close notices and reconciliation included, for 70 to
 // 130 periods, more than a station keeps final, with a close asked for
 // inside it or just before it in half of them (a tenth of the seeds, whose
-// contracts run 20 to 60 periods past it); a close in the first period (a
-// tenth); expires_at on and off a period boundary; lookahead 1..3, stale_windows
+// contracts run 20 to 60 periods past it), or for one to four credit
+// windows around a close (a tenth); a close in the first period (a tenth);
+// one station's close notices lost for up to 1.25 credit windows at a time
+// while the rest passes (a quarter); expires_at on and off a period boundary; lookahead 1..3, stale_windows
 // 1..4, settle_blocks 1..6.
 //
 // A third of the seeds make one station hostile, with a random set of:
@@ -86,9 +88,10 @@ package station
 //
 // Where the scheduler is restricted, and why:
 //   - The lane delivers a close notice at least once each half credit
-//     window, unless the whole lane is out (other messages it may lose for any length of time). A close
-//     records its final period on the peer's matching notice, or on its
-//     own two credit windows after it was set: notices lost for longer let
+//     window, or one station's at least once each 1.25 windows, unless the
+//     whole lane is out (other messages it may lose for any length of
+//     time). A close records its final period on the peer's matching
+//     notice, or on its own two credit windows after the peer was told: notices lost for longer let
 //     one station record that period final (paying the change carried below
 //     the minimum) while the other recorded it as an ordinary period, and
 //     their documents differ (seed 11918).
@@ -146,6 +149,7 @@ import (
 var modelRegressions = map[string]uint64{
 	"close notice lost after the peer closed":      89,
 	"credit acked after the peer's statement":      344,
+	"credit return announced into an outage":       50011,
 	"paid while the state file could not be saved": 172,
 	"closes answered forever":                      407,
 	"payer gave up at a stalled tip":               21,
@@ -572,6 +576,9 @@ type model struct {
 	through    uint64
 	denials    bool
 	walletDown map[*mProc]int
+	// closeGap, when set: every close notice in a direction is lost but one
+	// each so long, more than a credit window.
+	closeGap [2]time.Duration
 	// fault stretches: remaining steps per proc
 	stretch map[*mProc]int
 }
@@ -687,17 +694,29 @@ func (m *model) setupOutage(start time.Time, periods int) {
 		if m.x.IntN(2) == 0 {
 			m.early, m.closeAt = pick(), m.outFrom.Add(time.Duration(m.x.IntN(modelOutage*60)-120)*time.Second)
 		}
-		// What ends in the outage is reconciled once it is over.
-		for _, p := range []*mProc{m.a, m.b} {
-			for k, at := range p.lag {
-				if !at.Before(m.outFrom) && at.Before(m.outTo) {
-					p.lag[k] = m.outTo.Add(time.Duration(m.x.IntN(40)) * time.Second)
-				}
-			}
-		}
+		m.holdLags()
+		m.tracef("lane out from %s to %s", m.outFrom.Format("15:04:05"), m.outTo.Format("15:04:05"))
+	case m.seed%10 == 1:
+		// A short one around a close: longer than the stations wait for
+		// each other's notice, up to four credit windows.
+		m.outFrom = start.Add(time.Duration(60+m.x.IntN((periods-15)*60)) * time.Second)
+		m.outTo = m.outFrom.Add(m.cw + time.Duration(m.x.Int64N(int64(3*m.cw))))
+		m.early, m.closeAt = pick(), m.outFrom.Add(time.Duration(m.x.Int64N(int64(2*m.cw)))-m.cw)
+		m.holdLags()
 		m.tracef("lane out from %s to %s", m.outFrom.Format("15:04:05"), m.outTo.Format("15:04:05"))
 	case m.seed%10 == 3:
 		m.early, m.closeAt = pick(), start.Add(time.Duration(m.x.IntN(60))*time.Second)
+	}
+}
+
+// holdLags: what would reconcile in the outage does once it is over.
+func (m *model) holdLags() {
+	for _, p := range []*mProc{m.a, m.b} {
+		for k, at := range p.lag {
+			if !at.Before(m.outFrom) && at.Before(m.outTo) {
+				p.lag[k] = m.outTo.Add(time.Duration(m.x.IntN(40)) * time.Second)
+			}
+		}
 	}
 }
 
@@ -751,16 +770,17 @@ func (m *model) sent(p *mProc, st *Station, typ string, body []byte) {
 	}
 	toPaid := st == p.pays
 	// The lane loses anything, but a close notice gets through at least
-	// once each half credit window (see the header).
-	lose := true
+	// once each half credit window (see the header), or each closeGap.
+	lose, gap := true, false
 	if typ == channel.TypeClose {
 		now := m.clock.Now()
 		if m.closeOK[dir].IsZero() {
 			m.closeOK[dir] = now
 		}
-		lose = now.Before(m.closeOK[dir].Add(m.cw / 2))
+		lose = now.Before(m.closeOK[dir].Add(max(m.cw/2, m.closeGap[dir])))
+		gap = lose && m.closeGap[dir] > 0
 	}
-	if !m.calmNow() && lose && (m.down[dir] > 0 || m.r.Float64() < m.drop[dir]) {
+	if !m.calmNow() && lose && (gap || m.down[dir] > 0 || m.r.Float64() < m.drop[dir]) {
 		m.tracef("lane %s: %s dropped", p.name, typ)
 		return
 	}
@@ -1121,6 +1141,13 @@ func (m *model) setup(dir string) error {
 	}
 	m.a.peer, m.b.peer = m.b, m.a
 	m.setupOutage(start, periods)
+	if m.x.IntN(4) == 0 {
+		// Both ways together stay within the two windows a station waits
+		// before it closes alone (record).
+		i := m.x.IntN(2)
+		m.closeGap[i] = m.cw/2 + time.Duration(m.x.Int64N(int64(m.cw*3/4)))
+		m.tracef("close notices of %s get through once in %s", []string{"A", "B"}[i], m.closeGap[i])
+	}
 	if hostile != nil {
 		h := m.a
 		if hostileB {
@@ -1421,6 +1448,9 @@ func (m *model) run() error {
 					m.through = max(m.through, cl.Period)
 				}
 				p.pays.mu.Unlock()
+				p.paid.mu.Lock()
+				p.paid.attaches++
+				p.paid.mu.Unlock()
 			}
 		}
 		m.top = max(m.top, m.truth.Height())
