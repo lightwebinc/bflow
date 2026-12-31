@@ -3,7 +3,6 @@ package realchain
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -62,7 +61,7 @@ const (
 )
 
 // ErrNoAnswer is a service that has not answered yet. Ask again.
-var ErrNoAnswer = errors.New("realchain: no answer yet")
+var ErrNoAnswer = fmt.Errorf("realchain: %w", station.ErrNotAnswered)
 
 const (
 	headerSource = iota
@@ -166,6 +165,9 @@ func (p *Paced) run(svc int, a *ask, out chan struct{}, f func(context.Context) 
 	defer cancel()
 	from := time.Now()
 	val, err := f(ctx)
+	if err != nil && ctx.Err() != nil {
+		err = fmt.Errorf("%w: %s: %w", ErrNoAnswer, serviceName[svc], err) // cut off, not refused
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := &p.svcs[svc]

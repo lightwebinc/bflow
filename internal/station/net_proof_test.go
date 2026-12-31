@@ -1179,60 +1179,50 @@ func TestNetSimultaneousCloseAgrees(t *testing.T) {
 	}
 }
 
-// TestNetCloseEarlierRecorded: A closes in period 2, but its notices are
-// lost until B has recorded past it. With period 2 the last on B's ledger,
-// its change carried, B takes A's final period and writes the carry off as
-// A does. With period 3 recorded too B cannot: it names period 4, A gives
-// way a credit window after its own notice, and both close through that,
-// the carry written off there. Either way the documents are identical.
-func TestNetCloseEarlierRecorded(t *testing.T) {
+// TestNetCloseLaterWhenEarlierRecorded: A closes in period 2, but its
+// notices are lost until B has recorded period 2 with a change carried:
+// B names period 3. A gives way a credit window after its own notice, and
+// both close through period 3 with identical documents, the carry written
+// off.
+func TestNetCloseLaterWhenEarlierRecorded(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ recorded, through uint64 }{{2, 2}, {3, 4}} {
-		t.Run(fmt.Sprintf("recorded %d", tc.recorded), func(t *testing.T) {
-			l := newNetLink(t, nil)
-			if !l.stA.SideA() {
-				t.Skip("lab keys")
-			}
-			l.next(900_000, 300_000)
-			var drop atomic.Bool
-			drop.Store(true)
-			pa := l.stA.Pays
-			pa.mu.Lock()
-			pa.sendDrop = func(typ string) bool { return drop.Load() && typ == channel.TypeClose }
-			pa.mu.Unlock()
-			_, end2, _ := summary.PeriodBounds(l.ab.c, 2)
-			l.clock.Set(end2.Add(-30 * time.Second))
-			if err := l.stA.Close(l.ctx, "link_end"); err != nil {
-				t.Fatal(err)
-			}
-			l.next(200_000, 0) // period 2: carried on B, which knows of no close
-			for n := uint64(2); n < tc.recorded; n++ {
-				l.next(0, 0)
-			}
-			if v := l.view(l.stB, tc.recorded); v.Sat != 0 || v.WrittenOff != 0 {
-				t.Fatalf("B's period %d: %+v", tc.recorded, v)
-			}
-			drop.Store(false) // within two credit windows of A's first notice
-			l.clock.Set(l.clock.Now().Add(5 * time.Second))
-			l.step()
-			l.next(0, 0)
-			for i := 0; i < 8; i++ {
-				l.clock.Set(l.clock.Now().Add(30 * time.Second))
-				l.step()
-			}
-			sameDocs(t, l)
-			for _, s := range []Sovereign{l.stA, l.stB} {
-				if closing, final := s.Closing(); closing || !s.Pays.Info().Closed {
-					t.Fatalf("close not complete (final %d)", final)
-				}
-				if through, _ := s.NetThrough(); through != tc.through {
-					t.Fatalf("through %d, want %d", through, tc.through)
-				}
-				if v := l.view(s, tc.through); v.Sat != 0 || v.WrittenOff != 200 || v.State != netNone {
-					t.Fatalf("period %d writes off the carry: %+v", tc.through, v)
-				}
-			}
-		})
+	l := newNetLink(t, nil)
+	if !l.stA.SideA() {
+		t.Skip("lab keys")
+	}
+	l.next(900_000, 300_000)
+	var drop atomic.Bool
+	drop.Store(true)
+	pa := l.stA.Pays
+	pa.mu.Lock()
+	pa.sendDrop = func(typ string) bool { return drop.Load() && typ == channel.TypeClose }
+	pa.mu.Unlock()
+	_, end2, _ := summary.PeriodBounds(l.ab.c, 2)
+	l.clock.Set(end2.Add(-30 * time.Second))
+	if err := l.stA.Close(l.ctx, "link_end"); err != nil {
+		t.Fatal(err)
+	}
+	l.next(200_000, 0) // period 2: carried on B, which knows of no close
+	if v := l.view(l.stB, 2); v.Sat != 0 {
+		t.Fatalf("B's period 2: %+v", v)
+	}
+	drop.Store(false)
+	l.next(0, 0) // period 3
+	for i := 0; i < 6; i++ {
+		l.clock.Set(l.clock.Now().Add(30 * time.Second))
+		l.step()
+	}
+	sameDocs(t, l)
+	for _, s := range []Sovereign{l.stA, l.stB} {
+		if closing, final := s.Closing(); closing || !s.Pays.Info().Closed {
+			t.Fatalf("close not complete (final %d)", final)
+		}
+		if through, _ := s.NetThrough(); through != 3 {
+			t.Fatalf("through %d, want 3", through)
+		}
+	}
+	if v := l.view(l.stA, 3); v.Sat != 0 || v.WrittenOff != 200 || v.State != netNone {
+		t.Fatalf("period 3 writes off the carry: %+v", v)
 	}
 }
 

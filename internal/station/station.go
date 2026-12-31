@@ -537,8 +537,15 @@ type Station struct {
 	// (flushOwnLocked). In memory: a restart or a new link starts from the
 	// last reconciled period.
 	sentThrough uint64
-	// noticed: attaches when this station's close notice last left (net.go).
-	noticed uint64
+	// noticed: attaches when this station's close notice last left, and
+	// noticedAt when that was; closeAnswers counts the notices sent past the
+	// resend bound to answer a peer that names another period. closeHeard
+	// (payee half): when the peer's close notice last came. In memory: a
+	// peer names its period again (net.go).
+	noticed      uint64
+	noticedAt    time.Time
+	closeAnswers int
+	closeHeard   time.Time
 	// peerPages holds the peer's pages of periods not all in yet (in
 	// memory: the peer sends them again on a new link or a stall).
 	peerPages pageCollector

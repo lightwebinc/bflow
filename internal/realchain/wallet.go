@@ -56,7 +56,7 @@ var (
 	ErrWalletHeld = errors.New("realchain: the wallet may have paid and the payment is not held; not asking again")
 	// ErrWalletAsked is a payment the wallet was asked for and has not
 	// answered yet. Ask again.
-	ErrWalletAsked = errors.New("realchain: the wallet was asked and has not answered yet")
+	ErrWalletAsked = fmt.Errorf("realchain: the wallet was asked: %w", station.ErrNotAnswered)
 	// ErrPayment is a payment that is not what was asked for.
 	ErrPayment = errors.New("realchain: the wallet's payment is not the one asked for")
 )

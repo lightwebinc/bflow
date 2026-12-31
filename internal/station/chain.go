@@ -217,6 +217,11 @@ type RecordedWallet interface {
 	Record(rec WalletRecord, keep func(rec WalletRecord, durable bool) error)
 }
 
+// ErrNotAnswered is a wallet or a chain service that was asked and has not
+// answered yet: nothing was done or refused, as far as is known, and the
+// caller asks again. A period that waits for one is not given up (pay).
+var ErrNotAnswered = errors.New("station: no answer yet")
+
 // LateWallet is a RecordedWallet that does not wait for its user: a payment
 // it was asked for may be answered after Inputs has returned. Collect takes
 // that answer, waiting at most wait for it, and puts it on record; it
