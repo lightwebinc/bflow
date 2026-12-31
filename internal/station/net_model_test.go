@@ -1589,11 +1589,17 @@ func (m *model) observe(p *mProc, saved bool) {
 	}
 }
 
-// settled: every period on both stations is final.
+// settled: every period on both stations is final, and no transaction that
+// ends an earlier try is on its way.
 func (m *model) settled() bool {
 	for _, p := range []*mProc{m.a, m.b} {
 		p.pays.mu.Lock()
 		n := len(p.pays.snap.Net)
+		for _, l := range p.pays.snap.NetLate {
+			if l.End != "" {
+				n++
+			}
+		}
 		p.pays.mu.Unlock()
 		if n != 0 {
 			return false

@@ -1405,6 +1405,7 @@ func (sv Sovereign) pay(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.finishLocked()
+	s.trimDoneLocked() // periods acknowledged since the last step
 	// Nothing leaves that is not on file: a restart that lost a version
 	// would not know the coin is spent by it.
 	if err := s.durableLocked(); err != nil {
@@ -1412,7 +1413,6 @@ func (sv Sovereign) pay(ctx context.Context) {
 		return
 	}
 	s.forgetLocked("net save")
-	s.trimDoneLocked() // periods acknowledged since the last step
 	now := s.now()
 	tip, tipErr := s.cfg.Chain.CurrentHeight(ctx)
 	if final := s.finalPeriodLocked(); final > 0 && tipErr == nil {
