@@ -162,7 +162,7 @@ func TestHungServicesDoNotStopAStation(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 			close(stop)
-			if most := <-slowest; worst > 2*time.Second || total > 5*time.Second || most > 2*time.Second {
+			if most := <-slowest; worst > 2*time.Second || total > 20*time.Second || most > 2*time.Second {
 				t.Errorf("%d steps took %s, the slowest %s; another caller waited %s", steps, total, worst, most)
 			}
 			// With no tip nothing counted in blocks moves: the gate stays

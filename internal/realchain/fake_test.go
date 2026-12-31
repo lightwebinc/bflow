@@ -29,7 +29,7 @@ func TestMain(m *testing.M) {
 }
 
 var _ station.Chain = (*Chain)(nil)
-var _ station.Wallet = (*Wallet)(nil)
+var _ station.LateWallet = (*Wallet)(nil)
 var _ ProofSource = producer.Proofs{}
 var _ StatusSource = (*publish.Arcade)(nil)
 

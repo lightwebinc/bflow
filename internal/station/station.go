@@ -2621,8 +2621,8 @@ func (s *Station) recordWalletLocked() {
 func (s *Station) CollectWallet(wait time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if rw, ok := s.cfg.Wallet.(RecordedWallet); ok {
-		rw.Collect(wait)
+	if lw, ok := s.cfg.Wallet.(LateWallet); ok {
+		lw.Collect(wait)
 	}
 }
 

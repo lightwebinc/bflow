@@ -356,7 +356,7 @@ func (w *Wallet) pay(ctx context.Context, a *walletAsk) {
 	a.ended = pctx.Err()
 }
 
-// Collect implements station.RecordedWallet.
+// Collect implements station.LateWallet.
 func (w *Wallet) Collect(wait time.Duration) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()

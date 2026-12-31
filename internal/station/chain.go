@@ -210,13 +210,19 @@ type WalletCoin struct {
 // RecordedWallet is a Wallet whose record lives in the station's state
 // file. The station gives it the record on file and keep, which puts a new
 // record in the station's state (and, with durable, saves the state before
-// it returns). keep is called from inside Inputs and Collect only. Collect
-// takes the answer to a payment asked for before that has come since,
-// waiting at most wait for it, and puts it on record; it reports whether
-// one is still out.
+// it returns). keep is called from inside Inputs and LateWallet.Collect
+// only.
 type RecordedWallet interface {
 	Wallet
 	Record(rec WalletRecord, keep func(rec WalletRecord, durable bool) error)
+}
+
+// LateWallet is a RecordedWallet that does not wait for its user: a payment
+// it was asked for may be answered after Inputs has returned. Collect takes
+// that answer, waiting at most wait for it, and puts it on record; it
+// reports whether one is still out.
+type LateWallet interface {
+	RecordedWallet
 	Collect(wait time.Duration) (out bool)
 }
 
