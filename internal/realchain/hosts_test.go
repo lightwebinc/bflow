@@ -312,14 +312,15 @@ func TestLiveNetHosts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := OpenWallet(walletURL, d, liveNetBudget, ch, cfg.Note); err != nil {
+		w, err := OpenWallet(walletURL, d, liveNetBudget, ch, cfg.Note)
+		if err != nil {
 			t.Fatal(err)
 		}
-		sides[i] = &hostSide{name: name, d: d, chain: Pace(ctx, ch), wallet: func() *Wallet {
-			w, _ := OpenWallet(walletURL, d, liveNetBudget, ch, cfg.Note) // checked above
-			w.Life = ctx
-			return w
-		}}
+		if err := w.CheckNetwork(ctx, cfg.Regtest); err != nil {
+			t.Fatal(err)
+		}
+		w.Life = ctx
+		sides[i] = &hostSide{name: name, d: d, chain: Pace(ctx, ch), wallet: w.ForChannel}
 	}
 	clock := &testClock{t: time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)}
 	newHostPair(t, ctx, clock, sides[0], sides[1]).run(wait, func() {
@@ -333,7 +334,8 @@ func TestLiveNetHosts(t *testing.T) {
 // TestNetHostsFaults is a seeded run of the same link under the failures of
 // a real chain's services, each side's on their own: the broadcaster down
 // or losing its answer, no status, no proof, a chain view that fails, a
-// header source behind or down, a wallet that denies, breaks off or pays
+// header source behind or down, any of them slower than a step waits, in
+// half the seeds with more than a minute between steps, a wallet that denies, breaks off or pays
 // and answers nothing (held until an operator clears it), stations
 // restarted and lanes down at any time. Once the services are back every
 // period is paid by exactly one mined transaction both stations hold, and
@@ -360,9 +362,11 @@ func runHostFaults(t *testing.T, seed uint64) {
 	down := errors.New("connection reset by peer")
 	mine := func() { _, _ = chain.Mine() }
 	calm := func(i int) {
-		nets[i].set(func() { nets[i].submitErr, nets[i].statusErr, nets[i].proofErr, nets[i].txErr = nil, nil, nil, nil })
+		nets[i].set(func() {
+			nets[i].submitErr, nets[i].statusErr, nets[i].proofErr, nets[i].txErr, nets[i].slow = nil, nil, nil, nil, 0
+		})
 		lags[i].mu.Lock()
-		lags[i].cap, lags[i].err = 0, nil
+		lags[i].cap, lags[i].err, lags[i].slow = 0, nil, 0
 		lags[i].mu.Unlock()
 		fws[i].mu.Lock()
 		fws[i].err, fws[i].noBEEF = nil, false
@@ -378,6 +382,7 @@ func runHostFaults(t *testing.T, seed uint64) {
 	}
 	p.step()
 	const periods = 12
+	long := seed%2 == 0 // its steps are more than a minute apart
 	pos := int64(0)
 	for n := uint64(1); n <= periods; n++ {
 		for i := range p.s {
@@ -409,6 +414,10 @@ func runHostFaults(t *testing.T, seed uint64) {
 				fws[i].mu.Lock()
 				fws[i].noBEEF = true
 				fws[i].mu.Unlock()
+			case 9:
+				nets[i].set(func() { nets[i].slow = slowAnswer })
+			case 10:
+				lags[i].set(func() { lags[i].slow = slowAnswer })
 			}
 		}
 		a, b := uint64(rng.IntN(1_000))*1_000, uint64(rng.IntN(1_000))*1_000
@@ -416,6 +425,12 @@ func runHostFaults(t *testing.T, seed uint64) {
 		pos += int64(a) - int64(b) //nolint:gosec // small
 		for k := rng.IntN(3); k >= 0; k-- {
 			p.step()
+			if long {
+				time.Sleep(2 * slowAnswer)
+				for _, x := range p.s {
+					age(x.chain.(*Paced), answerKeep+time.Second)
+				}
+			}
 			mine()
 		}
 		switch rng.IntN(5) {

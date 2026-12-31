@@ -11,6 +11,8 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/settle"
 	"github.com/lightwebinc/bflow/internal/station"
@@ -328,5 +330,34 @@ func TestWalletDown(t *testing.T) {
 	w = &Wallet{D: keys.LabDeriver("payer"), W: fw, Budget: 5_000}
 	if _, _, err := w.Inputs(t.Context(), 1_000); !errors.Is(err, ErrWalletHeld) || errors.Is(err, station.ErrNotAnswered) {
 		t.Fatal(err)
+	}
+}
+
+// TestWalletNetwork: a wallet is taken only on the chain's own network, and
+// only when it says which that is.
+func TestWalletNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		network sdkwallet.Network
+		err     error
+		regtest bool
+		ok      bool
+	}{
+		{sdkwallet.NetworkTestnet, nil, true, true},
+		{sdkwallet.NetworkMainnet, nil, true, false},
+		{sdkwallet.NetworkMainnet, nil, false, true},
+		{sdkwallet.NetworkTestnet, nil, false, false},
+		{"", nil, true, false},
+		{"", nil, false, false},
+		{sdkwallet.NetworkTestnet, errors.New("connection refused"), true, false},
+	} {
+		w := &Wallet{W: &fakeWallet{network: tc.network, err: tc.err}}
+		if err := w.CheckNetwork(t.Context(), tc.regtest); (err == nil) != tc.ok {
+			t.Errorf("%q (%v), regtest %v: %v", tc.network, tc.err, tc.regtest, err)
+		}
+	}
+	w := &Wallet{D: keys.LabDeriver("payer"), Budget: 5, Life: t.Context()}
+	w.rec.AskedSat = 3
+	if x := w.ForChannel(); x.Budget != 5 || x.Life == nil || x.Asked() != 0 {
+		t.Errorf("another channel's wallet: %+v", x)
 	}
 }

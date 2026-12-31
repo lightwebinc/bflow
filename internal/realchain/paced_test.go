@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/internal/station"
@@ -121,6 +122,77 @@ func TestPacedKeepsAnswersBounded(t *testing.T) {
 	}
 	if len(p.asks) > maxAnswers {
 		t.Fatalf("%d answers kept", len(p.asks))
+	}
+}
+
+// slowAnswer is longer than any caller waits.
+const slowAnswer = callWait + 50*time.Millisecond
+
+// age makes every answer p holds d older, as d between two steps does.
+func age(p *Paced, d time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.asks {
+		if !a.at.IsZero() {
+			a.at = a.at.Add(-d)
+		}
+	}
+}
+
+// TestPacedLongSteps: a service slower than a caller waits is read by the
+// step after the one that asked, however far apart the steps are, also
+// when one step asks many questions; an answer from an older step, more
+// than answerKeep old, is not used.
+func TestPacedLongSteps(t *testing.T) {
+	life, stop := context.WithCancel(context.Background())
+	defer stop()
+	n := newNetwork(t, 91)
+	_, _ = n.c.Mine()
+	hs := &lagging{t: n.c.Tracker(), slow: slowAnswer}
+	p := Pace(life, chainOver(n, hs))
+	const questions = 40
+	step := func() (tip bool, got int) {
+		p.Pass()
+		_, err := p.CurrentHeight(life)
+		for i := uint32(0); i < questions; i++ {
+			if _, err := p.IsValidRootForHeight(life, &chainhash.Hash{byte(i)}, 1); err == nil {
+				got++
+			}
+		}
+		return err == nil, got
+	}
+	settled := func() {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			p.mu.Lock()
+			out := p.svcs[headerSource].out
+			p.mu.Unlock()
+			if out == 0 {
+				return
+			}
+			if time.Now().After(end) {
+				t.Fatal("the calls do not end")
+			}
+		}
+	}
+	if tip, got := step(); tip || got != 0 {
+		t.Fatalf("answered at once: %v, %d", tip, got)
+	}
+	// One step asks, the next takes the answers.
+	for i := 0; i < 2; i++ {
+		settled()
+		age(p, answerKeep+time.Second)
+		if tip, got := step(); !tip || got != questions {
+			t.Fatalf("the step after: tip read %v, %d of %d questions answered", tip, got, questions)
+		}
+		age(p, answerKeep+time.Second)
+		step()
+	}
+	settled()
+	age(p, answerKeep+time.Second)
+	p.Pass() // a step that asked nothing
+	if tip, got := step(); tip || got != 0 {
+		t.Fatalf("answers of an older step are used: %v, %d", tip, got)
 	}
 }
 

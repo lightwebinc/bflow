@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -54,6 +55,7 @@ type network struct {
 	spentBy    map[string]string // "txid.vout": the spender Spender answers
 	hangSubmit chan struct{}     // Submit and Status wait for it
 	hangView   chan struct{}     // Of, TxRaw and Spender wait for it
+	slow       time.Duration     // every call takes this long
 }
 
 // wait is a service that takes a call and never answers: until hang is
@@ -72,8 +74,9 @@ func wait(ctx context.Context, hang chan struct{}) error {
 
 func (n *network) waitFor(ctx context.Context, hang *chan struct{}) error {
 	n.mu.Lock()
-	h := *hang
+	h, slow := *hang, n.slow
 	n.mu.Unlock()
+	time.Sleep(slow)
 	return wait(ctx, h)
 }
 
@@ -232,6 +235,8 @@ type lagging struct {
 	err error
 
 	hang   chan struct{} // every call waits for it
+	slow   time.Duration // every call takes this long
+	above  uint32        // it names a tip this far above the chain's
 	depth  error         // ProveDepth answers this
 	depths int           // calls of it
 }
@@ -253,8 +258,9 @@ func (l *lagging) ProveDepth(ctx context.Context, height, depth uint32, _ chainh
 
 func (l *lagging) limit(ctx context.Context) (uint32, error) {
 	l.mu.Lock()
-	h := l.hang
+	h, slow := l.hang, l.slow
 	l.mu.Unlock()
+	time.Sleep(slow)
 	if err := wait(ctx, h); err != nil {
 		return 0, err
 	}
@@ -289,7 +295,9 @@ func (l *lagging) CurrentHeight(ctx context.Context) (uint32, error) {
 	if err == nil && c != 0 && h > c {
 		h = c
 	}
-	return h, err
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return h + l.above, err
 }
 
 // chainOver is a Chain whose every service is n, with headers hs.
@@ -299,8 +307,8 @@ func chainOver(n *network, hs *lagging) *Chain {
 
 // fakeWallet is a BRC-100 wallet that pays from the lab chain's faucet
 // (faucet: only on the local test chain, for development and tests).
-// Only CreateAction is implemented; any other call panics on the nil
-// embedded interface.
+// Only CreateAction and GetNetwork are implemented; any other call panics
+// on the nil embedded interface.
 type fakeWallet struct {
 	sdkwallet.Interface
 	c *labchain.Chain
@@ -316,13 +324,23 @@ type fakeWallet struct {
 	// otherLock pays another locking script; otherTxid answers the txid of
 	// another transaction than the one in the BEEF.
 	otherLock, otherTxid bool
-	paid                 []chainhash.Hash // every payment made
+	network              sdkwallet.Network // GetNetwork answers it, or err
+	paid                 []chainhash.Hash  // every payment made
 }
 
 func (w *fakeWallet) paidTxids() []chainhash.Hash {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return append([]chainhash.Hash(nil), w.paid...)
+}
+
+func (w *fakeWallet) GetNetwork(context.Context, any, string) (*sdkwallet.GetNetworkResult, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err != nil {
+		return nil, w.err
+	}
+	return &sdkwallet.GetNetworkResult{Network: w.network}, nil
 }
 
 func (w *fakeWallet) CreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, originator string) (*sdkwallet.CreateActionResult, error) {

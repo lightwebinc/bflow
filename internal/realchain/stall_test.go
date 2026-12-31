@@ -183,6 +183,58 @@ func TestHungServicesDoNotStopAStation(t *testing.T) {
 	}
 }
 
+// gateOf is the gate x holds for what y pays it on.
+func gateOf(x, y *hostSide) string {
+	return string(x.h.Server().Station(y.c.ChannelID).Info().Gate.Action)
+}
+
+// TestSlowHeadersLongSteps: with a header source slower than a step waits
+// and more than a minute between steps, the tip is still read: the gate of
+// a neighbor that does not pay closes.
+func TestSlowHeadersLongSteps(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancel)
+	p, nets, lags, fws := owing(t, ctx, 93)
+	a, b := p.s[0], p.s[1]
+	fws[1].set(func() { fws[1].err = errDenied })
+	p.meter(2, 0, 2_000_000)
+	lags[0].set(func() { lags[0].slow = slowAnswer })
+	for i := 0; i < 40; i++ {
+		_ = a.h.Step(ctx)
+		_ = b.h.Step(ctx)
+		_, _ = nets[0].c.Mine()
+		time.Sleep(slowAnswer + 50*time.Millisecond)
+		age(a.chain.(*Paced), answerKeep+time.Second)
+		if gateOf(a, b) != "funded" {
+			return
+		}
+	}
+	t.Fatal("the gate of a neighbor that does not pay stays funded")
+}
+
+// TestFalseTipOnce: a header source that names a tip far too high once,
+// while a period ends, does not put that period's deadline out of reach.
+func TestFalseTipOnce(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancel)
+	p, nets, lags, fws := owing(t, ctx, 94)
+	a, b := p.s[0], p.s[1]
+	fws[1].set(func() { fws[1].err = errDenied })
+	lags[0].set(func() { lags[0].above = 1_000_000 })
+	p.meter(2, 0, 2_000_000)
+	p.step()
+	lags[0].set(func() { lags[0].above = 0 })
+	for i := 0; i < 30; i++ {
+		_, _ = nets[0].c.Mine()
+		p.step()
+	}
+	if g := gateOf(a, b); g == "funded" {
+		t.Fatal("the period is never overdue")
+	}
+}
+
 // TestNetFinalNeedsHeaders: a header source that names a tip and does not
 // show the blocks up to it makes no net payment final, on either side.
 func TestNetFinalNeedsHeaders(t *testing.T) {
