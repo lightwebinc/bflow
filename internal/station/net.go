@@ -1916,7 +1916,7 @@ func (s *Station) minedLocked(ctx context.Context, r *netRec, tip uint32) {
 	}
 	switch err := settle.CheckRoot(ctx, s.cfg.Chain, *root, r.Height); {
 	case err == nil:
-		if tip >= r.Height && tip-r.Height+1 >= netBury {
+		if s.netBuriedLocked(ctx, s.cfg.Chain, tip, r.Height, *root) {
 			r.State = netSettled
 			s.logLocked("net_settled", "period %d: net transaction %s at height %d is buried %d blocks: final", r.Period, short(r.Txid), r.Height, tip-r.Height+1)
 			s.netPutLocked(r)
@@ -1931,6 +1931,27 @@ func (s *Station) minedLocked(ctx context.Context, r *netRec, tip uint32) {
 		}
 		s.netPutLocked(r)
 	}
+}
+
+// netBuriedLocked reports whether the block at height that commits to root is
+// buried netBury blocks. The tip is the header source's word, so a chain
+// that can show the blocks on top is asked for them (settle.DepthProver);
+// until they are shown nothing is final.
+func (s *Station) netBuriedLocked(ctx context.Context, c Chain, tip, height uint32, root chainhash.Hash) bool {
+	if tip < height || tip-height+1 < netBury {
+		return false
+	}
+	p, ok := c.(settle.DepthProver)
+	if !ok {
+		return true
+	}
+	what := fmt.Sprintf("net depth %d ", height)
+	if err := p.ProveDepth(ctx, height, netBury, root); err != nil {
+		s.logOnceLocked(what+root.String(), "net_wait", "the header source says tip %d and does not show the %d blocks from height %d on: what they hold is not final: %v", tip, netBury, height, err)
+		return false
+	}
+	s.forgetLocked(what)
+	return true
 }
 
 // resendNetLocked sends NET_SETTLEMENT for the mined periods the peer has not
@@ -2425,7 +2446,7 @@ func (s *Station) creditLateLocked(ctx context.Context, q *Station, r *netRec, b
 	if r.State != netSettled {
 		return true // the payment is final first: a reorganization may yet swap the two
 	}
-	tx, h, _, err := settle.MinedProof(ctx, beef, id, q.cfg.Chain)
+	tx, h, root, err := settle.MinedProof(ctx, beef, id, q.cfg.Chain)
 	switch {
 	case errors.Is(err, settle.ErrNoVerdict):
 		return true
@@ -2434,7 +2455,7 @@ func (s *Station) creditLateLocked(ctx context.Context, q *Station, r *netRec, b
 	}
 	// Credit is final like a payment: buried netBury blocks first, so a
 	// reorganization never takes back a credit already counted.
-	if tip, err := q.cfg.Chain.CurrentHeight(ctx); err != nil || tip < h || tip-h+1 < netBury {
+	if tip, err := q.cfg.Chain.CurrentHeight(ctx); err != nil || !s.netBuriedLocked(ctx, q.cfg.Chain, tip, h, root) {
 		return true
 	}
 	try, err := q.checkNetLocked(*r, tx, 1)
@@ -2487,7 +2508,7 @@ func (sv Sovereign) confirm(ctx context.Context) {
 		}
 		switch err := settle.CheckRoot(ctx, sv.Paid.cfg.Chain, *root, r.Height); {
 		case err == nil:
-			if tip >= r.Height && tip-r.Height+1 >= netBury {
+			if s.netBuriedLocked(ctx, sv.Paid.cfg.Chain, tip, r.Height, *root) {
 				r.State = netSettled
 				s.logLocked("net_settled", "period %d: the peer's net transaction %s at height %d is buried %d blocks: final", r.Period, short(r.Txid), r.Height, tip-r.Height+1)
 				s.netPutLocked(r)
