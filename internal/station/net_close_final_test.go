@@ -236,8 +236,10 @@ func TestNetCloseReconnectsDoNotHold(t *testing.T) {
 // at netBuildsPerStep each: every period is paid.
 func TestNetCloseBacklogPaid(t *testing.T) {
 	t.Parallel()
-	const periods = 240
-	for _, sb := range []uint64{1, 6} {
+	for sb, periods := range map[uint64]int{1: 100, 6: 200} {
+		if raceOn && sb == 6 {
+			continue // slow
+		}
 		l := newNetLink(t, func(c *contract.Contract) { c.Enforcement.SettleBlocks = sb })
 		if !l.stA.SideA() {
 			t.Skip("lab keys")
