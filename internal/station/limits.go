@@ -487,6 +487,7 @@ func (w *headerWatch) describe(limit time.Duration) string {
 // gives it (HeaderTimer). The tip and when it moved are kept in the state,
 // so a restart does not reset the measure.
 func (s *Station) observeTipLocked(ctx context.Context, tip uint32, now time.Time) {
+	s.tipRead = true
 	s.hdr.observe(tip, now)
 	if s.headerStale > 0 && s.hdr.wantTime(tip) {
 		t, ok, asked := headerTime(ctx, s.cfg.Chain, tip)

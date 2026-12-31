@@ -197,6 +197,20 @@ func (s *Station) pruneCreditsLocked(list []netCredit) []netCredit {
 	return keep
 }
 
+// restoreNetClockLocked notes when this process started (NetStart), once
+// for each NetFresh on file: a start after one that read no tip does not
+// count again, so restarts alone never keep a gate open.
+func (s *Station) restoreNetClockLocked() {
+	if s.role != contract.RolePayee || !s.c.NetSettle() {
+		return
+	}
+	start, err := canon.ParseTime(s.snap.NetStart)
+	fresh, ferr := canon.ParseTime(s.snap.NetFresh)
+	if err != nil || (ferr == nil && fresh.After(start)) {
+		s.snap.NetStart = canon.FormatTime(s.now())
+	}
+}
+
 // upgradeCreditsLocked fills in what a state file written by v0.11.0 does
 // not say (restore). Holding station: it dropped the record of a credit
 // once its period left NetDone, but kept the token credited (NetTokens), and
@@ -995,9 +1009,12 @@ func (s *Station) proveAgainLocked(ctx context.Context, budget int) int {
 // least 1 sat), lapsed by the funded predicate when what the reconciled
 // summaries bill falls short of this station's own meter beyond tolerance
 // (NetShort), throttled (NetStale), or funded. The control input is as
-// fresh as the last sovereign step (NetFresh; the acceptance time before
-// any): a station whose sovereign step stops goes stale, held and then
-// throttled. While its state file cannot be saved the gate only tightens:
+// fresh as the last sovereign step that read a tip (NetFresh; the
+// acceptance time before any), or as the start of the process after it
+// (NetStart): a station whose sovereign step stops goes stale, held and then
+// throttled. The time a station was down says nothing about its peer, so it
+// does not count as time without a tip, nor, until this process has read
+// one, as time the tip did not move. While its state file cannot be saved the gate only tightens:
 // it lapses or throttles as the input says, and is not funded again.
 func (s *Station) evaluateNetLocked() {
 	now := s.now()
@@ -1012,8 +1029,15 @@ func (s *Station) evaluateNetLocked() {
 	if fresh.After(now) {
 		fresh = now
 	}
+	seen := now
+	if start, err := canon.ParseTime(s.snap.NetStart); err == nil && start.After(fresh) && !start.After(now) {
+		if !s.tipRead {
+			seen = fresh
+		}
+		fresh = start
+	}
 	s.gate.ControlSeen(fresh)
-	s.headerStaleLocked(now)
+	s.headerStaleLocked(seen)
 	before := s.gate.Status()
 	var after enforce.Status
 	switch {

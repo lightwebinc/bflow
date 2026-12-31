@@ -3,6 +3,7 @@ package station
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -582,9 +583,11 @@ func (s *Station) rebaseCreditLocked(p *pendingTx, refund uint64) {
 // refund spent that the chain shows spent elsewhere, or all of them when it
 // shows none (or has no view of spends): a refund built again leaves them
 // out, so each refusal leaves fewer to try. ok is false when it shows none
-// and could not be read for one: which tokens are gone is not known yet.
+// and which are gone is not known yet: the view has not answered for one, or
+// it failed for one, at most maxCreditWaitSteps times in a row (it may never
+// say: an output it does not know, one frozen).
 func (s *Station) refusedTokensLocked(ctx context.Context, refused *transaction.Transaction, own *settle.WalletInput) (tokens map[string]bool, ok bool) {
-	unread := false
+	unread, failed := false, false
 	all, gone := map[string]bool{}, map[string]bool{}
 	sv, spends := s.cfg.Chain.(SpendView)
 	for _, in := range refused.Inputs {
@@ -596,17 +599,27 @@ func (s *Station) refusedTokensLocked(ctx context.Context, refused *transaction.
 		if spends {
 			by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *in.SourceTXID, Index: in.SourceTxOutIndex})
 			switch {
-			case err != nil:
+			case errors.Is(err, ErrNotAnswered):
 				unread = true
+			case err != nil:
+				failed = true
 			case by != nil && *by.TxID() != *refused.TxID():
 				gone[id] = true
 			}
 		}
 	}
-	if len(gone) > 0 {
+	switch {
+	case len(gone) > 0:
 		return gone, true
+	case unread:
+		return nil, false
+	case !failed:
+		s.spendFails = 0
+	case s.spendFails < maxCreditWaitSteps:
+		s.spendFails++
+		return nil, false
 	}
-	return all, !unread
+	return all, true
 }
 
 // closeCreditLocked is the credit the close returns: what the channel paid

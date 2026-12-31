@@ -347,3 +347,81 @@ func TestNetBroadcaster4xxEnds(t *testing.T) {
 		t.Fatalf("still %s", v.State)
 	}
 }
+
+// blindSpends is a chain view that answers every spend question with err.
+type blindSpends struct {
+	*refuseFirst
+	err error
+}
+
+func (c blindSpends) SpentBy(context.Context, transaction.Outpoint) (*transaction.Transaction, error) {
+	return nil, c.err
+}
+
+// TestRefusedSpendUnknown: the chain refuses every owed return. A chain view
+// that fails to say which inputs are spent holds the return back
+// maxCreditWaitSteps steps; then it is dropped as with no view of spends. One
+// that never answers holds it back for good, and the return lapses all the
+// same. Either way the operator can write the credit off.
+func TestRefusedSpendUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		drops bool
+	}{{errors.New("the node does not say whether the output is spent"), true}, {ErrNotAnswered, false}} {
+		r, _, _, _ := owedSlow(t)
+		q := r.payee()
+		rf := &refuseFirst{Chain: q.cfg.Chain, scripts: r.returnScripts(2, false)}
+		rf.left.Store(-1)
+		setChain(q, func(Chain) Chain { return blindSpends{rf, tc.err} })
+		for i := 0; i < maxCreditWaitSteps+15; i++ {
+			q.Step(r.ctx)
+		}
+		if n := q.Info().Credits[0].OwedRebuilds; (n > 0) != tc.drops {
+			t.Fatalf("%v: dropped %d times after %d steps", tc.err, n, maxCreditWaitSteps+15)
+		}
+		for i := 0; i < maxReturnWaitBlocks+2; i++ {
+			q.Step(r.ctx)
+			r.mine()
+		}
+		if _, err := q.WriteOffOwed(2, "test"); err != nil {
+			t.Fatalf("%v: %v", tc.err, err)
+		}
+	}
+}
+
+// TestNetGateAfterDowntime: a station that was down longer than the stale
+// hold and whose first tip read is slow does not throttle a neighbor for
+// it. Started again and again with no tip read, it does.
+func TestNetGateAfterDowntime(t *testing.T) {
+	l := newNetLink(t, nil)
+	l.next(900_000, 300_000)
+	q := l.stA.Paid
+	terms := enforce.TermsOf(q.Contract())
+	down := max(terms.StaleHold(), time.Duration(q.Contract().Enforcement.HeaderStaleSec)*time.Second) + time.Minute
+	restart := func(after time.Duration) {
+		t.Helper()
+		l.clock.Set(l.clock.Now().Add(after))
+		q.mu.Lock()
+		cfg := q.cfg
+		q.mu.Unlock()
+		cfg.Chain = noTip{cfg.Chain}
+		var err error
+		if q, err = Restore(l.ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		q.mu.Lock()
+		q.evaluateNetLocked()
+		q.finishLocked()
+		q.mu.Unlock()
+	}
+	restart(down)
+	if g := q.Gate().Status(); g.Action != enforce.ActionFunded {
+		t.Fatalf("after downtime: %s/%s", g.State, g.Action)
+	}
+	for i := 0; i < 4; i++ {
+		restart(terms.StaleHold()/2 + time.Second)
+	}
+	if g := q.Gate().Status(); g.Action == enforce.ActionFunded {
+		t.Fatal("restarts keep the gate open with no tip read")
+	}
+}

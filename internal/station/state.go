@@ -876,11 +876,14 @@ type snapshot struct {
 	// by "<period> <txid>" (netInboxKey), not yet checked. NetFresh (the last sovereign step),
 	// NetStale, NetOverdue and NetLapse are its gate's net control input,
 	// set by the sovereign step.
-	NetInbox   map[string]string `json:"net_inbox,omitempty"`
-	NetFresh   string            `json:"net_fresh,omitempty"`
-	NetStale   bool              `json:"net_stale,omitempty"`
-	NetOverdue uint64            `json:"net_overdue,omitempty"`
-	NetLapse   bool              `json:"net_lapse,omitempty"`
+	NetInbox map[string]string `json:"net_inbox,omitempty"`
+	NetFresh string            `json:"net_fresh,omitempty"`
+	// NetStart: when a process first started on this file after NetFresh
+	// (restoreNetClockLocked).
+	NetStart   string `json:"net_start,omitempty"`
+	NetStale   bool   `json:"net_stale,omitempty"`
+	NetOverdue uint64 `json:"net_overdue,omitempty"`
+	NetLapse   bool   `json:"net_lapse,omitempty"`
 	// NetOwn: a net-settle payee half, its own meter of the peer's use,
 	// rated, at the close of each period not yet reconciled. NetMeter: the
 	// latest reconciled period's own meter against what the reconciled
