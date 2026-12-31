@@ -354,8 +354,8 @@ func (s *Station) creditGrantedLocked() {
 // onNetCreditReturnedLocked takes NET_CREDIT_RETURNED (paying station):
 // verified by SPV on its own chain to the contract's depth, the return
 // pays exactly return_sat at output 0 to this station's key of return n,
-// once per txid and never more than the credit counted open; it is then
-// taken off that credit. One not on its chain to depth yet is said again
+// once per txid and never more than the credit counted open, dust written
+// off included; it is then taken off that credit. One not on its chain to depth yet is said again
 // with the next statement.
 func (s *Station) onNetCreditReturnedLocked(ctx context.Context, body []byte) {
 	m, err := channel.DecodeNetCreditReturned(body)
@@ -379,7 +379,9 @@ func (s *Station) onNetCreditReturnedLocked(ctx context.Context, body []byte) {
 		}
 		s.logOnceLocked("net return wait "+txid, "net_credit_return_wait", "credit return %d (%s, %d sat) waits: %s", m.N, short(txid), m.ReturnSat, why)
 	}
-	if m.ReturnSat > s.snap.NetCreditOwn {
+	// Dust written off here may be returned after all: credit granted since
+	// (a try mined late) reached the peer before it wrote its own off.
+	if m.ReturnSat > s.snap.NetCreditOwn+s.snap.NetWrittenOffOwn {
 		// The peer's statement may yet show more credit than counted here.
 		wait(fmt.Sprintf("above the %d sat of credit open here", s.snap.NetCreditOwn))
 		return
@@ -416,7 +418,9 @@ func (s *Station) onNetCreditReturnedLocked(ctx context.Context, body []byte) {
 		return
 	}
 	s.unwaitReturnLocked(body)
-	s.snap.NetCreditOwn -= m.ReturnSat
+	take := min(m.ReturnSat, s.snap.NetCreditOwn)
+	s.snap.NetCreditOwn -= take
+	s.snap.NetWrittenOffOwn -= m.ReturnSat - take
 	s.snap.NetReturnsTaken = append(s.snap.NetReturnsTaken, netReturnTaken{N: m.N, Txid: txid, Sat: m.ReturnSat})
 	s.snap.NetCreditReturned += m.ReturnSat
 	s.logLocked("net_credit_returned", "credit return %d from the peer, %d sat (txid %s), verified on chain; %d sat of credit still open at the peer", m.N, m.ReturnSat, short(txid), s.snap.NetCreditOwn)

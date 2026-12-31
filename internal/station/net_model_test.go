@@ -181,6 +181,7 @@ var modelRegressions = map[string]uint64{
 	"a proof dropped in the step it arrived":       17990,
 	"a BEEF without a proof pushed out a proof":    13013,
 	"a late stale proof pushed out a good one":     16640,
+	"dust written off was returned":                950069,
 }
 
 func TestNetModel(t *testing.T) {
