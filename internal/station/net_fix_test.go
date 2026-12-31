@@ -567,3 +567,21 @@ func TestNetUnsettledRestoresCredit(t *testing.T) {
 		t.Fatalf("the credit used by an unsettled period not restored: %d", own)
 	}
 }
+
+// TestNetFinalKeepsPaidTry: a period paid by an earlier try than its
+// newest keeps that try's number once it is final and its versions are
+// dropped, so the try is not taken for another one when the peer credits
+// it.
+func TestNetFinalKeepsPaidTry(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	s := l.stA.Pays
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next, _, _ := s.netNextLocked()
+	s.netPutLocked(&netRec{Period: next, Self: true, Payer: "a", State: netSettled, Txid: "aa", Try: 3,
+		Vers: []netTx{{Txid: "aa", Try: 1}, {Txid: "bb", Try: 2}, {Txid: "cc", Try: 3}}})
+	if r := s.netRecAtLocked(next); r == nil || r.Vers != nil || paidTry(r) != 1 {
+		t.Fatalf("final record %+v", r)
+	}
+}

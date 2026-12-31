@@ -1263,6 +1263,9 @@ func (s *Station) netPutLocked(rec *netRec) {
 			}
 			s.snap.NetSettled[r.Period] = r.Txid // until collected (collect.go)
 		}
+		if t := paidTry(r); t != tryOf(r.Try) {
+			r.Try = t // the try that mined, not the newest: Vers, which told, goes
+		}
 		r.Vers, r.Coin, r.TryCoins = nil, nil, nil // nothing more is done with them
 		s.snap.NetDone = append(s.snap.NetDone, r)
 		s.trimDoneLocked()
