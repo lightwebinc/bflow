@@ -319,9 +319,11 @@ party's identity key:
 
 Not built on this path:
 
-- **Waiting outside the lock.** A station holds its lock while it calls the
-  wallet, broadcaster, chain view or header source. While a user takes up
-  to two minutes to approve a payment, that channel answers nothing else.
+- **Waiting outside the lock, on the payer and the payee daemons.** There a
+  station holds its lock while it calls the wallet, broadcaster, chain view
+  or header source. While a user takes up to two minutes to approve a
+  payment, that channel answers nothing else. `bflow-station` does not wait
+  (`realchain.Paced`, `realchain.Wallet.Life`).
 - **Broadcaster auth.** `-settle` carries no bearer token.
 - **Sweeping stranded coin.** A coin marked `wallet_coin_stranded`, a coin
   that cannot build a leg, and the coin behind a hold stay at derived keys.

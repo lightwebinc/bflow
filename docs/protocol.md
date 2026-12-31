@@ -1207,6 +1207,14 @@ During the outage the gate throttles and lapses by the block deadlines, so
 the unpaid amount stays limited by the contract, not by the length of the
 outage.
 
+An outage of a station's own services is no different. `bflow-station` waits
+at most 250 ms a step for a broadcaster, a chain view, a header source or a
+wallet that does not answer, and takes the answer in a later step. The
+gates of all its neighbors are judged at every step meanwhile. The one
+exception is the header source: with no tip, block deadlines cannot be
+counted and the gate stays as it is. Version 5 bounds that with
+`header_stale_sec`, after which the gate throttles.
+
 #### What a peer can float
 
 A net-settle link holds no deposit. A peer can use up to about one period of

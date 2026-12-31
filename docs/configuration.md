@@ -667,12 +667,38 @@ forms and the rules of the flag of the same name.
   keeps its own count in its state file. A net payment asks for the net
   amount and three settle fees, once per try. When the budget is spent, net
   payments wait and the neighbor's gate lapses by the contract. Give a
-  larger budget and start again.
+  larger budget and start again. A `wallet_budget` without a `wallet` is
+  refused.
+- The count starts at zero in a new `pays.state`. Each new channel to a
+  neighbor may take the whole `wallet_budget` again.
+- What neighbors pay the station, and the change of its own payments, stays
+  at keys derived from the station's key. No program here moves it to a
+  wallet on a real chain: [`bflow-sweep`](#bflow-sweep) runs on the local
+  test chain only.
 - Without `chain`, `header_source` is required. A config that names both is
   refused.
 - Use a longer `step` than on the local test chain, such as `10s`. Every
-  period not yet mined costs a few HTTP requests per step. While the wallet
-  waits for its user, up to 2 minutes, that link does not step.
+  period not yet mined costs a few HTTP requests per step.
+- A service that does not answer never holds up the station. Steps, gates,
+  meters and redials go on for every neighbor. A step waits at most 250 ms
+  for each of the broadcaster, the chain view and the header source, and as
+  long for each channel's wallet that it asks for a payment. The call goes
+  on by itself (30 s at most, 2 minutes for the wallet), and a later step
+  takes its answer. Until then, the last answer to the same question may be
+  used, if it is less than 1 minute old. A payment that waits for a service
+  waits alone.
+- A header source that cannot be read changes no gate at once. What is
+  counted in blocks (overdue payments, stale periods) stands still, so each
+  gate stays as it is. Under version 5, once the tip has not moved for the
+  contract's `header_stale_sec`, the gate treats its inputs as stale and
+  throttles. Versions 3 and 4 have no such limit.
+- One payment at a time is asked of each channel's wallet, so a user who
+  takes his time holds up only that channel's later payments. A payment the
+  wallet makes after the need for it is gone is kept in the state file
+  (`coins`) and used for the next payment it covers.
+- A daemon that stops asks the wallet for nothing new. If the wallet still
+  has a payment to answer, its hold stays on file: look in the wallet, then
+  clear it ([Holds](#what-changes-on-a-real-chain)).
 - `bflow-station -config <file> -wallet-clear-hold "<key id>"` drops one
   wallet hold, for one start, as the flag does on the payer and the payee.
   The station drops it in the one channel whose state file holds it. It
@@ -716,8 +742,10 @@ stops the start (exit 2). The endpoint requires the token as
 
 How the close runs:
 
-- The host runs it under the neighbor's step lock (`Host.CloseNeighbor`,
-  `Sovereign.Close`), never inside a step.
+- The request only records the close and tells the neighbor
+  (`Host.CloseNeighbor`, `Sovereign.AskClose`). It pays nothing and asks no
+  wallet. The daemon's own steps do the rest. It runs under the neighbor's
+  step lock, never inside a step.
 - This station names the final period: the current one, never one already
   recorded. Both stations settle on the earlier of the two final periods.
 - The link pays the net of the two halves' reconciled summaries through
@@ -733,7 +761,7 @@ How the close runs:
   once the final period is recorded and paid.
 - The neighbor's station closes too, by its own close or by adopting the
   close notice.
-- One request runs for at most 30 s, including the wait for the step locks.
+- One request waits at most 30 s for a step to end.
 
 The answer is JSON with `neighbor`, `channel` and `closed`. `closed` is
 false until the final period is recorded.
@@ -982,10 +1010,12 @@ Refused at start, exit `2`:
 - any of these flags without `-header-source`;
 - `-header-source` with `-chain` or `-lab-mine=true`;
 - a missing required flag;
+- `-wallet-budget` without `-wallet`;
 - `-lab-key` without `-regtest`;
 - a bare-URL header source that is not a loopback IP literal;
 - a header source of a network with no work floor (`woc:test`) without
   `-regtest`;
+- `-regtest` with a header source whose tip header carries mainnet's work;
 - a wallet that is not on this host;
 - a `-wallet-budget` below one leg's need.
 
@@ -999,11 +1029,17 @@ Every other header source must show its work. Its tip is still only its
 word. So before a transaction counts as `confirmation_depth` deep, the
 daemon reads the header of the transaction's block and of each block on
 top of it. It checks the work of each, and checks that each names the one
-below as its parent.
+below as its parent. A net payment is shown the same way before it is
+final, 6 blocks deep, on the paying and on the paid side.
 
 With `-regtest`, a header need only meet its own target, which on a test
 chain is close to nothing. There, `confirmation_depth` protects against
 accidents, not against someone who mines.
+
+So `-regtest` must never be set on a chain with real money. A source that
+serves header fields shows it, and the start is refused. A header daemon
+named by a bare URL serves none, so the daemon cannot tell. It logs a line
+that starts with `WARNING: regtest is set`. Check the chain yourself.
 
 ### What changes on a real chain
 
