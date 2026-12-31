@@ -214,7 +214,8 @@ func TestSlowHeadersLongSteps(t *testing.T) {
 }
 
 // TestFalseTipOnce: a header source that names a tip far too high once,
-// while a period ends, does not put that period's deadline out of reach.
+// while a period ends, delays the deadline of that period only: the next one
+// gets its own.
 func TestFalseTipOnce(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -226,12 +227,13 @@ func TestFalseTipOnce(t *testing.T) {
 	p.meter(2, 0, 2_000_000)
 	p.step()
 	lags[0].set(func() { lags[0].above = 0 })
+	p.meter(3, 0, 2_000_000)
 	for i := 0; i < 30; i++ {
 		_, _ = nets[0].c.Mine()
 		p.step()
 	}
 	if g := gateOf(a, b); g == "funded" {
-		t.Fatal("the period is never overdue")
+		t.Fatal("the next period is never overdue")
 	}
 }
 

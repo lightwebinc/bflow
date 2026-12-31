@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -1086,15 +1087,38 @@ func chainConflicts(err error) bool {
 	return errors.Is(err, labchain.ErrDoubleSpend) || containsAny(strings.ToLower(err.Error()), conflictPhrases)
 }
 
+// arcadeAnswer is the broadcaster's HTTP status in a submit's error, as
+// realchain and bcommon word it (bcommon has no typed status). It is anchored
+// at the start, so no text of an answer's body is ever read as a status.
+var arcadeAnswer = regexp.MustCompile(`^realchain: submit \S+: publish: arcade answered (\d{3}): `)
+
+// txRefusedStatus reports whether err is an HTTP status the broadcaster
+// answers about the transaction itself: 400, 409, 413, 422, and its own
+// validation codes 460 to 475. Any other status (401, 403, 404, 408, 425,
+// 429, 5xx) is about the request or the service: no verdict.
+func txRefusedStatus(err error) bool {
+	m := arcadeAnswer.FindStringSubmatch(err.Error())
+	if m == nil {
+		return false
+	}
+	switch m[1] {
+	case "400", "409", "413", "422":
+		return true
+	}
+	return m[1] >= "460" && m[1] <= "475"
+}
+
 // chainRefuses reports whether a broadcast's outcome is a definite verdict
-// against the transaction: a conflict, or the network's permanent refusal.
-// A transport, header source or chain view error, or a pending verdict,
-// is neither: it is retried with the state kept.
+// against the transaction: a conflict, the network's permanent refusal, or
+// the broadcaster's 4xx answer about the transaction (txRefusedStatus). What
+// the chain holds is never refused, whatever status says so. A transport,
+// header source or chain view error, or a pending verdict, is neither: it
+// is retried with the state kept.
 func chainRefuses(err error) bool {
 	if err == nil || chainHolds(err) {
 		return false
 	}
-	if chainConflicts(err) || errors.Is(err, labchain.ErrMissingInput) {
+	if chainConflicts(err) || errors.Is(err, labchain.ErrMissingInput) || txRefusedStatus(err) {
 		return true
 	}
 	return containsAny(strings.ToLower(err.Error()), refusedPhrases)
@@ -2760,19 +2784,6 @@ func (s *Station) refuseAgainLocked(now time.Time) []peerMsg {
 	return msgs
 }
 
-// baseAt is a deadline base h at tip. A header source that once named a tip
-// far too high would put the deadlines counted from it out of reach, so a
-// base more than dist above the tip comes down to the tip. A smaller fall (a
-// reorg, a source some blocks behind) leaves it: a base lowered for that
-// would shorten an honest peer's time once the tip is back, and the
-// deadline is late by dist at most.
-func baseAt(h, tip uint32, dist uint64) uint32 {
-	if uint64(h) > uint64(tip)+dist {
-		return tip
-	}
-	return h
-}
-
 // control sets the payee half's gate input from this station's header tip.
 // Each period that has ended gets its deadline base h_p, the tip at the
 // first step at or after its end (NetTips), reconciled or not. A period the
@@ -2781,9 +2792,11 @@ func baseAt(h, tip uint32, dist uint64) uint32 {
 // h_p+settle_blocks*(1+stale_windows) it lapses (the gate lapses on the
 // owed amount) when it is recorded and awaiting, or, fail closed, not
 // recorded at all once the meter of either half is closed through it,
-// whatever the cause. A base that stands more than that whole distance above
-// the tip is lowered to the tip (baseAt). With no tip this step nothing of
-// that changes, and the gate's input is not fresh. Apart
+// whatever the cause. A base never moves: lowered when the tip falls, it
+// would lapse an honest peer once a header source that dipped is back. One
+// falsely high tip delays the deadline of the periods first seen at it;
+// later periods get their own. With no tip this step nothing of that
+// changes, and the gate's input is not fresh. Apart
 // from the blocks, when what the latest reconciled summary bills for the
 // peer's use falls short of this station's own meter of it beyond
 // reconciliation_tolerance_bp (prepay's funded predicate on the payee's
@@ -2838,9 +2851,8 @@ func (sv Sovereign) control(ctx context.Context) {
 					break
 				}
 				h = tip
+				s.snap.NetTips[m] = h
 			}
-			h = baseAt(h, tip, sb*(1+sw))
-			s.snap.NetTips[m] = h
 			r := s.snap.Net[m]
 			if r != nil && (r.Self || r.State != netAwait) {
 				continue // nothing owed by the peer, or proven
@@ -2890,7 +2902,6 @@ func (sv Sovereign) control(ctx context.Context) {
 			nm.Period, nm.Billed, nm.Own, c.Settlement.ReconciliationToleranceBp, tip, sb, sb*(1+sw))
 	}
 	if at := q.snap.NetShortAt; short != nil && at != nil && tipErr == nil {
-		*at = baseAt(*at, tip, sb*(1+sw))
 		if uint64(tip) >= uint64(*at)+sb {
 			stale = true
 		}

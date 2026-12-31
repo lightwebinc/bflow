@@ -205,6 +205,9 @@ func (o opaqueErr) Unwrap() error { return o.e }
 func TestChainVerdicts(t *testing.T) {
 	t.Parallel()
 	wrap := func(e error) error { return fmt.Errorf("lab chain: %w", e) }
+	arcade := func(answer string) error {
+		return errors.New("realchain: submit x: publish: arcade answered " + answer)
+	}
 	for name, tc := range map[string]struct {
 		err                       error
 		holds, conflicts, refuses bool
@@ -231,6 +234,22 @@ func TestChainVerdicts(t *testing.T) {
 		"known opaque":       {opaqueErr{labchain.ErrKnown}, true, false, false},
 		"double opaque":      {opaqueErr{labchain.ErrDoubleSpend}, false, true, true},
 		"missing opaque":     {opaqueErr{labchain.ErrMissingInput}, false, false, true},
+		"arcade 400":         {arcade("400: transaction invalid: fee too low"), false, false, true},
+		"arcade 422":         {arcade("422: unprocessable"), false, false, true},
+		"arcade 465":         {arcade("465: fee too low"), false, false, true},
+		"arcade 400 known":   {arcade("400: txn-already-known"), true, false, false},
+		"arcade 409 mined":   {arcade("409: already mined"), true, false, false},
+		"arcade 400 spent":   {arcade("400: txn-mempool-conflict"), false, true, true},
+		"arcade 401":         {arcade("401: no"), false, false, false},
+		"arcade 403":         {arcade("403: no"), false, false, false},
+		"arcade 404":         {arcade("404: no"), false, false, false},
+		"arcade 405":         {arcade("405: no"), false, false, false},
+		"arcade 408":         {arcade("408: no"), false, false, false},
+		"arcade 425":         {arcade("425: no"), false, false, false},
+		"arcade 429":         {arcade("429: no"), false, false, false},
+		"arcade 500":         {arcade("500: publish: arcade answered 400: no"), false, false, false},
+		"arcade 503":         {arcade("503: no"), false, false, false},
+		"status read":        {errors.New("realchain: broadcaster status of x: arcade: status for x answered 400: no"), false, false, false},
 		"no verdict":         {errors.New("realchain: no verdict yet: unresolved"), false, false, false},
 		"transport":          {errors.New("broadcaster: connection reset"), false, false, false},
 		"header":             {errors.New("header source: timeout"), false, false, false},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/settle"
+	"github.com/lightwebinc/bflow/internal/summary"
 )
 
 // slowView is a chain view slower than a step waits (realchain.Paced): the
@@ -243,18 +245,6 @@ func TestNetGateNeedsTip(t *testing.T) {
 	}
 }
 
-// TestBaseAt: a deadline base comes down only when the tip is below it by
-// more than the whole distance.
-func TestBaseAt(t *testing.T) {
-	for _, tc := range []struct{ h, tip, want uint32 }{
-		{100, 100, 100}, {100, 130, 100}, {100, 99, 100}, {100, 88, 100}, {100, 87, 87}, {1_000_100, 100, 100},
-	} {
-		if got := baseAt(tc.h, tc.tip, 12); got != tc.want {
-			t.Errorf("base %d at tip %d: %d, want %d", tc.h, tc.tip, got, tc.want)
-		}
-	}
-}
-
 // verdicts is a chain that answers the first broadcast with a conflict and
 // every other one with next.
 type verdicts struct {
@@ -292,5 +282,68 @@ func TestNetConflictWithoutVerdict(t *testing.T) {
 		if n != 2 || (tc.want != nil && !errors.Is(err, tc.want)) || chainRefuses(err) != (tc.want == nil) {
 			t.Errorf("the other version's %v: %d broadcasts, %v", tc.next, n, err)
 		}
+	}
+}
+
+// TestNetLowTipLapsesNobody: B's header source names a tip far too low for
+// one step (it restarts and reads its headers again), then the true one. A's
+// payment is not late: no block passed since the period ended.
+func TestNetLowTipLapsesNobody(t *testing.T) {
+	const windows, sb = 2, 3
+	l := newNetLink(t, func(c *contract.Contract) {
+		c.Enforcement.StaleWindows, c.Enforcement.SettleBlocks = windows, sb
+		c.Enforcement.LapseAction = contract.LapseDrop
+	})
+	if !l.stA.SideA() {
+		t.Skip("lab keys")
+	}
+	l.mine(40)
+	l.stA.Pays.SetWithhold(l.ctx, true) // A's payment is on its way
+	view := newHeaderView(l.stB.Paid.cfg.Chain)
+	setChain(l.stB.Paid, func(Chain) Chain { return view })
+	l.next(900_000, 300_000)
+	_, end2, _ := summary.PeriodBounds(l.ab.c, 2)
+	l.clock.Set(end2.Add(-20 * time.Second))
+	l.step()
+	gate := l.stB.Paid.Gate()
+	view.cap.Store(int64(l.netTip()) - 20)
+	if err := l.stB.Step(l.ctx); err != nil {
+		t.Fatal(err)
+	}
+	view.cap.Store(-1)
+	if err := l.stB.Step(l.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := gate.Status(); st.Action != enforce.ActionFunded {
+		t.Fatalf("tip %d again, 0 blocks since the period ended: gate %s/%s", l.netTip(), st.State, st.Action)
+	}
+}
+
+// TestNetBroadcaster4xxEnds: the broadcaster refuses the payment itself with a
+// 400 at every try. It is a definite answer: the payment is given up at the
+// bound, in blocks.
+func TestNetBroadcaster4xxEnds(t *testing.T) {
+	l := newNetLink(t, func(c *contract.Contract) { c.ExpiresAt = "2026-09-28T00:02:00Z" })
+	if !l.stA.SideA() {
+		t.Skip("lab keys")
+	}
+	var sub atomic.Pointer[error]
+	e := errors.New("realchain: submit x: publish: arcade answered 400: transaction invalid: fee too low")
+	sub.Store(&e)
+	a := l.stA.Pays
+	setChain(a, func(c Chain) Chain { return submitErr{c, &sub} })
+	l.next(900_000, 300_000)
+	l.next(0, 0)
+	_, end, _ := summary.PeriodBounds(l.ab.c, 2)
+	l.clock.Set(end.Add(time.Hour))
+	for i := 0; i < 10*payerGive(l.ab.c); i++ {
+		if err := l.chain.MineEmpty(1); err != nil {
+			t.Fatal(err)
+		}
+		l.stA.pay(l.ctx)
+	}
+	v := l.view(l.stA, 1)
+	if v.State != netUnsettled {
+		t.Fatalf("still %s", v.State)
 	}
 }
