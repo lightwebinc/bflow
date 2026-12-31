@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -132,7 +133,9 @@ func (s *Station) nextOwedNLocked(leg uint32) uint32 {
 	return n + 1
 }
 
-// returnOwedLocked builds an owed return of Credits[i] and sends it.
+// returnOwedLocked builds an owed return of Credits[i] and sends it. While
+// the chain view or the wallet was asked and has not answered it does
+// neither: a later step does.
 func (s *Station) returnOwedLocked(ctx context.Context, i int, h uint32) {
 	r := &s.snap.Credits[i]
 	site := fmt.Sprintf("owed %d", r.Leg)
@@ -150,8 +153,14 @@ func (s *Station) returnOwedLocked(ctx context.Context, i int, h uint32) {
 		skip[id] = true
 	}
 	target := owed + channel.ReturnFee(4, 2, 2, perKB) + channel.DustSat
-	tokens, in := s.owedTokensLocked(ctx, target, skip)
-	coins, cin := s.owedChangeLocked(ctx, target-min(target, in), skip)
+	tokens, in, read := s.owedTokensLocked(ctx, target, skip)
+	if !read {
+		return // what is there is not known: ask no wallet, build nothing
+	}
+	coins, cin, read := s.owedChangeLocked(ctx, target-min(target, in), skip)
+	if !read {
+		return
+	}
 	in += cin
 	var wallet []settle.WalletInput
 	if r.OwedCoin != nil {
@@ -171,6 +180,9 @@ func (s *Station) returnOwedLocked(ctx context.Context, i int, h uint32) {
 			ins, _, err := s.cfg.Wallet.Inputs(ctx, ask)
 			if err != nil {
 				s.logOnceLocked(site+" wallet", "error", "leg %d: the wallet did not fund %d sat of the owed credit return: %v", r.Leg, ask, err)
+				if errors.Is(err, ErrNotAnswered) && !errors.Is(err, ErrNotReached) {
+					return // its coin is on the way: a return built now would not use it
+				}
 				break
 			}
 			r.OwedCoin, r.OwedCoins = openRecOf(channel.OpenParams{Inputs: ins}), r.OwedCoins+1
@@ -253,36 +265,39 @@ func (s *Station) buildOwedLocked(leg, n uint32, refund, change uint64, tokens, 
 }
 
 // readOutputLocked reads output vout of txid from the chain: nil when it
-// cannot be read or the chain shows it spent.
-func (s *Station) readOutputLocked(ctx context.Context, txid string, vout uint32) *transaction.Transaction {
+// cannot be read or the chain shows it spent. ok is false when the chain
+// view has not answered yet.
+func (s *Station) readOutputLocked(ctx context.Context, txid string, vout uint32) (_ *transaction.Transaction, ok bool) {
 	id, err := chainhash.NewHashFromHex(txid)
 	if err != nil {
-		return nil
+		return nil, true
 	}
 	beef, err := s.cfg.Chain.AtomicBEEF(ctx, *id)
 	if err != nil {
 		s.logOnceLocked("owed input "+txid, "error", "output %d of %s could not be read for an owed credit return: %v", vout, txid, err)
-		return nil
+		return nil, !errors.Is(err, ErrNotAnswered)
 	}
 	_, tx, _, err := transaction.ParseBeef(beef)
 	if err != nil || tx == nil || *tx.TxID() != *id || int(vout) >= len(tx.Outputs) {
-		return nil
+		return nil, true
 	}
 	if sv, ok := s.cfg.Chain.(SpendView); ok {
 		by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *id, Index: vout})
 		if err != nil || by != nil {
-			return nil
+			return nil, !errors.Is(err, ErrNotAnswered)
 		}
 	}
 	s.forgetLocked("owed input " + txid)
-	return tx
+	return tx, true
 }
 
 // owedTokensLocked is settlement tokens of the channel an owed return may
 // spend, newest first, until they hold need: above the settled floor (they
 // hold the credit) or the close's, spent by no credit refund or return of
-// ours, none of skip, unspent on chain.
-func (s *Station) owedTokensLocked(ctx context.Context, need uint64, skip map[string]bool) (out []settle.WalletInput, in uint64) {
+// ours, none of skip, unspent on chain. ok is false when the chain view has
+// not answered for one.
+func (s *Station) owedTokensLocked(ctx context.Context, need uint64, skip map[string]bool) (out []settle.WalletInput, in uint64, ok bool) {
+	ok = true
 	floor := s.settledFloorLocked()
 	st := append([]Settlement(nil), s.snap.Settlements...)
 	sort.SliceStable(st, func(i, j int) bool { return st[i].Cumulative > st[j].Cumulative })
@@ -293,20 +308,22 @@ func (s *Station) owedTokensLocked(ctx context.Context, need uint64, skip map[st
 		if e.Out0Sat == 0 || skip[e.Txid] || s.creditSpentLocked(e.Txid) || (e.Seq != settle.SeqClose && e.Cumulative <= floor) {
 			continue
 		}
-		tx := s.readOutputLocked(ctx, e.Txid, 0)
+		tx, read := s.readOutputLocked(ctx, e.Txid, 0)
+		ok = ok && read
 		if tx == nil {
 			continue
 		}
 		out = append(out, s.tokenIn(tx, e.Seq))
 		in += tx.Outputs[0].Satoshis
 	}
-	return out, in
+	return out, in, ok
 }
 
 // owedChangeLocked is the payee's own credit change (output 1 of its credit
 // refunds and announced owed returns) an owed return may spend, until it
-// holds need.
-func (s *Station) owedChangeLocked(ctx context.Context, need uint64, skip map[string]bool) (out []settle.WalletInput, in uint64) {
+// holds need. ok is false when the chain view has not answered for one.
+func (s *Station) owedChangeLocked(ctx context.Context, need uint64, skip map[string]bool) (out []settle.WalletInput, in uint64, ok bool) {
+	ok = true
 	type cand struct {
 		txid, keyID string
 		vout        uint32
@@ -329,14 +346,15 @@ func (s *Station) owedChangeLocked(ctx context.Context, need uint64, skip map[st
 		if skip[c.txid] || s.coinSpentLocked(c.txid+":"+strconv.FormatUint(uint64(c.vout), 10)) {
 			continue
 		}
-		tx := s.readOutputLocked(ctx, c.txid, c.vout)
+		tx, read := s.readOutputLocked(ctx, c.txid, c.vout)
+		ok = ok && read
 		if tx == nil {
 			continue
 		}
 		out = append(out, settle.WalletInput{Tx: tx, Vout: c.vout, KeyID: c.keyID, Counterparty: keys.Other(s.peer)})
 		in += tx.Outputs[c.vout].Satoshis
 	}
-	return out, in
+	return out, in, ok
 }
 
 // changeCoin is the payee's change of an announced owed return, ok false
@@ -384,16 +402,36 @@ func (s *Station) atDepthLocked(ctx context.Context, txid string) bool {
 // minedToLocked reports whether the chain has txid mined to depth,
 // SPV-verified.
 func (s *Station) minedToLocked(ctx context.Context, txid string, depth uint32) bool {
+	return s.minedErrLocked(ctx, txid, depth) == nil
+}
+
+// minedErrLocked is why the chain does not have txid mined to depth,
+// SPV-verified, or nil.
+func (s *Station) minedErrLocked(ctx context.Context, txid string, depth uint32) error {
 	id, err := chainhash.NewHashFromHex(txid)
 	if err != nil {
-		return false
+		return err
 	}
 	beef, err := s.cfg.Chain.AtomicBEEF(ctx, *id)
 	if err != nil {
-		return false
+		return err
 	}
 	_, err = settle.VerifyAtomicBEEF(ctx, beef, id, s.recTrackerLocked(), max(depth, 1))
-	return err == nil
+	return err
+}
+
+// unminedLocked reports whether the chain says txid is not mined: not that
+// it has not answered.
+func (s *Station) unminedLocked(ctx context.Context, txid string) bool {
+	err := s.minedErrLocked(ctx, txid, 1)
+	return err != nil && !errors.Is(err, ErrNotAnswered)
+}
+
+// unknownLocked reports whether the chain view gives no such transaction:
+// not that it has not answered.
+func (s *Station) unknownLocked(ctx context.Context, tx *transaction.Transaction) bool {
+	_, err := s.cfg.Chain.AtomicBEEF(ctx, *tx.TxID())
+	return err != nil && !errors.Is(err, ErrNotAnswered)
 }
 
 // progressOwedLocked moves the owed return Owed[i] on at tip h: announced
@@ -417,9 +455,7 @@ func (s *Station) progressOwedLocked(ctx context.Context, i int, h uint32) bool 
 	}
 	site := fmt.Sprintf("owed send %d %d", o.Leg, o.N)
 	if err := s.broadcastLocked(ctx, tx); err != nil && !chainHolds(err) {
-		_, known := s.cfg.Chain.AtomicBEEF(ctx, *tx.TxID())
-		if chainRefuses(err) && known != nil {
-			s.owedRefusedLocked(ctx, i, tx, err)
+		if chainRefuses(err) && s.unknownLocked(ctx, tx) && s.owedRefusedLocked(ctx, i, tx, err) {
 			return true
 		}
 		s.logOnceLocked(site, "error", "owed credit return %d of leg %d (%d sat) not taken by the chain, kept and sent again: %v", o.N, o.Leg, o.RefundSat, err)
@@ -442,7 +478,7 @@ func (s *Station) progressOwedLocked(ctx context.Context, i int, h uint32) bool 
 	}
 	switch {
 	case h == 0 || o.SentHeight == 0:
-	case o.Bump == nil && o.ChangeSat > 0 && h >= o.SentHeight+owedBumpBlocks && !s.minedToLocked(ctx, o.Txid, 1):
+	case o.Bump == nil && o.ChangeSat > 0 && h >= o.SentHeight+owedBumpBlocks && s.unminedLocked(ctx, o.Txid):
 		s.bumpOwedLocked(ctx, i)
 	}
 	if since := max(o.SentHeight, o.BuiltHeight); !o.Lapsed && h != 0 && since != 0 && h >= since+maxReturnWaitBlocks {
@@ -535,8 +571,7 @@ func (s *Station) progressBumpLocked(ctx context.Context, i int) {
 	}
 	site := fmt.Sprintf("owed bump send %d %d", o.Leg, o.N)
 	if err := s.broadcastLocked(ctx, tx); err != nil && !chainHolds(err) {
-		_, known := s.cfg.Chain.AtomicBEEF(ctx, *tx.TxID())
-		if chainRefuses(err) && known != nil && o.Announced {
+		if chainRefuses(err) && o.Announced && s.unknownLocked(ctx, tx) {
 			b.Dropped, b.Raw = true, ""
 			s.logLocked("credit", "leg %d: the bump of owed credit return %d (%s) was refused by the chain (%v); dropped, the return's change is spent as it is", o.Leg, o.N, b.Txid, err)
 			_ = s.durableLocked()
@@ -555,20 +590,25 @@ func (s *Station) progressBumpLocked(ctx context.Context, i int) {
 // owedRefusedLocked answers the chain's definite refusal of Owed[i]: it is
 // dropped (the net never moved for it), and the inputs the chain shows
 // spent elsewhere (all of them, with no view of spends) are left out of the
-// next return; a wallet coin among them is given up.
-func (s *Station) owedRefusedLocked(ctx context.Context, i int, refused *transaction.Transaction, why error) {
+// next return; a wallet coin among them is given up. While the chain view
+// cannot be read for them it does nothing and reports false.
+func (s *Station) owedRefusedLocked(ctx context.Context, i int, refused *transaction.Transaction, why error) bool {
+	gone, ok := s.refusedTokensLocked(ctx, refused, nil)
+	if !ok {
+		return false
+	}
 	o := s.snap.Owed[i]
 	s.snap.Owed = append(s.snap.Owed[:i:i], s.snap.Owed[i+1:]...)
 	s.logLocked("credit", "leg %d: owed credit return %d (%s) was refused by the chain (%v); it is built again without the inputs found spent", o.Leg, o.N, o.Txid, why)
 	if o.Rec < 0 || o.Rec >= len(s.snap.Credits) {
-		return
+		return true
 	}
 	r := &s.snap.Credits[o.Rec]
 	skip := map[string]bool{}
 	for _, id := range r.OwedTried {
 		skip[id] = true
 	}
-	for id := range s.refusedTokensLocked(ctx, refused, nil) {
+	for id := range gone {
 		skip[id] = true
 	}
 	r.OwedTried = r.OwedTried[:0]
@@ -583,6 +623,7 @@ func (s *Station) owedRefusedLocked(ctx context.Context, i int, refused *transac
 		}
 	}
 	_ = s.durableLocked()
+	return true
 }
 
 // announceOwedLocked takes the owed return Owed[i], on chain to depth at
@@ -856,6 +897,11 @@ func (s *Station) unpendReturnedLocked(body []byte) {
 // and asked for until proven (the payee sent it only once mined to depth).
 func (s *Station) stepReturnedLocked(ctx context.Context) {
 	h, _ := s.cfg.Chain.CurrentHeight(ctx)
+	for i := range s.snap.PendingReturned {
+		if p := &s.snap.PendingReturned[i]; p.Height == 0 {
+			p.Height = h // the tip was not known when it came
+		}
+	}
 	for _, p := range append([]pendingReturn(nil), s.snap.PendingReturned...) {
 		if h != 0 && p.Height != 0 && h >= p.Height+maxReturnWaitBlocks && !s.holdsLocked(p.Body) {
 			s.unpendReturnedLocked(p.Body)

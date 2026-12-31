@@ -492,7 +492,13 @@ func (s *Station) creditRefusedLocked(ctx context.Context, p *pendingTx, refused
 	for _, id := range r.Tried {
 		skip[id] = true
 	}
-	for id := range s.refusedTokensLocked(ctx, refused, own) {
+	gone, ok := s.refusedTokensLocked(ctx, refused, own)
+	if !ok {
+		s.setRefundLocked(p, r)
+		s.logOnceLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq), "error", "credit refund of leg %d seq %d was refused (%v), and which of its tokens are spent cannot be read yet", p.Leg, p.Seq, why)
+		return false
+	}
+	for id := range gone {
 		skip[id] = true
 	}
 	tried := make([]string, 0, len(skip))
@@ -575,8 +581,10 @@ func (s *Station) rebaseCreditLocked(p *pendingTx, refund uint64) {
 // refusedTokensLocked is the earlier settlement tokens (not own) the refused
 // refund spent that the chain shows spent elsewhere, or all of them when it
 // shows none (or has no view of spends): a refund built again leaves them
-// out, so each refusal leaves fewer to try.
-func (s *Station) refusedTokensLocked(ctx context.Context, refused *transaction.Transaction, own *settle.WalletInput) map[string]bool {
+// out, so each refusal leaves fewer to try. ok is false when it shows none
+// and could not be read for one: which tokens are gone is not known yet.
+func (s *Station) refusedTokensLocked(ctx context.Context, refused *transaction.Transaction, own *settle.WalletInput) (tokens map[string]bool, ok bool) {
+	unread := false
 	all, gone := map[string]bool{}, map[string]bool{}
 	sv, spends := s.cfg.Chain.(SpendView)
 	for _, in := range refused.Inputs {
@@ -586,15 +594,19 @@ func (s *Station) refusedTokensLocked(ctx context.Context, refused *transaction.
 		id := in.SourceTXID.String()
 		all[id] = true
 		if spends {
-			if by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *in.SourceTXID, Index: in.SourceTxOutIndex}); err == nil && by != nil && *by.TxID() != *refused.TxID() {
+			by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *in.SourceTXID, Index: in.SourceTxOutIndex})
+			switch {
+			case err != nil:
+				unread = true
+			case by != nil && *by.TxID() != *refused.TxID():
 				gone[id] = true
 			}
 		}
 	}
 	if len(gone) > 0 {
-		return gone
+		return gone, true
 	}
-	return all
+	return all, !unread
 }
 
 // closeCreditLocked is the credit the close returns: what the channel paid
