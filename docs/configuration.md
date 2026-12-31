@@ -1438,7 +1438,9 @@ tests.
   `settle_blocks` × (1 + `stale_windows`) + 6 blocks since the final
   period's end (or since the period was recorded or left mined, if later).
   It counts at most one block per step. A tip that does not move gives
-  nothing up.
+  nothing up. A payment the station had no chance to try, or whose wallet
+  or broadcaster has not answered yet, is not given up; a wallet that
+  denies, holds or is over its budget does count.
 - **Close notices** are sent until the end of the final period, plus the
   stale hold and one credit window. If the close names a period earlier
   than the contract's last, the count starts from the later of that end and

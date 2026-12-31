@@ -1005,7 +1005,9 @@ once: one credit per try of a period (at most 3), kept while the period is
 held, so a repeated proof gets the same answer and a further version of a
 credited try is refused. A period past the newest 64 final ones is rebuilt
 from its payment on the chain, so a late try is still credited after a long
-backlog. A try that is no credit (a version of the paying
+backlog. An earlier try whose coin cannot be spent back to the wallet
+(no change lock, or too little for the fee) is watched only while its period
+is held. A try that is no credit (a version of the paying
 try, a version of a try credited already, or a period no longer held) is
 answered `NET_REFUSED` (`paid_by_this_try`, `try_credited`, `not_held`)
 and no longer sent. The payer's next payment, in a
@@ -1039,7 +1041,15 @@ there, or from when it is recorded or leaves mined, if later. A period not
 mined after `settle_blocks * (1 + stale_windows) + 6` blocks is recorded
 final but unsettled (`net_unsettled`), on the payer only, and no longer
 sent. A period with any try mined or held by the chain is never given up.
-A tip that does not move gives nothing up. The tries of an unsettled
+A tip that does not move gives nothing up. Only blocks in which the payer
+really tried to pay count. A period starts its count again when:
+
+- the step had no turn for it (a step builds at most 8 payments);
+- the step was stopped;
+- the wallet or the broadcaster was asked and has not answered yet.
+
+A definite answer counts: a wallet that denies, holds or is over its
+budget, or a chain that refuses the transaction. The tries of an unsettled
 period are still watched: one that mines and that the payee counts as the
 payment makes the period paid after all, and the credit it used is taken
 again.
@@ -1049,7 +1059,9 @@ the final period ends, or after the close records its final period (at
 most two credit windows after the peer was told), whichever is later. A
 close naming the contract's last period needs no agreement and does not
 move this limit. Past the limit, one notice goes out on each new
-connection, since the lane may have been down until then.
+connection, since the lane may have been down until then. A peer whose
+notice then names another period is answered, at most twice a credit window
+and 16 times in all.
 
 #### The net payee
 
@@ -1153,19 +1165,40 @@ Both stations must make the same period final. Being final changes a
 period's document only when it carries a change below the minimum.
 
 - The final period is recorded once the peer's notice names it too, or two
-  credit windows after the peer was told, so a silent peer cannot hold the
-  close open. The peer is told when the notice first leaves on a
-  connection. Until the final period is recorded, a new connection starts
-  the two windows again, since the notice may have left on a dead one. When
-  no notice could leave, they count from the close.
+  credit windows after the peer was told. The peer is told when the notice
+  first leaves; when none could leave, the time counts from the close. A
+  new connection starts the two windows again when less than one of them is
+  left, since the notice may have left on a dead connection. That happens
+  at most 8 times, so a peer that keeps reconnecting cannot hold the close
+  open.
 - The earlier of two final periods wins while it fits on both. A station
   adopts an earlier notice if it has not recorded that period, or if it is
-  the last one it recorded. Under version 5 a change that period carried is
-  then written off, as the peer did.
-- A station that recorded a period after the peer's final one keeps or
-  names a later one: its next unrecorded period. The peer gives way a
-  credit window after its own notice, if its final period would not change
-  by not being final.
+  the last one it recorded and that period carried no change.
+- Otherwise it names a later one: its next unrecorded period. The peer
+  gives way a credit window after its own notice, if its final period would
+  not change by not being final.
+- A peer that recorded its final period and wrote a change off cannot give
+  way. When it still names that period two credit windows after it was told
+  the later one, and it is the last period recorded here, this station
+  follows it. Under version 5 it then writes off the change it carried, as
+  the peer did.
+- A station whose final period changed after the peer was told another one
+  completes the close only once the peer names the same period, more than a
+  credit window after it was told, or after four credit windows without
+  that. Until then a write-off can be undone: if the peer moved to the
+  later period meanwhile, the change is carried again.
+- A station's final period changes at most 8 times.
+
+This gives both stations one final period as long as each hears the other
+within those times. Notices that stay lost for longer while other messages
+pass can leave the two with different final periods. Each then still pays
+every period it recorded.
+
+A peer that never names a final period does not hold the close open. A
+peer that does not send its last `METER_SUMMARY` does: the period cannot be
+reconciled, so there is nothing to record or pay. The gate is closed for
+good once the final period ends, so the peer gets no service meanwhile.
+
 - A notice past the contract's last period is refused.
 - A close before period 1 ends names period 1, and the notice goes out at
   once. This includes a link the peer has not paired yet: the notice goes
