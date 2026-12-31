@@ -415,6 +415,30 @@ func TestNetCreditReturnedAfterFinal(t *testing.T) {
 	if countEvents(l.stA.Pays, "net_credit_returned", "verified on chain") != 1 || countEvents(l.stB.Pays, "net_close_credit", "credit open for the peer 0 sat (600 returned to it)") != 1 {
 		t.Fatal("return or close credit not logged")
 	}
+	// The same announcement to a station whose header source is five
+	// blocks behind the return's: it waits, and is taken once that catches
+	// up, with nothing sent again.
+	id, _ := chainhash.NewHashFromHex(rets[0].Txid)
+	body, err := (&channel.NetCreditReturned{N: 1, Txid: *id, ReturnSat: 600}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := l.stA.Pays
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	view := newHeaderView(p.cfg.Chain)
+	p.cfg.Chain = view
+	view.cap.Store(int64(tx.MerklePath.BlockHeight) - 5)
+	p.snap.NetReturnsTaken, p.snap.NetCreditReturned, p.snap.NetCreditOwn = nil, 0, 600
+	p.onNetCreditReturnedLocked(l.ctx, body)
+	if len(p.snap.NetReturnsWait) != 1 || p.snap.NetCreditOwn != 600 {
+		t.Fatalf("behind: %d wait, %d sat open", len(p.snap.NetReturnsWait), p.snap.NetCreditOwn)
+	}
+	view.cap.Store(-1)
+	p.retryReturnsLocked(l.ctx)
+	if len(p.snap.NetReturnsWait) != 0 || p.snap.NetCreditOwn != 0 || p.snap.NetCreditReturned != 600 {
+		t.Fatalf("caught up: %d wait, %d sat open", len(p.snap.NetReturnsWait), p.snap.NetCreditOwn)
+	}
 }
 
 // TestNetInboxCapPerPeriod: a payee holds at most keys.MaxNetTries

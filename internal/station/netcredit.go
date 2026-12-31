@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -378,7 +379,9 @@ func (s *Station) onNetCreditReturnedLocked(ctx context.Context, body []byte) {
 	}
 	pf, err := settle.VerifyAtomicBEEF(ctx, beef, &m.Txid, s.recTrackerLocked(), max(uint32(s.c.Settlement.ConfirmationDepth), 1))
 	if err != nil {
-		if settle.Retryable(err) {
+		// The transaction is on this station's own chain: a header source
+		// however far behind it is waited for (at most maxNetReturnsWait).
+		if settle.Retryable(err) || errors.Is(err, settle.ErrAhead) {
 			wait(err.Error())
 			return
 		}

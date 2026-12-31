@@ -32,6 +32,10 @@ var (
 	ErrSPV        = errors.New("settle: SPV verification failed")
 	ErrUnmined    = errors.New("settle: transaction is not mined yet")
 	ErrDepth      = errors.New("settle: transaction is below the confirmation depth")
+	// ErrAhead comes with ErrSPV: the block is more than MaxProofAhead above
+	// the tracker's tip. Evidence read from a station's own chain (not a
+	// counterparty's) may wait for its header source all the same.
+	ErrAhead = errors.New("settle: block is above the tracker tip")
 )
 
 // MaxProofAhead is how far above the tracker's tip a proof's block may be
@@ -62,7 +66,7 @@ type DepthProver interface {
 // ahead is the refusal for evidence whose block is above the tracker's tip.
 func ahead(tip, block uint32) error {
 	if block-tip > MaxProofAhead {
-		return fmt.Errorf("%w: block %d is %d above the tracker tip %d (at most %d waits)", ErrSPV, block, block-tip, tip, MaxProofAhead)
+		return fmt.Errorf("%w: %w: block %d is %d above tip %d (at most %d waits)", ErrSPV, ErrAhead, block, block-tip, tip, MaxProofAhead)
 	}
 	return fmt.Errorf("%w: tracker tip %d below block %d", ErrDepth, tip, block)
 }
