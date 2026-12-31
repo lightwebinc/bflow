@@ -800,8 +800,8 @@ func TestCloseTokenFile(t *testing.T) {
 }
 
 // realRig is newRig's config on a real chain: a header source that serves
-// one tip, and a broadcaster, a chain view and a wallet that nothing
-// answers for.
+// one tip, a wallet that says it is on a test network and answers nothing
+// else, and a broadcaster and a chain view that nothing answers for.
 func realRig(t *testing.T) *rig {
 	t.Helper()
 	r := newRig(t)
@@ -816,12 +816,27 @@ func realRig(t *testing.T) *rig {
 	r.cfg.Chain, r.cfg.LabMine = "", false
 	r.cfg.HeaderSource, r.cfg.Regtest = hs.URL, true // lab_key needs regtest
 	r.cfg.Settle, r.cfg.ChainView = "arcade:http://127.0.0.1:1", "asset:http://127.0.0.1:1"
-	r.cfg.Wallet, r.cfg.WalletBudget = "json+http://127.0.0.1:1", 100_000
+	r.cfg.Wallet, r.cfg.WalletBudget = "json+"+walletOn(t, "testnet"), 100_000
 	return r
 }
 
+// walletOn is a wallet that only names its network.
+func walletOn(t *testing.T, network string) string {
+	t.Helper()
+	ws := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.URL.Path != "/getNetwork" {
+			http.NotFound(w, q)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"network":%q}`, network)
+	}))
+	t.Cleanup(ws.Close)
+	return ws.URL
+}
+
 // TestStationRealChain: on a real chain the daemon proposes and steps a
-// net-settle channel with its broadcaster, chain view and wallet all down,
+// net-settle channel with its broadcaster and chain view down and a wallet
+// that pays nothing,
 // spends nothing, stops, and resumes the channel.
 func TestStationRealChain(t *testing.T) {
 	r := realRig(t)
@@ -863,7 +878,14 @@ func TestStationRealChainRefusals(t *testing.T) {
 		{func(c *Config) { c.HeaderSource = "" }, "", "header_source (a real chain) is required"},
 		{func(c *Config) { c.HeaderSource, c.Regtest, c.Chain = "", false, r.chain }, "", "settle needs header_source"},
 		{func(c *Config) { c.Wallet = "json+http://192.0.2.1:3321" }, "", "loopback"},
+		{func(c *Config) { c.Wallet = "json+" + walletOn(t, "mainnet") }, "", "it is on mainnet, and regtest is set"},
+		{func(c *Config) { c.Wallet = "json+http://127.0.0.1:1" }, "", "does not say which network"},
+		{func(c *Config) { c.Step = "31s" }, "", "at most 30s on a real chain"},
 		{func(*Config) {}, "net 1", "hold"},
+		{func(c *Config) {
+			c.Chain, c.HeaderSource, c.Regtest, c.Settle, c.ChainView = r.chain, "", false, "", ""
+			c.Wallet, c.WalletBudget = "", 0
+		}, "net 1", "for a wallet on a real chain"},
 	} {
 		cfg := r.cfg
 		tc.edit(&cfg)

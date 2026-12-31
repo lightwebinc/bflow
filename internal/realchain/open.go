@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/headers"
 	"github.com/lightwebinc/bcommon/jsonwallet"
 	"github.com/lightwebinc/bcommon/nodeapi"
@@ -197,7 +198,7 @@ func OpenReader(ctx context.Context, cfg Config) (*Chain, error) {
 // json+http://127.0.0.1:PORT for a desktop wallet's JSON interface,
 // http://127.0.0.1:PORT for the wallet wire). The wallet must be on this
 // host: a wallet on another machine behind a gate (auth+https) is not
-// taken.
+// taken. Nothing is asked of it here: CheckNetwork is the first question.
 func OpenWallet(raw string, d keys.Deriver, budget uint64, c *Chain, note func(string, ...any)) (*Wallet, error) {
 	if raw == "" || d == nil {
 		return nil, fmt.Errorf("%w: wallet", ErrConfig)
@@ -217,6 +218,40 @@ func OpenWallet(raw string, d keys.Deriver, budget uint64, c *Chain, note func(s
 		out.Keep = c.Remember
 	}
 	return out, nil
+}
+
+// walletCheck is how long a wallet has to name its network.
+const walletCheck = 15 * time.Second
+
+// CheckNetwork asks the wallet for its network and refuses one that is not
+// this chain's: a wallet knows two, the main one and any other, so with
+// regtest (a test chain) it must say testnet, and mainnet without it. A
+// wallet that does not answer is refused too.
+func (w *Wallet) CheckNetwork(ctx context.Context, regtest bool) error {
+	ctx, cancel := context.WithTimeout(ctx, walletCheck)
+	defer cancel()
+	r, err := w.W.GetNetwork(ctx, nil, Originator)
+	want := sdkwallet.NetworkMainnet
+	if regtest {
+		want = sdkwallet.NetworkTestnet
+	}
+	switch {
+	case err != nil:
+		return fmt.Errorf("wallet: it does not say which network it is on (start it, and unlock it if it is locked): %w", err)
+	case r == nil || r.Network == "":
+		return errors.New("wallet: it does not say which network it is on")
+	case r.Network != want && regtest:
+		return fmt.Errorf("wallet: it is on %s, and regtest is set: a test chain is paid from a testnet wallet only", r.Network)
+	case r.Network != want:
+		return fmt.Errorf("wallet: it is on %s, and this chain is the main network", r.Network)
+	}
+	return nil
+}
+
+// ForChannel is another Wallet over the same wallet and budget, with a
+// record of its own: each channel keeps its own.
+func (w *Wallet) ForChannel() *Wallet {
+	return &Wallet{D: w.D, W: w.W, Budget: w.Budget, Keep: w.Keep, Note: w.Note, Life: w.Life}
 }
 
 // Flags are the daemons' real-chain flags. A daemon is on a real chain when

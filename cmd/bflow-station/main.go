@@ -234,14 +234,15 @@ func chainOf(ctx context.Context, cfg *Config, real *realchain.Flags, d keys.Der
 	if real.WalletURL == "" {
 		return paced, nil, nil
 	}
-	if _, err := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, say); err != nil {
+	w, err := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, say)
+	if err != nil {
 		return nil, nil, err
 	}
-	return paced, func() station.Wallet {
-		w, _ := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, say) // checked above
-		w.Life = ctx
-		return w
-	}, nil
+	if err := w.CheckNetwork(ctx, real.Regtest); err != nil {
+		return nil, nil, err
+	}
+	w.Life = ctx
+	return paced, func() station.Wallet { return w.ForChannel() }, nil
 }
 
 func run(ctx context.Context, path, clearHold string, log io.Writer) int {
@@ -254,6 +255,10 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 	real := realchain.Flags{
 		Config:    realchain.Config{HeaderSource: cfg.HeaderSource, Regtest: cfg.Regtest, Settle: cfg.Settle, View: cfg.ChainView},
 		WalletURL: cfg.Wallet, WalletBudget: cfg.WalletBudget, WalletClearHold: clearHold,
+	}
+	if clearHold != "" && !real.Real() {
+		say("-wallet-clear-hold is for a wallet on a real chain (header_source); this config is on a local test chain, whose wallet keeps no hold")
+		return 2
 	}
 	pays := slices.ContainsFunc(cfg.Neighbors, func(n Neighbor) bool { return n.Pays != nil })
 	if err := real.CheckConfig(true, pays, cfg.LabKey, cfg.Chain, cfg.LabMine); err != nil {
@@ -271,6 +276,10 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 			say("step %q", cfg.Step)
 			return 2
 		}
+	}
+	if real.Real() && every > maxStep {
+		say("step %s: at most %s on a real chain: a neighbor's payments and the header tip are read once a step", every, maxStep)
+		return 2
 	}
 	payeeDir := filepath.Join(cfg.StateDir, "payee")
 	for _, n := range cfg.Neighbors {
@@ -485,6 +494,11 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 // to a payment they were asked for. The calls end with the daemon, so a
 // payment that was not answered is on file as held.
 const stopWait = 2 * time.Second
+
+// maxStep is the longest step interval on a real chain. A service that is
+// slow is read by the step after the one that asked it, and the gate, the
+// header tip and every payment follow the steps.
+const maxStep = 30 * time.Second
 
 // unsettled refuses to start while a payer state file to this neighbor
 // other than pays.state still has a period not final: the daemon steps
