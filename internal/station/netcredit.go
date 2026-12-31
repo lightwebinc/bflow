@@ -121,8 +121,9 @@ func (sv Sovereign) creditReturn(ctx context.Context) {
 	if !pending && s.snap.NetCreditPeer > 0 {
 		s.buildNetReturnLocked(ctx, q)
 	}
-	// The statement: when it changes, on every new connection, and again
-	// with backoff, while any credit is open or a return is on its way.
+	// The statement: when it changes, on every new connection (the last
+	// announcement may have been lost with the one before), and again with
+	// backoff while any credit is open or a return is on its way.
 	st := s.netCreditStatementLocked(final)
 	body, err := st.Encode()
 	now := s.now()
@@ -130,7 +131,7 @@ func (sv Sovereign) creditReturn(ctx context.Context) {
 		changed := hex.EncodeToString(body) != s.snap.NetOwedSent
 		open := s.snap.NetCreditPeer > 0 || pending
 		fresh := conn != s.netOwedConn
-		if changed || (open && (fresh || !now.Before(s.netOwedNext))) {
+		if changed || fresh || (open && !now.Before(s.netOwedNext)) {
 			s.netOwedConn = conn
 			msgs = append(msgs, peerMsg{channel.TypeNetCreditOwed, body})
 			if changed {
