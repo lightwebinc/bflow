@@ -30,7 +30,6 @@ type hostSide struct {
 	wallet func() *Wallet // a new one each start: its record is in the state file
 	clear  string         // the wallet hold the next start clears
 
-	pcfg station.Config
 	c    *contract.Contract // the half this station pays on
 	h    *station.Host
 	pays *station.Station
@@ -292,7 +291,7 @@ func TestNetHostsOverRealChain(t *testing.T) {
 	t.Cleanup(cancel)
 	p, nets, _, _ := fakeHosts(t, ctx, 41)
 	p.run(time.Minute, func() {
-		nets[0].c.Mine()
+		_, _ = nets[0].c.Mine()
 	})
 }
 
@@ -357,7 +356,7 @@ func runHostFaults(t *testing.T, seed uint64) {
 	p, nets, lags, fws := fakeHosts(t, ctx, 100+seed)
 	chain := nets[0].c
 	down := errors.New("connection reset by peer")
-	mine := func() { chain.Mine() }
+	mine := func() { _, _ = chain.Mine() }
 	calm := func(i int) {
 		nets[i].set(func() { nets[i].submitErr, nets[i].statusErr, nets[i].proofErr, nets[i].txErr = nil, nil, nil, nil })
 		lags[i].mu.Lock()
