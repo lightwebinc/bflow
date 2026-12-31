@@ -3,6 +3,7 @@ package realchain
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -31,10 +32,11 @@ import (
 // A service that is slow and does answer is followed from its latest
 // answers: a call not answered yet gets the last one to the same question,
 // at most answerKeep old. A service that answers in time is never answered
-// for. A tip read this way can be answerKeep behind, no more: past it the
-// call fails, and the gate follows its rule for a header source that cannot
-// be read. When the station's steps are far apart, an answer is kept for
-// answerPasses steps (Pass) instead.
+// for, and what a broadcaster said against a transaction is told once: it
+// never stands in for the answer to sending it again. A tip read this way can
+// be answerKeep behind, no more: past it the call fails, and the gate follows
+// its rule for a header source that cannot be read. When the station's steps
+// are far apart, an answer is kept for answerPasses steps (Pass) instead.
 type Paced struct {
 	c    *Chain
 	life context.Context // the daemon's: no caller's context ends a call
@@ -78,6 +80,10 @@ const (
 
 // ErrNoAnswer is a service that has not answered yet. Ask again.
 var ErrNoAnswer = fmt.Errorf("realchain: %w", station.ErrNotAnswered)
+
+// ErrAgain is a broadcaster that did not take the transaction, was asked
+// again and has not answered yet.
+var ErrAgain = fmt.Errorf("realchain: %w", station.ErrAskedAgain)
 
 const (
 	headerSource = iota
@@ -184,6 +190,11 @@ func (p *Paced) call(ctx context.Context, svc int, key string, f func(context.Co
 		}
 	}
 	if p.usableLocked(a) {
+		if svc == broadcaster && a.err != nil && !errors.Is(a.err, ErrNoAnswer) {
+			// Asked again: what it said before may be over (it takes a
+			// transaction it refused, or its error was its own).
+			return nil, fmt.Errorf("%w: %s", ErrAgain, serviceName[svc])
+		}
 		return a.val, a.err
 	}
 	return nil, fmt.Errorf("%w: %s", ErrNoAnswer, serviceName[svc])

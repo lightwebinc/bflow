@@ -1117,16 +1117,17 @@ func chainConflicts(err error) bool {
 var arcadeAnswer = regexp.MustCompile(`^realchain: submit \S+: publish: arcade answered (\d{3}): `)
 
 // txRefusedStatus reports whether err is an HTTP status the broadcaster
-// answers about the transaction itself: 400, 409, 413, 422, and its own
+// answers about the transaction itself: 400, 413, 422, and its own
 // validation codes 460 to 475. Any other status (401, 403, 404, 408, 425,
-// 429, 5xx) is about the request or the service: no verdict.
+// 429, 5xx) is about the request or the service: no verdict. So is 409, an
+// ARC's answer to any error behind it, also for a transaction it took.
 func txRefusedStatus(err error) bool {
 	m := arcadeAnswer.FindStringSubmatch(err.Error())
 	if m == nil {
 		return false
 	}
 	switch m[1] {
-	case "400", "409", "413", "422":
+	case "400", "413", "422":
 		return true
 	}
 	return m[1] >= "460" && m[1] <= "475"
@@ -1579,7 +1580,8 @@ func hash32Hex(s string) ([32]byte, error) {
 // payment withheld (lab) counts too. Not a try: the step had built its
 // netBuildsPerStep; the context had ended; the wallet could not be reached
 // or has not answered (ErrNotAnswered); the broadcaster gave no verdict
-// (down, an error, no answer yet). With no tip, or a state file that cannot
+// (down, an error, no answer yet; one asked again after a refusal,
+// ErrAskedAgain, changes nothing). With no tip, or a state file that cannot
 // be saved, no step counts at all.
 func (sv Sovereign) pay(ctx context.Context) {
 	s := sv.Pays
@@ -1643,7 +1645,7 @@ func (sv Sovereign) pay(ctx context.Context) {
 			sent := r.State == netSent
 			if sent {
 				// followed first: one mined is never given up
-				if err := s.sentLocked(ctx, r); (!chainHolds(err) && !chainRefuses(err)) || ctx.Err() != nil {
+				if err := s.sentLocked(ctx, r); (!chainHolds(err) && !chainRefuses(err) && !errors.Is(err, ErrAskedAgain)) || ctx.Err() != nil {
 					untried(r)
 				}
 			} else if len(r.Vers) > 0 {

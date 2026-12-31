@@ -221,3 +221,36 @@ func TestPacedLongSteps(t *testing.T) {
 }
 
 var _ station.Chain = (*Paced)(nil)
+
+// TestPacedRefusalToldOnce: what the broadcaster said against a transaction
+// is told once. Sent again, the transaction has no verdict until the
+// broadcaster answers, and then the new answer counts.
+func TestPacedRefusalToldOnce(t *testing.T) {
+	life, stop := context.WithCancel(context.Background())
+	defer stop()
+	p := Pace(life, chainOver(newNetwork(t, 60), &lagging{}))
+	refused := errors.New("refused")
+	answer := func(err error) func(context.Context) (any, error) {
+		return func(context.Context) (any, error) { return nil, err }
+	}
+	hang := make(chan struct{})
+	slow := func(context.Context) (any, error) { <-hang; return nil, nil }
+	if _, err := p.call(life, broadcaster, "k", answer(refused)); !errors.Is(err, refused) {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := p.call(life, broadcaster, "k", slow); !errors.Is(err, station.ErrAskedAgain) || errors.Is(err, refused) {
+			t.Fatalf("asked again: %v", err)
+		}
+	}
+	close(hang)
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		_, err := p.call(life, broadcaster, "k", answer(nil))
+		if err == nil {
+			break
+		}
+		if errors.Is(err, refused) || time.Now().After(end) {
+			t.Fatalf("after it was taken: %v", err)
+		}
+	}
+}

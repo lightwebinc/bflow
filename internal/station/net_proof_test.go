@@ -240,6 +240,7 @@ func TestChainVerdicts(t *testing.T) {
 		"arcade 400 known":   {arcade("400: txn-already-known"), true, false, false},
 		"arcade 409 mined":   {arcade("409: already mined"), true, false, false},
 		"arcade 400 spent":   {arcade("400: txn-mempool-conflict"), false, true, true},
+		"arcade 409":         {arcade("409: Transaction could not be processed"), false, false, false},
 		"arcade 401":         {arcade("401: no"), false, false, false},
 		"arcade 403":         {arcade("403: no"), false, false, false},
 		"arcade 404":         {arcade("404: no"), false, false, false},

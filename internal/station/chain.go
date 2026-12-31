@@ -226,6 +226,11 @@ var ErrNotAnswered = errors.New("station: no answer yet")
 // all: as ErrNotAnswered, and nothing of the question is still out.
 var ErrNotReached = fmt.Errorf("station: not reached: %w", ErrNotAnswered)
 
+// ErrAskedAgain is a broadcaster that did not take a transaction, was asked
+// again and has not answered yet: as ErrNotAnswered, and a period that waits
+// for it is neither given up nor counted again from the start (pay).
+var ErrAskedAgain = fmt.Errorf("station: asked again: %w", ErrNotAnswered)
+
 // Passer is an optional part of a Chain: one that answers from what it was
 // asked in an earlier step (realchain.Paced). A Host tells it when each of
 // its steps begins.
