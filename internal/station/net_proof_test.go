@@ -728,8 +728,9 @@ func TestNetMinedPaymentBelowPayeeFloorLapses(t *testing.T) {
 // TestNetPayeeChainOutageDropsPaidPeer: the payee's header source is down
 // from before the payment until long after (many blocks go by on the
 // chain). An outage is no verdict: the proof waits in the inbox, the
-// deadline does not move, nothing is refused, the gate stays funded; once
-// the headers are back, the period settles.
+// deadline does not move, nothing is refused and the peer is not lapsed.
+// Past the stale hold the gate throttles, as nothing was checked meanwhile;
+// once the headers are back, the period settles and the gate is funded.
 func TestNetPayeeChainOutageDropsPaidPeer(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, func(c *contract.Contract) { c.Enforcement.LapseAction = contract.LapseDrop })
@@ -743,9 +744,12 @@ func TestNetPayeeChainOutageDropsPaidPeer(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		l.clock.Set(l.clock.Now().Add(time.Minute))
 		l.mine(10)
-		if st := l.stB.Paid.Gate().Status(); st.Action != enforce.ActionFunded {
+		if st := l.stB.Paid.Gate().Status(); st.State != enforce.StateFunded || (st.Action != enforce.ActionFunded && st.Reason != enforce.ReasonControlStale) {
 			t.Fatalf("gate during the outage: %+v", st)
 		}
+	}
+	if st := l.stB.Paid.Gate().Status(); st.Action != enforce.ActionThrottled {
+		t.Fatalf("gate past the stale hold: %+v", st)
 	}
 	l.stB.Paid.mu.Lock()
 	inbox := len(l.stB.Paid.snap.NetInbox)

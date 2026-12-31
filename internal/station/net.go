@@ -2061,7 +2061,7 @@ func (s *Station) submitCurrentLocked(ctx context.Context, r *netRec) error {
 			s.forgetLocked("net broadcast " + r.Txid)
 		}
 	case chainRefuses(err):
-		s.netOwnRefusedLocked(ctx, r, err)
+		return s.netOwnRefusedLocked(ctx, r, err)
 	default:
 		s.logOnceLocked("net broadcast "+r.Txid, "error", "broadcast net transaction %s (sent again next step): %v", short(r.Txid), err)
 	}
@@ -2219,28 +2219,35 @@ func (s *Station) netResendBoundLocked() (time.Time, bool) {
 //
 // Any other refusal: the next step builds a replacement on the same coin
 // with the fee raised by settle_fee_sat (at most netMaxBumps times).
-func (s *Station) netOwnRefusedLocked(ctx context.Context, r *netRec, why error) {
+//
+// It returns why, or, for a conflict, the outcome of another version whose
+// broadcast got no verdict: the chain may hold that one.
+func (s *Station) netOwnRefusedLocked(ctx context.Context, r *netRec, why error) error {
 	if chainConflicts(why) {
+		out := why
 		for _, v := range r.Vers {
 			if v.Txid == r.Txid || tryOf(v.Try) != tryOf(r.Try) {
 				continue
 			}
-			if err := s.submitNetLocked(ctx, r.raw(v.Txid)); chainHolds(err) {
+			switch err := s.submitNetLocked(ctx, r.raw(v.Txid)); {
+			case chainHolds(err):
 				s.logLocked("net_adopted", "period %d: the chain refuses net transaction %s (%v) and holds version %s: that one is current",
 					r.Period, short(r.Txid), why, short(v.Txid))
 				r.Txid, r.Out = v.Txid, true
 				_ = s.durableLocked()
-				return
+				return err
+			case !chainRefuses(err):
+				out = err
 			}
 		}
 		s.logOnceLocked(fmt.Sprintf("net conflict %d", r.Period), "net_conflict", "period %d: the chain says net transaction %s conflicts (%v) and holds no other version; the period stays pending (its coin is the only one it spends)",
 			r.Period, short(r.Txid), why)
-		return
+		return out
 	}
 	if r.Bumps >= netMaxBumps {
 		s.logOnceLocked(fmt.Sprintf("net bumps %d", r.Period), "net_conflict", "period %d: the chain refuses net transaction %s (%v); its fee was raised %d times already, so it is sent as it is",
 			r.Period, short(r.Txid), why, r.Bumps)
-		return
+		return why
 	}
 	r.Bumps++
 	r.Fee += s.cfg.Policy.SettleFeeSat
@@ -2249,6 +2256,7 @@ func (s *Station) netOwnRefusedLocked(ctx context.Context, r *netRec, why error)
 	r.State, r.Out = netOwe, false
 	s.forgetLocked("net ")
 	_ = s.durableLocked()
+	return why
 }
 
 // submitNetLocked puts a net transaction in raw bytes to this station's
@@ -2752,6 +2760,19 @@ func (s *Station) refuseAgainLocked(now time.Time) []peerMsg {
 	return msgs
 }
 
+// baseAt is a deadline base h at tip. A header source that once named a tip
+// far too high would put the deadlines counted from it out of reach, so a
+// base more than dist above the tip comes down to the tip. A smaller fall (a
+// reorg, a source some blocks behind) leaves it: a base lowered for that
+// would shorten an honest peer's time once the tip is back, and the
+// deadline is late by dist at most.
+func baseAt(h, tip uint32, dist uint64) uint32 {
+	if uint64(h) > uint64(tip)+dist {
+		return tip
+	}
+	return h
+}
+
 // control sets the payee half's gate input from this station's header tip.
 // Each period that has ended gets its deadline base h_p, the tip at the
 // first step at or after its end (NetTips), reconciled or not. A period the
@@ -2760,7 +2781,9 @@ func (s *Station) refuseAgainLocked(now time.Time) []peerMsg {
 // h_p+settle_blocks*(1+stale_windows) it lapses (the gate lapses on the
 // owed amount) when it is recorded and awaiting, or, fail closed, not
 // recorded at all once the meter of either half is closed through it,
-// whatever the cause. With no tip this step nothing of that changes. Apart
+// whatever the cause. A base that stands more than that whole distance above
+// the tip is lowered to the tip (baseAt). With no tip this step nothing of
+// that changes, and the gate's input is not fresh. Apart
 // from the blocks, when what the latest reconciled summary bills for the
 // peer's use falls short of this station's own meter of it beyond
 // reconciliation_tolerance_bp (prepay's funded predicate on the payee's
@@ -2815,8 +2838,9 @@ func (sv Sovereign) control(ctx context.Context) {
 					break
 				}
 				h = tip
-				s.snap.NetTips[m] = h
 			}
+			h = baseAt(h, tip, sb*(1+sw))
+			s.snap.NetTips[m] = h
 			r := s.snap.Net[m]
 			if r != nil && (r.Self || r.State != netAwait) {
 				continue // nothing owed by the peer, or proven
@@ -2866,6 +2890,7 @@ func (sv Sovereign) control(ctx context.Context) {
 			nm.Period, nm.Billed, nm.Own, c.Settlement.ReconciliationToleranceBp, tip, sb, sb*(1+sw))
 	}
 	if at := q.snap.NetShortAt; short != nil && at != nil && tipErr == nil {
+		*at = baseAt(*at, tip, sb*(1+sw))
 		if uint64(tip) >= uint64(*at)+sb {
 			stale = true
 		}
@@ -2893,7 +2918,11 @@ func (sv Sovereign) control(ctx context.Context) {
 		q.logLocked("net_short", "the shortfall stands %d blocks after it was first seen: the gate lapses", sb*(1+sw))
 	}
 	q.snap.NetShort = lapseShort
-	q.snap.NetFresh = canon.FormatTime(now)
+	if tipErr == nil {
+		// With no tip nothing above was checked: the gate's input grows old,
+		// and the gate follows its rule for control that stops.
+		q.snap.NetFresh = canon.FormatTime(now)
+	}
 	if !q.snap.Closed && q.snap.Status == StatusAccepted {
 		q.evaluateNetLocked()
 		q.boardLocked()
