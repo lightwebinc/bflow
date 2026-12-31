@@ -251,8 +251,9 @@ func TestCollectKeepsRecent(t *testing.T) {
 	q.mu.Unlock()
 	through, err := q.Collect(r.ctx)
 	last := q.Info().Reconciled
-	if err != nil || through == 0 || through+collectKeepRecent > last {
-		t.Fatalf("collected through %d of %d (keep %d): %v", through, last, collectKeepRecent, err)
+	const keep = 4 // the rule, not the constant: a changed constant fails here
+	if err != nil || through == 0 || through+keep > last {
+		t.Fatalf("collected through %d of %d (keep %d): %v", through, last, keep, err)
 	}
 	for n := through + 1; n <= last; n++ {
 		if ok, why := floor(q, r.ctx, n, far); !ok {

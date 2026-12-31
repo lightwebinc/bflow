@@ -1425,7 +1425,12 @@ behind them) is collected once it is past the specification's floor: its
 dispute window has passed, its settling transaction is buried at
 `confirmation_depth` plus the reorg margin in blocks of the station's own
 headers, and nothing open cites it
-([protocol.md](protocol.md#evidence-retention-and-collection)).
+([protocol.md](protocol.md#evidence-retention-and-collection)). Under
+`net-settle` a period's dispute window opens when a net transaction of it
+or a later period reaches `confirmation_depth`, so a long contract
+collects as it goes, not only after `expires_at`. The reorg margin is the
+station's own: one settling large amounts should set more than 6 blocks,
+well inside `dispute_window_sec`.
 `-evidence-retain` keeps it longer: `144b` asks that many more blocks of
 burial, `720h` or `30d` that long after the dispute window closed, and
 `forever` collects nothing. The audit still verifies what is kept and

@@ -476,7 +476,8 @@ from the tee instead.
   period past the specification's floor plus the operator's retention is
   folded into a checkpoint signed by the station (the reconciler and the
   meter as of the collection), and its journal entries, summaries and
-  tee records are dropped. Restart, audit and the agent start from the
+  tee records are dropped (the tee only after the state naming the
+  checkpoint is saved). Restart, audit and the agent start from the
   checkpoint ([protocol.md](protocol.md#evidence-retention-and-collection)).
 - The agent keeps no state file. It rebuilds from the tee.
 
