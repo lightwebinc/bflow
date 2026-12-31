@@ -1600,7 +1600,9 @@ func (m *model) run() error {
 				}
 			}
 		case m.quiet:
-			drain++
+			if !m.out() {
+				drain++ // a drain needs the lane
+			}
 			m.clock.Set(now.Add(5 * time.Second))
 		default:
 			m.clock.Set(now.Add(time.Duration(5+r.IntN(16)) * time.Second))
@@ -1709,7 +1711,7 @@ func (m *model) run() error {
 		if err := m.safety(); err != nil {
 			return err
 		}
-		if m.quiet && (drain > 400 || (m.pastBounds() && m.settled())) {
+		if m.quiet && !m.out() && (drain > 400 || (m.pastBounds() && m.settled())) {
 			break
 		}
 	}
