@@ -1430,7 +1430,9 @@ func (sv Sovereign) pay(ctx context.Context) {
 	give := sb*(1+contract.StaleWindowsOf(s.c)) + netBury
 	builds := 0
 	build := func(r *netRec) {
-		if builds < netBuildsPerStep {
+		// Nothing new is built, nor the wallet asked, by a station that is
+		// stopping or cannot read its chain's tip.
+		if builds < netBuildsPerStep && tipErr == nil && ctx.Err() == nil {
 			builds++
 			s.buildNetLocked(ctx, r)
 		}
@@ -2753,6 +2755,19 @@ func (sv Sovereign) Close(ctx context.Context, reason string) error {
 	if !sv.Pays.Contract().NetSettle() {
 		return sv.Pays.Close(ctx, reason)
 	}
+	if err := sv.AskClose(reason); err != nil {
+		return err
+	}
+	return sv.Step(ctx)
+}
+
+// AskClose is the first part of Close: the close goes on file with its
+// final period and the peer is told. Nothing is paid and no service is
+// called; the station's next steps carry the close on.
+func (sv Sovereign) AskClose(reason string) error {
+	if err := sv.Check(); err != nil {
+		return err
+	}
 	sv.adoptClose()
 	s := sv.Pays
 	s.mu.Lock()
@@ -2764,7 +2779,8 @@ func (sv Sovereign) Close(ctx context.Context, reason string) error {
 	s.setCloseLocked(reason)
 	s.finishLocked()
 	s.mu.Unlock()
-	return sv.Step(ctx)
+	s.noticeUnpaired() // saved: the lane sequence the notice used is on file
+	return nil
 }
 
 // setCloseLocked puts this station's own close on file (payer half), once.
@@ -2808,7 +2824,8 @@ func (s *Station) closeUnpaired(reason string) error {
 	return nil
 }
 
-// noticeUnpaired is the close notice of an unpaired link's step, saved as a
+// noticeUnpaired sends the close notice over the paying half alone: at an
+// unpaired link's step, and when a close is asked for. It is saved as a
 // paired link's step saves it (the lane sequence it used is on file).
 func (s *Station) noticeUnpaired() {
 	Sovereign{Pays: s}.noticeClose()

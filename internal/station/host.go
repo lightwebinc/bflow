@@ -405,16 +405,32 @@ func (h *Host) recoverClose(n *hostNeighbor) {
 // station on) and every attached payer half's step.
 func (h *Host) StepChannels(ctx context.Context) {
 	h.sv.Step(ctx)
+	for _, p := range h.payerHalves() {
+		if ctx.Err() != nil {
+			return
+		}
+		p.Step(ctx)
+	}
+}
+
+func (h *Host) payerHalves() []*Station {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	var pays []*Station
 	for _, n := range h.ns {
 		if n.pays != nil {
 			pays = append(pays, n.pays)
 		}
 	}
-	h.mu.Unlock()
-	for _, p := range pays {
-		p.Step(ctx)
+	return pays
+}
+
+// CollectWallets is Station.CollectWallet for every channel, all within
+// wait: the last thing a stopping daemon asks of its host.
+func (h *Host) CollectWallets(wait time.Duration) {
+	end := time.Now().Add(wait)
+	for _, st := range append(h.payerHalves(), h.sv.Stations()...) {
+		st.CollectWallet(time.Until(end))
 	}
 }
 
@@ -458,10 +474,12 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 	return err
 }
 
-// CloseNeighbor closes a net-settle neighbor's link (Sovereign.Close):
-// this station names the final period of the close, the link settles the
-// net position through that period from the two halves' reconciled
-// summaries, and both halves close. It runs under the neighbor's step lock,
+// CloseNeighbor closes a net-settle neighbor's link: this station names the
+// final period of the close, puts it on file and tells the neighbor
+// (Sovereign.AskClose). It pays nothing and asks no wallet, so ctx, which
+// may be a request's, bounds only the wait for the locks: the host's own
+// steps settle the net position through that period from the two halves'
+// reconciled summaries, and then close both halves. It runs under the neighbor's step lock,
 // so a close never overlaps a host step or that neighbor's net step: a commitment in
 // flight (a period sent and not yet proven) stays on the ledger and
 // settles in later steps, and the close only fixes which period is final.
@@ -512,7 +530,7 @@ func (h *Host) CloseNeighbor(ctx context.Context, name, reason string) error {
 	if sv.Pays.Info().Closed {
 		return fmt.Errorf("%w: neighbor %s: channel %s is already closed", ErrNotYet, name, sv.Pays.Channel())
 	}
-	err = sv.Close(ctx, reason)
+	err = sv.AskClose(reason)
 	h.mu.Lock()
 	h.recoverClose(n)
 	n.err = err
@@ -549,13 +567,17 @@ func ledgerFinal(s *Station) bool {
 // Step is one period step of the whole station: every channel's step, then
 // each net-settle neighbor's sovereign step. One neighbor's error does not
 // stop the others: the errors are joined, each named by its neighbor, and
-// a link not yet paired is left out.
+// a link not yet paired is left out. A context that has ended starts
+// nothing more: the step returns its error.
 func (h *Host) Step(ctx context.Context) error {
 	h.stepMu.Lock()
 	defer h.stepMu.Unlock()
 	h.StepChannels(ctx)
 	var errs []error
 	for _, name := range h.names() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := h.StepNeighbor(ctx, name); err != nil && !errors.Is(err, ErrNotYet) {
 			errs = append(errs, fmt.Errorf("neighbor %s: %w", name, err))
 		}

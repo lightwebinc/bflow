@@ -196,6 +196,9 @@ func (s *Station) buildNetReturnLocked(ctx context.Context, q *Station) {
 	if err != nil {
 		return
 	}
+	if _, err := s.cfg.Chain.CurrentHeight(ctx); err != nil || ctx.Err() != nil {
+		return // as a net payment: the wallet is not asked now
+	}
 	ins, change, err := s.cfg.Wallet.Inputs(ctx, open+fee)
 	if err != nil {
 		s.logOnceLocked("net return wallet", "error", "%d sat of credit open for the peer waits: wallet: %v", open, err)

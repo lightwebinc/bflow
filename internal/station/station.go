@@ -2604,14 +2604,26 @@ func (s *Station) recordWalletLocked() {
 		return
 	}
 	rw.Record(s.snap.Wallet, func(rec WalletRecord, durable bool) error {
-		// Called from inside Wallet.Inputs, which runs under the station's
-		// lock.
+		// Called from inside Wallet.Inputs and Collect, which run under
+		// the station's lock.
 		s.snap.Wallet = rec
 		if durable {
 			return s.durableLocked()
 		}
 		return nil
 	})
+}
+
+// CollectWallet puts on file what this station's wallet answered to a
+// payment asked for, waiting at most wait for an answer still out: a
+// daemon that stops calls it last, so that a coin already paid is not left
+// behind a hold.
+func (s *Station) CollectWallet(wait time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rw, ok := s.cfg.Wallet.(RecordedWallet); ok {
+		rw.Collect(wait)
+	}
 }
 
 // coinLine names a wallet coin for an operator: transaction, output, key id

@@ -436,6 +436,9 @@ func (sv *Server) Stations() []*Station {
 func (sv *Server) Step(ctx context.Context) {
 	sv.Sweep(ctx)
 	for _, st := range sv.Stations() {
+		if ctx.Err() != nil {
+			return
+		}
 		st.Step(ctx)
 	}
 }
@@ -1648,6 +1651,9 @@ func (s *Station) Step(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.finishLocked()
+	if rw, ok := s.cfg.Wallet.(RecordedWallet); ok {
+		rw.Collect(0) // an answer nothing asks for any more
+	}
 	if s.role == contract.RolePayee {
 		s.stepPayeeLocked(ctx)
 	} else {

@@ -191,15 +191,33 @@ type WalletHold struct {
 type WalletRecord struct {
 	AskedSat uint64      `json:"asked_sat,omitempty"`
 	Hold     *WalletHold `json:"hold,omitempty"`
+	// Coins the wallet paid that no payment took: what asked for one went
+	// away, or asked for more, before the wallet answered. The next payment
+	// one covers takes it.
+	Coins []WalletCoin `json:"coins,omitempty"`
+}
+
+// WalletCoin is one coin a wallet paid: output Vout of Tx, at the payer's
+// own key KeyID (counterparty anyone), its change going to Change (hex).
+type WalletCoin struct {
+	KeyID  string `json:"key_id"`
+	Sat    uint64 `json:"sat"`
+	Tx     string `json:"tx"`
+	Vout   uint32 `json:"vout"`
+	Change string `json:"change"`
 }
 
 // RecordedWallet is a Wallet whose record lives in the station's state
 // file. The station gives it the record on file and keep, which puts a new
 // record in the station's state (and, with durable, saves the state before
-// it returns). keep is called from inside Inputs only.
+// it returns). keep is called from inside Inputs and Collect only. Collect
+// takes the answer to a payment asked for before that has come since,
+// waiting at most wait for it, and puts it on record; it reports whether
+// one is still out.
 type RecordedWallet interface {
 	Wallet
 	Record(rec WalletRecord, keep func(rec WalletRecord, durable bool) error)
+	Collect(wait time.Duration) (out bool)
 }
 
 // LabWallet mints one lab coin per request to a fresh key of the payer's own
