@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -57,6 +58,9 @@ var (
 	// ErrWalletAsked is a payment the wallet was asked for and has not
 	// answered yet. Ask again.
 	ErrWalletAsked = fmt.Errorf("realchain: the wallet was asked: %w", station.ErrNotAnswered)
+	// ErrWalletDown is a wallet that could not be reached: nothing was
+	// asked of it. Ask again.
+	ErrWalletDown = fmt.Errorf("realchain: the wallet cannot be reached: %w", station.ErrNotAnswered)
 	// ErrPayment is a payment that is not what was asked for.
 	ErrPayment = errors.New("realchain: the wallet's payment is not the one asked for")
 )
@@ -74,7 +78,7 @@ const KeyIDPrefix = "bflow wallet "
 // The wallet is asked for at most Budget satoshis. Every request counts
 // against the budget before the wallet is asked, and the amount is given
 // back only when the wallet's answer is one known to come before any spend
-// (Denied). Any other failure (a payment the wallet could not finish
+// (Denied), or no connection to it could be made (ErrWalletDown). Any other failure (a payment the wallet could not finish
 // sending, a wait that ended, a connection that broke, an answer that is
 // not the payment asked for, an error this package does not know) may have
 // left a payment behind: the amount stays counted and a hold stops every
@@ -208,6 +212,14 @@ func Denied(err error) bool {
 		}
 	}
 	return false
+}
+
+// unreached reports whether a wallet's error is this host's own failure to
+// connect to it (nothing listens): the request never left. A dial inside
+// the wallet comes back as text and is not one.
+func unreached(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }
 
 // Asked is how many satoshis count against the budget: what the wallet
@@ -423,6 +435,11 @@ func (w *Wallet) answer() error {
 		switch {
 		case errors.As(err, &pending):
 			return w.hold("the wallet made payment %s of %d sat to key id %q and could not finish sending it: %v", pending.Txid, sats, id, err)
+		case unreached(err):
+			w.rec.AskedSat -= sats
+			w.rec.Hold = nil
+			_ = w.put(true) // if this save fails, the file still says held
+			return fmt.Errorf("%w: %w", ErrWalletDown, err)
 		case a.ended != nil:
 			// The wallet may still pay after the wait ended.
 			return w.hold("the wait for the wallet ended (%v); if it paid, %d sat is at key id %q", a.ended, sats, id)

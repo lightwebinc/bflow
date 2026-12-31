@@ -3,7 +3,9 @@ package realchain
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -295,5 +297,36 @@ func TestWalletRecord(t *testing.T) {
 	}
 	if _, _, err := w3.Inputs(ctx, 6_000); err != nil || w3.Asked() != 60_000 {
 		t.Fatalf("within the budget: %v", err)
+	}
+}
+
+// TestWalletDown: a wallet nothing listens for was asked nothing: no amount
+// is counted, no hold is kept, and the station waits for it
+// (station.ErrNotAnswered), so a period it was to pay is not given up. A
+// connection that broke later may have carried the request, and holds.
+func TestWalletDown(t *testing.T) {
+	w, err := OpenWallet("json+http://127.0.0.1:1", keys.LabDeriver("payer"), 5_000, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := OpenWallet("http://127.0.0.1:1", keys.LabDeriver("payer"), 5_000, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []*Wallet{w, wire} {
+		for i := 0; i < 2; i++ {
+			if _, _, err := w.Inputs(t.Context(), 1_000); !errors.Is(err, ErrWalletDown) || !errors.Is(err, station.ErrNotAnswered) {
+				t.Fatal(err)
+			}
+		}
+		if w.Asked() != 0 || w.Held() != nil {
+			t.Fatalf("%d sat counted, hold %+v", w.Asked(), w.Held())
+		}
+	}
+	n := newNetwork(t, 27)
+	fw := &fakeWallet{c: n.c, err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}}
+	w = &Wallet{D: keys.LabDeriver("payer"), W: fw, Budget: 5_000}
+	if _, _, err := w.Inputs(t.Context(), 1_000); !errors.Is(err, ErrWalletHeld) || errors.Is(err, station.ErrNotAnswered) {
+		t.Fatal(err)
 	}
 }
