@@ -3,6 +3,8 @@ package station
 import (
 	"context"
 	"errors"
+	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -319,23 +321,31 @@ func (c submitErr) Submit(ctx context.Context, raw []byte) (chainhash.Hash, erro
 }
 
 // TestNetGiveUpCountsTries: a period is given up after payerGive blocks in
-// which paying it was really tried and refused by this station's own wallet
-// or chain. Blocks in which the wallet or the broadcaster had not answered,
-// or the step was stopped, do not count: the period is paid once they do.
+// which paying it was really tried: the wallet said no, or the chain
+// refused the transaction. Blocks in which the wallet could not be reached
+// or had not answered, the broadcaster gave no verdict, or the step was
+// stopped, do not count: the period is paid once they do.
 func TestNetGiveUpCountsTries(t *testing.T) {
 	t.Parallel()
 	waiting := ErrNotAnswered
-	down := errors.New("connection refused")
+	denied := errors.New("user denied the request")
+	refused := errors.New("realchain: the network refused the transaction: REJECTED")
 	for _, tc := range []struct {
 		name           string
 		wallet, submit error
 		dead           bool
 		gives          bool
 	}{
-		{"wallet denies, holds or is over its budget", down, nil, false, true},
-		{"wallet has not answered", waiting, nil, false, false},
-		{"broadcaster refuses", nil, down, false, true},
+		{"wallet denies, holds or is over its budget", denied, nil, false, true},
+		{"wallet has not answered or cannot be reached", waiting, nil, false, false},
+		{"chain refuses", nil, refused, false, true},
 		{"broadcaster has not answered", nil, waiting, false, false},
+		{"broadcaster refuses connections", nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")}, false, false},
+		{"broadcaster resets connections", nil, errors.New("publish: arcade: read: connection reset by peer"), false, false},
+		{"broadcaster does not answer a dial", nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}, false, false},
+		{"broadcaster answers 503", nil, errors.New("publish: arcade answered 503: overloaded"), false, false},
+		{"broadcaster answers 429", nil, errors.New("publish: arcade answered 429: slow down"), false, false},
+		{"broadcaster has no verdict", nil, errors.New("realchain: the network's verdict on the transaction is still out"), false, false},
 		{"stopped", nil, nil, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -351,7 +361,7 @@ func TestNetGiveUpCountsTries(t *testing.T) {
 			a.mu.Lock()
 			a.cfg.Wallet = fw
 			a.mu.Unlock()
-			fw.set(down)
+			fw.set(denied)
 			l.next(900_000, 300_000)
 			l.next(0, 0)
 			_, end, _ := summary.PeriodBounds(l.ab.c, 2)
@@ -572,4 +582,114 @@ func TestNetProofAskedAgainPastDone(t *testing.T) {
 	refuse(txid, 1)
 	l.clock.Set(l.clock.Now().Add(enforce.TermsOf(l.ab.c).CreditWindow()))
 	refuse(txid, 2)
+}
+
+// TestNetReturnWaitsForClose: B owes A credit. B closes through 3 and moves
+// to 2, final already, as A names it: the close may still move back, so the
+// credit is not returned, stated or written off yet. A names 3 and pays it with the
+// credit: what B gives back, on chain and off its price, is what it counted.
+func TestNetReturnWaitsForClose(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	if !l.stA.SideA() {
+		t.Skip("lab keys")
+	}
+	held := holdFirstTry(l)
+	l.next(900_000, 300_000)
+	for i := 0; i < 20 && tryOf(netRecOf(t, l.stA, 1).Try) < 2; i++ {
+		l.mine(1)
+	}
+	l.mine(netBury)
+	submitHeld(t, l, held())
+	l.mine(1)
+	l.mine(netBury)
+	l.step()
+	if own, _, _ := netCredits(l.stA.Pays); own != 600 {
+		t.Fatalf("A's credit at B: %d", own)
+	}
+	l.next(300_000, 300_000) // nets to zero
+	var muteA, muteB atomic.Bool
+	dropCloses(l.stA, &muteA)
+	dropCloses(l.stB, &muteB)
+	muteA.Store(true)
+	cw := enforce.TermsOf(l.ab.c).CreditWindow()
+	hear := func(p uint64) { // A's notice, which A is not closing yet to send
+		t.Helper()
+		q := l.stB.Paid
+		q.mu.Lock()
+		q.onCloseNoticeLocked(&channel.Close{Reason: "x", FinalPeriod: p})
+		q.mu.Unlock()
+		if err := l.stB.Step(l.ctx); err != nil {
+			t.Fatal(err)
+		}
+		l.quiesce()
+	}
+	_, end, _ := summary.PeriodBounds(l.ab.c, 3)
+	l.clock.Set(end.Add(-5 * time.Second))
+	if err := l.stB.Close(l.ctx, "b"); err != nil {
+		t.Fatal(err)
+	}
+	l.quiesce()
+	muteB.Store(true)
+	hear(2)
+	b := l.stB.Pays
+	b.mu.Lock()
+	at, returns, stated := b.snap.NetClose.Period, len(b.snap.NetReturns), b.snap.NetOwedSent
+	b.mu.Unlock()
+	if at != 2 || returns != 0 || stated != "" {
+		t.Fatalf("B at %d: %d returns, statement %q", at, returns, stated)
+	}
+	l.clock.Set(l.clock.Now().Add(cw + time.Second))
+	hear(3)
+	muteA.Store(false)
+	muteB.Store(false)
+	l.next(900_000, 300_000)
+	l.mine(1)
+	l.mine(netBury)
+	l.closedThrough(3)
+	l.mine(1)
+	used := l.view(l.stB, 3).Used
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var returned uint64
+	for _, r := range b.snap.NetReturns {
+		returned += r.Sat
+	}
+	if used != 599 || used+returned+b.snap.NetWrittenOffPeer != b.snap.NetCreditTotal || b.snap.NetCreditPeer != 0 {
+		t.Fatalf("used %d, returned %d, written off %d of %d; open %d", used, returned, b.snap.NetWrittenOffPeer, b.snap.NetCreditTotal, b.snap.NetCreditPeer)
+	}
+}
+
+// TestNetCloseNoticeKeepsUnackedBound: a close notice of the peer that
+// names a period far ahead does not lift the bound on periods paid and not
+// acknowledged; it is lifted once that period has ended.
+func TestNetCloseNoticeKeepsUnackedBound(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, func(c *contract.Contract) { c.ExpiresAt = "2026-09-28T00:05:00Z" })
+	if !l.stA.SideA() {
+		t.Skip("lab keys")
+	}
+	l.next(900_000, 300_000)
+	l.mine(netBury)
+	s := l.stA.Pays
+	s.mu.Lock()
+	for i := 0; i < maxNetOpen; i++ {
+		s.snap.NetDone = append([]*netRec{{Period: 1, Self: true, State: netSettled, Txid: "x"}}, s.snap.NetDone...)
+	}
+	s.mu.Unlock()
+	q := l.stA.Paid
+	q.mu.Lock()
+	q.onCloseNoticeLocked(&channel.Close{Reason: "x", FinalPeriod: lastPeriod(l.ab.c)})
+	q.mu.Unlock()
+	for l.period+1 < lastPeriod(l.ab.c) {
+		l.next(900_000, 300_000)
+	}
+	if th, _ := l.stA.NetThrough(); th != 1 {
+		t.Fatalf("through %d with %d unacknowledged", th, maxNetOpen)
+	}
+	l.next(900_000, 300_000)
+	l.mine(netBury)
+	if th, _ := l.stA.NetThrough(); th != lastPeriod(l.ab.c) {
+		t.Fatalf("the final period has ended: through %d", th)
+	}
 }

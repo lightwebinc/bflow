@@ -196,6 +196,27 @@ func (s *Station) pruneCreditsLocked(list []netCredit) []netCredit {
 	return keep
 }
 
+// upgradeCreditsLocked fills in what a state file written by v0.11.0 does
+// not say (restore). Holding station: it dropped the record of a credit
+// once its period left NetDone, but kept the token credited (NetTokens), and
+// this version takes a late proof as long as the payment is in NetSettled.
+// Paying station: it did not note credit taken from the peer's statement
+// before its acknowledgment, so any try still watched may be in it. One that
+// is not is counted from the peer's next statement, sent after each credit.
+func (s *Station) upgradeCreditsLocked() {
+	for _, t := range s.snap.NetTokens {
+		paid := s.snap.NetSettled[t.Period]
+		if paid != "" && t.Txid != paid && !creditTaken(s.snap.NetCredited, t.Txid) {
+			s.snap.NetCredited = append(s.snap.NetCredited, netCredit(t))
+		}
+	}
+	if s.snap.NetStatement != nil && s.snap.NetCreditAdopted == 0 {
+		for _, l := range s.snap.NetLate {
+			s.snap.NetCreditAdopted += l.Sat
+		}
+	}
+}
+
 // pagedContract reports whether c is a version 5 contract: summary pages
 // past summary.MaxMeterLeaves leaves, the net re-pay with credit for a late
 // mine, its return, and the final period's write-off. Versions 3 and 4 keep
@@ -1178,6 +1199,12 @@ func (s *Station) finalPeriodLocked() uint64 {
 	return n
 }
 
+// finalEndedLocked reports whether the final period has ended.
+func (s *Station) finalEndedLocked() bool {
+	_, end, err := summary.PeriodBounds(s.c, s.finalPeriodLocked())
+	return err == nil && !s.now().Before(end)
+}
+
 // record adds each period both halves have reconciled to the ledger. A
 // period whose change in the position is below the contract's
 // minimum_settlement_sat pays nothing and carries the change forward; in
@@ -1228,12 +1255,15 @@ func (sv Sovereign) record() {
 			sv.Pays.logOnceLocked("net close agree", "net_close", "period %d is this close's final period: it is recorded once the peer's close notice names it too, or two credit windows after the peer was told", next)
 		}
 		open := len(sv.Pays.snap.Net)
-		if cl == nil {
-			// A peer that acknowledges nothing is paid no further. A close
-			// ends whatever the peer acknowledges.
+		// A peer that acknowledges nothing is paid no further. A close ends
+		// whatever the peer acknowledges: this station's own, or the peer's
+		// once its final period has ended (a notice alone, naming a period
+		// far ahead, lifts nothing).
+		ending := cl != nil && (cl.Own || sv.Pays.finalEndedLocked())
+		if !ending {
 			open += sv.Pays.netUnackedLocked()
 		}
-		full := open >= maxNetOpen || (cl == nil && len(sv.Pays.snap.NetLate) >= maxNetOpen)
+		full := open >= maxNetOpen || (!ending && len(sv.Pays.snap.NetLate) >= maxNetOpen)
 		if full {
 			sv.Pays.logOnceLocked("net open", "net_full", "%d periods are not final yet, or paid and not acknowledged by the peer, or have tries still watched: no later period is recorded until one is", maxNetOpen)
 		}
@@ -1494,14 +1524,15 @@ func hash32Hex(s string) ([32]byte, error) {
 // one that jumps counts one block, and a version its chain holds (mined
 // or accepted) is never given up.
 //
-// Only steps in which the payment was really tried count: the count starts
-// again in every step that did not try it, because the step had built its
-// netBuildsPerStep, the context had ended, or the wallet or the
-// broadcaster was asked and has not answered (ErrNotAnswered). With no tip,
-// or a state file that cannot be saved, no step counts at all. What this
-// station's own services refuse does count: a wallet that denies, is over
-// its budget, holds or fails, and a chain that refuses the transaction. So
-// does a payment withheld (lab).
+// Only steps in which the payment was really tried count, and the count
+// starts again in every step that did not try it. A try is a wallet that
+// denies, holds, is over its budget or otherwise answers with no coin, or
+// a definite refusal of the transaction by the chain (chainRefuses); a
+// payment withheld (lab) counts too. Not a try: the step had built its
+// netBuildsPerStep; the context had ended; the wallet could not be reached
+// or has not answered (ErrNotAnswered); the broadcaster gave no verdict
+// (down, an error, no answer yet). With no tip, or a state file that cannot
+// be saved, no step counts at all.
 func (sv Sovereign) pay(ctx context.Context) {
 	s := sv.Pays
 	s.mu.Lock()
@@ -1547,7 +1578,7 @@ func (sv Sovereign) pay(ctx context.Context) {
 			return
 		}
 		err := s.buildNetLocked(ctx, r)
-		if errors.Is(err, ErrNotAnswered) || ctx.Err() != nil {
+		if errors.Is(err, ErrNotAnswered) || ctx.Err() != nil || s.saveErr != nil {
 			untried(r)
 		}
 		if err == nil {
@@ -1564,7 +1595,7 @@ func (sv Sovereign) pay(ctx context.Context) {
 			sent := r.State == netSent
 			if sent {
 				// followed first: one mined is never given up
-				if err := s.sentLocked(ctx, r); errors.Is(err, ErrNotAnswered) || ctx.Err() != nil {
+				if err := s.sentLocked(ctx, r); (!chainHolds(err) && !chainRefuses(err)) || ctx.Err() != nil {
 					untried(r)
 				}
 			} else if len(r.Vers) > 0 {
@@ -1649,8 +1680,8 @@ func (s *Station) repayLocked(r *netRec, tip uint32) {
 
 // earlierOutLocked puts the newest version of every try of r before the
 // current one to its chain again, and reports whether the chain holds any
-// (mined or accepted) or has not answered: a re-pay never abandons an
-// earlier try.
+// (mined or accepted) or gives no definite refusal: a re-pay never abandons
+// an earlier try.
 func (s *Station) earlierOutLocked(ctx context.Context, r *netRec) bool {
 	last := map[int]netTx{}
 	for _, v := range r.Vers {
@@ -1665,9 +1696,10 @@ func (s *Station) earlierOutLocked(ctx context.Context, r *netRec) bool {
 			continue
 		}
 		switch err := s.submitNetLocked(ctx, raw); {
-		case chainHolds(err), errors.Is(err, ErrNotAnswered):
-			held = true // or it may
+		case chainHolds(err):
+			held = true
 		default:
+			held = held || !chainRefuses(err) // it may
 			s.logOnceLocked(fmt.Sprintf("net earlier %d %d", r.Period, t), "net_try_out", "period %d: try %d (%s) is not with the chain (%v); it is sent again", r.Period, t, short(v.Txid), err)
 		}
 	}
@@ -3112,6 +3144,11 @@ func (sv Sovereign) adoptClose() {
 	last := lastPeriod(s.c)
 	cw := enforce.TermsOf(s.c).CreditWindow()
 	switch {
+	case cl != nil && len(s.snap.NetReturns) > 0:
+		// Credit returned already (v0.11.0 did before the close completed):
+		// a later period's payment may use it again.
+		s.logOnceLocked("net close returned", "net_close_refused", "the peer's close names period %d; credit was returned after period %d, which stays the final one", n.Period, cl.Period)
+		return
 	case cl != nil && cl.Moves >= maxCloseMoves:
 		s.logOnceLocked("net close moves", "net_close_refused", "the peer's close names period %d; the final period has changed %d times and stays %d", n.Period, cl.Moves, cl.Period)
 		return
@@ -3285,6 +3322,9 @@ func (sv Sovereign) closeIfPaid(ctx context.Context) {
 	if err := s.Close(ctx, reason); err != nil {
 		return
 	}
+	s.mu.Lock()
+	s.creditGrantedLocked() // open credit is returned from here on
+	s.mu.Unlock()
 	sv.Paid.closePaidHalf(reason)
 }
 

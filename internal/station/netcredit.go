@@ -21,7 +21,8 @@ import (
 // Credit still open after the final period (version 5). A further try of a
 // period that mines after another paid it is credit of its payer
 // (creditLateLocked), used by that station's next net payments. Credit
-// still open once the final period is final is returned, never kept:
+// still open once the final period is final, and a close naming it has
+// completed, is returned, never kept:
 //
 //   - the station that owes it (the holding station, NetCreditPeer) sends
 //     NET_CREDIT_OWED, a signed statement of all the credit it counted for
@@ -69,11 +70,16 @@ type netReturnTaken struct {
 }
 
 // netFinalDoneLocked reports whether the ledger's final period (the
-// contract's last, or a close's) is final, with every period before it.
+// contract's last, or a close's) is final, with every period before it, and
+// stays the final one: a close may still move to a later period, whose
+// payment uses the open credit, until this station has closed. That wait
+// ends: with every period final, only closeSettledLocked holds a close open,
+// for closeGiveWindows credit windows after its last move at most.
 func (s *Station) netFinalDoneLocked() (uint64, bool) {
 	f := s.finalPeriodLocked()
 	b := s.snap.NetBase
-	return f, f > 0 && b != nil && b.Period >= f
+	moves := s.snap.NetClose != nil && f < lastPeriod(s.c) && !s.snap.Closed
+	return f, f > 0 && b != nil && b.Period >= f && !moves
 }
 
 // netCreditStatementLocked is this station's statement of the credit it
@@ -134,7 +140,6 @@ func (sv Sovereign) creditReturn(ctx context.Context) {
 		fresh := conn != s.netOwedConn
 		if changed || (fresh && (open || len(s.snap.NetReturns) > 0)) || (open && !now.Before(s.netOwedNext)) {
 			s.netOwedConn = conn
-			msgs = append(msgs, peerMsg{channel.TypeNetCreditOwed, body})
 			if changed {
 				s.snap.NetOwedSent = hex.EncodeToString(body)
 				s.netOwedEvery = 0
@@ -144,12 +149,13 @@ func (sv Sovereign) creditReturn(ctx context.Context) {
 			s.netOwedEvery = min(max(s.netOwedEvery*2, cw/16), cw/2)
 			s.netOwedNext = now.Add(s.netOwedEvery)
 			// Announced returns go with the statement, so a lost one is
-			// said again.
+			// said again; before it, as it counts them.
 			for _, r := range s.snap.NetReturns {
 				if m, ok := netReturnedMsg(r); ok && r.Announced {
 					msgs = append(msgs, m)
 				}
 			}
+			msgs = append(msgs, peerMsg{channel.TypeNetCreditOwed, body})
 		}
 	}
 	s.finishLocked()

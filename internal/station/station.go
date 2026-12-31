@@ -1014,6 +1014,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 	s.ops = sf.Ops
 	s.snap = sf.Snap
 	if s.c.NetSettle() {
+		s.upgradeCreditsLocked()
 		var latest uint64
 		for k := range s.results {
 			latest = max(latest, k)
