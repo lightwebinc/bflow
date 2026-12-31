@@ -297,24 +297,25 @@ BGW_SEAM_BIN=$PWD/state/bgw-bin BGW_SEAM_HOME=/path/to/bgw-home \
 
 ```text
 === RUN   TestBgatewayRouterSeam
-    bgateway_test.go:427: funded: payee owed 35 sat, best 300, reconciled 3; tap reads 23 records 2 refused 0
+    bgateway_test.go:427: funded: payee owed 84 sat, best 300, reconciled 3; tap reads 65 records 3 refused 0
     bgateway_test.go:462: throttled: gate lapsed, 32 refused unfunded_throttle so far
-    bgateway_test.go:497: dropped: delinquent, owed 306 over best 300 sat; re-admitted on residual credit 0 time(s) before the credit was spent
-    bgateway_test.go:523: resumed: full rate after 2s (0 samples not funded while the headroom estimate rebuilt)
-    bgateway_test.go:549: resumed: payee reconciled 16, best seq 3 cumulative 357 sat, 1 settlements, flagged [], disputes 0; agent reconciled 16 gate funded
---- PASS: TestBgatewayRouterSeam (31.83s)
+    bgateway_test.go:486: dropped: delinquent, owed 286 of 300 sat committed
+    bgateway_test.go:511: resumed: full rate after 2s (0 samples not funded while the headroom estimate rebuilt)
+    bgateway_test.go:537: resumed: payee reconciled 13, best seq 2 cumulative 387 sat, 1 settlements, flagged [], disputes 0; agent reconciled 13 gate funded
+--- PASS: TestBgatewayRouterSeam (27.40s)
 === RUN   TestBgatewayChannelSeam
-    bgateway_test.go:427: funded: payee owed 66 sat, best 300, reconciled 4; tap reads 39 records 2 refused 0
+    bgateway_test.go:427: funded: payee owed 62 sat, best 300, reconciled 3; tap reads 50 records 2 refused 0
     bgateway_test.go:462: throttled: gate lapsed, 33 refused unfunded_throttle so far
-    bgateway_test.go:497: dropped: delinquent, owed 302 over best 300 sat; re-admitted on residual credit 0 time(s) before the credit was spent
-    bgateway_test.go:523: resumed: full rate after 2s (0 samples not funded while the headroom estimate rebuilt)
-    bgateway_test.go:534: door decisions: funded 165, slow 32, stopped 24, stale 0
-    bgateway_test.go:549: resumed: payee reconciled 16, best seq 2 cumulative 401 sat, 1 settlements, flagged [], disputes 0; agent reconciled 16 gate funded
---- PASS: TestBgatewayChannelSeam (31.83s)
+    bgateway_test.go:486: dropped: delinquent, owed 298 of 300 sat committed
+    bgateway_test.go:511: resumed: full rate after 2s (0 samples not funded while the headroom estimate rebuilt)
+    bgateway_test.go:522: door decisions: funded 163, slow 32, stopped 24, stale 0
+    bgateway_test.go:537: resumed: payee reconciled 14, best seq 2 cumulative 396 sat, 1 settlements, flagged [], disputes 0; agent reconciled 14 gate funded
+--- PASS: TestBgatewayChannelSeam (28.01s)
 ```
 
 A publisher that withholds commitments is throttled (slowed) at the
-router, then dropped (stopped). It is forwarded again once it commits. In
+router, then dropped (stopped). It is forwarded again once it commits more
+than it had, even if some of its credit was left when it was dropped. In
 the channel test, the router's door decisions move from `funded` to `slow`
 to `stopped` and back to `funded`.
 
@@ -454,16 +455,18 @@ bin/bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" -header-source http:
 
 The payer asks the wallet for the leg's coin. Once the payee has
 counter-signed the refund, it sends the funding transaction and waits for a
-block. It signs one commitment of 750 satoshis of headroom and closes after
-100 seconds. It exits `0` once it has verified the mined close by SPV. The
-run takes the 100 seconds plus the wait for two blocks.
+block. It signs one commitment of 1,000 satoshis of headroom and closes after
+100 seconds. Nothing was metered, so the close pays the payee only the 21
+satoshis its transaction needs, and the rest goes back to the payer. It exits
+`0` once it has verified the mined close by SPV. The run takes the 100
+seconds plus the wait for two blocks.
 
 After three periods the payee asks to settle the leg, which needs a second
 funded leg. The budget covers only one. So the payer logs the refusal once,
 and the channel stays on its first leg until the close:
 
 ```text
-... payee 19a354bd settle_intent        leg 1: trigger elapsed fired (owed on leg 750 sat), asking for leg 2
+... payee 19a354bd settle_intent        leg 1: trigger elapsed fired (owed on leg 1000 sat), asking for leg 2
 ... payer 19a354bd error                wallet: realchain: wallet budget reached: 7100 sat asked, 7100 of 7100 already taken
 ```
 
@@ -477,7 +480,7 @@ grep -E "wallet paid| funding | funded | close | settlement_verified " state/rea
 bflow-payer: wallet paid 7100 sat in 25c11bec... output 0, key id "bflow wallet 8c8151a216f30fde" (change of the funding goes to "bflow wallet 8c8151a216f30fde change")
 ... payer 19a354bd funding              leg 1 funding broadcast, txid de59b2f0...
 ... payer 19a354bd funded               leg 1 funded to depth, SPV verified; CHANNEL_FUNDED sent
-... payer 19a354bd close                close commitment signed: cumulative 750 over period 16 (payer_close)
+... payer 19a354bd close                close commitment signed: nothing owed on leg 1, cumulative 21 pays the 21 sat close token over period 16 (payer_close)
 ... payer 19a354bd settlement_verified  leg 1 settled by seq 4294967295, txid 023430b9...: SPV verified to depth 1
 ... payer 19a354bd close                channel closed on-chain
 ```

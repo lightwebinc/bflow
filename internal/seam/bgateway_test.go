@@ -462,24 +462,13 @@ func runBgwSeam(t *testing.T, byChannel bool) {
 	t.Logf("throttled: gate %s, %v refused unfunded_throttle so far", r.payeeStation().Info().Gate.State, after[throttle])
 
 	// 3. The lapse lasts: delinquent, the durable path's "suspend" drops
-	// (stops). The drop is stable once the publisher's prepaid credit is
-	// spent (owed above its best commitment). Before that, a delinquent gate
-	// can return to funded without a new commitment: with no traffic the
-	// payee's expected spend decays (enforce Spend keeps DefaultSpendPeriods
-	// periods), the lookahead with it, and best >= owed + lookahead holds
-	// again on the residual credit, which the publisher then spends. The
-	// test waits through that and counts it.
+	// (stops). The drop holds until the publisher commits more than it had,
+	// whether or not its prepaid credit was spent before the drop: a stopped
+	// publisher spends none.
 	m2 := m()
-	var readmitted int
-	var prev enforce.Action
-	waitFor(t, 60*time.Second, "the publisher's credit to be spent with the feed dropped", func() bool {
-		s := state()
-		if prev == enforce.ActionDropped && s == enforce.ActionFunded {
-			readmitted++
-		}
-		prev = s
+	waitFor(t, 60*time.Second, "the feed to drop the publisher", func() bool {
 		g := agent.Info().Gate
-		return s == enforce.ActionDropped && g != nil && g.State == enforce.StateDelinquent && g.Inputs.OwedSat > g.Inputs.BestSat
+		return state() == enforce.ActionDropped && g != nil && g.State == enforce.StateDelinquent
 	})
 	waitFor(t, 5*time.Second, "the router to drop", func() bool { return m()[unfunded] > m2[unfunded] })
 	decided("stopped", "stopped", m2)
@@ -494,8 +483,7 @@ func runBgwSeam(t *testing.T, byChannel bool) {
 		t.Fatalf("agent gate %+v", g)
 	}
 	g := agent.Info().Gate
-	t.Logf("dropped: delinquent, owed %d over best %d sat; re-admitted on residual credit %d time(s) before the credit was spent",
-		g.Inputs.OwedSat, g.Inputs.BestSat, readmitted)
+	t.Logf("dropped: delinquent, owed %d of %d sat committed", g.Inputs.OwedSat, g.Inputs.BestSat)
 
 	// 4. The publisher pays again: funded at once, forwarding resumes.
 	m3 := m()
