@@ -112,7 +112,7 @@ func TestLiveChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 	payerD, payeeD := liveKey(t, "payer"), liveKey(t, "payee")
-	w, err := OpenWallet(walletURL, payerD, testNeed, payerChain, cfg.Note)
+	w, err := OpenWallet(walletURL, cfg.Regtest, payerD, testNeed, payerChain, cfg.Note)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func liveRigWith(t *testing.T, name string, budget uint64, opt func(*contract.Co
 		t.Fatal(err)
 	}
 	payerD, payeeD := liveKey(t, name+"-payer"), liveKey(t, name+"-payee")
-	if w, err = OpenWallet(walletURL, payerD, budget, payerChain, cfg.Note); err != nil {
+	if w, err = OpenWallet(walletURL, cfg.Regtest, payerD, budget, payerChain, cfg.Note); err != nil {
 		t.Fatal(err)
 	}
 	keep := w.Keep

@@ -878,8 +878,7 @@ func TestStationRealChainRefusals(t *testing.T) {
 		{func(c *Config) { c.HeaderSource = "" }, "", "header_source (a real chain) is required"},
 		{func(c *Config) { c.HeaderSource, c.Regtest, c.Chain = "", false, r.chain }, "", "settle needs header_source"},
 		{func(c *Config) { c.Wallet = "json+http://192.0.2.1:3321" }, "", "loopback"},
-		{func(c *Config) { c.Wallet = "json+" + walletOn(t, "mainnet") }, "", "it is on mainnet, and regtest is set"},
-		{func(c *Config) { c.Wallet = "json+http://127.0.0.1:1" }, "", "does not say which network"},
+		{func(c *Config) { c.Wallet = "json+" + walletOn(t, "mainnet") }, "", "it says mainnet"},
 		{func(c *Config) { c.Step = "31s" }, "", "at most 30s on a real chain"},
 		{func(*Config) {}, "net 1", "hold"},
 		{func(c *Config) {

@@ -137,9 +137,9 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "bflow-payer:", err)
 			return 2
 		}
-		rw, err := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, real.Note)
+		rw, err := realchain.OpenWallet(real.WalletURL, real.Regtest, d, real.WalletBudget, rc, real.Note)
 		if err == nil {
-			err = rw.CheckNetwork(ctx, real.Regtest)
+			err = rw.CheckNetwork(ctx)
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "bflow-payer:", err)

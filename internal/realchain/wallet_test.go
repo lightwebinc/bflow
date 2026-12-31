@@ -307,11 +307,11 @@ func TestWalletRecord(t *testing.T) {
 // (station.ErrNotAnswered), so a period it was to pay is not given up. A
 // connection that broke later may have carried the request, and holds.
 func TestWalletDown(t *testing.T) {
-	w, err := OpenWallet("json+http://127.0.0.1:1", keys.LabDeriver("payer"), 5_000, nil, nil)
+	w, err := OpenWallet("json+http://127.0.0.1:1", false, keys.LabDeriver("payer"), 5_000, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire, err := OpenWallet("http://127.0.0.1:1", keys.LabDeriver("payer"), 5_000, nil, nil)
+	wire, err := OpenWallet("http://127.0.0.1:1", false, keys.LabDeriver("payer"), 5_000, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,26 +333,47 @@ func TestWalletDown(t *testing.T) {
 	}
 }
 
-// TestWalletNetwork: a wallet is taken only on the chain's own network, and
-// only when it says which that is.
+// TestWalletNetwork: no payment is asked of a wallet that has not named the
+// chain's network. At start a wrong answer is refused; a wallet that does
+// not answer is not, and is asked again before its first payment, once for
+// all channels.
 func TestWalletNetwork(t *testing.T) {
 	for _, tc := range []struct {
 		network sdkwallet.Network
 		err     error
-		regtest bool
-		ok      bool
+		want    sdkwallet.Network
+		start   bool  // CheckNetwork takes it
+		pay     error // what Inputs answers
 	}{
-		{sdkwallet.NetworkTestnet, nil, true, true},
-		{sdkwallet.NetworkMainnet, nil, true, false},
-		{sdkwallet.NetworkMainnet, nil, false, true},
-		{sdkwallet.NetworkTestnet, nil, false, false},
-		{"", nil, true, false},
-		{"", nil, false, false},
-		{sdkwallet.NetworkTestnet, errors.New("connection refused"), true, false},
+		{sdkwallet.NetworkTestnet, nil, sdkwallet.NetworkTestnet, true, nil},
+		{sdkwallet.NetworkMainnet, nil, sdkwallet.NetworkTestnet, false, ErrWalletNetwork},
+		{sdkwallet.NetworkMainnet, nil, sdkwallet.NetworkMainnet, true, nil},
+		{sdkwallet.NetworkTestnet, nil, sdkwallet.NetworkMainnet, false, ErrWalletNetwork},
+		{"", nil, sdkwallet.NetworkTestnet, true, ErrWalletDown},
+		{sdkwallet.NetworkTestnet, errors.New("locked"), sdkwallet.NetworkTestnet, true, ErrWalletDown},
 	} {
-		w := &Wallet{W: &fakeWallet{network: tc.network, err: tc.err}}
-		if err := w.CheckNetwork(t.Context(), tc.regtest); (err == nil) != tc.ok {
-			t.Errorf("%q (%v), regtest %v: %v", tc.network, tc.err, tc.regtest, err)
+		fw := &fakeWallet{c: newNetwork(t, 28).c, network: tc.network, err: tc.err}
+		w := &Wallet{D: keys.LabDeriver("payer"), W: fw, Budget: 5_000, net: &walletNetwork{want: tc.want}}
+		if err := w.CheckNetwork(t.Context()); (err == nil) != tc.start {
+			t.Errorf("%q (%v), want %s: at start %v", tc.network, tc.err, tc.want, err)
+		}
+		if _, _, err := w.Inputs(t.Context(), 1_000); !errors.Is(err, tc.pay) {
+			t.Errorf("%q (%v), want %s: a payment: %v", tc.network, tc.err, tc.want, err)
+		}
+		if tc.pay == nil {
+			continue
+		}
+		if fw.calls != 0 || w.Asked() != 0 || w.Held() != nil {
+			t.Fatalf("%q: %d payments asked, %d sat counted, hold %+v", tc.network, fw.calls, w.Asked(), w.Held())
+		}
+		// Right by now: the next payment is made, on every channel.
+		fw.mu.Lock()
+		fw.network, fw.err = tc.want, nil
+		fw.mu.Unlock()
+		for _, x := range []*Wallet{w, w.ForChannel()} {
+			if _, _, err := x.Inputs(t.Context(), 1_000); err != nil {
+				t.Fatalf("once it answers: %v", err)
+			}
 		}
 	}
 	w := &Wallet{D: keys.LabDeriver("payer"), Budget: 5, Life: t.Context()}

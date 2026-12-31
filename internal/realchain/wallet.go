@@ -58,9 +58,15 @@ var (
 	// ErrWalletAsked is a payment the wallet was asked for and has not
 	// answered yet. Ask again.
 	ErrWalletAsked = fmt.Errorf("realchain: the wallet was asked: %w", station.ErrNotAnswered)
-	// ErrWalletDown is a wallet that could not be reached: nothing was
-	// asked of it. Ask again.
+	// ErrWalletDown is a wallet that could not be reached, or did not say
+	// which network it is on: no payment was asked of it. Ask again.
 	ErrWalletDown = fmt.Errorf("realchain: the wallet cannot be reached: %w", station.ErrNotReached)
+	// ErrWalletNetwork is a wallet that says it is on another network than
+	// the chain's. Nothing is asked of it.
+	ErrWalletNetwork = errors.New("wallet: it is on the wrong network")
+	// ErrWalletNoNetwork is a wallet that has not said yet which network it
+	// is on. No payment was asked of it. Ask again.
+	ErrWalletNoNetwork = fmt.Errorf("realchain: the wallet has not said which network it is on: %w", station.ErrNotAnswered)
 	// ErrPayment is a payment that is not what was asked for.
 	ErrPayment = errors.New("realchain: the wallet's payment is not the one asked for")
 )
@@ -113,6 +119,10 @@ type Wallet struct {
 	// its own until Life or Timeout ends, and Inputs does not wait for it.
 	// Without it Inputs waits, until its caller's context or Timeout ends.
 	Life context.Context
+
+	// net is the wallet's network, asked before its first payment
+	// (OpenWallet sets it; nil asks nothing).
+	net *walletNetwork
 
 	mu      sync.Mutex
 	ask     *walletAsk // the payment out, or answered and not taken yet
@@ -268,6 +278,94 @@ func (a *walletAsk) answered(wait time.Duration) bool {
 	}
 }
 
+// walletCheck is how long a wallet has to name its network.
+const walletCheck = 15 * time.Second
+
+// walletNetwork is the check that a wallet is on the chain's network, one
+// for all channels over the wallet.
+type walletNetwork struct {
+	want sdkwallet.Network
+
+	mu  sync.Mutex
+	ok  bool          // it named want: not asked again
+	out chan struct{} // the question out, closed when it has ended; nil for none
+	err error         // how it ended
+}
+
+// ready is nil once the wallet has named the chain's network. It asks when
+// no question is out, and waits as Inputs does: with w.Life set callWait at
+// most, else until the answer. A question that ended badly is reported once
+// and then asked again: the wallet may be up, or on its network, by then.
+func (n *walletNetwork) ready(ctx context.Context, w *Wallet) error {
+	if n == nil {
+		return nil
+	}
+	n.mu.Lock()
+	if n.ok {
+		n.mu.Unlock()
+		return nil
+	}
+	life, wait := ctx, walletCheck
+	if w.Life != nil {
+		life, wait = w.Life, callWait
+	}
+	if n.out == nil {
+		n.out = make(chan struct{})
+		go n.ask(life, w.W, n.out)
+	}
+	out := n.out
+	n.mu.Unlock()
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-out:
+	case <-t.C:
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	select {
+	case <-out:
+		if n.out == out {
+			n.out = nil
+		}
+		return n.err
+	default:
+		return ErrWalletNoNetwork
+	}
+}
+
+func (n *walletNetwork) ask(ctx context.Context, w sdkwallet.Interface, out chan struct{}) {
+	ctx, cancel := context.WithTimeout(ctx, walletCheck)
+	defer cancel()
+	r, err := w.GetNetwork(ctx, nil, Originator)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	defer close(out)
+	switch {
+	case err != nil:
+		n.err = fmt.Errorf("%w: %w: %w", ErrWalletDown, ErrWalletNoNetwork, err)
+	case r == nil || r.Network == "":
+		n.err = fmt.Errorf("%w: %w", ErrWalletDown, ErrWalletNoNetwork)
+	case r.Network != n.want:
+		n.err = fmt.Errorf("%w: it says %s, and this chain is paid from a %s wallet only", ErrWalletNetwork, r.Network, n.want)
+	default:
+		n.ok, n.err = true, nil
+	}
+}
+
+// CheckNetwork asks the wallet for its network, at start, and refuses one
+// that is on another than the chain's. One that does not answer is noted
+// and asked again before the first payment (Inputs): no payment is asked of
+// a wallet that has not named the right network.
+func (w *Wallet) CheckNetwork(ctx context.Context) error {
+	err := w.net.ready(ctx, &Wallet{W: w.W}) // no Life: wait for the answer
+	if err == nil || errors.Is(err, ErrWalletNetwork) {
+		return err
+	}
+	w.note("%v; it is asked again before the first payment (start it, and unlock it if it is locked)", err)
+	return nil
+}
+
 // Inputs has the wallet pay sats to a fresh key of the payer and returns
 // that output, with a change script under the same derivation. A coin the
 // wallet paid before that no payment took, and that covers sats, is used
@@ -308,6 +406,10 @@ func (w *Wallet) Inputs(ctx context.Context, sats uint64) ([]settle.WalletInput,
 		return nil, nil, fmt.Errorf("%w: %d sat asked, %d of %d already taken", ErrBudget, sats, w.rec.AskedSat, w.Budget)
 	case !w.failed.IsZero() && w.now().Sub(w.failed) < w.wait():
 		return nil, nil, ErrWalletWait
+	}
+	// Before anything is counted or held: this asks for no payment.
+	if err := w.net.ready(ctx, w); err != nil {
+		return nil, nil, err
 	}
 	var r [8]byte
 	if _, err := rand.Read(r[:]); err != nil {

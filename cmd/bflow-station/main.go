@@ -234,11 +234,11 @@ func chainOf(ctx context.Context, cfg *Config, real *realchain.Flags, d keys.Der
 	if real.WalletURL == "" {
 		return paced, nil, nil
 	}
-	w, err := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, say)
+	w, err := realchain.OpenWallet(real.WalletURL, real.Regtest, d, real.WalletBudget, rc, say)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := w.CheckNetwork(ctx, real.Regtest); err != nil {
+	if err := w.CheckNetwork(ctx); err != nil {
 		return nil, nil, err
 	}
 	w.Life = ctx

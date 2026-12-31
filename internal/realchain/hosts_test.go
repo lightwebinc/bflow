@@ -312,11 +312,11 @@ func TestLiveNetHosts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		w, err := OpenWallet(walletURL, d, liveNetBudget, ch, cfg.Note)
+		w, err := OpenWallet(walletURL, cfg.Regtest, d, liveNetBudget, ch, cfg.Note)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := w.CheckNetwork(ctx, cfg.Regtest); err != nil {
+		if err := w.CheckNetwork(ctx); err != nil {
 			t.Fatal(err)
 		}
 		w.Life = ctx

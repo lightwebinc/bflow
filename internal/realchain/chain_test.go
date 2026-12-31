@@ -487,24 +487,24 @@ func TestOpen(t *testing.T) {
 	if err != nil || hc.Network != headers.Mainnet {
 		t.Fatalf("chaintracks implies %q, %v", hc.Network, err)
 	}
-	if _, err := OpenWallet("", keys.LabDeriver("payer"), 1, nil, nil); !errors.Is(err, ErrConfig) {
+	if _, err := OpenWallet("", false, keys.LabDeriver("payer"), 1, nil, nil); !errors.Is(err, ErrConfig) {
 		t.Fatalf("no wallet url: %v", err)
 	}
-	if _, err := OpenWallet("json+http://127.0.0.1:3321", keys.LabDeriver("payer"), 0, nil, nil); !errors.Is(err, ErrConfig) {
+	if _, err := OpenWallet("json+http://127.0.0.1:3321", false, keys.LabDeriver("payer"), 0, nil, nil); !errors.Is(err, ErrConfig) {
 		t.Fatalf("no budget: %v", err)
 	}
 	for _, far := range []string{
 		"json+http://192.0.2.13:3321", "http://192.0.2.13:3321", "auth+https://wallet.example:3321", "auth+https://127.0.0.1:3321",
 		"json+http://localhost:3321", "127.0.0.1:3321",
 	} {
-		if _, err := OpenWallet(far, keys.LabDeriver("payer"), 1, c, nil); err == nil || !strings.Contains(err.Error(), "this host only") {
+		if _, err := OpenWallet(far, false, keys.LabDeriver("payer"), 1, c, nil); err == nil || !strings.Contains(err.Error(), "this host only") {
 			t.Fatalf("wallet %s: %v", far, err)
 		}
 	}
-	if _, err := OpenWallet("http://[::1]:3321", keys.LabDeriver("payer"), 1, c, nil); err != nil {
+	if _, err := OpenWallet("http://[::1]:3321", false, keys.LabDeriver("payer"), 1, c, nil); err != nil {
 		t.Fatalf("wallet wire on loopback: %v", err)
 	}
-	if w, err := OpenWallet("json+http://127.0.0.1:3321", keys.LabDeriver("payer"), 5, c, nil); err != nil || w.Budget != 5 || w.Keep == nil {
+	if w, err := OpenWallet("json+http://127.0.0.1:3321", false, keys.LabDeriver("payer"), 5, c, nil); err != nil || w.Budget != 5 || w.Keep == nil {
 		t.Fatalf("wallet: %v", err)
 	}
 }
