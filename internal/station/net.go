@@ -1581,7 +1581,7 @@ func hash32Hex(s string) ([32]byte, error) {
 // netBuildsPerStep; the context had ended; the wallet could not be reached
 // or has not answered (ErrNotAnswered); the broadcaster gave no verdict
 // (down, an error, no answer yet; one asked again after a refusal,
-// ErrAskedAgain, changes nothing). With no tip, or a state file that cannot
+// ErrAskedAgain, does not start the count again). With no tip, or a state file that cannot
 // be saved, no step counts at all.
 func (sv Sovereign) pay(ctx context.Context) {
 	s := sv.Pays
