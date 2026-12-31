@@ -678,11 +678,14 @@ func (s *Station) onNetCreditLocked(m *channel.NetAck) {
 		return
 	}
 	credit := min(m.CreditSat, sat)
-	s.snap.NetCreditOwn += credit
+	// The peer's statement may have brought this credit before its ack.
+	stated := min(credit, s.snap.NetCreditAdopted)
+	s.snap.NetCreditAdopted -= stated
+	s.snap.NetCreditOwn += credit - stated
 	s.creditGrantedLocked()
 	s.snap.NetCreditTaken = append(s.pruneCreditsLocked(s.snap.NetCreditTaken), netCredit{Period: m.Period, Txid: txid, Sat: credit, Try: try})
-	s.logLocked("net_credit", "period %d: the peer credits %s (try %d), a further mined try, with %d sat; credit at the peer now %d sat",
-		m.Period, short(txid), try, credit, s.snap.NetCreditOwn)
+	s.logLocked("net_credit", "period %d: the peer credits %s (try %d), a further mined try, with %d sat (%d of it counted by the peer's statement already); credit at the peer now %d sat",
+		m.Period, short(txid), try, credit, stated, s.snap.NetCreditOwn)
 }
 
 // onNetLateAckLocked takes a plain NET_ACK naming a late try this station

@@ -585,3 +585,30 @@ func TestNetFinalKeepsPaidTry(t *testing.T) {
 		t.Fatalf("final record %+v", r)
 	}
 }
+
+// TestNetCreditStatementBeforeAck: a credit the peer's statement brought is
+// not counted again when its delayed NET_ACK comes; one the statement did
+// not hold still is.
+func TestNetCreditStatementBeforeAck(t *testing.T) {
+	t.Parallel()
+	p := newNetLink(t, nil).stA.Pays
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	one, two := chainhash.Hash{1}, chainhash.Hash{2}
+	p.snap.NetLate = []*netLate{{Period: 1, Try: 2, Mined: one.String(), Sat: 600}, {Period: 2, Try: 2, Mined: two.String(), Sat: 700}}
+	body, err := (&channel.NetCreditOwed{FinalPeriod: 9, CreditSat: 600}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.onNetCreditOwedLocked(body, []byte("{}"))
+	for i := 0; i < 2; i++ {
+		p.onNetCreditLocked(&channel.NetAck{Period: 1, Txid: one, CreditSat: 600})
+		if p.snap.NetCreditOwn != 600 {
+			t.Fatalf("%d sat open after the ack, want the 600 the statement brought", p.snap.NetCreditOwn)
+		}
+	}
+	p.onNetCreditLocked(&channel.NetAck{Period: 2, Txid: two, CreditSat: 700})
+	if p.snap.NetCreditOwn != 1_300 {
+		t.Fatalf("%d sat open, want 1300", p.snap.NetCreditOwn)
+	}
+}

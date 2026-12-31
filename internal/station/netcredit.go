@@ -280,6 +280,7 @@ func (s *Station) onNetCreditOwedLocked(body, raw []byte) {
 	stated, counted := m.CreditSat-m.UsedSat, s.snap.NetCreditOwn+s.snap.NetCreditReturned+s.snap.NetWrittenOffOwn
 	if stated > counted {
 		s.snap.NetCreditOwn += stated - counted
+		s.snap.NetCreditAdopted += stated - counted
 		s.creditGrantedLocked()
 		s.logLocked("net_credit_adopted", "the peer states %d sat of credit for this station not yet used (credit %d, used %d); this station counted %d: the statement is taken, %d sat open", stated, m.CreditSat, m.UsedSat, counted, s.snap.NetCreditOwn)
 	}

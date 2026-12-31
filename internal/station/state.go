@@ -853,7 +853,10 @@ type snapshot struct {
 	// NET_CREDIT_OWED envelope, evidence of what it owes this station.
 	// NetReturnsTaken: the peer's returns verified on chain, and
 	// NetCreditReturned what they returned.
-	NetStatement      json.RawMessage  `json:"net_statement,omitempty"`
+	NetStatement json.RawMessage `json:"net_statement,omitempty"`
+	// NetCreditAdopted (paying station): credit taken from the peer's
+	// statement whose NET_ACK has not come yet.
+	NetCreditAdopted  uint64           `json:"net_credit_adopted,omitempty"`
 	NetReturnsTaken   []netReturnTaken `json:"net_returns_taken,omitempty"`
 	NetCreditReturned uint64           `json:"net_credit_returned,omitempty"`
 	// NetReturnsWait: NET_CREDIT_RETURNED bodies (hex) checked again each

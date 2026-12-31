@@ -145,6 +145,7 @@ import (
 // faults around it.
 var modelRegressions = map[string]uint64{
 	"close notice lost after the peer closed":      89,
+	"credit acked after the peer's statement":      344,
 	"paid while the state file could not be saved": 172,
 	"closes answered forever":                      407,
 	"payer gave up at a stalled tip":               21,
