@@ -134,6 +134,7 @@ func (p *hostPair) connect() {
 func (p *hostPair) restart(i int) {
 	p.t.Helper()
 	p.disconnect()
+	p.s[i].h.CollectWallets(DefaultWalletTimeout) // as if the user had answered before the stop
 	p.s[i].h.Close()
 	p.open(i)
 	p.connect()
@@ -278,8 +279,8 @@ func fakeHosts(t *testing.T, ctx context.Context, seed uint64) (*hostPair, [2]*n
 		nets[i] = &network{c: n.c, sent: map[string]int{}, forced: map[string]string{}, spentBy: map[string]string{}}
 		lags[i], fws[i] = &lagging{t: n.c.Tracker()}, &fakeWallet{c: n.c}
 		d, ch, fw := keys.LabDeriver("hosts "+name), chainOver(nets[i], lags[i]), fws[i]
-		sides[i] = &hostSide{name: name, d: d, chain: ch, wallet: func() *Wallet {
-			return &Wallet{D: d, W: fw, Budget: 1_000_000, Keep: ch.Remember, Now: clock.Now}
+		sides[i] = &hostSide{name: name, d: d, chain: Pace(ctx, ch), wallet: func() *Wallet {
+			return &Wallet{D: d, W: fw, Budget: 1_000_000, Keep: ch.Remember, Now: clock.Now, Life: ctx}
 		}}
 	}
 	return newHostPair(t, ctx, clock, sides[0], sides[1]), nets, lags, fws
@@ -314,8 +315,9 @@ func TestLiveNetHosts(t *testing.T) {
 		if _, err := OpenWallet(walletURL, d, liveNetBudget, ch, cfg.Note); err != nil {
 			t.Fatal(err)
 		}
-		sides[i] = &hostSide{name: name, d: d, chain: ch, wallet: func() *Wallet {
+		sides[i] = &hostSide{name: name, d: d, chain: Pace(ctx, ch), wallet: func() *Wallet {
 			w, _ := OpenWallet(walletURL, d, liveNetBudget, ch, cfg.Note) // checked above
+			w.Life = ctx
 			return w
 		}}
 	}
