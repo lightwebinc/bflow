@@ -656,12 +656,37 @@ skipped. An unreadable token makes the settlement wait while the refund
 window leaves a block to spare. At the last block the payee settles with
 what it can read and records the rest as owed (`owed_sat`). It broadcasts
 the refund right after the settlement and sends `LEG_SETTLED` once the
-chain has both. If the chain refuses the refund for good (input spent,
-conflict, policy), the payee rebuilds it without the named tokens, at most
-4 times, keeping the skip set on file. After that, or with no token left,
-the credit is owed. Either way the payee adjusts the leg's net (journaled)
-before `LEG_SETTLED`. At the close, the refund waits at most 60 steps for
-every token to be readable.
+chain has both. At the close, the refund waits at most 60 steps for every
+token to be readable.
+
+**A credit is paid once.** A broadcaster can answer an error for a
+transaction it took. So no answer, no text and no count of failed reads
+lets the payee pay the same credit from other coins. This holds for credit
+refunds and owed returns. The payee keeps the transaction on file and sends
+it again at every step. It builds another one for the same credit only when:
+
+- the chain view shows an input of the earlier one spent by a different
+  transaction, mined to `confirmation_depth` (the earlier one is dead); or
+- the new one spends an input of the earlier one, so the chain takes only
+  one of the two.
+
+When the view shows an input spent by the transaction itself, the network
+has it, whatever the broadcaster said. With no spend view, none is ever
+found dead.
+
+- **Dead refund.** The payee rebuilds it without the tokens found spent, at
+  most 4 times, keeping the skip set on file. After that, or with no token
+  left, the credit is owed.
+- **Refund never taken.** After 144 blocks the payee gives it up
+  (`open_refund`): it sends `LEG_SETTLED` without the refund and the whole
+  credit is owed, so a close ends. The owed return then spends a token of
+  the refund it replaces. If the refund is mined after all, it pays the
+  credit and nothing more is owed. The payee signs no next leg while the
+  refund may be mined, or once it was: the payer was not told of it.
+  A refund is not given up when the next leg was already signed.
+
+Either way the payee adjusts the leg's net (journaled) before
+`LEG_SETTLED`.
 
 **Owed credit is returned later.** No credit is kept for good. Credit not
 returned with its settlement is recorded as owed (`owed_sat`). If a later
@@ -679,9 +704,9 @@ closed channel:
 | Fee bump | Unmined after 6 blocks: once, a child spends the change to `"<channel_id> credit-owed-bump <leg> <n>"`, raising the pair to 1000 sat/kB with at most the change above 20 sat. |
 | Announcing | Mined to depth: the payee lowers the leg's net (journaled) and the owed amount, and sends `CREDIT_RETURNED` on each connection. |
 | Next leg | Until announced, the payee holds back the next leg's `CHANNEL_OPEN` (its base would move): at most 144 blocks, and never past the open's refund window plus one block. |
-| Lapsed | Unmined 144 blocks after it was sent, or after it was built when the chain never took it: the open is no longer held and the operator may write the credit off. The return is still sent. |
+| Lapsed | Unmined 144 blocks after it was sent, or after it was built when the chain never took it: the open is no longer held and the operator may write the credit off. The return is still sent. One that is mined, or whose state cannot be read, does not lapse. |
 | Late | Mined after the payee signed the next leg on the old base (`late: true`). No net moves. Both add it to the late total (`late_sat`): later settlements except rolls pay floor plus that total, and the payee signs no re-anchor while it is not 0. A payer that closes below the floor plus the late total, before it has verified the return, is refused (`close_not_final`) and closes again once it has. A covered write-off is reversed. |
-| Refused | Dropped and rebuilt, same n, without inputs shown spent (all, with no spend view); a wallet coin among them is given up. While the chain view has not answered which are spent, the return stays on file. When the view fails to say 60 steps in a row, all are left out. |
+| Refused | Kept on file and sent again. Only a dead one (see above) is dropped and rebuilt, without the inputs found spent; a wallet coin among them is given up. One the chain never took is not sent again once a later leg carries the credit. |
 | Limits | One build per step; at most 4 wallet coins per credit. With no inputs and no wallet, the credit stays owed and is an audit finding. |
 | Dust | Owed credit under 20 sat is recorded (`dust_sat`), not returned. |
 | Write-off | Operator only (`bflow-claim -write-off-owed <leg> -why ...`). Recorded as `unreturned_sat`, still an audit finding. Refused while a return of the leg is in flight and not lapsed. |
@@ -1062,10 +1087,12 @@ really tried to pay count:
 | In this step | The period's count |
 | --- | --- |
 | The wallet answered and gave no coin: denied, on hold, over its budget, on another network, any other error of its own | goes on |
-| The network definitely refused the transaction: invalid, or an input is spent. So does a broadcaster that answers 400, 409, 413, 422 or 460 to 475, unless it says it holds the transaction | goes on |
+| The network definitely refused the transaction: invalid, or an input is spent. So does a broadcaster that answers 400, 413, 422 or 460 to 475, unless it says it holds the transaction | goes on |
 | The step had no turn for it (at most 8 payments are built a step), or was stopped | starts again |
 | The wallet could not be reached, or has not answered yet | starts again |
-| The broadcaster gave no verdict: down, a broken connection, a timeout, any other HTTP error (401, 403, 404, 408, 425, 429, every 5xx), no answer yet | starts again |
+| The broadcaster gave no verdict: down, a broken connection, a timeout, any other HTTP error (401, 403, 404, 408, 409, 425, 429, every 5xx) | starts again |
+| A payment refused before was sent again, and the broadcaster has not answered yet | stands still |
+| The broadcaster has not answered yet, with no refusal before | starts again |
 | No header tip could be read, or the state file could not be saved | stands still |
 
 So a broadcaster that never comes back gives nothing up. A close stays open,

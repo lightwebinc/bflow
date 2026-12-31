@@ -196,6 +196,11 @@ channel's tokens and its credit change, then from the wallet.
   `bflow-claim -write-off-owed` stops it.
 - A return not mined within 6 blocks is bumped once by a child transaction
   from its change.
+- A refund or return that the broadcaster refuses is kept and sent again: a
+  broadcaster can refuse a transaction it took. It is replaced only once the
+  chain view shows it can never be mined. A refund not taken in 144 blocks
+  is given up, so a close ends with the credit owed
+  ([protocol.md](protocol.md#prepaid-credit)).
 - The payer's next leg waits for the return for at most 144 blocks
   (`credit_return_lapsed`). It never waits so long that the open's refund
   lock time could no longer be taken (`open_undeferred`).
