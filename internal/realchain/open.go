@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -60,8 +61,23 @@ func loopbackURL(raw string) bool {
 // loopback IP literal. Every other kind serves header fields, each hashed
 // and held to its work, and may be anywhere. A source of a network with no
 // work floor (anything but mainnet) is refused unless regtest says that is
-// meant.
+// meant. With regtest, a source whose tip carries mainnet's work is refused
+// too: that is no test chain, and its proofs would be held to nothing. A
+// native source cannot show it (RegtestWarning).
 func OpenHeaders(ctx context.Context, spec string, regtest bool) (*Headers, error) {
+	return openHeaders(ctx, spec, regtest, headers.MainnetMinDifficulty)
+}
+
+// RegtestWarning is the line for an operator who runs regtest on a native
+// header source, or "": nothing the source serves shows which chain it is.
+func (h *Headers) RegtestWarning(regtest bool) string {
+	if !regtest || h.Kind != headers.Native {
+		return ""
+	}
+	return "WARNING: regtest is set and this host's header source serves no header fields, so it cannot be checked that the chain is a test chain. On a chain with real money, stop and remove regtest: it allows a key anyone can derive"
+}
+
+func openHeaders(ctx context.Context, spec string, regtest bool, realWork float64) (*Headers, error) {
 	if spec == "" {
 		return nil, fmt.Errorf("%w: no header source", ErrConfig)
 	}
@@ -93,11 +109,23 @@ func OpenHeaders(ctx context.Context, spec string, regtest bool) (*Headers, erro
 		// Its tip header must carry the work its network asks for, so that
 		// a test chain's source named without regtest, or a source of
 		// another chain, fails here and not at the first proof.
-		if _, err := hc.HeaderAt(ctx, tip); err != nil {
+		hd, err := hc.HeaderAt(ctx, tip)
+		if err != nil {
 			return nil, fmt.Errorf("header source %s: tip header %d: %w", spec, tip, err)
+		}
+		// Not a public test network: its headers may carry any work, and
+		// it is taken with regtest only.
+		if regtest && hc.Kind != headers.WhatsOnChain && difficulty(hd.Bits) >= realWork {
+			return nil, fmt.Errorf("header source %s: regtest is set and tip header %d carries mainnet's work: this is no test chain; remove regtest", spec, tip)
 		}
 	}
 	return &Headers{Client: hc}, nil
+}
+
+// difficulty is how many times harder than the easiest mainnet target (bits
+// 0x1d00ffff) the target in bits is.
+func difficulty(bits uint32) float64 {
+	return 0xffff / float64(bits&0x7fffff) * math.Pow(256, 0x1d-float64(bits>>24))
 }
 
 // Open builds a Chain from cfg. The settlement leg must be one that answers
@@ -107,6 +135,9 @@ func Open(ctx context.Context, cfg Config) (*Chain, error) {
 	hs, err := OpenHeaders(ctx, cfg.HeaderSource, cfg.Regtest)
 	if err != nil {
 		return nil, err
+	}
+	if w := hs.RegtestWarning(cfg.Regtest); w != "" && cfg.Note != nil {
+		cfg.Note("%s", w)
 	}
 	if cfg.View == "" {
 		return nil, fmt.Errorf("%w: no chain view", ErrConfig)
@@ -144,6 +175,9 @@ func OpenReader(ctx context.Context, cfg Config) (*Chain, error) {
 	hs, err := OpenHeaders(ctx, cfg.HeaderSource, cfg.Regtest)
 	if err != nil {
 		return nil, err
+	}
+	if w := hs.RegtestWarning(cfg.Regtest); w != "" && cfg.Note != nil {
+		cfg.Note("%s", w)
 	}
 	if cfg.View == "" {
 		return nil, fmt.Errorf("%w: no chain view", ErrConfig)
@@ -261,6 +295,9 @@ func (f *Flags) check(set map[string]bool, submits, pays bool, labKey string, sa
 	}
 	if submits && (f.Settle == "" || f.View == "") {
 		return fmt.Errorf("%s needs %s and %s", say("header-source"), say("settle"), say("chain-view"))
+	}
+	if set["wallet-budget"] && f.WalletURL == "" {
+		return fmt.Errorf("%s needs %s: without a wallet nothing is paid and the budget means nothing", say("wallet-budget"), say("wallet"))
 	}
 	if pays && (f.WalletURL == "" || f.WalletBudget == 0) {
 		return fmt.Errorf("%s needs %s and %s", say("header-source"), say("wallet"), say("wallet-budget"))

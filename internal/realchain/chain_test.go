@@ -412,6 +412,19 @@ func TestOpenHeadersChecksWork(t *testing.T) {
 	if ok, _ := hc.IsValidRootForHeight(ctx, &chainhash.Hash{1}, 5); ok {
 		t.Fatal("another root was taken")
 	}
+	// A tip header with real work under regtest is refused; what counts as
+	// real is lowered here to the easiest target of the test's header.
+	if _, err := openHeaders(ctx, spec, true, difficulty(testBits)); err == nil || !strings.Contains(err.Error(), "remove regtest") {
+		t.Fatalf("regtest on a chain with real work: %v", err)
+	}
+	if real, easy := difficulty(0x18100000), difficulty(0x1d00ffff); real < headers.MainnetMinDifficulty || easy != 1 {
+		t.Fatalf("difficulty: %g and %g", real, easy)
+	}
+	// A native source cannot show it: a warning, and only with regtest.
+	native, err := OpenHeaders(ctx, nativeHeaders(t, 900), true)
+	if err != nil || native.RegtestWarning(true) == "" || native.RegtestWarning(false) != "" || hc.RegtestWarning(true) != "" {
+		t.Fatalf("a native source under regtest: %v", err)
+	}
 	forged := serve(strings.Replace(testHeader, `"nonce":4`, `"nonce":5`, 1))
 	if _, err := OpenHeaders(ctx, forged, true); err == nil {
 		t.Fatal("a header that does not hash to its hash was taken")
@@ -502,7 +515,7 @@ func TestFlagsCheck(t *testing.T) {
 		fs.String("chain", "127.0.0.1:18332", "")
 		fs.Bool("lab-mine", true, "")
 		var f Flags
-		f.Register(fs, submits, pays)
+		f.Register(fs, submits, true) // a payee may name a wallet too
 		if err := fs.Parse(args); err != nil {
 			t.Fatal(err)
 		}
@@ -533,6 +546,8 @@ func TestFlagsCheck(t *testing.T) {
 		{"no broadcaster", true, false, "", []string{"-header-source", "http://127.0.0.1:8090", "-chain-view", "asset:http://192.0.2.11"}, false, true},
 		{"no chain view", true, false, "", real[:4], false, true},
 		{"payer without a wallet", true, true, "", real, false, true},
+		{"budget without a wallet", true, true, "", append(append([]string{}, real...), wallet[2:]...), false, true},
+		{"payee's budget without a wallet", true, false, "", append(append([]string{}, real...), wallet[2:]...), false, true},
 		{"payer without a budget", true, true, "", append(append([]string{}, real...), wallet[:2]...), false, true},
 	} {
 		f, fs := parse(tc.submits, tc.pays, tc.args...)
