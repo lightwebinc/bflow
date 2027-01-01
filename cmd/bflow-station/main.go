@@ -1,7 +1,8 @@
 // Command bflow-station runs a station with many channels (station.Host):
 // one payee lane for every channel its neighbors pay it on, its own payer
-// half for each net-settle neighbor, and the net settlement step of every
-// net-settle link each period.
+// half for each neighbor it pays, and the net settlement step of every
+// net-settle link each period. A neighbor whose discipline is set to prepay
+// is paid, and pays, on a prepay channel each way.
 //
 // The host config file (JSON) names the station's key, the chain, the lane
 // address, the state directory and the neighbors; a net-settle
@@ -13,13 +14,14 @@
 // The chain is a local test chain (chain), or a real one (header_source):
 // then the station submits through a broadcaster with an answer (settle),
 // reads transactions and proofs from a chain view (chain_view), checks
-// every proof against the header source, and pays each net-settle neighbor
+// every proof against the header source, and pays each neighbor
 // from a BRC-100 wallet on this host (wallet, wallet_budget). The settings
 // are the flags of bflow-payer and bflow-payee under the same names.
 package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -78,9 +80,9 @@ type Config struct {
 	TermsDir string `json:"terms_dir"`
 	LabMine  bool   `json:"lab_mine"`
 	// HTTP serves GET /v1/funded (the channels the neighbors pay this
-	// station on), GET /v1/tee and POST /v1/close (the operator closes a
-	// net-settle neighbor's link: bflow-station close), on a loopback IP
-	// literal; empty serves none of them.
+	// station on), GET /v1/tee, GET /metrics and POST /v1/close (the
+	// operator closes a neighbor's link: bflow-station close), on a loopback
+	// IP literal; empty serves none of them.
 	HTTP string `json:"http"`
 	// Throttle is the feed's bucket for a throttled payer (LABELED
 	// EXAMPLE values; zero passes nothing while throttled).
@@ -109,23 +111,43 @@ type Config struct {
 
 // Neighbor is one neighbor in the host config file.
 type Neighbor struct {
-	Name        string `json:"name"`
-	Key         string `json:"key"`
-	Relation    string `json:"relation"`
-	Standing    bool   `json:"standing"`
+	Name     string `json:"name"`
+	Key      string `json:"key"`
+	Relation string `json:"relation"`
+	Standing bool   `json:"standing"`
+	// Discipline is how the link settles: "prepay" (each station pays the
+	// other ahead on a channel of its own) or "net-settle". Empty keeps the
+	// relation's own: a customer without standing prepays and is not paid,
+	// every other neighbor net-settles. Both stations set the same.
+	Discipline  string `json:"discipline"`
 	ScheduleRef string `json:"schedule_ref"`
 	Pays        *Pays  `json:"pays"`
 	// Meter is the meter of every channel with this neighbor, in
 	// station.MeterSpec's forms (bgw-tap:<url> or flow5-tap:<url> for a
 	// bgateway tap); a tap's reader keeps only the contract's subjects.
 	Meter string `json:"meter"`
+	// MaxBytesPerSecond is the most of the neighbor's traffic this station
+	// carries in each billed direction (a port's speed, a shaper's rate).
+	// It is enforced nowhere here: it gives a net-settle neighbor's worst
+	// unpaid debt in satoshis (the start-up line and /metrics).
+	MaxBytesPerSecond uint64 `json:"max_bytes_per_second"`
 }
 
-// Pays is this station's payer half to a net-settle neighbor.
+// prepays reports whether the link is set to prepay both ways.
+func (n Neighbor) prepays() bool { return n.Discipline == contract.DisciplinePrepay }
+
+// Pays is this station's payer half to a neighbor it pays.
 type Pays struct {
 	Contract string `json:"contract"` // proposed when State does not exist yet
 	State    string `json:"state"`
 	Addr     string `json:"addr"` // the neighbor's payment lane
+	// Deposit, RefundBlocks and WalletBudget are for a neighbor whose
+	// discipline is set to prepay: the satoshis of each leg and the blocks
+	// until its refund, as bflow-payer's flags (0: the defaults there), and
+	// the most this channel may take from the wallet (0: wallet_budget).
+	Deposit      uint64 `json:"deposit"`
+	RefundBlocks uint32 `json:"refund_blocks"`
+	WalletBudget uint64 `json:"wallet_budget"`
 }
 
 // holds reports whether the neighbor's payer half has the wallet hold at
@@ -212,8 +234,9 @@ func (x *half) close() {
 // channel (nil for none): on a real chain each keeps its own record of
 // what it was asked, in that channel's state file. Neither a real chain nor
 // a wallet makes a step wait (realchain.Paced, Wallet.Life): their calls
-// are the daemon's own and end with ctx.
-func chainOf(ctx context.Context, cfg *Config, real *realchain.Flags, d keys.Deriver, say func(string, ...any)) (chain station.Chain, wallet func() station.Wallet, err error) {
+// are the daemon's own and end with ctx. wallet takes the channel's budget
+// (0: wallet_budget).
+func chainOf(ctx context.Context, cfg *Config, real *realchain.Flags, d keys.Deriver, say func(string, ...any)) (chain station.Chain, wallet func(budget uint64) station.Wallet, err error) {
 	if !real.Real() {
 		client, err := labchain.NewClient(cfg.Chain)
 		if err != nil {
@@ -223,7 +246,7 @@ func chainOf(ctx context.Context, cfg *Config, real *realchain.Flags, d keys.Der
 		if err != nil {
 			return nil, nil, err
 		}
-		return client, func() station.Wallet { return &station.LabWallet{D: d, F: faucet} }, nil
+		return client, func(uint64) station.Wallet { return &station.LabWallet{D: d, F: faucet} }, nil
 	}
 	real.Note = say
 	rc, err := realchain.Open(ctx, real.Config)
@@ -242,7 +265,12 @@ func chainOf(ctx context.Context, cfg *Config, real *realchain.Flags, d keys.Der
 		return nil, nil, err
 	}
 	w.Life = ctx
-	return paced, func() station.Wallet { return w.ForChannel() }, nil
+	return paced, func(budget uint64) station.Wallet {
+		if budget == 0 {
+			return w.ForChannel()
+		}
+		return w.WithBudget(budget)
+	}, nil
 }
 
 func run(ctx context.Context, path, clearHold string, log io.Writer) int {
@@ -339,7 +367,9 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 		Policy: pol, Log: logEv}
 	hc := station.HostConfig{StateDir: payeeDir, Payee: base}
 	if real.Real() {
-		hc.Payee.NewWallet = wallet // owed credit returns, as bflow-payee
+		if wallet != nil { // owed credit returns, as bflow-payee
+			hc.Payee.NewWallet = func() station.Wallet { return wallet(0) }
+		}
 		// The hold to clear is one channel's: a payer half's, or else one
 		// the payee server must find (it refuses a hold no channel has).
 		if !slices.ContainsFunc(cfg.Neighbors, func(n Neighbor) bool { return n.holds(clearHold) }) {
@@ -360,7 +390,7 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 			say("neighbor %s: %v", n.Name, err)
 			return 2
 		}
-		hc.Neighbors = append(hc.Neighbors, station.Neighbor{Name: n.Name, Key: k, Relation: n.Relation, Standing: n.Standing, ScheduleRef: n.ScheduleRef})
+		hc.Neighbors = append(hc.Neighbors, station.Neighbor{Name: n.Name, Key: k, Relation: n.Relation, Standing: n.Standing, Prepay: n.prepays(), ScheduleRef: n.ScheduleRef})
 	}
 	h, err := station.NewHost(ctx, hc)
 	if err != nil {
@@ -382,8 +412,15 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 			continue
 		}
 		pc := base
-		pc.Role, pc.NetSettle = contract.RolePayer, true
-		pc.Wallet = wallet()
+		pc.Role, pc.NetSettle = contract.RolePayer, !n.prepays()
+		pc.Wallet = wallet(n.Pays.WalletBudget)
+		if n.prepays() {
+			pc.Policy.PrepaidLink = true
+			pc.Policy.DepositSat, pc.Policy.RefundBlocks = n.Pays.Deposit, n.Pays.RefundBlocks
+			if real.Real() {
+				pc.WalletBudgetSat = cmp.Or(n.Pays.WalletBudget, cfg.WalletBudget)
+			}
+		}
 		if n.holds(clearHold) {
 			pc.ClearWalletHold = clearHold
 		}
@@ -433,6 +470,8 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 		say("%v", err)
 		return 2
 	}
+	debts := &debts{h: h, ns: cfg.Neighbors, throttle: cfg.Throttle, escalates: cfg.Escalations != "", say: say, said: map[string]string{}}
+	debts.report(true)
 	if cfg.HTTP != "" {
 		ln, err := labchain.Listen(cfg.HTTP)
 		if err != nil {
@@ -448,6 +487,7 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 			return 2
 		}
 		mux.Handle("/v1/close", closeHandler(h, token, say))
+		mux.Handle("GET /metrics", debts)
 		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		defer func() { _ = srv.Close() }()
 		go func() { _ = srv.Serve(ln) }()
@@ -473,6 +513,7 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 		if err := h.Step(ctx); err != nil && ctx.Err() == nil {
 			say("%v", err)
 		}
+		debts.report(false)
 		for _, v := range h.Neighbors() {
 			if v.LastErr != lastErr[v.Name] {
 				if v.LastErr == "" {
@@ -530,6 +571,12 @@ func unsettled(h *station.Host, n Neighbor, say func(string, ...any)) int {
 		if err != nil || ns.Role != contract.RolePayer || ns.Payee != key {
 			continue
 		}
+		if n.Discipline != "" && (n.prepays() || ns.Discipline == contract.DisciplinePrepay) {
+			if code := prepaidLeft(n, f, ns, say); code != 0 {
+				return code
+			}
+			continue
+		}
 		if ns.Open > 0 {
 			say("neighbor %s: %s pays this neighbor and has %d periods not final: wait until that channel settles (run with it as pays.state) before starting another", n.Name, f, ns.Open)
 			return 2
@@ -538,11 +585,31 @@ func unsettled(h *station.Host, n Neighbor, say func(string, ...any)) int {
 			say("neighbor %s: %s pays this neighbor and is not closed: close that channel and wait until it settles (run with it as pays.state) before starting another", n.Name, f)
 			return 2
 		}
+		if ns.Live > 0 {
+			say("neighbor %s: WARNING: %s has closed and may still have a deposit out on %d legs, which comes back only while it runs", n.Name, f, ns.Live)
+		}
 		// Closed and final, but a crash between the two halves' close
 		// saves can leave its paid half open: finish that close.
 		if h.ClosePaidOf(ns.Channel) {
 			say("neighbor %s: closed the paid half paired with %s (its payer half closed)", n.Name, f)
 		}
+	}
+	return 0
+}
+
+// prepaidLeft is unsettled for a payer file of a prepay channel, or a file
+// of either kind beside a prepaid link's: 2 while deposits may be out in it,
+// or while it is open and another discipline's.
+func prepaidLeft(n Neighbor, f string, ns station.NetState, say func(string, ...any)) int {
+	switch {
+	case ns.Live > 0:
+		say("neighbor %s: %s pays this neighbor and may still have a deposit out on %d legs: run with it as pays.state (and the discipline it has) until each is settled or refunded, before starting another", n.Name, f, ns.Live)
+		return 2
+	case ns.Open > 0 || (!ns.Closed && !ns.Unstarted):
+		say("neighbor %s: %s pays this neighbor and is not closed: close that channel and wait until it has ended (run with it as pays.state, and the discipline it has) before starting another", n.Name, f)
+		return 2
+	case ns.CreditDue > 0:
+		say("neighbor %s: WARNING: %s has closed and the neighbor still owes it %d sat of credit, which comes back only while it runs", n.Name, f, ns.CreditDue)
 	}
 	return 0
 }
@@ -602,6 +669,9 @@ func load(path string) (*Config, error) {
 		if p := n.Pays; p != nil && (p.State == "" || p.Addr == "") {
 			return nil, fmt.Errorf("config: neighbor %s: pays needs state and addr", n.Name)
 		}
+		if err := n.checkDiscipline(cfg.HeaderSource != ""); err != nil {
+			return nil, fmt.Errorf("config: neighbor %s: %w", n.Name, err)
+		}
 		// The meter's kind is checked here; the rest against each
 		// channel's contract when the channel is first seen.
 		switch kind, _, _ := strings.Cut(n.Meter, ":"); kind {
@@ -611,6 +681,37 @@ func load(path string) (*Config, error) {
 		}
 	}
 	return &cfg, nil
+}
+
+// checkDiscipline refuses a discipline that is unknown or contradicts the
+// relation, and prepay settings on a link that does not prepay.
+func (n Neighbor) checkDiscipline(real bool) error {
+	switch n.Discipline {
+	case "":
+	case contract.DisciplinePrepay:
+		if n.Standing {
+			return errors.New("discipline prepay: a customer with standing net-settles; leave standing out")
+		}
+		if n.MaxBytesPerSecond != 0 {
+			return errors.New("max_bytes_per_second is for a neighbor that net-settles: one that prepays runs up no debt")
+		}
+	case contract.DisciplineNetSettle:
+		if n.Relation == station.RelationCustomer && !n.Standing {
+			return errors.New("discipline net-settle: a customer net-settles only with standing")
+		}
+	default:
+		return fmt.Errorf("discipline %q: want %s or %s", n.Discipline, contract.DisciplinePrepay, contract.DisciplineNetSettle)
+	}
+	p := n.Pays
+	switch {
+	case p == nil:
+		return nil
+	case !n.prepays() && (p.Deposit != 0 || p.RefundBlocks != 0 || p.WalletBudget != 0):
+		return errors.New("pays: deposit, refund_blocks and wallet_budget need discipline prepay")
+	case p.WalletBudget != 0 && !real:
+		return errors.New("pays: wallet_budget needs header_source")
+	}
+	return nil
 }
 
 // meters feeds each channel with a neighbor from that neighbor's meter: one
@@ -686,9 +787,10 @@ type closeReply struct {
 // closeHandler serves POST /v1/close: the host closes the named
 // neighbor's link (station.Host.CloseNeighbor), which names the final
 // period and settles the net position through it; the link closes once
-// that period is recorded and paid, in the daemon's later steps. 404 for
-// an unknown neighbor, 409 for one that cannot close (a prepay neighbor,
-// a payer half the neighbor has not accepted yet, a link already closed).
+// that period is recorded and paid, in the daemon's later steps. On a link
+// that prepays both ways each half closes on its own. 404 for an unknown
+// neighbor, 409 for one that cannot close (a customer that prepays, a payer
+// half the neighbor has not accepted yet, a link already closed).
 //
 // Only the operator may close: the request must carry the token in the
 // 0600 file next to the config (<config>.token) as a bearer, compared in
@@ -740,6 +842,8 @@ func closeHandler(h *station.Host, token string, say func(string, ...any)) http.
 		}
 		if sv, ok := h.Link(cr.Neighbor); ok {
 			rep.Channel, rep.Closed = sv.Pays.Channel().String(), sv.Pays.Info().Closed
+		} else if h.PrepaidClosed(cr.Neighbor) {
+			rep.Closed = true
 		}
 		if rep.Error == "" {
 			say("neighbor %s: close requested (%s): the link closes once its final period is recorded and paid", cr.Neighbor, cr.Reason)

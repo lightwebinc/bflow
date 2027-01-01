@@ -113,18 +113,7 @@ func (e NetExposure) String() string {
 // counted since the last period on the ledger, net of this station's own. ok
 // is false for a neighbor that does not net-settle or is not paired yet.
 func (h *Host) NetDebt(name string) (sat uint64, ok bool) {
-	h.mu.Lock()
-	n := h.byName[name]
-	if n == nil || n.Discipline() != contract.DisciplineNetSettle || n.pays == nil {
-		h.mu.Unlock()
-		return 0, false
-	}
-	pays := n.pays
-	h.mu.Unlock()
-	pays.mu.Lock()
-	paidID := pays.snap.NetPaid
-	pays.mu.Unlock()
-	paid := h.sv.Station(paidID)
+	pays, paid := h.netPair(name)
 	if paid == nil {
 		return 0, false
 	}
@@ -165,4 +154,38 @@ func satInt(v uint64) int64 {
 		return math.MaxInt64 / 4
 	}
 	return int64(v)
+}
+
+// netPair is the two halves of a net-settle neighbor's link, or nils while
+// they are not paired.
+func (h *Host) netPair(name string) (pays, paid *Station) {
+	h.mu.Lock()
+	n := h.byName[name]
+	if n == nil || n.Discipline() != contract.DisciplineNetSettle || n.pays == nil {
+		h.mu.Unlock()
+		return nil, nil
+	}
+	pays = n.pays
+	h.mu.Unlock()
+	pays.mu.Lock()
+	id := pays.snap.NetPaid
+	pays.mu.Unlock()
+	if paid = h.sv.Station(id); paid == nil {
+		return nil, nil
+	}
+	return pays, paid
+}
+
+// NetExposure is the worst debt of a net-settle neighbor under the contract
+// it pays this station on (NetExposureOf), and that channel's id. ok is
+// false until the link is paired.
+func (h *Host) NetExposure(name string, bytesPerSec uint64, throttle enforce.Throttle, escalates bool) (e NetExposure, channel string, ok bool) {
+	_, paid := h.netPair(name)
+	if paid == nil {
+		return NetExposure{}, "", false
+	}
+	paid.mu.Lock()
+	defer paid.mu.Unlock()
+	ref, _, _ := paid.c.ActiveSegment(paid.now())
+	return NetExposureOf(paid.c, paid.sched[ref], bytesPerSec, throttle, escalates), paid.ch.String(), true
 }

@@ -738,6 +738,8 @@ type NetState struct {
 	// CreditDue: a payer's closed channel whose payee has yet to return
 	// credit (Info.CreditDueSat).
 	CreditDue uint64
+	// Discipline is the channel's.
+	Discipline string
 	// Live: the legs of a payer's file that may still hold a deposit.
 	Live int
 	// Unstarted: a payer's contract that was refused or died, with no
@@ -789,6 +791,6 @@ func StateNet(path string) (NetState, error) {
 	if contract.Role(sf.Role) == contract.RolePayer {
 		live = liveLegs(&sf.Snap)
 	}
-	return NetState{CreditDue: due, Live: live, Unstarted: live == 0 && !sf.Snap.Closed && (sf.Snap.Status == StatusRejected || sf.Snap.Status == StatusDead), Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
+	return NetState{Discipline: c.Arrangement.Discipline, CreditDue: due, Live: live, Unstarted: live == 0 && !sf.Snap.Closed && (sf.Snap.Status == StatusRejected || sf.Snap.Status == StatusDead), Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
 		Open: len(sf.Snap.Net), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
 }
