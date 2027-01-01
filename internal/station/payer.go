@@ -427,6 +427,9 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 	if s.snap.Closed || s.snap.Status != StatusAccepted {
 		return
 	}
+	if s.snap.CloseAsk != "" && why != whyCloseOwes && s.closeDueLocked() {
+		return // closing: only what is owed is worth a leg
+	}
 	if s.snap.Reanchor != nil {
 		// A re-anchor may still be given up, which takes its leg number
 		// back: no leg is opened beside it, and the wallet is not asked.

@@ -128,6 +128,9 @@ func liveLegs(sn *snapshot) (n int) {
 	return n
 }
 
+// whyCloseOwes opens the leg a close needs (closeAskedPayerLocked).
+const whyCloseOwes = "the close pays what is owed"
+
 // errOwesLeg refuses a close with no leg funded while service is owed above
 // what the last leg paid: only a next leg can pay it.
 var errOwesLeg = fmt.Errorf("%w: no funded active leg, and more is owed", ErrNotYet)
@@ -242,7 +245,7 @@ func (s *Station) closeAskedPayerLocked(ctx context.Context) {
 		if err := s.closeIdlePayerLocked(s.snap.CloseAsk); err != nil {
 			s.logOnceLocked("close asked", "close_deferred", "close, tried again at every step: %v", err)
 			if errors.Is(err, errOwesLeg) {
-				s.openLegLocked(ctx, "the close pays what is owed")
+				s.openLegLocked(ctx, whyCloseOwes)
 			}
 		}
 		return

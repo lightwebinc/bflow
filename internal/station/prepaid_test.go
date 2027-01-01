@@ -566,21 +566,25 @@ func (l *prepaidNet) audit(hf *ppHalf, exact bool) {
 	want := hf.cum / 1_000 // the example schedule: 1 sat per 1,000 bytes
 	q := hf.paid().Info()
 	got := ppPaid(in)
-	if got == want+ppCloseToken {
-		want = got
-	}
-	if got != want || ppPaid(q) != want || in.CreditDueSat != 0 {
+	// A close on a leg with nothing owed on it pays a token, and credit
+	// below dust is not returned.
+	if got < want || got > want+channel.CloseTokenSat+channel.DustSat || ppPaid(q) != got || in.CreditDueSat != 0 {
 		l.t.Fatalf("%s: paid %d by the payer's file and %d by the payee's, metered %d; credit due %d\npayer %s\npayee %s", hf.link, got, ppPaid(q), want, in.CreditDueSat, ppDump(hf.payer), ppDump(hf.paid()))
 	}
 }
 
-// ppCloseToken is what a close on a leg with nothing owed on it pays.
-const ppCloseToken = channel.CloseTokenSat
-
-// ppPaid is what the channel paid in all: its last ended leg's end.
+// ppPaid is what the channel paid in all: its last settled leg's end, less
+// the credit a close returned.
 func ppPaid(in Info) (v uint64) {
 	for _, g := range in.Legs {
-		v = max(v, g.BaseAfter)
+		if g.SettleTxid != "" {
+			v = g.BaseAfter
+		}
+	}
+	for _, c := range in.Credits {
+		if c.Seq == settle.SeqClose {
+			v -= min(v, c.RefundSat)
+		}
 	}
 	return v
 }
@@ -748,7 +752,7 @@ func TestPrepaidWithheldLastSummary(t *testing.T) {
 	for _, hf := range l.halves {
 		l.audit(hf, false)
 		q := hf.paid().Info()
-		if got, metered := ppPaid(q), hf.cum/1_000; got > metered || got+1_000 < metered {
+		if got, metered := ppPaid(q), hf.cum/1_000; got > metered+channel.CloseTokenSat+channel.DustSat || got+1_000 < metered {
 			t.Fatalf("%s: paid %d of %d metered, want all but the withheld period\n%s", hf.link, got, metered, ppDump(hf.paid()))
 		}
 	}

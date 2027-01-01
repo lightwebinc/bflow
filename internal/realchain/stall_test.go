@@ -20,7 +20,7 @@ var errDenied = errors.New("user denied the request")
 // wallet may be asked again has passed.
 func owing(t *testing.T, ctx context.Context, seed uint64) (*hostPair, [2]*network, [2]*lagging, [2]*fakeWallet) {
 	t.Helper()
-	p, nets, lags, fws := fakeHosts(t, ctx, seed)
+	p, nets, lags, fws := fakeHosts(t, ctx, seed, false)
 	fws[0].set(func() { fws[0].err = errDenied })
 	p.until("the pairing", time.Minute, func() {}, func() bool {
 		_, x := p.s[0].h.Link("b")
@@ -242,7 +242,7 @@ func TestFalseTipOnce(t *testing.T) {
 func TestNetFinalNeedsHeaders(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
-	p, nets, lags, _ := fakeHosts(t, ctx, 53)
+	p, nets, lags, _ := fakeHosts(t, ctx, 53, false)
 	for _, l := range lags {
 		l.set(func() { l.depth = ErrBaseChanged })
 	}

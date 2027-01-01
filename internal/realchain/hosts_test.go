@@ -15,6 +15,7 @@ import (
 
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/settle"
 	"github.com/lightwebinc/bflow/internal/station"
 	"github.com/lightwebinc/bflow/internal/summary"
@@ -46,13 +47,16 @@ type hostPair struct {
 	dir   string
 	sch   map[string]*summary.Schedule
 	s     [2]*hostSide
+	// prepay: the link is prepaid both ways (prepaid_test.go), not
+	// net-settled.
+	prepay bool
 }
 
-func newHostPair(t *testing.T, ctx context.Context, clock *testClock, a, b *hostSide) *hostPair {
+func newHostPair(t *testing.T, ctx context.Context, clock *testClock, a, b *hostSide, prepay bool) *hostPair {
 	t.Helper()
 	ex := summary.ExampleSchedule()
 	ref, _ := ex.Ref()
-	p := &hostPair{t: t, ctx: ctx, clock: clock, dir: t.TempDir(), sch: map[string]*summary.Schedule{ref: ex}, s: [2]*hostSide{a, b}}
+	p := &hostPair{t: t, ctx: ctx, clock: clock, dir: t.TempDir(), sch: map[string]*summary.Schedule{ref: ex}, s: [2]*hostSide{a, b}, prepay: prepay}
 	tag := time.Now().UTC().Format(time.RFC3339Nano)
 	for i, x := range p.s {
 		to := p.s[1-i]
@@ -61,6 +65,10 @@ func newHostPair(t *testing.T, ctx context.Context, clock *testClock, a, b *host
 		c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(x.d.IdentityKey()), Role: "station"}
 		c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(to.d.IdentityKey()), Role: "station"}
 		c.Enforcement.SettleBlocks = 12 // room for a payment to wait a few blocks for a miner
+		if prepay {
+			c.Arrangement.Discipline, c.Enforcement.SettleBlocks = contract.DisciplinePrepay, 0
+			c.Settlement.PrepayCapSat, c.Settlement.MaxUnsettledPeriods = 3_000, 100
+		}
 		x.c = c
 	}
 	for i := range p.s {
@@ -80,7 +88,7 @@ func (p *hostPair) open(i int) {
 		}}
 	var err error
 	if x.h, err = station.NewHost(p.ctx, station.HostConfig{Payee: base, StateDir: filepath.Join(p.dir, x.name+"-payee"),
-		Neighbors: []station.Neighbor{{Name: to.name, Key: to.d.IdentityKey(), Relation: station.RelationPeer}}}); err != nil {
+		Neighbors: []station.Neighbor{{Name: to.name, Key: to.d.IdentityKey(), Relation: station.RelationPeer, Prepay: p.prepay}}}); err != nil {
 		p.t.Fatal(err)
 	}
 	p.t.Cleanup(x.h.Close)
@@ -90,6 +98,10 @@ func (p *hostPair) open(i int) {
 	x.w = x.wallet()
 	pc := base
 	pc.Role, pc.NetSettle, pc.Wallet = contract.RolePayer, true, x.w
+	if p.prepay {
+		pc.NetSettle, pc.WalletBudgetSat = false, x.w.Budget
+		pc.Policy.PrepaidLink, pc.Policy.DepositSat, pc.Policy.RefundBlocks = true, prepaidDeposit, prepaidRefund
+	}
 	pc.StatePath, pc.ClearWalletHold = filepath.Join(p.dir, x.name+"-payer.json"), x.clear
 	x.clear = ""
 	if _, serr := os.Stat(pc.StatePath); errors.Is(serr, fs.ErrNotExist) {
@@ -158,7 +170,7 @@ func (p *hostPair) step() {
 // The first period waits for the pairing, however slow the machine is.
 func (p *hostPair) meter(n, a, b uint64) {
 	p.t.Helper()
-	if n == 1 {
+	if n == 1 && !p.prepay {
 		p.paired(time.Minute)
 	}
 	for i, bytes := range []uint64{a, b} {
@@ -276,7 +288,7 @@ func (p *hostPair) run(wait time.Duration, block func()) {
 
 // fakeHosts is a pair over one faked real chain, each side with its own
 // view of it.
-func fakeHosts(t *testing.T, ctx context.Context, seed uint64) (*hostPair, [2]*network, [2]*lagging, [2]*fakeWallet) {
+func fakeHosts(t *testing.T, ctx context.Context, seed uint64, prepay bool) (*hostPair, [2]*network, [2]*lagging, [2]*fakeWallet) {
 	t.Helper()
 	n := newNetwork(t, seed)
 	var nets [2]*network
@@ -293,14 +305,14 @@ func fakeHosts(t *testing.T, ctx context.Context, seed uint64) (*hostPair, [2]*n
 			return &Wallet{D: d, W: fw, Budget: 1_000_000, Keep: ch.Remember, Now: clock.Now, Life: ctx}
 		}}
 	}
-	return newHostPair(t, ctx, clock, sides[0], sides[1]), nets, lags, fws
+	return newHostPair(t, ctx, clock, sides[0], sides[1], prepay), nets, lags, fws
 }
 
 // TestNetHostsOverRealChain runs the link TestLiveNetHosts runs, over fakes.
 func TestNetHostsOverRealChain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
-	p, nets, _, _ := fakeHosts(t, ctx, 41)
+	p, nets, _, _ := fakeHosts(t, ctx, 41, false)
 	p.run(time.Minute, func() {
 		_, _ = nets[0].c.Mine()
 	})
@@ -312,6 +324,12 @@ func TestNetHostsOverRealChain(t *testing.T) {
 // does, asks the wallet for 3,200 sat (plus the wallet's own fees), and
 // waits for the chain's blocks. It mines nothing.
 func TestLiveNetHosts(t *testing.T) {
+	liveHosts(t, liveNetBudget, false, (*hostPair).run)
+}
+
+// liveHosts runs run over two stations on the live chain liveConfig names.
+func liveHosts(t *testing.T, budget uint64, prepay bool, run func(p *hostPair, wait time.Duration, block func())) {
+	t.Helper()
 	cfg, walletURL, wait := liveConfig(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 6*wait+5*time.Minute)
 	t.Cleanup(cancel)
@@ -322,7 +340,7 @@ func TestLiveNetHosts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		w, err := OpenWallet(walletURL, cfg.Regtest, d, liveNetBudget, ch, cfg.Note)
+		w, err := OpenWallet(walletURL, cfg.Regtest, d, budget, ch, cfg.Note)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -333,7 +351,7 @@ func TestLiveNetHosts(t *testing.T) {
 		sides[i] = &hostSide{name: name, d: d, chain: Pace(ctx, ch), wallet: w.ForChannel}
 	}
 	clock := &testClock{t: time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)}
-	newHostPair(t, ctx, clock, sides[0], sides[1]).run(wait, func() {
+	run(newHostPair(t, ctx, clock, sides[0], sides[1], prepay), wait, func() {
 		select {
 		case <-ctx.Done():
 		case <-time.After(5 * time.Second):
@@ -363,33 +381,72 @@ func TestNetHostsFaults(t *testing.T) {
 	}
 }
 
+// calmSide ends every failure of one side's services.
+func calmSide(n *network, l *lagging, w *fakeWallet) {
+	n.set(func() { n.submitErr, n.statusErr, n.proofErr, n.txErr, n.slow = nil, nil, nil, nil, 0 })
+	l.mu.Lock()
+	l.cap, l.err, l.slow = 0, nil, 0
+	l.mu.Unlock()
+	w.mu.Lock()
+	w.err, w.noBEEF = nil, false
+	w.mu.Unlock()
+}
+
+// failSide gives one side's services failure k (11 and more: none).
+func failSide(k int, chain *labchain.Chain, n *network, l *lagging, w *fakeWallet) {
+	down := errors.New("connection reset by peer")
+	switch k {
+	case 0:
+		n.set(func() { n.submitErr = down })
+	case 1:
+		n.set(func() { n.statusErr = down })
+	case 2:
+		n.set(func() { n.proofErr = down })
+	case 3:
+		n.set(func() { n.txErr = down })
+	case 4:
+		l.setCap(max(chain.Height(), 3) - 2)
+	case 5:
+		l.mu.Lock()
+		l.err = down
+		l.mu.Unlock()
+	case 6:
+		w.mu.Lock()
+		w.err = errors.New("user denied the request")
+		w.mu.Unlock()
+	case 7:
+		w.mu.Lock()
+		w.err = down
+		w.mu.Unlock()
+	case 8:
+		w.mu.Lock()
+		w.noBEEF = true
+		w.mu.Unlock()
+	case 9:
+		n.set(func() { n.slow = slowAnswer })
+	case 10:
+		l.set(func() { l.slow = slowAnswer })
+	}
+}
+
+// clearHold is the operator clearing station i's wallet hold, if any.
+func (p *hostPair) clearHold(i int) {
+	p.t.Helper()
+	if h := p.s[i].w.Held(); h != nil {
+		p.s[i].clear = h.KeyID
+		p.restart(i)
+	}
+}
+
 func runHostFaults(t *testing.T, seed uint64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
 	rng := rand.New(rand.NewPCG(seed, 0x6e6574)) //nolint:gosec // a test's schedule
-	p, nets, lags, fws := fakeHosts(t, ctx, 100+seed)
+	p, nets, lags, fws := fakeHosts(t, ctx, 100+seed, false)
 	chain := nets[0].c
-	down := errors.New("connection reset by peer")
 	mine := func() { _, _ = chain.Mine() }
-	calm := func(i int) {
-		nets[i].set(func() {
-			nets[i].submitErr, nets[i].statusErr, nets[i].proofErr, nets[i].txErr, nets[i].slow = nil, nil, nil, nil, 0
-		})
-		lags[i].mu.Lock()
-		lags[i].cap, lags[i].err, lags[i].slow = 0, nil, 0
-		lags[i].mu.Unlock()
-		fws[i].mu.Lock()
-		fws[i].err, fws[i].noBEEF = nil, false
-		fws[i].mu.Unlock()
-	}
-	clearHold := func(i int) {
-		h := p.s[i].w.Held()
-		if h == nil {
-			return
-		}
-		p.s[i].clear = h.KeyID
-		p.restart(i)
-	}
+	calm := func(i int) { calmSide(nets[i], lags[i], fws[i]) }
+	clearHold := p.clearHold
 	p.step()
 	const periods = 12
 	long := seed%2 == 0 // its steps are more than a minute apart
@@ -397,38 +454,7 @@ func runHostFaults(t *testing.T, seed uint64) {
 	for n := uint64(1); n <= periods; n++ {
 		for i := range p.s {
 			calm(i)
-			switch rng.IntN(12) {
-			case 0:
-				nets[i].set(func() { nets[i].submitErr = down })
-			case 1:
-				nets[i].set(func() { nets[i].statusErr = down })
-			case 2:
-				nets[i].set(func() { nets[i].proofErr = down })
-			case 3:
-				nets[i].set(func() { nets[i].txErr = down })
-			case 4:
-				lags[i].setCap(max(chain.Height(), 3) - 2)
-			case 5:
-				lags[i].mu.Lock()
-				lags[i].err = down
-				lags[i].mu.Unlock()
-			case 6:
-				fws[i].mu.Lock()
-				fws[i].err = errors.New("user denied the request")
-				fws[i].mu.Unlock()
-			case 7:
-				fws[i].mu.Lock()
-				fws[i].err = down
-				fws[i].mu.Unlock()
-			case 8:
-				fws[i].mu.Lock()
-				fws[i].noBEEF = true
-				fws[i].mu.Unlock()
-			case 9:
-				nets[i].set(func() { nets[i].slow = slowAnswer })
-			case 10:
-				lags[i].set(func() { lags[i].slow = slowAnswer })
-			}
+			failSide(rng.IntN(12), chain, nets[i], lags[i], fws[i])
 		}
 		a, b := uint64(rng.IntN(1_000))*1_000, uint64(rng.IntN(1_000))*1_000
 		p.meter(n, a, b)
