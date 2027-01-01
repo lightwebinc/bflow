@@ -1,0 +1,475 @@
+package station
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/summary"
+)
+
+// A prepaid link (docs/protocol.md "Sovereign mode") is two prepay channels
+// between two stations, one each way, run by each station's Host
+// (Neighbor.Prepay). The halves share nothing: each funds, commits, settles
+// and closes on its own, with the payer and payee code every prepay channel
+// runs. This file is what a link adds: legs opened ahead of need
+// (Policy.PrepaidLink), and a close that is kept on file until each half has
+// ended, also when the neighbor is gone.
+
+const (
+	// aheadSlackBlocks is the blocks a next leg is opened ahead of the
+	// active one's end, past twice the confirmation depth: room for a wallet
+	// that takes its time and for blocks that come close together.
+	aheadSlackBlocks = 6
+	// blockSec is the average time between two blocks.
+	blockSec = 600
+	// giveUpBlocks is how long a half asked to close waits, with no deposit
+	// left in the channel, for the other side to end it or to pay what is
+	// still owed. Then it ends the channel alone.
+	giveUpBlocks = 36
+	// closeTellMax bounds the doublings of the wait between two CLOSE
+	// messages of a payee half.
+	closeTellMax = 6
+)
+
+// aheadBlocksLocked is how many blocks before the active leg can take no
+// more commitments the next one is opened (0: not ahead).
+func (s *Station) aheadBlocksLocked() uint64 {
+	p := s.cfg.Policy
+	if !p.PrepaidLink {
+		return 0
+	}
+	// Never more than a third of a leg's life, or a leg would be replaced as
+	// soon as it is funded.
+	return min(2*s.c.Settlement.ConfirmationDepth+aheadSlackBlocks, uint64(p.RefundBlocks)/3)
+}
+
+// rollMarginLocked is how near its deposit's end a leg is when the next one
+// is opened: Policy.RollMarginSat, and on a prepaid link at least what is
+// spent at the recent rate while a funding waits for its blocks, up to half
+// the deposit.
+func (s *Station) rollMarginLocked(li *legInfo) uint64 {
+	m := s.cfg.Policy.RollMarginSat
+	if ahead := s.aheadBlocksLocked(); ahead > 0 {
+		periods := (ahead*blockSec + s.c.Settlement.IntervalSec - 1) / s.c.Settlement.IntervalSec
+		m = max(m, min(satMul(s.snap.Spend.Expected(), periods), li.DepositSat/2))
+	}
+	return m
+}
+
+// openAheadLocked opens the next leg of a prepaid link while the active one
+// still has aheadBlocksLocked blocks before its refund lock time stops it
+// from taking commitments, so that no traffic waits on a block. A quiet half
+// rolls this way too.
+func (s *Station) openAheadLocked(ctx context.Context, h uint32) {
+	ahead := s.aheadBlocksLocked()
+	leg := s.payer.ActiveLeg()
+	li := s.snap.Legs[leg]
+	if ahead == 0 || h == 0 || s.snap.Closed || s.snap.Closing != "" || s.snap.CloseAsk != "" {
+		return
+	}
+	if len(s.snap.Legs) > 0 && !s.openLegsLocked() && len(s.snap.PendingSettled) == 0 {
+		// Every leg has ended and the wallet gave no coin for the next one
+		// when it was wanted: asked again at every step.
+		s.openLegLocked(ctx, "no leg open")
+		return
+	}
+	if li == nil || li.State != "funded" || s.snap.Legs[leg+1] != nil {
+		return
+	}
+	if uint64(h)+1+uint64(s.cfg.Policy.SafetyBlocks)+ahead >= uint64(li.RefundLockTime) {
+		s.openLegLocked(ctx, "refund lock time near")
+	}
+}
+
+// checkPrepaidHalf refuses, at start, a paying half of a prepaid link whose
+// legs are too short to be replaced in time.
+func checkPrepaidHalf(pays *Station) error {
+	pays.mu.Lock()
+	defer pays.mu.Unlock()
+	p := pays.cfg.Policy
+	minRefund := p.MinRefundBlocks
+	if minRefund == 0 {
+		minRefund = channel.DefaultMinRefundBlocks(uint32(pays.c.Settlement.ConfirmationDepth), p.SafetyBlocks)
+	}
+	if need := 2*uint64(minRefund) + reopenSlack; uint64(p.RefundBlocks) < need {
+		return fmt.Errorf("%w: refund blocks %d are too few for a prepaid link: a leg needs at least %d (twice the payee's minimum refund window of %d, plus %d)", ErrConfig, p.RefundBlocks, need, minRefund, reopenSlack)
+	}
+	return nil
+}
+
+// liveLegs is how many legs of a payer's state may still hold a deposit: its
+// funding may be on chain, and neither a settlement nor the refund has been
+// seen at depth. A leg settled with nothing on it holds its whole deposit
+// until the refund.
+func liveLegs(sn *snapshot) (n int) {
+	for _, l := range sn.Legs {
+		switch l.State {
+		case "opened":
+		case "acked":
+			if l.FundingTried || l.ReanchorOf != 0 {
+				n++
+			}
+		case "settled":
+			if l.SettledSeq == 0 && l.SettleTxid == "" && !l.RefundDeep {
+				n++
+			}
+		case "refunded":
+			if !l.RefundDeep {
+				n++
+			}
+		default: // broadcast, funded, reanchored, refund_failed
+			n++
+		}
+	}
+	return n
+}
+
+// errOwesLeg refuses a close with no leg funded while service is owed above
+// what the last leg paid: only a next leg can pay it.
+var errOwesLeg = fmt.Errorf("%w: no funded active leg, and more is owed", ErrNotYet)
+
+// openLegsLocked reports whether a leg of the half can still be settled.
+func (s *Station) openLegsLocked() bool {
+	if s.role == contract.RolePayer {
+		for _, l := range s.snap.Legs {
+			switch l.State {
+			case "broadcast", "funded", "reanchored":
+				return true
+			case "acked":
+				if l.FundingTried || l.ReanchorOf != 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, l := range s.snap.Legs {
+		if l.State == "funded" {
+			return true
+		}
+	}
+	return len(s.snap.Unbroadcast) > 0 || len(s.snap.PendingFunded) > 0 || s.snap.Reanchor != nil
+}
+
+// askCloseLocked records that the half is to close, and the period its
+// close should cover: the current one, or the contract's last. It pays
+// nothing; the steps do the rest (stepLink).
+func (s *Station) askCloseLocked(reason string) error {
+	if s.snap.CloseAsk != "" {
+		return nil
+	}
+	n, ok := summary.PeriodOf(s.c, s.now())
+	if !ok {
+		n = 1
+	}
+	s.snap.CloseAsk, s.snap.CloseAskPeriod = reason, min(max(n, 1), lastPeriod(s.c))
+	if err := s.durableLocked(); err != nil {
+		s.snap.CloseAsk, s.snap.CloseAskPeriod = "", 0
+		return err
+	}
+	s.logLocked("close", "close asked for (%s): the channel ends after period %d", reason, s.snap.CloseAskPeriod)
+	return nil
+}
+
+// stepLink is one step of a half of a prepaid link: it asks for the close
+// once the contract has expired, and carries a close asked for to its end.
+func (s *Station) stepLink(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gone {
+		return
+	}
+	if s.snap.CloseAsk == "" {
+		if s.snap.Closed || s.now().Before(s.c.End()) || s.askCloseLocked("contract expired") != nil {
+			return
+		}
+	}
+	if s.role == contract.RolePayer {
+		if !s.snap.Closed {
+			s.closeAskedPayerLocked(ctx)
+			s.finishLocked()
+		}
+		return
+	}
+	s.closeAskedPayeeLocked(ctx)
+}
+
+// closeDueLocked reports whether the close may be signed: the period it is
+// to cover is reconciled, or the other side's summary of it is overdue.
+func (s *Station) closeDueLocked() bool {
+	if s.rec.Last() >= s.snap.CloseAskPeriod {
+		return true
+	}
+	_, end, err := summary.PeriodBounds(s.c, max(s.snap.CloseAskPeriod, 1))
+	wait := creditWindow(s.c) + s.settleDelay() + s.peerSettleDelay() + 2*s.cfg.Policy.Grace + 30*time.Second
+	return err != nil || s.now().After(end.Add(wait))
+}
+
+func (s *Station) closeAskedPayerLocked(ctx context.Context) {
+	if s.snap.Status != StatusAccepted {
+		// Never accepted, or dead before its first leg: nothing to sign. A
+		// deposit that may be out comes back by its refund first.
+		if liveLegs(&s.snap) == 0 {
+			s.endLocked("the contract is " + orWord(s.snap.Status, "not proposed yet"))
+		}
+		return
+	}
+	funded := false
+	for _, l := range s.snap.Legs {
+		funded = funded || (l.State != "opened" && (l.State != "acked" || l.FundingTried))
+	}
+	if !funded {
+		s.endLocked("no leg was ever funded")
+		return
+	}
+	if s.openLegsLocked() {
+		s.snap.CloseAskTip = 0
+		if s.snap.Closing == "" && s.closeDueLocked() {
+			if err := s.closeLocked(ctx, s.snap.CloseAsk); err != nil {
+				s.logOnceLocked("close asked", "close_deferred", "close, tried again at every step: %v", err)
+			}
+		}
+		return
+	}
+	// Every deposit is settled or refunded. While the payee is there, a
+	// CLOSE alone ends the channel, or the next leg pays what is owed first.
+	if s.connLiveLocked() {
+		s.snap.CloseAskTip = 0
+		if err := s.closeIdlePayerLocked(s.snap.CloseAsk); err != nil {
+			s.logOnceLocked("close asked", "close_deferred", "close, tried again at every step: %v", err)
+			if errors.Is(err, errOwesLeg) {
+				s.openLegLocked(ctx, "the close pays what is owed")
+			}
+		}
+		return
+	}
+	if s.givenUpLocked(ctx) {
+		s.endLocked(fmt.Sprintf("the payee has been out of reach for %d blocks with no leg open", giveUpBlocks))
+	}
+}
+
+// givenUpLocked counts blocks from the first tip seen with nothing left to
+// wait for on chain, and reports whether giveUpBlocks have passed.
+func (s *Station) givenUpLocked(ctx context.Context) bool {
+	h := s.heightLocked(ctx)
+	if h == 0 {
+		return false
+	}
+	if at := s.snap.CloseAskTip; at == 0 || h < at {
+		s.snap.CloseAskTip = h
+		return false
+	}
+	return uint64(h) >= uint64(s.snap.CloseAskTip)+giveUpBlocks
+}
+
+// endLocked ends the channel on this side alone. Nothing of it can be
+// settled any more: a payer's deposits are back, a payee holds no
+// commitment the chain would still take.
+func (s *Station) endLocked(why string) {
+	unpaid := uint64(0)
+	if s.payee != nil {
+		unpaid = s.settledFloorLocked()
+		unpaid -= min(unpaid, s.payee.Enforceable())
+	}
+	s.snap.Closing, s.snap.Closed, s.snap.Status = s.snap.CloseAsk, true, StatusClosed
+	s.snap.Pending = nil
+	if s.role == contract.RolePayer {
+		s.snap.ClosedIdle = true // told with CLOSE on every new connection
+		s.strandedLocked(s.snap.WalletCoin, "channel closed")
+		for i := len(s.ops) - 1; i >= 0; i-- {
+			if k := s.ops[i].K; k == opOpen || k == opReopen {
+				if l := s.snap.Legs[uint32(len(s.snap.Legs))]; l != nil && (l.State == "opened" || (l.State == "acked" && !l.FundingTried)) {
+					s.strandedLocked(s.ops[i].Open, "channel closed, funding never sent")
+				}
+				break
+			}
+		}
+	} else {
+		s.gate.Close(s.now())
+	}
+	if unpaid > 0 {
+		s.logLocked("close_unpaid", "channel closed on this side (%s): %d sat of reconciled service was never paid", why, unpaid)
+		return
+	}
+	s.logLocked("close", "channel closed on this side: %s", why)
+}
+
+// closeAskedPayeeLocked tells the payer to close its half, again with a
+// doubling wait and on every new connection, until the payer's own close has
+// come. A payer that does not close is settled from its best commitment by
+// the refund-safety trigger; then, giveUpBlocks later, the half ends alone.
+func (s *Station) closeAskedPayeeLocked(ctx context.Context) {
+	now := s.now()
+	heard := s.snap.Closed && (!s.closeHeard.IsZero() || !s.snap.EndedAlone)
+	if !heard && s.connLiveLocked() {
+		cw := creditWindow(s.c)
+		if s.attaches != s.askedConn {
+			s.askedN, s.askedConn, s.askedAt = 0, s.attaches, time.Time{}
+		}
+		if s.askedAt.IsZero() || now.Sub(s.askedAt) >= cw/2<<min(s.askedN, closeTellMax) {
+			if b, err := (&channel.Close{Reason: s.snap.CloseAsk}).Encode(); err == nil {
+				_ = s.sendLocked(channel.TypeClose, b)
+			}
+			s.askedAt = now
+			s.askedN++
+			defer s.finishLocked()
+		}
+	}
+	if s.snap.Closed || s.snap.Status != StatusAccepted || !s.fundedOnceLocked() {
+		return // over, or never funded: the server drops it (Limits.UnfundedTTL)
+	}
+	defer s.finishLocked()
+	if s.openLegsLocked() {
+		s.snap.CloseAskTip = 0
+		return
+	}
+	if s.givenUpLocked(ctx) {
+		s.snap.EndedAlone = true
+		s.endLocked(fmt.Sprintf("the payer opened no leg for %d blocks after the last one ended", giveUpBlocks))
+	}
+}
+
+func orWord(s, other string) string {
+	if s == "" {
+		return other
+	}
+	return s
+}
+
+// linkTroubleLocked is what an operator must know of a paying half that does
+// not get going, or "".
+func (s *Station) linkTroubleLocked() string {
+	switch {
+	case s.snap.Closed:
+	case s.snap.Status == StatusRejected && s.snap.RejectReason == RefuseDiscipline:
+		return fmt.Sprintf("the neighbor refuses this station's %s contract (%s): both stations must set the same discipline for the link. Correct it, then propose again with a new pays.state", s.c.Arrangement.Discipline, RefuseDiscipline)
+	case s.snap.Status == StatusRejected:
+		return fmt.Sprintf("the neighbor refuses this station's contract: %s", s.snap.RejectReason)
+	case s.snap.Status == StatusDead:
+		return "the contract is dead: no first leg in time; propose a new one with a new pays.state"
+	}
+	return ""
+}
+
+// prepaidHalves are a neighbor's channels: this station's paying half, if
+// any, and every prepay channel the neighbor pays this station on.
+func (h *Host) prepaidHalves(n *hostNeighbor) []*Station {
+	h.mu.Lock()
+	pays := n.pays
+	h.mu.Unlock()
+	var out []*Station
+	if pays != nil {
+		out = append(out, pays)
+	}
+	for _, st := range h.sv.Stations() {
+		c := st.Contract()
+		if !c.NetSettle() && c.Parties.Payer.IdentityKey == n.key {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+// stepPrepaid is one step of a prepaid link. Its halves' own steps have run
+// (StepChannels).
+func (h *Host) stepPrepaid(ctx context.Context, n *hostNeighbor) error {
+	n.stepMu.Lock()
+	defer n.stepMu.Unlock()
+	trouble := ""
+	for _, st := range h.prepaidHalves(n) {
+		st.stepLink(ctx)
+		if st.role == contract.RolePayer {
+			st.mu.Lock()
+			trouble = st.linkTroubleLocked()
+			st.mu.Unlock()
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	trouble = joinWhy(trouble, n.refused)
+	n.err = nil
+	if trouble != "" {
+		n.err = fmt.Errorf("%w: %s", ErrNotYet, trouble)
+	}
+	return n.err
+}
+
+// closePrepaid asks each open half of a prepaid link to close.
+func (h *Host) closePrepaid(n *hostNeighbor, reason string) error {
+	asked := 0
+	var errs []error
+	for _, st := range h.prepaidHalves(n) {
+		st.mu.Lock()
+		if !st.gone && !st.snap.Closed {
+			asked++
+			if err := st.askCloseLocked(reason); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		st.mu.Unlock()
+	}
+	if asked == 0 {
+		return fmt.Errorf("%w: neighbor %s has no open channel", ErrNotYet, n.Name)
+	}
+	return errors.Join(errs...)
+}
+
+// PrepaidClosed reports whether name is a prepaid link of which every half
+// has closed.
+func (h *Host) PrepaidClosed(name string) bool {
+	h.mu.Lock()
+	n := h.byName[name]
+	h.mu.Unlock()
+	if n == nil || !n.Prepay {
+		return false
+	}
+	sts := h.prepaidHalves(n)
+	for _, st := range sts {
+		if !st.Info().Closed {
+			return false
+		}
+	}
+	return len(sts) > 0
+}
+
+// checkDisciplines refuses to start while a neighbor still has an open
+// channel of the other discipline than its relation's: nothing here would
+// settle it. Customers keep today's rule: a change of standing is not
+// looked at.
+func (h *Host) checkDisciplines() error {
+	for _, n := range h.ns {
+		if n.Relation == RelationCustomer && !n.Prepay {
+			continue
+		}
+		for _, st := range h.sv.Stations() {
+			c := st.Contract()
+			if c.Parties.Payer.IdentityKey == n.key && !st.Info().Closed && c.Arrangement.Discipline != n.Discipline() {
+				return fmt.Errorf("%w: neighbor %s is set to %s, and its open channel %s is %s: start with the earlier setting, close the link, then change it", ErrConfig, n.Name, n.Discipline(), st.Channel(), c.Arrangement.Discipline)
+			}
+		}
+	}
+	return nil
+}
+
+// noteRefusal records, for the operator, why a neighbor's proposal was
+// refused ("" once one is taken).
+func (h *Host) noteRefusal(c *contract.Contract, why string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := h.byKey[c.Parties.Payer.IdentityKey]
+	if n == nil {
+		return
+	}
+	switch why {
+	case "":
+		n.refused = ""
+	case RefuseDiscipline:
+		n.refused = fmt.Sprintf("the neighbor proposes a %s contract and this station is set to %s: refused (%s); both stations must set the same discipline for the link", c.Arrangement.Discipline, n.Discipline(), why)
+	default:
+		n.refused = fmt.Sprintf("the neighbor's %s contract is refused: %s", c.Arrangement.Discipline, why)
+	}
+}

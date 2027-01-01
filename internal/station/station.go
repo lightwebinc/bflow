@@ -94,6 +94,11 @@ type Policy struct {
 	// ReanchorWait is how long either side waits for the other's next
 	// re-anchor message before it gives the re-anchor up (default 30 s).
 	ReanchorWait time.Duration
+	// PrepaidLink: the payer is a half of a prepaid link between two
+	// stations, run by a Host (Neighbor.Prepay): it opens its next leg ahead
+	// of need, by blocks and by what it spends, and keeps a close the payee
+	// asked for until it is done.
+	PrepaidLink bool
 	// RollHold: a payer whose next leg has just been funded signs nothing
 	// on the leg before it for this long (default 5 s), waiting for the
 	// payee's LEG_SETTLED: the payee settles that leg, and counts nothing
@@ -551,6 +556,11 @@ type Station struct {
 	noticedAt    time.Time
 	closeAnswers int
 	closeHeard   time.Time
+	// askedConn, askedAt, askedN: a payee half of a prepaid link, the
+	// connection and time of its last CLOSE and how many it sent there.
+	askedConn uint64
+	askedAt   time.Time
+	askedN    int
 	// peerPages holds the peer's pages of periods not all in yet (in
 	// memory: the peer sends them again on a new link or a stall).
 	peerPages pageCollector

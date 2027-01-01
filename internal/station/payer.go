@@ -388,6 +388,14 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		cl, err := channel.DecodeClose(e.Body)
 		if err == nil {
 			s.logLocked("close_requested", "payee requested close: %s", cl.Reason)
+			if s.cfg.Policy.PrepaidLink && !s.snap.Closed {
+				_ = s.askCloseLocked("the payee asked: " + cl.Reason) // stepLink signs it
+				return
+			}
+			if s.snap.ClosedIdle {
+				s.sendIdleCloseLocked() // the payee has not heard of it
+				return
+			}
 			_ = s.closeLocked(ctx, "payee_requested")
 		}
 	case channel.TypeNetAck:
@@ -1174,7 +1182,7 @@ func (s *Station) commitLocked(ctx context.Context, why string) {
 	if want > limit {
 		want = limit
 	}
-	if limit-min(want, limit) < s.cfg.Policy.RollMarginSat && s.snap.Legs[leg+1] == nil {
+	if limit-min(want, limit) < s.rollMarginLocked(li) && s.snap.Legs[leg+1] == nil {
 		s.openLegLocked(ctx, "deposit near its end")
 	}
 	if want <= best || want <= li.Base {
@@ -1321,7 +1329,7 @@ func (s *Station) closeIdlePayerLocked(reason string) error {
 		paid = at
 	}
 	if floor > paid {
-		return fmt.Errorf("%w: no funded active leg, and %d sat is owed above what leg %d settled: the next leg pays it", ErrNotYet, floor-paid, last.Index)
+		return fmt.Errorf("%w: %d sat is owed above what leg %d settled: the next leg pays it", errOwesLeg, floor-paid, last.Index)
 	}
 	s.snap.Closing, s.snap.ClosedIdle = reason, true
 	s.snap.Closed, s.snap.Status = true, StatusClosed
@@ -1540,6 +1548,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 			s.openLegLocked(ctx, "first leg")
 		}
 	}
+	s.openAheadLocked(ctx, h)
 	s.resendFundedLocked()
 	s.reopenStaleLocked(ctx, h)
 	// A CHANNEL_OPEN still unacked a step after it was sent is sent again:
