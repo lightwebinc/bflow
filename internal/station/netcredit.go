@@ -310,7 +310,9 @@ func (s *Station) onNetCreditOwedLocked(body, raw []byte) {
 }
 
 // creditUsedPastLocked is the peer's credit this station's payments of
-// periods after p used.
+// periods after p used. None is missed for having left NetDone: the peer
+// has not recorded a period after its final one, so it has not acknowledged
+// it, and unacknowledged periods stay (trimDoneLocked).
 func (s *Station) creditUsedPastLocked(p uint64) uint64 {
 	used := uint64(0)
 	add := func(r *netRec) {

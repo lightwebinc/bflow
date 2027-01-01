@@ -53,7 +53,6 @@ import (
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/lane"
-	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/realchain"
 	"github.com/lightwebinc/bflow/internal/station"
 )
@@ -307,7 +306,7 @@ func run(ctx context.Context, args []string) int {
 			up.keep(ctx)
 		}
 		if gated && !closed {
-			if _, err := poller.Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
+			if err := poller.FeedStation(ctx, st); err != nil {
 				fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)
 			}
 		}

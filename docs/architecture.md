@@ -430,7 +430,13 @@ this it would add up until an honest payer's gate lapsed.
 
 **Fail functional.**
 
-- A silent meter freezes owed.
+- A silent meter freezes owed, so a payee treats one that is built and does
+  not answer, or whose records for the channel are refused, as a stale
+  control input: the gate serves on for `stale_windows` credit windows of
+  failed polls (at least two periods and 15 seconds), then throttles
+  (`meter_silent`), until the meter answers or is taken out. An answer with no new record counts, so an idle
+  payer is not throttled. The predicate goes on underneath, and may still
+  lapse the channel on what was counted before.
 - A stale control input (the agent's tee, or a payee that cannot save)
   holds the last state for `stale_windows` credit windows, then throttles.
   An outage alone never drops or escalates.

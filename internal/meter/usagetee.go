@@ -31,6 +31,8 @@ type UsageTeeConfig struct {
 	Token string
 	// Client, when set, is copied and used (TLS for the mTLS seam).
 	Client *http.Client
+	// Now is the clock that ends an alarm (Held); nil is time.Now.
+	Now func() time.Time
 }
 
 // ErrTee marks a tee URL or response bflow refuses.
@@ -88,13 +90,75 @@ type UsageTee struct {
 	// require, when set, checks the tee's declared counts on every read;
 	// its error refuses the read (SetRequire).
 	require func(counts []string, declared bool) error
+	// refused holds the sources (edge and consumer) whose newest record of
+	// this channel was refused.
+	refused map[string]refusal
 	// alarmed is the misalignment last reported ("": none), so a poll
 	// returns ErrTeePeriod once per change, not once per record.
 	alarmed string
-	// noTotals is whether the last records of this channel lacked their
-	// channel-local totals, so a poll returns ErrTeeChannelTotals when
-	// that begins, not once per record.
+	// noTotals is whether ErrTeeChannelTotals was reported and stands, so a
+	// poll returns it when that begins, not once per record.
 	noTotals bool
+}
+
+// refusal is what a source's refused records of the channel lacked, since its
+// last good one.
+type refusal struct {
+	noTotals bool          // ErrTeeChannelTotals
+	bad      string        // ErrTeePeriod: the newest misalignment
+	at       time.Time     // of the newest
+	span     time.Duration // the period the newest says it covers
+	again    bool          // one was read before the newest
+}
+
+// maxRefusalSpan bounds how long one refused record's own period keeps its
+// alarm.
+const maxRefusalSpan = 24 * time.Hour
+
+// refuse notes that source's newest record r is refused: misaligned as bad
+// says, or without its channel totals ("").
+func (t *UsageTee) refuse(source string, r Reading, bad string) {
+	now := t.cfg.Now()
+	f, ok := t.refused[source]
+	f.again = f.again || (ok && now.After(f.at))
+	if f.at, f.span = now, r.PeriodEnd.Sub(r.PeriodStart); bad == "" {
+		f.noTotals = true
+	} else {
+		f.bad = bad
+	}
+	t.refused[source] = f
+}
+
+// standing returns the alarms that stand: whether a record lacks its
+// channel totals, and the newest misalignment ("": none). A source's alarm
+// ends when its next record is good, or when one period has passed with no
+// new refused record, two after a second one with no good one between them (a
+// consumer may be off the channel every other period). The period is the
+// contract's or the record's own, whichever is longer, and there is half of
+// it more, at least 5 s, for a record that comes late: a source with a bad
+// record every period stays alarmed.
+func (t *UsageTee) standing() (noTotals bool, bad string) {
+	now := t.cfg.Now()
+	var newest time.Time
+	for source, f := range t.refused {
+		period := max(t.cfg.Contract.Period(), min(f.span, maxRefusalSpan))
+		late := max(period/2, 5*time.Second)
+		if age := now.Sub(f.at); age > 2*period+late {
+			delete(t.refused, source)
+			continue
+		} else if !f.again && age > period+late {
+			continue // kept, to tell a second one
+		}
+		if f.at.After(now) { // the clock was set back
+			f.at = now
+			t.refused[source] = f
+		}
+		noTotals = noTotals || f.noTotals
+		if f.bad != "" && (bad == "" || f.at.After(newest) || (f.at.Equal(newest) && f.bad < bad)) {
+			bad, newest = f.bad, f.at
+		}
+	}
+	return noTotals, bad
 }
 
 // checkTeeURL allows plain http on loopback or https anywhere.
@@ -138,7 +202,10 @@ func NewUsageTee(cfg UsageTeeConfig) (*UsageTee, error) {
 		cl = &cc
 	}
 	cl.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }
-	t := &UsageTee{cfg: cfg, base: base, client: cl}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	t := &UsageTee{cfg: cfg, base: base, client: cl, refused: map[string]refusal{}}
 	if len(c.Arrangement.Subjects) == 1 {
 		t.consumer = c.Arrangement.Subjects[0]
 	}
@@ -296,8 +363,7 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 	want := t.cfg.Contract.Period()
 	channel := t.cfg.Contract.ChannelID
 	var out []Reading
-	var bad string
-	var lacking, read int
+	var lacking int
 	for i := range pr.Usage {
 		t.stats.Records++
 		w := &pr.Usage[i]
@@ -309,6 +375,7 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 		if !ok {
 			continue
 		}
+		source := w.EdgeID + "\x00" + w.ConsumerID
 		switch w.ChannelID {
 		case channel:
 			cw, ok := t.channelLocal(w)
@@ -316,9 +383,9 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 				t.stats.Refused++
 				t.stats.NoChannelTotals++
 				lacking++
+				t.refuse(source, r, "")
 				continue
 			}
-			read++
 			if r, _, err = t.cfg.Map(cw, pr.Generation); err != nil {
 				t.stats.Refused++
 				continue
@@ -336,7 +403,7 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 		if why := misaligned(r.PeriodStart, r.PeriodEnd, want, w.Fresh); why != "" {
 			t.stats.Refused++
 			t.stats.PeriodMismatch++
-			bad = why
+			t.refuse(source, r, why)
 			continue
 		}
 		if k := int(r.PeriodEnd.Sub(r.PeriodStart) / want); k > 1 {
@@ -348,43 +415,42 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 				continue
 			}
 			t.stats.Split++
+			delete(t.refused, source)
 			out = append(out, parts...)
 			continue
 		}
+		delete(t.refused, source)
 		out = append(out, r)
 	}
 	var errs []error
-	switch {
-	case lacking > 0 && !t.noTotals:
-		t.noTotals = true
+	noTotals, bad := t.standing()
+	if noTotals && !t.noTotals {
 		errs = append(errs, fmt.Errorf("%w: %d refused (no channel_series or channel_*_total on a record stamped %s); nothing is metered from them, so their periods reconcile against zero (the listener and every hop to the tee must carry these members)",
 			ErrTeeChannelTotals, lacking, channel))
-	case lacking == 0 && read > 0:
-		t.noTotals = false // readable again: a later lack alarms anew
 	}
-	switch {
-	case bad != "" && bad != t.alarmed:
-		t.alarmed = bad
+	if bad != "" && bad != t.alarmed {
 		errs = append(errs, fmt.Errorf("%w: %s, contract interval_sec %d (%s); records refused (set the listener -meter-period to the contract interval)",
 			ErrTeePeriod, bad, uint64(want/time.Second), want))
-	case bad == "" && len(out) > 0:
-		t.alarmed = "" // aligned again: a later misalignment alarms anew
 	}
+	t.noTotals, t.alarmed = noTotals, bad // what ended alarms anew
 	return out, errors.Join(errs...)
 }
 
 // Held is the alarm that still stands after the poll that reported it:
-// ErrTeeChannelTotals until a poll reads records of this channel and all
-// are readable, ErrTeePeriod until aligned records are read again. Poll
-// reports each once when it begins; a caller that logs changes of state
-// asks Held, so that a quiet poll is not taken for recovery.
+// ErrTeeChannelTotals or ErrTeePeriod while the newest record of this
+// channel from a source was refused for it, until that source sends a good
+// one or a period or two pass with no new refused record (standing). Records of
+// another channel say nothing. Poll reports each once when it begins; a
+// caller that logs changes of state asks Held, so that a quiet poll is not
+// taken for recovery.
 func (t *UsageTee) Held() error {
 	var errs []error
-	if t.noTotals {
+	noTotals, bad := t.standing()
+	if noTotals {
 		errs = append(errs, ErrTeeChannelTotals)
 	}
-	if t.alarmed != "" {
-		errs = append(errs, fmt.Errorf("%w: %s", ErrTeePeriod, t.alarmed))
+	if bad != "" {
+		errs = append(errs, fmt.Errorf("%w: %s", ErrTeePeriod, bad))
 	}
 	return errors.Join(errs...)
 }

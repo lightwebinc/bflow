@@ -52,6 +52,9 @@ const (
 	// (its meter adapter could not be built), so nothing owed can be
 	// verified. An agent throttles, a payee drops.
 	ReasonNoMeter = "no_meter"
+	// ReasonMeterSilent: the payee's meter has not answered for longer than
+	// a stale control input is held: throttled.
+	ReasonMeterSilent = "meter_silent"
 )
 
 // GateConfig describes one channel's gate.
@@ -256,7 +259,7 @@ func (g *Gate) SetHold(now time.Time, reason string) Status {
 	g.hold = reason
 	if reason == "" {
 		// Re-decide on the next fresh evaluation.
-		if g.reason == ReasonNoMeter {
+		if g.reason == ReasonNoMeter || g.reason == ReasonMeterSilent {
 			g.reason = ReasonControlStale
 		}
 	}

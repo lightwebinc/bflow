@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/station"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -85,7 +87,9 @@ func TestMeterCannotServeAChannel(t *testing.T) {
 	}
 
 	dir := filepath.Join(t.TempDir(), "payee")
-	sv, err := station.NewServer(t.Context(), station.Config{Role: contract.RolePayee, Deriver: payee, Schedules: sch, Chain: cl}, dir)
+	var skew atomic.Int64
+	clock := func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	sv, err := station.NewServer(t.Context(), station.Config{Role: contract.RolePayee, Deriver: payee, Schedules: sch, Chain: cl, Now: clock}, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,6 +101,36 @@ func TestMeterCannotServeAChannel(t *testing.T) {
 			t.Fatalf("%s: %s", schema, got)
 		}
 	}
+	// A meter silent past the hold shows on /metrics until it answers.
+	silent := func(n int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		metrics(sv).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if got := w.Body.String(); strings.Count(got, "bflow_payee_meter_silent{channel=") != 4 || strings.Count(got, "} 1\n") != n {
+			t.Fatalf("want %d silent meters: %s", n, got)
+		}
+	}
+	st := sv.Stations()[0]
+	refused := func() {
+		for i := 0; i < 6; i++ {
+			st.MeterAnswered(errors.New("refused"))
+			skew.Add(int64(time.Hour))
+		}
+	}
+	st.MeterAnswered(errors.New("refused"))
+	silent(0)
+	refused()
+	silent(1)
+	st.MeterAnswered(meter.ErrTeePeriod)
+	silent(1)
+	if in := st.Info(); in.MeterSilentCause != station.SilentRefused {
+		t.Fatalf("cause %q", in.MeterSilentCause)
+	}
+	st.MeterAnswered(nil)
+	silent(0)
+	// Silent again when the payee stops: started with no meter it is not.
+	refused()
+	silent(1)
 	sv.Close()
 
 	free := func() string {
@@ -126,9 +160,20 @@ func TestMeterCannotServeAChannel(t *testing.T) {
 		}
 		t.Fatalf("want %d channels with no meter: %s", n, got)
 	}
+	done := make(chan int, 1)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{"-lab-key", "payee", "-chain", chainAddr, "-listen", addr, "-http", web, "-state-dir", dir,
+			"-tick", "10ms", "-meter", "none"})
+	}()
+	gauges(0)
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
 	go func() {
 		done <- run(ctx, []string{"-lab-key", "payee", "-chain", chainAddr, "-listen", addr, "-http", web, "-state-dir", dir,
 			"-tick", "10ms", "-meter", "usage-tee:" + tee.URL + "/v1/usage/tee"})

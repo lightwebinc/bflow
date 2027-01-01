@@ -560,12 +560,17 @@ type Station struct {
 	noticedAt    time.Time
 	closeAnswers int
 	// closedSends counts the resends of own summaries on a closed half, on
-	// one connection.
+	// one connection; past maxClosedSends the next waits for closedNext.
 	closedSends int
+	closedNext  time.Time
+	// dueLeft is what the last closePeriodsLocked left to close.
+	dueLeft dueLeft
 	// gateWait: the payer's receive counter was never read (GateMeter).
 	gateWait bool
 	// noMeter: why the configured meter cannot serve the channel (SetNoMeter).
-	noMeter    string
+	noMeter string
+	// silence: how long the polls of the meter go unanswered (MeterAnswered).
+	silence    Silence
 	closeHeard time.Time
 	// peerPages holds the peer's pages of periods not all in yet (in
 	// memory: the peer sends them again on a new link or a stall).
@@ -589,8 +594,10 @@ type Station struct {
 	// sums keeps paged summaries out of the state file (pages.go).
 	sums sumStore
 	// echoedThrough: the highest already reconciled own summary sent again
-	// on this connection because the peer sent its own (echoOwnLocked).
+	// on this connection because the peer sent its own (echoOwnLocked),
+	// and when that round of them began.
 	echoedThrough uint64
+	echoedAt      time.Time
 	// reSent: payer, when the re-anchor's message on file was last sent.
 	reSent time.Time
 	// watchSent: payee, when the re-anchor settlement being followed to
@@ -1118,6 +1125,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 	if s.snap.AcceptedAt == "" && s.role == contract.RolePayee {
 		s.snap.AcceptedAt = fmtTime(s.now())
 	}
+	s.holdSilentLocked()
 	from := s.snap.NoMeterFrom
 	s.snap.NoMeterFrom = 0
 	if s.cfg.Policy.MeterServes != nil && !s.snap.Closed {
@@ -1715,6 +1723,16 @@ func (s *Station) closeDelayLocked(n uint64) time.Duration {
 	return wait
 }
 
+// dueLeft is what is left of the ended periods after a step closed some.
+type dueLeft uint8
+
+const (
+	dueUnknown dueLeft = iota // no step yet in this process
+	dueNone                   // every ended period is closed, or the next cannot be
+	dueLater                  // the next waits for its meter's record (closeDelayLocked)
+	dueNow                    // more are due than one step closes
+)
+
 // closePeriodsLocked closes every period whose end plus grace has passed,
 // at most closeBoundLocked of them in one step (the rest in later steps),
 // sends this side's signed METER_SUMMARY for each, reconciles what it can,
@@ -1724,13 +1742,17 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		// Nothing past the final period is metered any more. What was
 		// metered before the close is sent again a few times if the peer
 		// lacks it: it may have recorded that period (lateFinal).
-		if s.rec.Last() < s.m.Closed() && s.closedSends < maxClosedSends {
+		// Past maxClosedSends that goes on slowly, as a link that loses
+		// them may carry them again one day.
+		if now := s.now(); s.rec.Last() < s.m.Closed() && (s.closedSends < maxClosedSends || !now.Before(s.closedNext)) {
 			if s.resendAheadLocked() {
 				s.closedSends++
+				s.closedNext = now.Add(s.resendSlow())
 			}
 		}
 		return
 	}
+	s.dueLeft = dueNone
 	if s.gateWait {
 		return // the meter was never read: the period would close with nothing
 	}
@@ -1740,10 +1762,17 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 	for closed := 0; ; closed++ {
 		n := s.m.Closed() + 1
 		_, end, err := summary.PeriodBounds(s.c, n)
-		if err != nil || now.Before(end.Add(s.closeDelayLocked(n))) || !end.Before(s.c.End().Add(time.Second)) {
+		if err != nil || !end.Before(s.c.End().Add(time.Second)) {
+			return
+		}
+		if now.Before(end.Add(s.closeDelayLocked(n))) {
+			if !now.Before(end) {
+				s.dueLeft = dueLater
+			}
 			return
 		}
 		if closed >= limit {
+			s.dueLeft = dueNow
 			s.logOnceLocked("catch up", "catch_up", "periods due since period %d: closing at most %d a step", n, limit)
 			return
 		}
@@ -2179,12 +2208,25 @@ const maxStallEvery = 64
 // (echoOwnLocked). A peer further behind than this is not healed.
 const ownKeep = 64
 
+// resendSlow is the wait between two rounds of a resend that goes on without
+// a bound on one connection: closeGiveWindows credit windows.
+func (s *Station) resendSlow() time.Duration {
+	return closeGiveWindows * enforce.TermsOf(s.c).CreditWindow()
+}
+
 // echoOwnLocked sends this side's own summary for period n, already
 // reconciled here, once on this connection: the peer sent its own for n,
-// so it may not hold this side's. Once a connection, ascending, so two
-// stations never echo each other's resends back and forth.
+// so it may not hold this side's. Once in resendSlow on a connection,
+// ascending, so two stations never echo each other's resends back and forth,
+// and an echo that was lost is not the last one.
 func (s *Station) echoOwnLocked(n uint64) {
-	if s.conn == nil || n <= s.echoedThrough {
+	if s.conn == nil {
+		return
+	}
+	if now := s.now(); n <= s.echoedThrough && !now.Before(s.echoedAt.Add(s.resendSlow())) {
+		s.echoedThrough = 0
+	}
+	if n <= s.echoedThrough {
 		return
 	}
 	raw, ok := s.snap.Own[n]
@@ -2194,6 +2236,9 @@ func (s *Station) echoOwnLocked(n uint64) {
 	// The marker moves only once the send succeeds: a failed echo is tried
 	// again when the peer next sends its own on this connection.
 	if s.sendStoredLocked(raw) == nil {
+		if s.echoedThrough == 0 {
+			s.echoedAt = s.now()
+		}
 		s.echoedThrough = n
 	}
 }
@@ -2963,6 +3008,12 @@ type Info struct {
 	// NoMeter is why the channel's configured meter cannot serve it (""
 	// when it can, or none is configured).
 	NoMeter string `json:"no_meter,omitempty"`
+	// MeterSilent is when the configured meter last gave a usable answer,
+	// set once it has not for longer than a stale control input is held,
+	// until it does (MeterAnswered), and MeterSilentCause why it does not
+	// (SilentCauses). A payee's gate is no better than throttled meanwhile.
+	MeterSilent      string `json:"meter_silent,omitempty"`
+	MeterSilentCause string `json:"meter_silent_cause,omitempty"`
 	// Net-settle, this station's paying half: NetOwed is what the peer owes
 	// it in periods with no proof of payment here, NetOwing what this
 	// station owes in periods whose payment is not mined. A link may close
@@ -3035,6 +3086,9 @@ func (s *Station) infoLocked() Info {
 	}
 	in.SaveFailing = s.saveErr != nil
 	in.NoMeter = s.noMeter
+	if !s.snap.Closed {
+		in.MeterSilent, in.MeterSilentCause = s.snap.MeterSilent, s.snap.MeterSilentCause
+	}
 	in.NetOwed, in.NetOwing = s.netUnpaidLocked()
 	in.NetOpen = s.netOpenLocked()
 	in.NetCreditOpen, in.NetCreditReturned = s.snap.NetCreditOwn, s.snap.NetCreditReturned
