@@ -513,6 +513,10 @@ func TestIdleCloseCountsNoReturn(t *testing.T) {
 				if err := RefuseClosedState(r.pcfg.StatePath); err != nil {
 					t.Fatal(err)
 				}
+				due := r.payer.Info().CreditDueSat
+				if ns, err := StateNet(r.pcfg.StatePath); err != nil || !ns.Closed || ns.CreditDue != due {
+					t.Fatalf("the file says %+v, %v; %d sat due back", ns, err, due)
+				}
 				r.restart()
 			}
 			r.closesAtTheFloor()

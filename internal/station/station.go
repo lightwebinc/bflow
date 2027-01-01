@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
@@ -484,6 +485,9 @@ type Station struct {
 	// sendTap, when set, takes each message instead of the lane (tests: a
 	// model lane); true means it was taken.
 	sendTap func(typ string, body []byte) bool
+	// settledUnsent: a LEG_SETTLED was not sent because the state could not
+	// be saved; the next step that saves it sends it.
+	settledUnsent bool
 	// tipRead: this process has read a header tip.
 	tipRead bool
 	// netBackoff (net-settle payer half): each period's NET_SETTLEMENT
@@ -1076,6 +1080,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 		if s.snap.AcceptedAt == "" && s.snap.Status == StatusAccepted {
 			s.snap.AcceptedAt = fmtTime(s.now())
 		}
+		s.upgradeCloseLocked()
 		if c := s.snap.WalletCoin; c != nil {
 			// Said at every start: a coin that cannot build a leg (the
 			// policy changed under it, say) needs the operator.
@@ -1142,7 +1147,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 // check journalled without the chain's answers.
 func liveLookup(o *op) bool {
 	switch o.K {
-	case opMarkFunded, opLegSettled, opFunded:
+	case opMarkFunded, opLegSettled, opFunded, opTookBack, opResolved:
 		return o.P == nil
 	}
 	return false
@@ -1246,6 +1251,35 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 			return err
 		}
 		return s.payer.LeaveLeg(m)
+	case opTookBack, opResolved:
+		beef, err := hex.DecodeString(o.X)
+		if err != nil {
+			return err
+		}
+		tr, err := s.trackerFor(o)
+		if err != nil {
+			return err
+		}
+		if o.K == opResolved {
+			id, err := chainhash.NewHashFromHex(o.Y)
+			if err != nil {
+				return err
+			}
+			_, err = s.payer.ResolveLeg(ctx, o.Leg, *id, beef, tr)
+			if _, open := s.payer.Provisional(o.Leg); !open {
+				return nil // an overpayment it reports was logged live
+			}
+			return err
+		}
+		m, err := channel.DecodeLegSettled(o.A)
+		if err != nil {
+			return err
+		}
+		refundBEEF, err := hex.DecodeString(o.Y)
+		if err != nil {
+			return err
+		}
+		return s.payer.TookBack(ctx, m, o.Cum, beef, refundBEEF, tr)
 	case opLegSettled:
 		m, err := channel.DecodeLegSettled(o.A)
 		if err != nil {
@@ -1345,6 +1379,8 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		return nil
 	case opRebase:
 		return s.payee.Rebase(o.Leg, o.Cum)
+	case opRebaseOver:
+		return s.payee.RebaseOver(o.Leg, o.Cum)
 	case opCreditReturned:
 		m, err := channel.DecodeCreditReturned(o.A)
 		if err != nil {

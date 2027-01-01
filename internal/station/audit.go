@@ -396,6 +396,15 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		}
 	}
 	for i, st := range a.sf.Snap.Settlements {
+		if st.Lost != "" {
+			if id, err := chainhash.NewHashFromHex(st.Lost); err != nil {
+				r.find("leg %d: its settlement of seq %d (%.12s, %d sat) is recorded as never mined without proof: %s", st.Leg, st.Seq, st.Txid, st.Out0Sat, st.Lost)
+			} else if _, err := verified(*id); err != nil {
+				r.find("leg %d: the refund %.12s said to have taken the leg is not proven on chain to depth %d: %v", st.Leg, st.Lost, depth, err)
+			}
+			prev = nil
+			continue
+		}
 		nothing(st.Leg)
 		owedBack(st.Leg)
 		name := fmt.Sprintf("settlement %d (leg %d seq %d, %.12s)", i+1, st.Leg, st.Seq, st.Txid)
@@ -518,8 +527,11 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		}
 		r.PaidSat += line.Out0Sat
 		line.PaidSat = r.PaidSat
-		if r.PaidSat != st.Cumulative {
-			r.find("%s: %d sat paid on chain through it, cumulative %d sat on file", name, r.PaidSat, st.Cumulative)
+		// What a lost settlement would have paid is counted by the
+		// cumulative, and was never paid.
+		counted := satAdd(r.PaidSat, a.lostBefore(st.Leg))
+		if counted != st.Cumulative {
+			r.find("%s: %d sat paid on chain through it, cumulative %d sat on file", name, counted, st.Cumulative)
 		}
 		returned := a.creditReturned(r, name, st, verified)
 		// The payload against the signed summaries.
@@ -536,9 +548,9 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 				r.find("%s: the payload's summary hash %x is not collected period %d's under seq %d", name, p.SummaryHash[:6], st.Period, p.Seq)
 			}
 			switch {
-			case r.PaidSat < cp.Floor:
-				r.find("%s: %d sat paid through it, below the %d sat metered through period %d", name, r.PaidSat, cp.Floor, st.Period)
-			case r.PaidSat-cp.Floor > a.c.Settlement.PrepayCapSat+a.lateBefore(st.Leg) && !zeroOwedCloseLine(p.Seq, r.PaidSat, line.Out0Sat, cp.Floor):
+			case counted < cp.Floor:
+				r.find("%s: %d sat paid through it, below the %d sat metered through period %d", name, counted, cp.Floor, st.Period)
+			case counted-cp.Floor > a.c.Settlement.PrepayCapSat+a.lateBefore(st.Leg) && !zeroOwedCloseLine(p.Seq, counted, line.Out0Sat, cp.Floor):
 				r.find("%s: %d sat paid through it, more than the %d sat metered through period %d plus the prepay cap %d and %d sat of late owed returns", name, r.PaidSat, cp.Floor, st.Period, a.c.Settlement.PrepayCapSat, a.lateBefore(st.Leg))
 			}
 		} else if !ok {
@@ -555,9 +567,9 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 			}
 			line.FloorSat = floor
 			switch {
-			case r.PaidSat < floor:
-				r.find("%s: %d sat paid through it, below the %d sat metered through period %d", name, r.PaidSat, floor, period)
-			case r.PaidSat-floor > a.c.Settlement.PrepayCapSat+a.lateBefore(st.Leg) && !zeroOwedCloseLine(p.Seq, r.PaidSat, line.Out0Sat, floor):
+			case counted < floor:
+				r.find("%s: %d sat paid through it, below the %d sat metered through period %d", name, counted, floor, period)
+			case counted-floor > a.c.Settlement.PrepayCapSat+a.lateBefore(st.Leg) && !zeroOwedCloseLine(p.Seq, counted, line.Out0Sat, floor):
 				r.find("%s: %d sat paid through it, more than the %d sat metered through period %d plus the prepay cap %d and %d sat of late owed returns", name, r.PaidSat, floor, period, a.c.Settlement.PrepayCapSat, a.lateBefore(st.Leg))
 			}
 		}
@@ -570,7 +582,30 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	nothing(math.MaxUint32)
 	owedBack(math.MaxUint32)
 	a.lateNotTaken(r)
+	if lost := a.lostBefore(math.MaxUint32); lost > 0 {
+		r.find("%d sat counts as settled and was never paid: the payer's refund took the deposit of a leg whose settlement was never mined", lost)
+	}
 	return r, nil
+}
+
+// lostBefore is what settlements that were never mined would have paid on
+// legs before leg, where the cumulative still counts it: the payer's refund
+// took the leg, and the next one had been agreed on the settlement.
+func (a *auditState) lostBefore(leg uint32) (sat uint64) {
+	lost := map[uint32]uint32{}
+	for _, st := range a.sf.Snap.Settlements {
+		if st.Lost != "" {
+			lost[st.Leg] = st.Seq
+		}
+	}
+	for k, li := range a.sf.Snap.Legs {
+		payee := lost[k] != 0 && lost[k] == li.SettledSeq
+		payer := li.State == "settled" && li.SettledSeq != 0 && li.SettleTxid == "" && li.RefundTxid != ""
+		if k < leg && (payee || payer) {
+			sat += li.BaseAfter - min(li.Base, li.BaseAfter)
+		}
+	}
+	return sat
 }
 
 // lateNotTaken finds late owed returns no settlement took off: the last one

@@ -16,9 +16,11 @@
 // resumes, sees the channel closed and exits. While a leg may still hold
 // its deposit it runs on after the close, or starts on the closed file
 // again, until the refund is mined to depth. While the payee has yet to
-// return credit it runs on after the close, and starts on the closed file
-// again, until the credit is back or it is stopped. By default the chain is the local test chain and the wallet
-// is its faucet, which mints each deposit in a lab faucet transaction.
+// return credit it does the same, for at most -credit-wait. Exit status: 0
+// closed, 3 closed with credit still due, 1 or 2 on an error.
+//
+// By default the chain is the local test chain and the wallet is its
+// faucet, which mints each deposit in a lab faucet transaction.
 // Faucet: only on the local test chain (development and tests).
 //
 // With -header-source the payer runs on a real chain instead: it submits
@@ -79,6 +81,7 @@ func run(ctx context.Context, args []string) int {
 	payeeLag := fs.Int("payee-lag", -1, "whole periods after its end the payee's summary for a period is expected (its -meter-lag): until then an own summary waiting for it holds no commitment and is not sent again. -1: 1 with a usage-tee meter (a 1BSV channel, whose payee reads the edge's lagged records), else 0")
 	payeeSettle := fs.Duration("payee-settle-delay", 30*time.Second, "the payee's -settle-delay: its summary of a period whose record is late comes that much later, so this side waits that much longer for it. Unset, a contract whose period is under 60 s gets half its period, as the payee's default does. Set, it must be under the contract's period. If the payee sets -settle-delay, set the same value here")
 	closeAfter := fs.Duration("close-after", 0, "close the channel after this long (0: run until interrupted)")
+	creditWait := fs.Duration("credit-wait", 72*time.Hour, "how long to run on after the channel closed while the payee has yet to return unused credit; then exit with status 3 (0: do not wait). The payee's operator may have written the credit off, which the payee does not tell this side")
 	backend := fs.String("sig-backend", "", "native or go (default: native when compiled in)")
 	mine := fs.Bool("lab-mine", true, "test chain only: mine confirmation_depth blocks after each broadcast")
 	var counterRefs station.Strings
@@ -105,6 +108,10 @@ func run(ctx context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payer: -state is required")
 		return 2
 	}
+	if *creditWait < 0 {
+		fmt.Fprintln(os.Stderr, "bflow-payer: -credit-wait must be 0 or more")
+		return 2
+	}
 	if *reanchorCap < 1 || *reanchorCap > 100 {
 		fmt.Fprintln(os.Stderr, "bflow-payer: -reanchor-cap is a percentage of the deposit, 1 to 100")
 		return 2
@@ -119,6 +126,9 @@ func run(ctx context.Context, args []string) int {
 		if err := station.RefuseClosedState(*statePath); errors.Is(err, station.ErrChannelClosed) {
 			fmt.Fprintln(os.Stderr, "bflow-payer:", err)
 			return 2
+		}
+		if line := contractUnused(*contractFile, *statePath); line != "" {
+			fmt.Fprintln(os.Stderr, line)
 		}
 	}
 	d, err := station.LoadDeriver(*keyFile, *labKey)
@@ -259,7 +269,7 @@ func run(ctx context.Context, args []string) int {
 	up := &uplink{st: st, addr: *payeeAddr}
 	defer up.close()
 	started, poller := time.Now(), station.NewPoller(am)
-	closing, creditSaid := closer{}, false
+	closing, credit := closer{}, creditWaiter{limit: *creditWait}
 	out := deposits{}
 	// The meter is checked before the payee is reached, so before any
 	// commitment: a receive counter that does not count what the contract
@@ -307,16 +317,57 @@ func run(ctx context.Context, args []string) int {
 			closing.ask(ctx, st)
 		}
 		if in := st.Info(); in.Closed && !out.wait(st.DepositsOut()) {
-			if in.CreditDueSat == 0 {
-				fmt.Fprintln(os.Stderr, "bflow-payer: channel closed")
-				return 0
+			line, code, done := credit.closed(in, time.Now())
+			if line != "" {
+				fmt.Fprintln(os.Stderr, line)
 			}
-			if !creditSaid {
-				creditSaid = true
-				fmt.Fprintf(os.Stderr, "bflow-payer: channel closed; the payee has yet to return %d sat of unused credit. Running until it has (credit_returned names the txid and the key id), or until stopped; start again with the same -state to go on waiting\n", in.CreditDueSat)
+			if done {
+				return code
 			}
 		}
 	}
+}
+
+// contractUnused says that the contract file is not used: the state file at
+// path holds a closed channel, resumed only for the credit its payee has yet
+// to return or a deposit still out. "" when that is not so.
+func contractUnused(file, path string) string {
+	ns, err := station.StateNet(path)
+	if err != nil || !ns.Closed || (ns.CreditDue == 0 && ns.DepositsOut == 0) {
+		return ""
+	}
+	return fmt.Sprintf("bflow-payer: -contract %s is not used: the state file %s holds channel %s, which is closed. It is resumed only to take back what is due: %d sat of unused credit its payee has yet to return, and the deposits of %d legs. To open a channel on the contract, run another bflow-payer with a new -state path", file, path, ns.Channel, ns.CreditDue, ns.DepositsOut)
+}
+
+// exitCreditDue is the exit status of a channel closed with credit the payee
+// did not return within -credit-wait.
+const exitCreditDue = 3
+
+// creditWaiter bounds how long the payer runs on after the channel closed
+// for credit the payee has yet to return. The payer cannot tell a payee that
+// will return it from one whose operator wrote it off: there is no message
+// for that.
+type creditWaiter struct {
+	limit time.Duration
+	since time.Time
+}
+
+// closed is asked at every step once the channel is closed: a line to print
+// ("" for none), and whether to exit, with what status.
+func (w *creditWaiter) closed(in station.Info, now time.Time) (line string, code int, done bool) {
+	if in.CreditDueSat == 0 {
+		return "bflow-payer: channel closed", 0, true
+	}
+	if w.since.IsZero() {
+		w.since = now
+		if w.limit > 0 {
+			line = fmt.Sprintf("bflow-payer: channel closed; the payee has yet to return %d sat of unused credit. Running until it has (credit_returned names the txid and the key id), for at most %s (-credit-wait)", in.CreditDueSat, w.limit)
+		}
+	}
+	if now.Sub(w.since) < w.limit {
+		return line, 0, false
+	}
+	return fmt.Sprintf("bflow-payer: channel closed; the payee has not returned %d sat of unused credit, and -credit-wait %s is over. Its operator may have written it off: ask them. The state file is the record of what is due (bflow-audit); start again with the same -state to wait on", in.CreditDueSat, w.limit), exitCreditDue, true
 }
 
 // payerChannel is the part of a payer station a close needs.

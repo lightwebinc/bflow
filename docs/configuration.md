@@ -216,6 +216,38 @@ channel's tokens and its credit change, then from the wallet.
   late returns. The payer's commitments target the floor, plus the late
   total, plus headroom.
 
+### Lost settlements
+
+A leg can be taken by the payer's refund after the payee settled it: the
+payee was away while the refund lock time passed, or the network dropped
+the settlement. That settlement can never be mined, and every credit refund
+and next leg behind it waits.
+
+- The payee gives it up by itself (`settlement_lost`) once the chain proves
+  that the payer's refund spent the leg, mined to `confirmation_depth`.
+  Nothing else counts as proof: no status, no error and no waiting time
+  ([protocol.md](protocol.md#a-settlement-that-can-never-be-mined)).
+- The proof needs a chain view that says which transaction spent an output.
+  Without one, or when the log says the channel needs the operator, look up
+  the leg's funding output in a block explorer. If the payer's refund spent
+  it, stop `bflow-payee` and run `bflow-claim -write-off-settlement <leg>
+  -refund-txid <txid> -why ...`.
+- State files of v0.11.0 and earlier may hold a dropped settlement without
+  its raw transaction, so it cannot be sent again. The same two rules apply.
+
+**When the channel stops for good.** One known sequence leaves the two sides
+on different bases: the payee returns owed credit while it has not heard that
+the next leg was funded, and the payer has already signed on that leg. The
+payer logs `credit_return_refused` (the leg after "holds commitments signed
+on the old base"), the payee refuses each later commitment
+(`bad_signature`), and no new service is paid for. Nothing is paid twice. To
+recover:
+
+1. Keep the payer running until its refunds of the open legs are mined.
+2. Stop both sides.
+3. Open a new channel, with a new state file on both sides. Keep the old
+   files as the record of the old channel.
+
 ### Admission
 
 The payee accepts any valid contract that names it and pins a schedule it
@@ -327,6 +359,7 @@ refunds, and closes.
 | `-reanchor` | off | settle by cooperative re-anchor |
 | `-reanchor-cap` | `10` | with `-reanchor`: the most a re-anchor may carry on, in percent of `-deposit`; a version 5 contract's `reanchor_cap_bp` replaces it |
 | `-close-after` | `0` (never) | close the channel this long after start |
+| `-credit-wait` | `72h` | how long to run on after the close while the payee has yet to return credit; then exit `3`. `0`: do not wait ([Closing](#closing)) |
 | `-accept-counter-schedule` | none | accept a counter-proposal that only switches to this rate-schedule ref; repeatable |
 | `-lab-mine` | `true` | as on the payee |
 | `-payee-lag` | `-1` (auto) | whole periods the payee's summaries lag (its `-meter-lag`) |
@@ -339,11 +372,15 @@ refunds, and closes.
   `-contract`, the payer stops with `channel closed` and names the file.
   Give a new `-state` path to open a channel on the new contract. Without
   `-contract`, the payer resumes, sees the channel closed and exits `0`.
+  While the payee has yet to return credit, or a leg still holds its
+  deposit, the payer does start on the closed file, and says in its first
+  lines that `-contract` is not used.
 - A leg can still hold its deposit when the channel closes. The payer then
-  runs on, or starts on the closed file again (also with `-contract`, which
-  is not used), until the refund is mined to depth. The log names the leg,
-  its deposit and the block from which the refund can be mined. Only a
-  running payer sends the refund.
+  runs on, or starts on the closed file again, until the refund is mined to
+  depth. The log names the leg, its deposit and the block from which the
+  refund can be mined. Only a running payer sends the refund. A deposit the
+  chain shows spent by another transaction, to depth, is not waited for.
+  `-credit-wait` counts from when no deposit is out.
 - The payer also steps while the payee cannot be reached or the receive
   counter does not answer, so a refund goes out at its lock time. Until the
   counter has been read once, no period closes and nothing is committed.
@@ -409,8 +446,12 @@ hold up what a re-anchor carries on
   asks again until the channel is closed.
 - The payer exits `0` once the channel is closed. If the payee has yet to
   return credit, the payer says how much and runs on until it has verified
-  the return, or until it is stopped. It can be started again with the same
-  `-state` to go on waiting, also with `-contract`, which is then ignored.
+  the return, for at most `-credit-wait` (72 hours by default). It then
+  exits `3` and says what is still due. The payee's operator may have
+  written the credit off, and no message tells the payer so: ask them. It
+  can be started again with the same `-state` to go on waiting, also with
+  `-contract`, which is then not used. Where a service manager restarts the
+  payer on failure, exclude status `3`.
 - Opt a 1BSV channel-mode consumer out first. Close only after the boundary
   the broker returns for the opt-out has passed. Otherwise the edge agent
   serves the channel as `dropped`/`closed`, and delivery to the consumer is
@@ -603,7 +644,10 @@ directory. Running the claim again is safe.
 | `-poll` | `5s` | how often to ask the chain while waiting |
 | `-lab-mine` | `false` | mine `confirmation_depth` blocks after the broadcast (local test chain) |
 | `-write-off-owed <leg>` | none | claim nothing; write off the credit still owed back on that leg |
-| `-why` | none | with `-write-off-owed`, **required**: the reason, kept in the state file |
+| `-write-off-settlement <leg>` | none | claim nothing; record that this leg's settlement can never be mined |
+| `-refund-txid <txid>` | none | with `-write-off-settlement`: the payer's mined refund of the leg, checked on the chain |
+| `-force` | off | with `-write-off-settlement`: write it off without proof of the refund. The chain view must still answer that the settlement is not mined. If the settlement is mined after all, the payer pays the same use twice |
+| `-why` | none | with either write-off, **required**: the reason, kept in the state file |
 
 `-write-off-owed` records the owed credit as not returned
 (`unreturned_sat`, an audit finding), with the `-why` reason. The leg's
@@ -618,10 +662,29 @@ every return refused, or a return never mined. It is refused:
 If a lapsed return is mined after all, what it returns is taken back from
 the amount written off.
 
+`-write-off-settlement` is for a settlement the payee cannot prove lost by
+itself ([Lost settlements](#lost-settlements)). The credit refunds, the next
+leg and the close behind it then go on without it, and what it would have
+paid is paid by the next leg, if there is one. It is refused:
+
+- before the leg's refund lock time;
+- while the chain view has the settlement mined;
+- when no settlement of the leg waits for the chain;
+- without proof that the payer's refund took the leg, mined to
+  `confirmation_depth`. The chain view shows it as the spender, or you name
+  it with `-refund-txid`. A leg shown as unspent, or a view that does not
+  answer, is a refusal: the settlement can still be mined.
+
+`-force` skips only the last check. The chain view must still answer that
+the settlement is not mined: a view that does not answer, or whose headers are
+behind, is a refusal even with `-force`. Ask again when it answers, or use
+another `-chain-view`. If the settlement is mined after all, the payer has
+paid it and may pay the same amount again on the next leg.
+
 Exit status:
 
-- `0`: claimed and proven to depth, nothing was owed, or the credit was
-  written off;
+- `0`: claimed and proven to depth, nothing was owed, or the credit or
+  settlement was written off;
 - `3`: claimed but not proven within `-wait` (run it again);
 - `1` or `2`: an error.
 

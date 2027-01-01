@@ -333,7 +333,11 @@ func TestReanchorBroadcastRetried(t *testing.T) {
 	if len(qi.Settlements) != 1 || qi.Settlements[0].Reason != "reanchor" || qi.Pending || len(pi.Settlements) != 1 || pi.BestCum != qi.BestCum {
 		t.Fatalf("payer %+v payee %+v", pi, qi)
 	}
-	if countEvents(r.payee(), "error", "kept for retry") != 1 {
+	// The payer sends its copy too: when that is mined first, the payee takes
+	// the settlement as settled and keeps nothing for retry.
+	flaky.mu.Lock()
+	defer flaky.mu.Unlock()
+	if flaky.n != 0 || countEvents(r.payee(), "error", "kept for retry") > 1 {
 		t.Fatal("the broadcast was not refused once")
 	}
 }
