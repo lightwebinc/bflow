@@ -819,7 +819,7 @@ where net settlement costs one transaction a period.
 Both stations set `"discipline":"prepay"` for the link:
 
 ```json
-{"key_file":"station.key","listen":"192.0.2.10:9700","http":"127.0.0.1:9720",
+{"key_file":"station.key","listen":"127.0.0.1:9700","http":"127.0.0.1:9720",
  "header_source":"http://127.0.0.1:8090",
  "settle":"arcade:http://192.0.2.20:8080","chain_view":"asset:http://192.0.2.21:8090",
  "wallet":"json+http://127.0.0.1:3321","wallet_budget":500000,
@@ -828,11 +828,14 @@ Both stations set `"discipline":"prepay"` for the link:
   {"name":"p1","key":"<33-byte hex>","relation":"peer","discipline":"prepay",
    "meter":"flow5-tap:http://127.0.0.1:9180",
    "pays":{"contract":"x-p1.contract.json","state":"/var/lib/bflow-station/x-p1.json",
-           "addr":"192.0.2.30:9700",
+           "addr":"127.0.0.1:9701",
            "deposit":200000,"refund_blocks":432,"wallet_budget":2500000}}]}
 ```
 
-The neighbor's file is the same with the two stations swapped.
+The neighbor's file is the same with the two stations swapped. The payment
+lane listens and dials on loopback only. Between two hosts, carry it in a
+tunnel: here `127.0.0.1:9701` is the local end of one to the neighbor's
+`listen` address.
 `pays.contract` is a sovereign contract whose `discipline` is `prepay`.
 
 | Member of `pays` | Default | Meaning |
