@@ -242,6 +242,60 @@ func givenUpRefundMined(t *testing.T, told bool) {
 	r.closesAtTheFloor()
 }
 
+// noSubmit is a chain that, once on, takes nothing.
+type noSubmit struct {
+	Chain
+	on bool
+}
+
+func (c *noSubmit) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error) {
+	if c.on {
+		return chainhash.Hash{}, errModelDown
+	}
+	return c.Chain.Submit(ctx, raw)
+}
+
+// TestRefundGivenUpBehindADeadLeg: a credit refund refused for good is given
+// up though the next leg was counter-signed, once that leg can never be
+// funded; not before.
+func TestRefundGivenUpBehindADeadLeg(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	rc := &refuseReturns{Chain: r.qcfg.Chain}
+	r.qcfg.Chain = rc
+	pc := &noSubmit{Chain: r.pcfg.Chain}
+	r.pcfg.Chain = pc
+	r.payeeWallet()
+	r.start()
+	n := r.rolled(false)
+	pc.on = true // leg 3 is never funded
+	q := r.payee()
+	for i := 0; i < 16 && legStateOf(q.Info(), 3) != "acked"; i++ {
+		r.period(n, 2_000_000, 10_000)
+		n++
+	}
+	if st := legStateOf(q.Info(), 3); st != "acked" {
+		t.Fatalf("leg 3 %q", st)
+	}
+	lock := q.Info().Legs[2].RefundLockTime
+	rc.scripts = r.returnScripts(2, true)
+	r.link.Close()
+	r.mineUntil(2)
+	for i := 0; i < 2*maxReturnWaitBlocks; i++ {
+		q.Step(r.ctx)
+		cr := q.Info().Credits
+		if len(cr) == 1 && cr[0].Open != nil {
+			if h := r.chain.Height(); h < lock {
+				t.Fatalf("given up at %d, leg 3 can be funded until %d", h, lock)
+			}
+			return
+		}
+		r.mine()
+	}
+	t.Fatalf("never given up: legs %+v, credits %+v; %v", q.Info().Legs, q.Info().Credits, q.Events())
+}
+
 // TestOwedMinedNotLapsed: a return mined while the station was away does not
 // lapse because its chain view has not answered yet.
 func TestOwedMinedNotLapsed(t *testing.T) {
