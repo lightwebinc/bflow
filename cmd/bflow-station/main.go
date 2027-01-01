@@ -377,7 +377,7 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 		}
 	}
 	mt := newMeters(cfg.Neighbors, say)
-	hc.Payee.Policy.AcceptContract = mt.accept
+	hc.Payee.Policy.AcceptContract, hc.Payee.Policy.MeterServes = mt.accept, mt.serves
 	board := enforce.NewBoard(cfg.Throttle, time.Now)
 	// No feed until every channel is restored: a feed served before would
 	// read restored channels as unfunded.
@@ -415,6 +415,7 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 		}
 		pc := base
 		pc.Role, pc.NetSettle = contract.RolePayer, !n.prepays()
+		pc.Policy.MeterServes = func(c *contract.Contract) error { return station.MeterServes(n.Meter, c) }
 		pc.Wallet = wallet(n.Pays.WalletBudget)
 		if n.prepays() {
 			pc.Policy.PrepaidLink = true
@@ -508,7 +509,7 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 			return 2
 		}
 		mux.Handle("/v1/close", closeHandler(h, token, say))
-		mux.Handle("GET /metrics", debts)
+		mux.Handle("GET /metrics", metrics(h, debts))
 		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		defer func() { _ = srv.Close() }()
 		go func() { _ = srv.Serve(ln) }()
@@ -735,17 +736,18 @@ func (n Neighbor) checkDiscipline(real bool) error {
 }
 
 // meters feeds each channel with a neighbor from that neighbor's meter: one
-// adapter per channel, made when the channel is first seen.
+// adapter per channel, made when the channel is first seen. One that cannot
+// be made is tried again every step; until it is made the channel has no
+// meter (station.SetNoMeter: its gate is closed).
 type meters struct {
-	spec  map[string]string // neighbor key: meter spec
-	name  map[string]string // neighbor key: name
-	by    map[string]*station.Poller
-	tried map[string]bool
-	say   func(string, ...any)
+	spec map[string]string // neighbor key: meter spec
+	name map[string]string // neighbor key: name
+	by   map[string]*station.Poller
+	say  func(string, ...any)
 }
 
 func newMeters(ns []Neighbor, say func(string, ...any)) *meters {
-	m := &meters{spec: map[string]string{}, name: map[string]string{}, by: map[string]*station.Poller{}, tried: map[string]bool{}, say: say}
+	m := &meters{spec: map[string]string{}, name: map[string]string{}, by: map[string]*station.Poller{}, say: say}
 	for _, n := range ns {
 		k, err := keys.ParsePubKeyHex(n.Key)
 		if err != nil || n.Meter == "" {
@@ -765,6 +767,11 @@ func (m *meters) accept(c *contract.Contract) (string, *contract.Contract) {
 		return station.RefuseNoMeter, nil
 	}
 	return "", nil
+}
+
+// serves reports why the meter of the neighbor that pays on c cannot serve c.
+func (m *meters) serves(c *contract.Contract) error {
+	return station.MeterServes(m.spec[c.Parties.Payer.IdentityKey], c)
 }
 
 // feed polls the meter of every channel a neighbor pays this station on
@@ -788,13 +795,14 @@ func (m *meters) one(ctx context.Context, st *station.Station, neighbor string) 
 		return
 	}
 	id := st.Channel().String()
-	if !m.tried[id] {
-		m.tried[id] = true
+	if m.by[id] == nil {
 		a, err := station.MeterSpec(spec, st.Contract(), time.Now)
 		if err != nil {
-			m.say("neighbor %s: meter for %.8s: %v: the channel runs with no meter, nothing it carries is counted", m.name[neighbor], id, err)
+			st.SetNoMeter(err.Error())
+			return
 		}
 		m.by[id] = station.NewPoller(a)
+		st.SetNoMeter("")
 	}
 	if _, err := m.by[id].Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
 		m.say("neighbor %s: meter %.8s: %v", m.name[neighbor], id, err)
@@ -812,7 +820,9 @@ type closeReply struct {
 	Neighbor string `json:"neighbor"`
 	Channel  string `json:"channel,omitempty"` // this station's payer half
 	Closed   bool   `json:"closed"`            // the payer half has closed
-	Error    string `json:"error,omitempty"`
+	// Unpaid is what a closed link holds that is not paid yet.
+	Unpaid string `json:"unpaid,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 // closeHandler serves POST /v1/close: the host closes the named
@@ -872,7 +882,11 @@ func closeHandler(h *station.Host, token string, say func(string, ...any)) http.
 			}
 		}
 		if sv, ok := h.Link(cr.Neighbor); ok {
-			rep.Channel, rep.Closed = sv.Pays.Channel().String(), sv.Pays.Info().Closed
+			in := sv.Pays.Info()
+			rep.Channel, rep.Closed = in.Channel, in.Closed
+			if in.Closed {
+				rep.Unpaid = in.Unpaid()
+			}
 		} else if h.PrepaidClosed(cr.Neighbor) {
 			rep.Closed = true
 		}

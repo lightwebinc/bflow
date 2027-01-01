@@ -15,10 +15,9 @@
 // -contract: a new contract needs a new state file. Without -contract it
 // resumes, sees the channel closed and exits. While a leg may still hold
 // its deposit it runs on after the close, or starts on the closed file
-// again, until the refund is mined to depth. Then, while the payee has yet
-// to return credit, it runs on for at most -credit-wait, and starts on the
-// closed file again. Exit status: 0 closed, 3 closed with credit still due,
-// 1 or 2 on an error.
+// again, until the refund is mined to depth. While the payee has yet to
+// return credit it does the same, for at most -credit-wait. Exit status: 0
+// closed, 3 closed with credit still due, 1 or 2 on an error.
 //
 // By default the chain is the local test chain and the wallet is its
 // faucet, which mints each deposit in a lab faucet transaction.
@@ -330,17 +329,14 @@ func run(ctx context.Context, args []string) int {
 }
 
 // contractUnused says that the contract file is not used: the state file at
-// path holds a closed channel, resumed only for deposits still out or credit
-// its payee has yet to return. "" when that is not so.
+// path holds a closed channel, resumed only for the credit its payee has yet
+// to return or a deposit still out. "" when that is not so.
 func contractUnused(file, path string) string {
 	ns, err := station.StateNet(path)
 	if err != nil || !ns.Closed || (ns.CreditDue == 0 && ns.DepositsOut == 0) {
 		return ""
 	}
-	if ns.DepositsOut > 0 {
-		return fmt.Sprintf("bflow-payer: -contract %s is not used: the state file %s holds channel %s, which is closed with %d deposits still out. It is resumed only to take them back. To open a channel on the contract, run another bflow-payer with a new -state path", file, path, ns.Channel, ns.DepositsOut)
-	}
-	return fmt.Sprintf("bflow-payer: -contract %s is not used: the state file %s holds channel %s, which is closed. It is resumed only to take back the %d sat of unused credit its payee has yet to return. To open a channel on the contract, run another bflow-payer with a new -state path", file, path, ns.Channel, ns.CreditDue)
+	return fmt.Sprintf("bflow-payer: -contract %s is not used: the state file %s holds channel %s, which is closed. It is resumed only to take back what is due: %d sat of unused credit its payee has yet to return, and the deposits of %d legs. To open a channel on the contract, run another bflow-payer with a new -state path", file, path, ns.Channel, ns.CreditDue, ns.DepositsOut)
 }
 
 // exitCreditDue is the exit status of a channel closed with credit the payee
@@ -410,6 +406,7 @@ type uplink struct {
 	addr string
 	link *station.Link // nil while there is none
 	dial chan dialed   // the dial out; nil for none
+	stop func()        // ends the context of the last dial, and of its link
 }
 
 type dialed struct {
@@ -433,6 +430,10 @@ func (u *uplink) keep(ctx context.Context) {
 	}
 	wait := time.Duration(0)
 	if u.dial == nil {
+		if u.stop != nil {
+			u.stop() // the one before is over
+		}
+		ctx, u.stop = context.WithCancel(ctx)
 		u.dial, wait = make(chan dialed, 1), dialWait
 		go func(out chan<- dialed) {
 			l, err := u.st.Connect(ctx, u.addr)
@@ -453,10 +454,14 @@ func (u *uplink) keep(ctx context.Context) {
 	}
 }
 
-// close ends the lane, and a dial still out (its context has ended, or the
-// dial's own limit ends it).
+// close ends the lane. A dial still out is canceled, not waited for: an
+// address that answers nothing would hold an exit for the dial's own limit.
 func (u *uplink) close() {
+	if u.stop != nil {
+		defer u.stop()
+	}
 	if u.dial != nil {
+		u.stop()
 		if d := <-u.dial; d.err == nil {
 			d.link.Close()
 		}

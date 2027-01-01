@@ -18,8 +18,9 @@ type DepositOut struct {
 // depositOut reports whether a payer's leg may still hold its deposit: it
 // was, or may have been, funded, and neither a settlement nor this side's
 // refund, mined to depth, has ended it. A leg settled with nothing on it
-// (seq 0) is one: its deposit comes back by the refund alone. One the chain
-// proved spent by another transaction, to depth (RefundLost), is not.
+// (seq 0) is one: its deposit comes back by the refund alone. One whose
+// deposit the chain shows spent by another transaction, to depth
+// (RefundLost), is not: its refund can never be mined.
 func (l *legInfo) depositOut() bool {
 	if l.RefundLost != "" {
 		return false

@@ -971,8 +971,18 @@ func TestMeterCannotServeAContract(t *testing.T) {
 	d.waitFor("proposing channel ")
 	d.waitFor("connect:")
 	d.stop()
+	cfg.HTTP = "127.0.0.1:0"
 	d = start(t, r.write("changed.json", cfg))
-	d.waitFor("the channel runs with no meter")
+	d.waitFor("the configured meter cannot serve this channel")
+	d.waitFor("funded-state feed at http://")
+	resp, err := http.Get(strings.Replace(between(d.log.String(), "funded-state feed at ", "\n"), "/v1/funded", "/metrics", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if b, _ := io.ReadAll(resp.Body); !strings.Contains(string(b), "bflow_station_no_meter{neighbor=\"") || !strings.Contains(string(b), "} 1\n") {
+		t.Fatalf("metrics: %s", b)
+	}
 	d.waitFor("connect:")
 	d.stop()
 }

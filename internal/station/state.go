@@ -244,6 +244,7 @@ const (
 	opPReSign        = "p_re_sign"       // payee SignReanchor
 	opPReComplete    = "p_re_complete"   // payee CompleteReanchor
 	opPReAbandon     = "p_re_abandon"    // payee AbandonReanchor
+	opRebaseOver     = "rebase_over"     // payee RebaseOver: the same, over legs ended empty after it
 	opRebase         = "rebase"          // payee Rebase: a leg settled on chain by its re-anchor
 	opCreditReturned = "credit_returned" // payer CreditReturned: owed credit returned later
 	opTookBack       = "took_back"       // payer TookBack: a settlement named on a leg its own refund ended
@@ -927,6 +928,11 @@ type snapshot struct {
 	// step until they verify or are refused.
 	NetReturnsWait []string          `json:"net_returns_wait,omitempty"`
 	NetTips        map[uint64]uint32 `json:"net_tips,omitempty"`
+	// NoMeterFrom: the first period that closed, or is to close, while the
+	// configured meter could not serve the channel (0: it can).
+	NoMeterFrom uint64 `json:"no_meter_from,omitempty"`
+	// NetUnpaidSaid: what this closed paying half last said is not paid yet.
+	NetUnpaidSaid string `json:"net_unpaid_said,omitempty"`
 	// NetClose: the sovereign close under way (net.go).
 	NetClose *netClose `json:"net_close,omitempty"`
 	// NetCloseNotice: a net-settle payee half, the peer's close notice (a

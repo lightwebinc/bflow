@@ -119,11 +119,11 @@ func (s *Station) creditChoiceLocked(ctx context.Context, leg uint32) (*channel.
 // settlement tokens that hold it, none of skip.
 func (s *Station) creditOfBaseLocked(ctx context.Context, leg uint32, skip map[string]bool) credit {
 	floor := s.settledFloorLocked()
-	li := s.snap.Legs[leg]
-	if li == nil || li.Base <= floor {
+	base := s.baseOfLocked(leg)
+	if base <= floor {
 		return credit{}
 	}
-	due, late := s.lessLateLocked(li.Base - floor)
+	due, late := s.lessLateLocked(base - floor)
 	if due == 0 {
 		return credit{late: late}
 	}
@@ -264,11 +264,20 @@ func (s *Station) pendingNothingLocked(leg uint32, reason string, c *credit) (p 
 	if r.Raw == "" {
 		return nil, r
 	}
-	base := uint64(0)
-	if li := s.snap.Legs[leg]; li != nil {
-		base = li.Base
+	return &pendingTx{Leg: leg, Reason: reason, Cum: s.baseOfLocked(leg), Refund: r}, nil
+}
+
+// baseOfLocked is the cumulative leg starts from, by the payee's core. The
+// state file's (legInfo.Base) follows only when the settlement of the leg
+// before is announced: while that one waits for the chain, it is behind.
+func (s *Station) baseOfLocked(leg uint32) uint64 {
+	if b, ok := s.payee.Base(leg); ok {
+		return b
 	}
-	return &pendingTx{Leg: leg, Reason: reason, Cum: base, Refund: r}, nil
+	if li := s.snap.Legs[leg]; li != nil {
+		return li.Base
+	}
+	return 0
 }
 
 // ownSettle is a settlement the payee makes on its own, decided in full
@@ -818,8 +827,16 @@ func (s *Station) rebaseCreditLocked(p *pendingTx, refund uint64) {
 	if p.Close {
 		return
 	}
-	net := p.Cum - min(refund, p.Cum)
-	if err := s.payee.Rebase(p.Leg, net); err != nil {
+	net := p.Cum
+	if p.Seq == 0 {
+		net = s.baseOfLocked(p.Leg) // p may be on file with a base since changed
+	}
+	net -= min(refund, net)
+	if s.payee.RebaseOver(p.Leg, net) == nil {
+		s.journal(op{K: opRebaseOver, Leg: p.Leg, Cum: net})
+		return
+	}
+	if err := s.payee.Rebase(p.Leg, net); err != nil { // a later leg rests on its own commitments
 		s.logLocked("error", "leg %d: the credit refund changed to %d sat, the net not moved to %d: %v", p.Leg, refund, net, err)
 		return
 	}

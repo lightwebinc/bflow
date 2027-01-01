@@ -113,7 +113,7 @@ key, which also stands in for the claim and treasury keys.
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `-listen` | `127.0.0.1:9600` | the payment lane |
-| `-http` | `127.0.0.1:9601` | serves `GET /v1/funded` (the feed) and `GET /v1/tee` (for agents); empty disables both |
+| `-http` | `127.0.0.1:9601` | serves `GET /v1/funded` (the feed), `GET /v1/tee` (for agents) and `GET /metrics` ([Metrics](#metrics)); empty disables them |
 | `-feed-file` | none | also write the feed to this file every tick |
 | `-state-dir` | none (memory only) | one state file per channel, resumed on restart |
 | `-terms-dir` | none | the agreement documents this payee holds ([Version 5](#version-5-agreement-documents-and-party-limits)) |
@@ -228,12 +228,25 @@ and next leg behind it waits.
   Nothing else counts as proof: no status, no error and no waiting time
   ([protocol.md](protocol.md#a-settlement-that-can-never-be-mined)).
 - The proof needs a chain view that says which transaction spent an output.
-  Without one, or when the log says the channel needs the operator, check
-  the leg's funding output in a block explorer. If the payer's refund has
-  it, stop `bflow-payee` and run
-  `bflow-claim -write-off-settlement <leg> -why ...`.
+  Without one, or when the log says the channel needs the operator, look up
+  the leg's funding output in a block explorer. If the payer's refund spent
+  it, stop `bflow-payee` and run `bflow-claim -write-off-settlement <leg>
+  -refund-txid <txid> -why ...`.
 - State files of v0.11.0 and earlier may hold a dropped settlement without
   its raw transaction, so it cannot be sent again. The same two rules apply.
+
+**When the channel stops for good.** One known sequence leaves the two sides
+on different bases: the payee returns owed credit while it has not heard that
+the next leg was funded, and the payer has already signed on that leg. The
+payer logs `credit_return_refused` (the leg after "holds commitments signed
+on the old base"), the payee refuses each later commitment
+(`bad_signature`), and no new service is paid for. Nothing is paid twice. To
+recover:
+
+1. Keep the payer running until its refunds of the open legs are mined.
+2. Stop both sides.
+3. Open a new channel, with a new state file on both sides. Keep the old
+   files as the record of the old channel.
 
 ### Admission
 
@@ -245,8 +258,25 @@ agreement document not in `-terms-dir` is rejected with `terms_not_held`,
 and one whose party limits are looser than the payee's own with
 `party_limits_not_acceptable` ([Version 5](#version-5-agreement-documents-and-party-limits)).
 A proposal whose leaf schema the configured meter does not read is rejected
-with `contract_not_metered`. A channel already on file that the meter cannot
-serve runs on unmetered, and the log says so: start with the right `-meter`.
+with `contract_not_metered`.
+
+A channel already on file that the configured meter cannot serve carries
+nothing until it can. The same holds on a `bflow-station` neighbor with a
+`meter`.
+
+- Its gate is closed: the feed lists it `dropped`, reason `no_meter`.
+- The payee counter-signs no new leg and signs no re-anchor.
+- A commitment over a period that closed with no meter is left unanswered
+  (`commitment_deferred`). The payer sends it again.
+- What was signed before is still settled: the payee settles its best
+  commitment before the leg's refund can be mined at the latest, net payments
+  go out, and the payer can close.
+- The meter is tried again every step. The log says `no_meter` and then
+  `meter` when it serves the channel again, and [the metrics](#metrics) show it.
+
+`-meter none` is the operator's choice to count nothing, and changes none of
+this. A meter that was made and whose source does not answer is not this case:
+its errors are logged, and it is asked again every step.
 
 The admission limits (`station.Limits`) are fixed in code:
 
@@ -342,16 +372,18 @@ refunds, and closes.
   `-contract`, the payer stops with `channel closed` and names the file.
   Give a new `-state` path to open a channel on the new contract. Without
   `-contract`, the payer resumes, sees the channel closed and exits `0`.
+  While the payee has yet to return credit, or a leg still holds its
+  deposit, the payer does start on the closed file, and says in its first
+  lines that `-contract` is not used.
 - A leg can still hold its deposit when the channel closes. The payer then
-  runs on, or starts on the closed file again (also with `-contract`, which
-  is not used), until the refund is mined to depth. The log names the leg,
-  its deposit and the block from which the refund can be mined. Only a
-  running payer sends the refund.
+  runs on, or starts on the closed file again, until the refund is mined to
+  depth. The log names the leg, its deposit and the block from which the
+  refund can be mined. Only a running payer sends the refund. A deposit the
+  chain shows spent by another transaction, to depth, is not waited for.
+  `-credit-wait` counts from when no deposit is out.
 - The payer also steps while the payee cannot be reached or the receive
   counter does not answer, so a refund goes out at its lock time. Until the
   counter has been read once, no period closes and nothing is committed.
-- While the payee has yet to return credit, the payer starts on the closed
-  file too, and says in its first lines that `-contract` is not used.
 - The state file is written atomically after every step and message. If it
   exists, the payer resumes.
 - For `-deposit` and `-refund-blocks`, `0` means the default. Value shaping
@@ -613,6 +645,8 @@ directory. Running the claim again is safe.
 | `-lab-mine` | `false` | mine `confirmation_depth` blocks after the broadcast (local test chain) |
 | `-write-off-owed <leg>` | none | claim nothing; write off the credit still owed back on that leg |
 | `-write-off-settlement <leg>` | none | claim nothing; record that this leg's settlement can never be mined |
+| `-refund-txid <txid>` | none | with `-write-off-settlement`: the payer's mined refund of the leg, checked on the chain |
+| `-force` | off | with `-write-off-settlement`: write it off without proof of the refund. The chain view must still answer that the settlement is not mined. If the settlement is mined after all, the payer pays the same use twice |
 | `-why` | none | with either write-off, **required**: the reason, kept in the state file |
 
 `-write-off-owed` records the owed credit as not returned
@@ -634,12 +668,18 @@ leg and the close behind it then go on without it, and what it would have
 paid is paid by the next leg, if there is one. It is refused:
 
 - before the leg's refund lock time;
-- while the chain view still has the settlement, or has not answered;
-- when no settlement of the leg waits for the chain.
+- while the chain view has the settlement mined;
+- when no settlement of the leg waits for the chain;
+- without proof that the payer's refund took the leg, mined to
+  `confirmation_depth`. The chain view shows it as the spender, or you name
+  it with `-refund-txid`. A leg shown as unspent, or a view that does not
+  answer, is a refusal: the settlement can still be mined.
 
-Be sure first that the payer's refund is mined. If the settlement is mined
-after all, the payer has paid it and may pay the same amount again on the
-next leg.
+`-force` skips only the last check. The chain view must still answer that
+the settlement is not mined: a view that does not answer, or whose headers are
+behind, is a refusal even with `-force`. Ask again when it answers, or use
+another `-chain-view`. If the settlement is mined after all, the payer has
+paid it and may pay the same amount again on the next leg.
 
 Exit status:
 
@@ -946,7 +986,10 @@ How the close of a net-settle link runs:
 - One request waits at most 30 s for a step to end.
 
 The answer is JSON with `neighbor`, `channel` and `closed`. `closed` is
-false until the final period is recorded.
+false until the final period is recorded. For a closed link, `unpaid` says
+which side still owes what and which periods were metered and never
+recorded. It is absent when every period is recorded and paid. A link can
+close with a period unpaid, or without the neighbor at the contract's end ([protocol.md](protocol.md#closing-a-net-settle-link)).
 
 | Status | Meaning |
 | --- | --- |
@@ -967,7 +1010,8 @@ Without a close, a link closes at its contract's `expires_at`.
 1. Close the link (above).
 2. Keep the daemon running on the old `pays.state` until every period on its
    ledger is final. A period sent and not yet mined, or awaiting the
-   neighbor's proof, still settles on the old link.
+   neighbor's proof, still settles on the old link. So does a period still
+   to be recorded with a neighbor that was away when the link closed.
 3. Stop the daemon.
 4. Point `pays.state` at a new path and `pays.contract` at the new
    contract.
@@ -978,7 +1022,9 @@ Safeguards:
 - The daemon refuses to start (exit 2) while a payer state file to the same
   neighbor beside `pays.state` has a period not final. Only the directory
   of `pays.state` is scanned. Paths are compared with symbolic links
-  resolved.
+  resolved. Periods metered and not recorded count as not final. To give
+  them up because the neighbor never returns, move the old file to another
+  directory, and keep it.
 - An old payer state file to the neighbor that is not closed also refuses
   the start (exit 2), even with nothing pending.
 - The library refuses the same replacement (`Host.Attach`). Admission
@@ -1004,7 +1050,7 @@ changes. SIGINT or SIGTERM stops it (exit 0). A bad config exits 2.
 
 | Member | Default | Meaning |
 | --- | --- | --- |
-| `http` | none | a loopback IP literal and port: `GET /v1/funded`, `GET /v1/tee`, `GET /metrics` and `POST /v1/close` |
+| `http` | none | a loopback IP literal and port: `GET /v1/funded`, `GET /v1/tee`, `GET /metrics` ([Metrics](#metrics)) and `POST /v1/close` |
 | `throttle` | zero | the feed's bucket for a throttled payer: `bytes_per_second` and `packets_per_second`; zero passes nothing while throttled |
 | `escalations` | none | a file the delinquency evidence is appended to, as with `bflow-payee -escalations` |
 | `neighbors[].meter` | none | the meter of every channel with that neighbor |
@@ -1034,19 +1080,15 @@ changes. SIGINT or SIGTERM stops it (exit 0). A bad config exits 2.
 
 The daemon logs each net-settle neighbor's
 [worst debt](protocol.md#the-worst-debt-of-a-net-settle-link) at start, or as
-soon as the neighbor has proposed its half. With `http` set, `GET /metrics`
-serves two gauges in Prometheus form:
-
-| Metric | Meaning |
-| --- | --- |
-| `bflow_station_net_debt_sat{neighbor}` | what the neighbor owes this station now: its use less this station's use, by this station's own meters, that it has not proven paid; 0 when this station owes |
-| `bflow_station_net_worst_debt_sat{neighbor}` | the most it can owe before the gate stops it |
+soon as the neighbor has proposed its half. With `http` set,
+[the metrics](#metrics) show it beside what the neighbor owes now.
 
 The worst debt needs `max_bytes_per_second` and a rate schedule that prices
 bytes only. Without them, or when nothing ever stops the neighbor
 (`lapse_action` `throttle`, a `throttle` that passes something, and no
-`escalations` with a `suspend` or `close` action), the line says why and the
-second metric is absent. Alert when the first passes a share of the second.
+`escalations` with a `suspend` or `close` action), the line says why and
+`bflow_station_net_worst_debt_sat` is absent. Alert when the debt now passes a
+share of it.
 
 ## bflow-sweep
 
@@ -1413,7 +1455,9 @@ must match the contract's `leaf_schema`.
 | `flow5:<link>:<seed>[:<scale_bp>]` | `flow5-v1` | synthetic readings, for tests |
 
 - **`usagerecord`**: `<edge_id>` stands in for records that carry none.
-  Records whose `consumer_id` is not a contract subject are skipped.
+  Records whose `consumer_id` is not a contract subject are skipped. The
+  file must exist, empty if need be, before a station with a new contract
+  starts: without it the contract is not accepted, or the gate stays closed.
 - **`usage-tee`**: the site aggregator's `GET /v1/usage/tee`, or a
   consumer's `bflow-rxmeter`. Only records stamped with the contract's
   `channel_id` are billed, from their channel-local cumulatives
@@ -1722,6 +1766,25 @@ printf '%s' '{"prices":{"egress.bytes":{"per":1000,"sat":1}},"rounding":"ceil","
 sha256sum rates.json
 # 3887a916450773bc36de4460ae822a69bc5076b0bd9d15d875df7da5c7e77b6b  rates.json
 ```
+
+## Metrics
+
+`GET /metrics` on the daemon's loopback HTTP address is Prometheus text. All
+are gauges.
+
+| Metric | Daemon | Meaning |
+| --- | --- | --- |
+| `bflow_station_closed_unpaid_sat{neighbor,payer}` | `bflow-station` | satoshis a closed link recorded that are not paid. `payer` is who owes them: `neighbor`, or `station` for this one |
+| `bflow_station_closed_unpaid_periods{neighbor,payer}` | `bflow-station` | the periods they are in |
+| `bflow_station_closed_unrecorded_periods{neighbor}` | `bflow-station` | periods a closed link metered and has not recorded with the neighbor. What they are worth is not agreed, so they are in neither metric above |
+| `bflow_station_no_meter{neighbor,channel}` | `bflow-station` | 1 when the configured meter cannot serve an open channel ([Admission](#admission)), 0 when it can or there is none |
+| `bflow_station_net_debt_sat{neighbor}` | `bflow-station` | what a net-settle neighbor owes this station now: its use less this station's use, by this station's own meters, that it has not proven paid; 0 when this station owes |
+| `bflow_station_net_worst_debt_sat{neighbor}` | `bflow-station` | the most it can owe before the gate stops it ([how it is computed](#what-a-net-settle-neighbor-can-owe)) |
+| `bflow_payee_no_meter{channel}` | `bflow-payee` | the same for each of its open channels |
+
+Alert on `payer="neighbor"` above 0 for longer than the contract's
+`settle_blocks`, on `closed_unrecorded_periods` above 0 for as long, and on
+any `no_meter` of 1.
 
 ## Other files
 

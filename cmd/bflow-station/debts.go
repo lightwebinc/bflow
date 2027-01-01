@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"net/http"
 	"strings"
 
 	"github.com/lightwebinc/bflow/core/contract"
@@ -50,17 +49,14 @@ func (d *debts) report(start bool) {
 	}
 }
 
-// labelValue escapes a metric's label value.
-var labelValue = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
-
-func (d *debts) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+// write adds the debts to the metrics page.
+func (d *debts) write(gauge func(name, help, rows string)) {
 	var now, worst strings.Builder
 	for _, n := range d.ns {
 		if !d.nets(n) {
 			continue
 		}
-		name := labelValue.Replace(n.Name)
+		name := metricLabel.Replace(n.Name)
 		if sat, ok := d.h.NetDebt(n.Name); ok {
 			_, _ = fmt.Fprintf(&now, "bflow_station_net_debt_sat{neighbor=\"%s\"} %d\n", name, sat)
 		}
@@ -68,6 +64,6 @@ func (d *debts) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 			_, _ = fmt.Fprintf(&worst, "bflow_station_net_worst_debt_sat{neighbor=\"%s\"} %d\n", name, e.Sat)
 		}
 	}
-	_, _ = fmt.Fprintf(w, "# HELP bflow_station_net_debt_sat What a net-settle neighbor owes this station now and has not proven paid.\n# TYPE bflow_station_net_debt_sat gauge\n%s", now.String())
-	_, _ = fmt.Fprintf(w, "# HELP bflow_station_net_worst_debt_sat The most a net-settle neighbor can owe before the gate stops it (absent when it cannot be computed).\n# TYPE bflow_station_net_worst_debt_sat gauge\n%s", worst.String())
+	gauge("bflow_station_net_debt_sat", "What a net-settle neighbor owes this station now and has not proven paid.", now.String())
+	gauge("bflow_station_net_worst_debt_sat", "The most a net-settle neighbor can owe before the gate stops it (absent when it cannot be computed).", worst.String())
 }

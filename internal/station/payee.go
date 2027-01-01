@@ -1,6 +1,7 @@
 package station
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -245,6 +246,9 @@ func heldGate(cfg Config, path string) (*enforce.Gate, bool) {
 	}
 	if sf.Snap.Gate != nil {
 		_ = g.Restore(*sf.Snap.Gate)
+	}
+	if cfg.Policy.MeterServes != nil && cfg.Policy.MeterServes(c) != nil {
+		g.SetStop(enforce.ReasonNoMeter)
 	}
 	funded := false
 	for _, l := range sf.Snap.Legs {
@@ -822,6 +826,11 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 			return
 		}
 	}
+	if s.noMeter != "" {
+		// The payer sends CHANNEL_OPEN again.
+		s.logOnceLocked(fmt.Sprintf("open unmetered %d", o.Leg), "open_deferred", "leg %d: the configured meter cannot serve this channel; the refund is counter-signed once it can", o.Leg)
+		return
+	}
 	h, ok := s.heightOKLocked(ctx)
 	if !ok {
 		// Never counter-sign a refund against an unknown tip: its lock time
@@ -1010,7 +1019,7 @@ func (s *Station) prederiveKeysLocked() {
 }
 
 // payeeLegLocked rebuilds a funded leg's public description from the
-// station's records (the keys are derived, the base is what activation set).
+// station's records (the keys are derived, the base is the payee core's).
 func (s *Station) payeeLegLocked(leg uint32) *channel.Leg {
 	li := s.snap.Legs[leg]
 	if li == nil {
@@ -1024,7 +1033,7 @@ func (s *Station) payeeLegLocked(leg uint32) *channel.Leg {
 	if err != nil {
 		return nil
 	}
-	l := &channel.Leg{Index: leg, Keys: lk, DepositSat: li.DepositSat, SettleFeeSat: li.SettleFeeSat, RefundLockTime: li.RefundLockTime, SettledBase: li.Base}
+	l := &channel.Leg{Index: leg, Keys: lk, DepositSat: li.DepositSat, SettleFeeSat: li.SettleFeeSat, RefundLockTime: li.RefundLockTime, SettledBase: s.baseOfLocked(leg)}
 	l.Outpoint.Txid, l.Outpoint.Index = *txid, li.FundingVout
 	return l
 }
@@ -1089,6 +1098,12 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 			s.logLocked("commitment_refused", "close at %d: below the floor %d plus %d sat of late owed returns the payer has back", cm.CumulativeSat, sum.FloorSat, s.snap.LateSat)
 			s.replyResultLocked(cm.Seq, channel.ErrCloseNotFinal)
 		}
+		return
+	}
+	if cm.Seq != settle.SeqClose && s.unmeteredLocked(period) && sum.Hash == cm.SummaryHash {
+		// Unanswered: the payer sends it again, and it is taken once the
+		// meter is back.
+		s.logOnceLocked("commitment unmetered", "commitment_deferred", "seq %d over period %d, which closed with no meter: not taken until the configured meter serves this channel again", cm.Seq, period)
 		return
 	}
 	checked, envOK := false, false
@@ -1554,9 +1569,9 @@ func (s *Station) publishNothingLocked(ctx context.Context, p pendingTx) {
 func (s *Station) settledNothingLocked(p pendingTx) {
 	m := &channel.LegSettled{Leg: p.Leg, LateSat: p.LateSat}
 	li := s.snap.Legs[p.Leg]
-	net := uint64(0)
+	net := s.baseOfLocked(p.Leg)
 	if li != nil {
-		net = li.Base
+		li.Base = net // it may still wait for the settlement of the leg before
 	}
 	if r := p.Refund; r != nil && r.Sent {
 		s.addCreditLocked(*r) // its Raw too, until it is mined (stepSentRefundsLocked)
@@ -1566,9 +1581,7 @@ func (s *Station) settledNothingLocked(p pendingTx) {
 		net -= min(r.RefundSat, net)
 		s.logLocked("credit_returned", "leg %d: %d sat of prepaid credit an earlier roll carried, above the settled floor (%d due), returned to the payer's %q key, txid %s", p.Leg, r.RefundSat, r.DueSat, keys.CreditRefundKeyID(s.ch, p.Leg), r.Txid)
 	}
-	if next := s.snap.Legs[p.Leg+1]; next != nil {
-		next.Base = net
-	}
+	s.carryBaseLocked(p.Leg, net)
 	if li != nil {
 		li.State, li.BaseAfter = "settled", net
 	}
@@ -1607,9 +1620,7 @@ func (s *Station) settledLocked(p pendingTx, id chainhash.Hash) {
 	if p.Close {
 		s.logLocked("close", "channel closed: seq 0xFFFFFFFF paid %d sat to the close key, txid %s", p.Out0, txid)
 	} else {
-		if next := s.snap.Legs[p.Leg+1]; next != nil {
-			next.Base = net
-		}
+		s.carryBaseLocked(p.Leg, net)
 		var units uint64
 		if lat := s.rec.Latest(); lat != nil {
 			for _, d := range lat.Directions {
@@ -1627,21 +1638,51 @@ const maxSettledLog = 8
 
 // announceSettledLocked records m as the last word on its leg and sends it,
 // once it is on file: a payee that forgot it said so could say something else
-// of the leg after a crash. Unsaved, it goes out on the next connection.
+// of the leg after a crash. Unsaved, it goes out with the first step that
+// saves it. An earlier word on the same leg is not sent again.
+// The words are kept in the order of their legs.
 func (s *Station) announceSettledLocked(m *channel.LegSettled) {
 	b, err := m.Encode()
 	if err != nil {
 		return
 	}
-	if last, err := channel.DecodeLegSettled(s.snap.LastSettled); err == nil && last.Leg != m.Leg {
-		s.snap.SettledLog = append(s.snap.SettledLog, s.snap.LastSettled)
-		if over := len(s.snap.SettledLog) - maxSettledLog; over > 0 {
-			s.snap.SettledLog = s.snap.SettledLog[over:]
+	log := []json.RawMessage{b}
+	for _, b := range append(slices.Clone(s.snap.SettledLog), s.snap.LastSettled) {
+		if q, err := channel.DecodeLegSettled(b); err == nil && q.Leg != m.Leg {
+			log = append(log, b)
 		}
 	}
-	s.snap.LastSettled = b
-	if s.durableLocked() == nil {
-		_ = s.sendLocked(channel.TypeLegSettled, b)
+	legOf := func(b json.RawMessage) uint32 {
+		q, _ := channel.DecodeLegSettled(b)
+		return q.Leg
+	}
+	slices.SortStableFunc(log, func(a, b json.RawMessage) int { return cmp.Compare(legOf(a), legOf(b)) })
+	if over := len(log) - maxSettledLog - 1; over > 0 {
+		log = log[over:]
+	}
+	last := len(log) - 1
+	s.snap.SettledLog, s.snap.LastSettled = log[:last:last], log[last]
+	if s.durableLocked() != nil {
+		s.settledUnsent = true
+		return
+	}
+	for _, b := range log {
+		if legOf(b) >= m.Leg { // the later ones again: the payer takes them in order
+			_ = s.sendLocked(channel.TypeLegSettled, b)
+		}
+	}
+}
+
+// carryBaseLocked puts the net of leg on the leg after it, and on through
+// legs that ended with nothing settled on them.
+func (s *Station) carryBaseLocked(leg uint32, net uint64) {
+	for next := s.snap.Legs[leg+1]; next != nil; next = s.snap.Legs[next.Index+1] {
+		empty := next.State == "settled" && next.SettledSeq == 0 && next.SettleTxid == "" && next.BaseAfter == next.Base
+		next.Base = net
+		if !empty {
+			return
+		}
+		next.BaseAfter = net
 	}
 }
 
@@ -1697,6 +1738,10 @@ func (s *Station) resendLocked() {
 
 // stepPayeeLocked is the payee's periodic work.
 func (s *Station) stepPayeeLocked(ctx context.Context) {
+	if s.settledUnsent && s.onFileLocked() {
+		s.settledUnsent = false
+		s.resendSettledLocked()
+	}
 	s.republishLocked(ctx)
 	s.stepLostLocked(ctx)
 	s.stepSettledDepthLocked(ctx)

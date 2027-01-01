@@ -222,6 +222,11 @@ type RecordedWallet interface {
 // caller asks again. A period that waits for one is not given up (pay).
 var ErrNotAnswered = errors.New("station: no answer yet")
 
+// ErrNotMined is a chain view's definite answer that no block holds a
+// transaction. A view that only does not know, or does not answer, does not
+// return it (writeOffCheckLocked).
+var ErrNotMined = errors.New("station: the chain view has the transaction in no block")
+
 // ErrNotReached is a wallet or a chain service that could not be asked at
 // all: as ErrNotAnswered, and nothing of the question is still out.
 var ErrNotReached = fmt.Errorf("station: not reached: %w", ErrNotAnswered)

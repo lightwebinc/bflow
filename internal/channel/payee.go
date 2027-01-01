@@ -935,6 +935,10 @@ func (p *Payee) FundingTxid(leg uint32) (chainhash.Hash, bool) {
 func (p *Payee) Rebase(leg uint32, cumulativeSat uint64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.rebaseLocked(leg, cumulativeSat)
+}
+
+func (p *Payee) rebaseLocked(leg uint32, cumulativeSat uint64) error {
 	l := p.legs[leg]
 	if l == nil || !l.frozen {
 		return fmt.Errorf("%w: leg %d is not settled", ErrState, leg)
@@ -953,6 +957,35 @@ func (p *Payee) Rebase(leg uint32, cumulativeSat uint64) error {
 		next.SettledBase = cumulativeSat
 	}
 	l.baseAfter = cumulativeSat
+	return nil
+}
+
+// RebaseOver is Rebase where legs after leg may be ended already, each with
+// nothing settled and nothing returned: each then ends where it starts, at
+// the new net, and so does the base of the leg after them.
+func (p *Payee) RebaseOver(leg uint32, cumulativeSat uint64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	last, empty := leg, []*payeeLeg(nil)
+	for l := p.legs[leg+1]; l != nil && l.frozen; l = p.legs[last+1] {
+		if l.best != nil || l.reanchorOf != 0 || l.baseAfter != l.SettledBase {
+			return fmt.Errorf("%w: leg %d was settled on the old base", ErrState, l.Index)
+		}
+		empty, last = append(empty, l), l.Index
+	}
+	next := p.legs[last+1]
+	if next != nil && p.active == last+1 && next.best != nil {
+		return fmt.Errorf("%w: leg %d holds commitments on the old base", ErrState, last+1)
+	}
+	if err := p.rebaseLocked(leg, cumulativeSat); err != nil || len(empty) == 0 {
+		return err
+	}
+	for _, l := range empty {
+		l.SettledBase, l.baseAfter = cumulativeSat, cumulativeSat
+	}
+	if next != nil && p.active == last+1 {
+		next.SettledBase = cumulativeSat
+	}
 	return nil
 }
 

@@ -160,7 +160,7 @@ func (s *Station) stepSettledDepthLocked(ctx context.Context) {
 				// the payer's refund took the leg, stepLostLocked finds the
 				// proof; where the chain view gives none, the operator says so.
 				if h, err := s.cfg.Chain.CurrentHeight(ctx); err == nil && (li == nil || h >= li.RefundLockTime) {
-					s.logOnceLocked("settlement again "+st.Txid, "settlement_unmined", "leg %d seq %d, txid %s: not at depth, and its transaction is not on file to send again; credit refunds and the close wait for it. If the chain never mines it, and nothing here proves so, write it off: bflow-claim -write-off-settlement %d -why <reason>", st.Leg, st.Seq, st.Txid, st.Leg)
+					s.logOnceLocked("settlement again "+st.Txid, "settlement_unmined", "leg %d seq %d, txid %s: not at depth, and its transaction is not on file to send again; credit refunds and the close wait for it. If the payer's refund took the leg and nothing here proves so, write it off: bflow-claim -write-off-settlement %d -refund-txid <txid> -why <reason>", st.Leg, st.Seq, st.Txid, st.Leg)
 				}
 			} else if err := s.sendAgainLocked(ctx, st.Raw); err != nil {
 				s.logOnceLocked("settlement again "+st.Txid, "settlement_unmined", "leg %d seq %d, txid %s: not at depth and not taken again by the chain; it is sent at every step until it is: %v", st.Leg, st.Seq, st.Txid, err)

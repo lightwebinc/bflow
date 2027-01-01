@@ -618,7 +618,27 @@ func LedgerFinal(s *Station) bool { return ledgerFinal(s) }
 func ledgerFinal(s *Station) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.snap.Net) == 0
+	return netOpenIn(&s.snap) == 0
+}
+
+// netOpenIn is how many periods of a payer half's net ledger are not final,
+// those a closed link still waits to record with a peer that was away
+// (closeGone) included.
+func netOpenIn(sn *snapshot) int {
+	n := len(sn.Net)
+	if cl := sn.NetClose; cl != nil && cl.Gone {
+		last := uint64(0)
+		if sn.NetBase != nil {
+			last = sn.NetBase.Period
+		}
+		for p := range sn.Net {
+			last = max(last, p)
+		}
+		if cl.Period > last {
+			n += int(cl.Period - last) //nolint:gosec // periods of one contract
+		}
+	}
+	return n
 }
 
 // Step is one period step of the whole station: every channel's step, then
@@ -696,6 +716,15 @@ type NeighborView struct {
 	Pays       string   // channel id of this station's payer half ("" for none)
 	Paid       []string // ids of the open channels the neighbor pays this station on
 	LastErr    string
+	// Closed: this station's payer half has closed. NetOwed and NetOwing
+	// are what its ledger holds unpaid (Info), closed or not.
+	Closed   bool
+	NetOwed  NetUnpaid
+	NetOwing NetUnpaid
+	NetOpen  NetUnpaid
+	// NoMeter maps every open channel with the neighbor to why its
+	// configured meter cannot serve it ("" when it can).
+	NoMeter map[string]string
 }
 
 // Neighbors lists the neighbors by name.
@@ -705,13 +734,21 @@ func (h *Host) Neighbors() []NeighborView {
 	out := make([]NeighborView, 0, len(h.ns))
 	sts := h.sv.Stations()
 	for _, n := range h.ns {
-		v := NeighborView{Name: n.Name, Key: n.key, Relation: n.Relation, Discipline: n.Discipline()}
+		v := NeighborView{Name: n.Name, Key: n.key, Relation: n.Relation, Discipline: n.Discipline(), NoMeter: map[string]string{}}
 		if n.pays != nil {
-			v.Pays = n.pays.Channel().String()
+			in := n.pays.Info()
+			v.Pays, v.Closed, v.NetOwed, v.NetOwing, v.NetOpen = in.Channel, in.Closed, in.NetOwed, in.NetOwing, in.NetOpen
+			if !in.Closed {
+				v.NoMeter[in.Channel] = in.NoMeter
+			}
 		}
 		for _, st := range sts {
-			if st.Contract().Parties.Payer.IdentityKey == n.key && !st.Info().Closed {
-				v.Paid = append(v.Paid, st.Channel().String())
+			if st.Contract().Parties.Payer.IdentityKey != n.key {
+				continue
+			}
+			if in := st.Info(); !in.Closed {
+				v.Paid = append(v.Paid, in.Channel)
+				v.NoMeter[in.Channel] = in.NoMeter
 			}
 		}
 		if n.err != nil {
@@ -789,5 +826,5 @@ func StateNet(path string) (NetState, error) {
 		due, deposits = creditDue(&sf.Snap), depositsOut(&sf.Snap)
 	}
 	return NetState{Discipline: c.Arrangement.Discipline, CreditDue: due, DepositsOut: deposits, Unstarted: deposits == 0 && !sf.Snap.Closed && (sf.Snap.Status == StatusRejected || sf.Snap.Status == StatusDead), Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
-		Open: len(sf.Snap.Net), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
+		Open: netOpenIn(&sf.Snap), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
 }

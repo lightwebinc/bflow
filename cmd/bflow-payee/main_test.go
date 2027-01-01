@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -97,17 +99,38 @@ func TestMeterCannotServeAChannel(t *testing.T) {
 	}
 	sv.Close()
 
-	ln, err := labchain.Listen("127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	free := func() string {
+		t.Helper()
+		ln, err := labchain.Listen("127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		return ln.Addr().String()
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
+	addr, web := free(), free()
+	// gauges waits until /metrics has n channels without a meter.
+	gauges := func(n int) {
+		t.Helper()
+		got := ""
+		for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			resp, err := http.Get("http://" + web + "/metrics")
+			if err != nil {
+				continue // not listening yet
+			}
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if got = string(b); strings.Count(got, "} 1\n") == n && strings.Contains(got, "bflow_payee_no_meter{channel=") {
+				return
+			}
+		}
+		t.Fatalf("want %d channels with no meter: %s", n, got)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan int, 1)
 	go func() {
-		done <- run(ctx, []string{"-lab-key", "payee", "-chain", chainAddr, "-listen", addr, "-http", "", "-state-dir", dir,
+		done <- run(ctx, []string{"-lab-key", "payee", "-chain", chainAddr, "-listen", addr, "-http", web, "-state-dir", dir,
 			"-tick", "10ms", "-meter", "usage-tee:" + tee.URL + "/v1/usage/tee"})
 	}()
 	for end := time.Now().Add(time.Minute); polls.Load() < 3; time.Sleep(5 * time.Millisecond) {
@@ -120,12 +143,31 @@ func TestMeterCannotServeAChannel(t *testing.T) {
 			t.Fatal("the usage-v1 channel is not metered")
 		}
 	}
+	gauges(1)
 	if got := propose("link-2", contract.SchemaFlow5V1, addr); got != station.RefuseNoMeter {
 		t.Fatalf("a contract the meter cannot serve: %s", got)
 	}
 	if got := propose("cu_2", contract.SchemaUsageV1, addr); got != station.StatusAccepted {
 		t.Fatalf("a contract the meter serves: %s", got)
 	}
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+
+	// A meter whose file is not there yet is tried again every step.
+	file := filepath.Join(t.TempDir(), "usage.jsonl")
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		done <- run(ctx, []string{"-lab-key", "payee", "-chain", chainAddr, "-listen", addr, "-http", web, "-state-dir", dir,
+			"-tick", "10ms", "-meter", "usagerecord:" + file})
+	}()
+	gauges(3)
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gauges(1)
 	cancel()
 	if code := <-done; code != 0 {
 		t.Fatalf("exit %d", code)

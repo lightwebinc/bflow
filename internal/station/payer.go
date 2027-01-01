@@ -782,14 +782,17 @@ func (s *Station) sentFundedLocked(leg uint32, body []byte) {
 }
 
 // resendFundedLocked sends CHANNEL_FUNDED again, at most once per
-// FundedResend, for each funded leg whose predecessor is still unsettled.
+// FundedResend, for each funded leg whose predecessor is still unsettled,
+// and for one this side's refund has taken since while the next leg's open is
+// not answered: a payee that never heard of its funding refuses that open.
 func (s *Station) resendFundedLocked() {
 	for _, l := range s.sortedLegs() {
-		if l.State != "funded" || len(l.FundedBody) == 0 {
+		if len(l.FundedBody) == 0 {
 			continue
 		}
-		prev := s.snap.Legs[l.Index-1]
-		if prev == nil || prev.State == "settled" || prev.State == "refunded" {
+		prev, next := s.snap.Legs[l.Index-1], s.snap.Legs[l.Index+1]
+		waits := l.State == "funded" && prev != nil && prev.State != "settled" && prev.State != "refunded"
+		if !waits && (l.State != "refunded" || next == nil || next.State != "opened") {
 			continue
 		}
 		if at, ok := s.fundedSent[l.Index]; ok && s.now().Sub(at) < FundedResend {
@@ -1123,11 +1126,15 @@ func (s *Station) pendingSettledLocked() []json.RawMessage {
 }
 
 // pendingSettledLegLocked is the oldest leg whose LEG_SETTLED waits for
-// depth (0: none).
+// depth (0: none). One of a leg settled already, which names a credit refund
+// (onRefundToldLocked), is not counted: nothing waits behind a refund that
+// may never be mined.
 func (s *Station) pendingSettledLegLocked() uint32 {
-	if len(s.snap.PendingSettled) > 0 {
-		if w, err := channel.DecodeLegSettled(s.snap.PendingSettled); err == nil {
-			return w.Leg
+	for _, b := range s.pendingSettledLocked() {
+		if w, err := channel.DecodeLegSettled(b); err == nil {
+			if li := s.snap.Legs[w.Leg]; li == nil || li.State != "settled" {
+				return w.Leg
+			}
 		}
 	}
 	return 0
@@ -1200,6 +1207,9 @@ func (s *Station) unpendSettledLocked(leg uint32) {
 func (s *Station) commitLocked(ctx context.Context, why string) {
 	if s.netSettleLocked() {
 		return // net-settle: no commitments
+	}
+	if s.gateWait {
+		return // the payer's receive counter was never read: nothing is signed on it
 	}
 	if s.snap.Withhold || s.snap.Closed || s.snap.Status != StatusAccepted || len(s.snap.Pending) > 0 {
 		return
@@ -1372,6 +1382,28 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	return s.sendLocked(channel.TypeCommitment, b)
 }
 
+// upgradeCloseLocked finds that the payee took the close of a file of an
+// earlier version, which did not record it (Snap.CloseAccepted): the close is
+// signed and no longer waits for an answer, and the last answer logged was no
+// refusal of it.
+func (s *Station) upgradeCloseLocked() {
+	if s.snap.Closing == "" || s.snap.Closed || s.snap.CloseAccepted || len(s.snap.Pending) > 0 || s.netSettleLocked() {
+		return
+	}
+	refusal := fmt.Sprintf("seq %d refused", settle.SeqClose)
+	for i := len(s.snap.Events) - 1; i >= 0; i-- {
+		switch e := s.snap.Events[i]; {
+		case e.Kind == "commitment_refused" && strings.HasPrefix(e.Detail, refusal):
+			return
+		case e.Kind == "close" && strings.HasPrefix(e.Detail, "close commitment signed"):
+			s.snap.CloseAccepted = true
+			s.logLocked("close", "the payee took the close signed on leg %d; waiting for its settlement", s.payer.ActiveLeg())
+			return
+		}
+	}
+	s.logLocked("close", "a close was signed and the file does not say what the payee answered. If the payee's channel is closed and this one does not close, take back the deposits (the payer does so at each leg's refund lock time) and open a new channel with a new -state file")
+}
+
 // closeIdlePayerLocked ends the channel with no funded leg: every leg is
 // settled, or opened and its funding never sent, so there is nothing to sign.
 // It sends CLOSE alone (again on every new connection). While service is
@@ -1517,15 +1549,17 @@ func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {
 			l.State = "settled"
 			continue
 		}
-		was := l.State
-		if _, err := s.refundLocked(ctx, l.Index); errors.Is(err, ErrNotAnswered) || (err != nil && ctx.Err() != nil) {
+		_, err := s.refundLocked(ctx, l.Index)
+		if err == nil {
+			continue
+		}
+		if l.RefundLost == "" && (errors.Is(err, ErrNotAnswered) || ctx.Err() != nil) {
 			s.noVerdictLocked("refund", l.Index)
 			continue // no verdict: asked again at the next step
-		} else if err != nil {
-			s.logOnceLocked(fmt.Sprintf("refund %d", l.Index), "refund_refused", "leg %d: %v", l.Index, err)
-			if was == "funded" {
-				l.State = "refund_failed"
-			}
+		}
+		s.logOnceLocked(fmt.Sprintf("refund %d", l.Index), "refund_refused", "leg %d: %v", l.Index, err)
+		if l.State == "funded" {
+			l.State = "refund_failed"
 		}
 	}
 }
@@ -1537,20 +1571,50 @@ func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {
 // signed on it is no longer provisional: none of them can be mined.
 func (s *Station) refundedLocked(ctx context.Context) {
 	for _, l := range s.sortedLegs() {
+		if id, err := chainhash.NewHashFromHex(l.RefundLost); err == nil && l.RefundLost != "" {
+			s.resolveLegLocked(ctx, l, *id)
+		}
 		if !l.RefundDeep {
 			continue
 		}
-		if _, ok := s.payer.Provisional(l.Index); ok {
-			if beef, id, err := s.refundProofLocked(ctx, l); err == nil {
-				rt := s.recTrackerLocked()
-				if _, err := s.payer.ResolveLeg(ctx, l.Index, id, beef, rt); err == nil {
-					s.journal(op{K: opResolved, Leg: l.Index, X: hex.EncodeToString(beef), P: rt.proof()})
-				}
-			}
+		if tx, err := s.payer.Refund(l.Index); err == nil {
+			s.resolveLegLocked(ctx, l, *tx.TxID())
 		}
 		if l.State == "refunded" && s.payer.ActiveLeg() == l.Index && !s.payer.SignedOn(l.Index) && s.snap.Legs[l.Index+1] == nil && s.snap.Status == StatusAccepted && !s.snap.Closed {
 			s.openLegLocked(ctx, fmt.Sprintf("leg %d refunded, nothing signed on it", l.Index))
 		}
+	}
+}
+
+// resolveLegLocked ends the question what spent a leg the payee ended with
+// nothing (LEG_SETTLED seq 0) though commitments were signed on it, with
+// proof of the transaction id that did. A commitment after all: what it paid
+// is added to the next leg's base, so that it is not paid twice.
+func (s *Station) resolveLegLocked(ctx context.Context, l *legInfo, id chainhash.Hash) {
+	if _, ok := s.payer.Provisional(l.Index); !ok {
+		return
+	}
+	beef, err := s.cfg.Chain.AtomicBEEF(ctx, id)
+	if err != nil {
+		return
+	}
+	rt := s.recTrackerLocked()
+	paid, err := s.payer.ResolveLeg(ctx, l.Index, id, beef, rt)
+	if _, open := s.payer.Provisional(l.Index); open {
+		s.logOnceLocked(fmt.Sprintf("resolve %d", l.Index), "error", "leg %d: the transaction that spent it, %s, proves nothing yet: %v", l.Index, id, err)
+		return
+	}
+	s.journal(op{K: opResolved, Leg: l.Index, X: hex.EncodeToString(beef), Y: id.String(), P: rt.proof()})
+	if paid == 0 {
+		return
+	}
+	l.BaseAfter += paid
+	if next := s.snap.Legs[l.Index+1]; next != nil && err == nil {
+		next.Base += paid
+	}
+	s.logLocked("settlement_refused", "leg %d: the payee said that it settled nothing on it, and mined a commitment after all (%s, %d sat): the next leg does not pay it again (bflow-audit has the evidence)", l.Index, id, paid)
+	if err != nil {
+		s.logLocked("error", "leg %d: %v", l.Index, err)
 	}
 }
 
@@ -1569,14 +1633,19 @@ func (s *Station) refundProofLocked(ctx context.Context, l *legInfo) ([]byte, ch
 // did. With the next leg funded the payee counts on the settlement it named,
 // and so does this side from here (channel.Payer.TookBack), at no cost: the
 // refund returned the whole deposit. Without one the payee, which sees the
-// same refund, says what it makes of the leg: its next LEG_SETTLED. A close
-// has no next leg: the channel is closed.
+// same refund, says what it makes of the leg: its next LEG_SETTLED. So it
+// does when it named a credit refund with the settlement: that refund lowers
+// what this side counts as paid, so it is counted only once the chain shows
+// it. A close this side signed has no next leg: the channel is closed.
 func (s *Station) tookBackLocked(ctx context.Context, m *channel.LegSettled, body []byte) bool {
 	li, next := s.snap.Legs[m.Leg], s.snap.Legs[m.Leg+1]
 	if m.Seq == 0 || !li.RefundDeep || li.ReanchorOf != 0 || s.snap.Reanchor != nil {
 		return false
 	}
 	if m.Seq == settle.SeqClose {
+		if _, signed := s.snap.Signed[settle.SeqClose]; !signed {
+			return false
+		}
 		s.unpendSettledLocked(m.Leg)
 		li.State, li.BaseAfter = "settled", li.Base
 		if prev := s.snap.Legs[m.Leg-1]; prev != nil {
@@ -1597,12 +1666,21 @@ func (s *Station) tookBackLocked(ctx context.Context, m *channel.LegSettled, bod
 	if err != nil {
 		return false
 	}
+	var refundBEEF []byte
+	if m.RefundSat != 0 {
+		if refundBEEF, err = s.cfg.Chain.AtomicBEEF(ctx, m.RefundTxid); err != nil {
+			return false
+		}
+	}
 	rt := s.recTrackerLocked()
-	if err := s.payer.TookBack(ctx, m, cum, beef, rt); err != nil {
+	if err := s.payer.TookBack(ctx, m, cum, beef, refundBEEF, rt); err != nil {
+		if settle.Retryable(err) {
+			return false
+		}
 		s.logOnceLocked(fmt.Sprintf("took back %d", m.Leg), "error", "leg %d: this side's refund took the deposit, and the settlement the payee names (seq %d) cannot be counted: %v", m.Leg, m.Seq, err)
 		return false
 	}
-	s.journal(op{K: opTookBack, A: append(json.RawMessage(nil), body...), Cum: cum, X: hex.EncodeToString(beef), P: rt.proof()})
+	s.journal(op{K: opTookBack, A: append(json.RawMessage(nil), body...), Cum: cum, X: hex.EncodeToString(beef), Y: hex.EncodeToString(refundBEEF), P: rt.proof()})
 	s.unpendSettledLocked(m.Leg)
 	wasLeft, net := li.Left, cum-m.RefundSat
 	li.State, li.SettledSeq, li.BaseAfter, li.Left = "settled", m.Seq, net, false
@@ -1614,7 +1692,12 @@ func (s *Station) tookBackLocked(ctx context.Context, m *channel.LegSettled, bod
 			li.FloorSat = floor
 		}
 	}
-	took := net - min(li.Base, net)
+	if m.RefundSat != 0 {
+		s.snap.Credits = append(s.snap.Credits, CreditRec{
+			Leg: m.Leg, Seq: m.Seq, RefundSat: m.RefundSat, Txid: m.RefundTxid.String(), Sent: true, At: fmtTime(s.now()),
+		})
+	}
+	took := cum - min(li.Base, cum)
 	s.snap.TakenSat += took
 	if !wasLeft {
 		next.Base = net
@@ -1641,9 +1724,18 @@ func (s *Station) refundAgainLocked(ctx context.Context, l *legInfo) {
 	}
 	tx, err := s.payer.Refund(l.Index)
 	if err == nil {
-		err = s.broadcastLocked(ctx, tx)
+		if err = s.broadcastLocked(ctx, tx); err != nil && s.refundHeldLocked(ctx, l.Index, tx, err) {
+			return
+		}
 	}
-	if err != nil && !chainHolds(err) && !errors.Is(err, ErrNotAnswered) {
+	if l.RefundLost != "" {
+		l.RefundTxid = ""
+		if l.State == "refunded" {
+			l.State = "refund_failed" // the payee's LEG_SETTLED ends it
+		}
+		return
+	}
+	if err != nil && !errors.Is(err, ErrNotAnswered) {
 		s.logOnceLocked(site, "refund_refused", "leg %d: refund %s is not at depth and not taken again by the chain; it is sent at every step until it is: %v", l.Index, l.RefundTxid, err)
 	}
 }
@@ -1689,9 +1781,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 	}
 	if s.netSettleLocked() {
 		// Net-settle: no legs and no commitments; the sovereign step pays.
-		if !s.snap.Closed {
-			s.closePeriodsLocked(ctx)
-		}
+		s.closePeriodsLocked(ctx) // closed: only sends again what the peer lacks
 		return
 	}
 	h := s.heightLocked(ctx)
@@ -1760,8 +1850,17 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 		}
 		s.openSeen[l.Index] = true
 	}
-	if len(s.snap.PendingSettled) > 0 {
-		s.onLegSettledLocked(ctx, s.snap.PendingSettled)
+	for _, b := range s.pendingSettledLocked() {
+		m, err := channel.DecodeLegSettled(b)
+		if err != nil {
+			continue
+		}
+		li := s.snap.Legs[m.Leg]
+		over := li != nil && li.State == "settled"
+		s.onLegSettledLocked(ctx, b)
+		if !over {
+			break // later legs wait behind it
+		}
 	}
 	s.refundMaturedLocked(ctx, h)
 	s.refundedLocked(ctx)

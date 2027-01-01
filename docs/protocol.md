@@ -935,8 +935,17 @@ only the operator can decide (`bflow-claim -write-off-settlement`).
 
 | The settlement was | The payee | The payer |
 | --- | --- | --- |
-| not yet followed by an agreed next leg | ends the leg with `LEG_SETTLED` seq 0 at its base, and returns what that base holds above the floor. What the settlement would have paid is paid on the next leg, or is lost to the payee if this was the close. | takes seq 0 for a leg its own refund took |
-| followed by an agreed next leg | keeps the net, since commitments may rest on it. The amount counts as settled but was never paid, and the credit due back is that much less. | records the same amount, and expects that much less credit back |
+| not yet followed by an agreed next leg, or announced with a credit refund that spends it | ends the leg with `LEG_SETTLED` seq 0 at its base, and returns what that base holds above the floor. What the settlement would have paid is paid on the next leg, or is lost to the payee if this was the close. | takes seq 0 for a leg its own refund took |
+| announced with no credit refund, and followed by an agreed next leg | keeps the net, since commitments may rest on it. The amount counts as settled but was never paid, and the credit due back is that much less. | records the same amount, and expects that much less credit back |
+
+The two sides agree because the payer moves to a next leg before the
+settlement is mined only when the `LEG_SETTLED` names no credit refund. The
+payer never counts a credit refund on the payee's word: it lowers what was
+paid only once the chain shows it, SPV-verified. Until then the leg waits
+for the payee's next `LEG_SETTLED`, which replaces the earlier one.
+
+Legs that already ended with nothing settled behind a lost settlement end
+at the new base too.
 
 In the second case the settled amount itself stays unpaid: a next leg never
 pays for an earlier one. Both state files record it and the audit reports
@@ -946,16 +955,31 @@ A new credit refund or owed return takes the place of an earlier one only
 if the earlier one was never sent, or spends the lost settlement's output
 and so can never be mined.
 
-**Quiet channels.** The payer signs on a new leg at exactly the leg's base
-when nothing new is owed, if the base is at most what it may sign. So a leg
-with no new use still has a commitment, and the payee can settle it. A leg
-the payer took back with nothing signed on it is ended, and the payer opens
-the next one.
+**Quiet channels.** With no new use, the payer signs its earlier best
+cumulative again on a new leg, if that is above the leg's base (it is when
+the last leg returned credit). The payee can then settle that leg in time.
+With nothing above the base, nothing is signed: the payee freezes the empty
+leg before its refund lock time, the payer takes the deposit back, and opens
+the next leg.
+
+A payee that never heard that a leg was funded refuses the next
+`CHANNEL_OPEN`. So the payer sends `CHANNEL_FUNDED` of a leg it took back
+again while its next open is not answered.
+
+**A commitment mined after `LEG_SETTLED` seq 0.** The payer watches what
+spent each deposit. If it was a commitment after all, the next leg's base
+rises by what it paid, so it is not paid twice, and `settlement_refused` is
+logged.
 
 **Refused refunds.** A refund of the payer's that the broadcaster refuses is
 sent again at every step, also on a leg an earlier version left as
 `refund_failed`. The payer stops only once the chain shows the deposit spent
 by another transaction, mined to `confirmation_depth` (`refund_lost`).
+
+**Not covered.** A payee that returns owed credit before it hears that the
+next leg was funded, with a payer that has already signed on that leg,
+leaves the two sides on different bases. The channel then needs replacing
+([configuration.md](configuration.md#lost-settlements)).
 
 None of this changes a message or a rule for accepting one.
 
@@ -1121,9 +1145,9 @@ whose payment would use the credit. So the statement, the return, the
 write-off below dust and the deadline all wait until the station's own
 close has completed. That wait ends: once every period is final, a close
 waits at most four credit windows after its final period last changed.
-A close whose final period can never be recorded (the peer withholds its
-last `METER_SUMMARY`) does not complete, and the credit waits with it. The
-peer then holds up only its own credit.
+A final period that is not recorded (the peer withholds its last
+`METER_SUMMARY`, or is away) keeps the credit waiting, also after the close
+has ended without the peer. The peer then holds up only its own credit.
 
 | Step | Detail |
 | --- | --- |
@@ -1321,17 +1345,51 @@ period's document only when it carries a change below the minimum.
 - A station's final period changes at most 8 times.
 
 This gives both stations one final period as long as each hears the other
-within those times. Notices that stay lost for longer while other messages
-pass can leave the two with different final periods. Each then still pays
-every period it recorded. A station told of a close only after it recorded
-periods past the peer's final one asks for a later period. When the peer
-still names its own two credit windows later, it records nothing more, and
-the station closes through the last period it recorded.
+within those times. Notices can stay lost for longer while other messages
+pass. Then one station may record periods past the other's final one:
+
+- The station told too late asks for a later period. Once the peer has named
+  its own again, more than a credit window after it was told, and two credit
+  windows have passed, the station closes through the last period it
+  recorded. Silence alone is not taken for an answer.
+- A peer that has closed already moves its final period up to the last one
+  both stations reconciled. It records those periods, and the station that
+  owes them pays. Both metered them before the close, so no new message is
+  needed. Its halves stay closed.
+- The peer cannot do that once it has returned credit, since a later payment
+  may use that credit again, or once its final period has changed 8 times.
+  Those periods then stay unpaid by the peer, for good. The credit it
+  returned may already have been used: the station owed the credit may have
+  spent it in a payment of one of those periods, so what is still due cannot
+  be told from the periods alone. To settle them too, the protocol would
+  need a message that names a debt outside the ledger, with the credit
+  already returned taken off. There is none.
+- Credit below 20 sat that the peer wrote off still counts for such a
+  payment.
+
+A station that closes with a period not paid says so: `close` logs which side
+owes what and for which periods, `net_unpaid` logs each change, and
+[the metrics](configuration.md#metrics) show it. The periods stay on the
+ledger, and a later payment is still taken.
+
+A close ends without the peer too. If a period through the final one is
+still not reconciled at the contract's end, the station closes then, and
+keeps its final period. It waits until four credit windows after the final
+period ended, or after a close that began past the contract's end. It waits
+up to four more for its own meter to reach the final period.
+
+- The periods not recorded are open: the station metered them, and what they
+  are worth is not agreed. The close log, `Info` and the metrics count them.
+- When the peer comes back, also after a restart of either station, each
+  sends the summaries the other lacks. Every period through the final one is
+  then reconciled, recorded and paid. The gate stays closed.
+- If the peer never comes back, they stay open.
 
 A peer that never names a final period does not hold the close open. A
-peer that does not send its last `METER_SUMMARY` does: the period cannot be
-reconciled, so there is nothing to record or pay. The gate is closed for
-good once the final period ends, so the peer gets no service meanwhile.
+peer that does not send its last `METER_SUMMARY` does, until the contract's
+end: the period cannot be reconciled, so there is nothing to record or pay.
+The gate is closed for good once the final period ends, so the peer gets no
+service meanwhile.
 
 - A notice past the contract's last period is refused.
 - A close before period 1 ends names period 1, and the notice goes out at
@@ -1341,17 +1399,17 @@ good once the final period ends, so the peer gets no service meanwhile.
   net or to close through. It is refused.
 
 The close completes, closing both halves, once every period through the
-final one is reconciled on both halves, recorded, and paid for by its own
-transactions (a change still below the minimum at the final period is
+final one is reconciled on both halves, recorded, and this station's own
+payments are built (a change still below the minimum at the final period is
 written off). Until then each step
 carries it on (`Sovereign.Closing`). Afterwards a paying half still sends
 proofs until acked, and a payee half still takes proofs for what it is
 owed, gate closed. A net-settle half closes only this way. A peer without
 close notices refuses the notice body (strict canonical decoding).
 
-A closed station sends no summary past its final period. It sends its
-summaries up to that period again when the peer sends one of its own, so a
-peer that was away can finish too.
+A closed station meters nothing more. It sends the summaries it has again
+while the peer lacks them, at most 16 times on one connection, and when the
+peer sends one of its own, so a peer that was away can finish too.
 
 #### After an outage
 

@@ -1,0 +1,47 @@
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/lightwebinc/bflow/internal/station"
+)
+
+// metricLabel escapes a metric's label value.
+var metricLabel = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+
+// metrics serves GET /metrics: what each closed net-settle link holds
+// unpaid, and the channels whose configured meter cannot serve them.
+func metrics(h *station.Host, d *debts) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		var periods, sat, open, meter strings.Builder
+		for _, v := range h.Neighbors() {
+			name := metricLabel.Replace(v.Name)
+			for ch, why := range v.NoMeter {
+				n := 0
+				if why != "" {
+					n = 1
+				}
+				_, _ = fmt.Fprintf(&meter, "bflow_station_no_meter{neighbor=\"%s\",channel=\"%.8s\"} %d\n", name, ch, n)
+			}
+			if !v.Closed {
+				continue
+			}
+			_, _ = fmt.Fprintf(&open, "bflow_station_closed_unrecorded_periods{neighbor=\"%s\"} %d\n", name, v.NetOpen.Periods)
+			for payer, u := range map[string]station.NetUnpaid{"neighbor": v.NetOwed, "station": v.NetOwing} {
+				_, _ = fmt.Fprintf(&periods, "bflow_station_closed_unpaid_periods{neighbor=\"%s\",payer=\"%s\"} %d\n", name, payer, u.Periods)
+				_, _ = fmt.Fprintf(&sat, "bflow_station_closed_unpaid_sat{neighbor=\"%s\",payer=\"%s\"} %d\n", name, payer, u.Sat)
+			}
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		gauge := func(name, help, rows string) {
+			_, _ = fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n%s", name, help, name, rows)
+		}
+		gauge("bflow_station_closed_unpaid_periods", "Periods a closed link recorded that are not paid, by who owes them.", periods.String())
+		gauge("bflow_station_closed_unpaid_sat", "Satoshis of those periods.", sat.String())
+		gauge("bflow_station_closed_unrecorded_periods", "Periods a closed link metered and never recorded with the neighbor: their worth is not agreed.", open.String())
+		gauge("bflow_station_no_meter", "1 when the configured meter cannot serve an open channel with the neighbor.", meter.String())
+		d.write(gauge)
+	})
+}
