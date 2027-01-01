@@ -293,7 +293,7 @@ func (s *Station) onNetCreditOwedLocked(body, raw []byte) {
 		s.logLocked("net_credit_adopted", "the peer states %d sat of credit for this station not yet used (credit %d, used %d); this station counted %d: the statement is taken, %d sat open", stated, m.CreditSat, m.UsedSat, counted, s.snap.NetCreditOwn)
 	}
 	// Written-off dust stays in the statement's open credit (it was stated
-	// open, and is never returned).
+	// open, and is not returned by itself).
 	open := m.CreditSat - m.UsedSat - m.ReturnedSat
 	if open != s.snap.NetCreditOwn+s.snap.NetWrittenOffOwn {
 		s.logOnceLocked(fmt.Sprintf("net credit owed %d %d", open, s.snap.NetCreditOwn), "net_credit_disagrees",
