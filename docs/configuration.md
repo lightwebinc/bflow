@@ -31,7 +31,7 @@ signature backend. There is also a [container image](#container-image).
 | [`bflow-station`](#bflow-station) | a station with one channel per neighbor |
 | [`bflow-claim`](#bflow-claim) | settles a channel's open leg for the payee |
 | [`bflow-audit`](#bflow-audit) | checks a channel's settlements, with no key |
-| [`bflow-sweep`](#bflow-sweep) | collects a station's commitment tokens into its wallet (local test chain only) |
+| [`bflow-sweep`](#bflow-sweep) | collects a station's commitment tokens into its wallet |
 | [`bflow-sim`](#bflow-sim) | the end-to-end simulation, the local test chain and an example contract |
 | `bflow-rxmeter` | a consumer's own receive counter ([rxmeter/README.md](../rxmeter/README.md)) |
 
@@ -700,9 +700,8 @@ forms and the rules of the flag of the same name.
 - The count starts at zero in a new `pays.state`. Each new channel to a
   neighbor may take the whole `wallet_budget` again.
 - What neighbors pay the station, and the change of its own payments, stays
-  at keys derived from the station's key. No program here moves it to a
-  wallet on a real chain: [`bflow-sweep`](#bflow-sweep) runs on the local
-  test chain only.
+  at keys derived from the station's key. [`bflow-sweep`](#bflow-sweep)
+  collects what neighbors paid. No program here moves the change.
 - Without `chain`, `header_source` is required. A config that names both is
   refused.
 - Use a longer `step` than on the local test chain, such as `10s`. Every
@@ -966,6 +965,10 @@ changes. SIGINT or SIGTERM stops it (exit 0). A bad config exits 2.
   bgateway transit station's or site's link meter, `bgw-tap:<url>` for a
   router's. There is one adapter per channel. A tap's reader keeps only the
   contract's subjects, so one tap may serve every neighbor.
+- A tap that does not answer holds up nothing else. A step waits at most
+  250 ms for each meter, asks it nothing more until it answers, and takes
+  the readings at a later step. The payer and the payee read `-meter` the
+  same way.
 
 ### What a net-settle neighbor can owe
 
@@ -988,7 +991,7 @@ second metric is absent. Alert when the first passes a share of the second.
 ## bflow-sweep
 
 Collects the settlement commitment tokens that a station's state files
-record as paid to it, into its wallet. Local test chain only. One
+record as paid to it, into its wallet. One
 transaction spends every unspent token to one P2PKH output: the total less
 the fee.
 
@@ -1028,7 +1031,8 @@ Some tokens are held while a channel is open, and reported as skips:
 | Flag | Default | Meaning |
 |---|---|---|
 | `-lab-key`, `-key-file` | none | the station's identity key |
-| `-chain` | `127.0.0.1:18332` | the local test chain |
+| `-chain` | `127.0.0.1:18332` | the local test chain; not with `-header-source` |
+| `-header-source`, `-settle`, `-chain-view`, `-regtest` | none | sweep on [a real chain](#a-real-chain) instead |
 | `-state` | none | a state file; repeatable |
 | `-to` | the default key | the output's key, 33-byte hex |
 | `-fee-per-kb` | `100` | fee in sat per 1000 bytes of the signed transaction; 1 to 100000 |
@@ -1055,6 +1059,12 @@ Some tokens are held while a channel is open, and reported as skips:
   (`<period> <key id> <key>`), so you can find the transactions. At most
   4096 periods.
 
+On a real chain, start with `-dry-run`: it reads the chain, prints the sweep
+and sends nothing. The start is refused on the same terms as the daemons'
+(wrong network, no header source, a broadcaster that gives no answer). A
+token's confirmations count only when its Merkle proof and the headers on
+top of it check against `-header-source`.
+
 A token is spent only when it has `-min-conf` confirmations, is unspent,
 and is locked to the station's key under the key id named. Any other is
 left out with its reason (`skips`). At most 64 tokens go in one sweep; the
@@ -1066,7 +1076,8 @@ It prints one JSON line per sweep (`txid`, `key_id`, `inputs`, `in_sat`,
 
 Exit status:
 
-- `0`: swept, or nothing to sweep;
+- `0`: swept, or nothing to sweep. A token the chain view or the header
+  source gave no answer on is a skip too, so read `skips`;
 - `1`: a state file not read, the log not written, or the chain refused the
   sweep;
 - `2`: bad flags.
@@ -1081,10 +1092,10 @@ there too.
 
 | Flag | On | Meaning |
 | --- | --- | --- |
-| `-header-source` | payee, payer, station, agent, claim, audit | the SPV header source |
-| `-regtest` | payee, payer, station, agent, claim, audit | the chain is a test chain with no work floor |
-| `-settle` | payee, payer, station, claim | the broadcaster: `arcade:<url>` or `arc:<url>`; **required** |
-| `-chain-view` | payee, payer, station, claim, audit | where transactions and proofs are read by txid; **required** |
+| `-header-source` | payee, payer, station, agent, claim, audit, sweep | the SPV header source |
+| `-regtest` | payee, payer, station, agent, claim, audit, sweep | the chain is a test chain with no work floor |
+| `-settle` | payee, payer, station, claim, sweep | the broadcaster: `arcade:<url>` or `arc:<url>`; **required** |
+| `-chain-view` | payee, payer, station, claim, audit, sweep | where transactions and proofs are read by txid; **required** |
 | `-wallet` | payer; station; payee, optional | the BRC-100 wallet on this host; **required** on the payer, and on a station that pays a neighbor |
 | `-wallet-budget` | payer; station and payee with `-wallet` | the most satoshis a channel may take from the wallet; **required** |
 | `-wallet-clear-hold <key id>` | payer; station and payee with `-wallet` | drop a wallet hold, for one start |
@@ -1201,6 +1212,10 @@ that starts with `WARNING: regtest is set`. Check the chain yourself.
 - **Resends.** A transaction the broadcaster or the network does not take
   is logged and sent again every `-tick`. The broadcaster is asked first
   what became of it, so it is not sent twice.
+- **Services that do not answer.** No daemon waits for one longer than
+  250 ms in a step; the payer and the payee are as the
+  [station](#bflow-station) in this. The call goes on by itself, and a later
+  step takes its answer.
 - **When the wallet is asked.** Only once the chain tip is known and the
   leg's numbers pass their checks. From then on, the amount counts against
   `-wallet-budget`.
@@ -1221,7 +1236,9 @@ that starts with `WARNING: regtest is set`. Check the chain yourself.
   nothing more.
 - **Holds.** A hold is written to the state file before the wallet is
   asked. It is lifted only when the payment is in hand or plainly denied,
-  so it survives a stop or restart. A restart logs it (`wallet_held`). Look
+  so it survives a stop or restart. The answer is put on file when it comes,
+  not at the next step. A daemon that stops (SIGINT or SIGTERM) waits up to
+  2 seconds for it. A restart logs it (`wallet_held`). Look
   in the wallet for a payment of that amount to that key id. Then start
   once with `-wallet-clear-hold "<that key id>"`. A payee's wallet holds
   the same way for an owed credit return, and that channel's owed returns
@@ -1607,7 +1624,8 @@ tests.
   stale hold and one credit window. If the close names a period earlier
   than the contract's last, the count starts from the later of that end and
   two credit windows after the neighbor was first told. After that, one
-  notice goes out on each new connection.
+  notice goes out on each new connection. A neighbor that has named no final
+  period yet is also told twice a credit window while it is connected.
 
 ## Rate-schedule file
 
