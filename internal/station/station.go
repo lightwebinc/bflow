@@ -1484,6 +1484,15 @@ func (s *Station) admitLocked(e *lane.Envelope, lazy bool) bool {
 // window. Only then does the connection it arrived on become the one this
 // station sends on (authenticatedLocked).
 func (s *Station) verifyLocked(e *lane.Envelope) bool {
+	if !s.envelopeLocked(e) {
+		return false
+	}
+	s.authenticatedLocked()
+	return true
+}
+
+// envelopeLocked is verifyLocked without the connection.
+func (s *Station) envelopeLocked(e *lane.Envelope) bool {
 	pub, err := s.verifier.Verify(e)
 	if err != nil || !pub.IsEqual(s.peer) {
 		_ = s.faultLocked("envelope signature")
@@ -1493,7 +1502,6 @@ func (s *Station) verifyLocked(e *lane.Envelope) bool {
 		_ = s.faultLocked(err.Error())
 		return false
 	}
-	s.authenticatedLocked()
 	return true
 }
 
