@@ -2822,6 +2822,13 @@ type Info struct {
 	Gate          *enforce.Status
 	Sent, Handled uint64
 	Withhold      bool
+	// Closing: payer, a close is signed and not settled. It goes back to
+	// false, the channel still open, when the payee had settled the leg
+	// itself: the channel is then closed again on the next leg.
+	Closing bool
+	// CreditDueSat is, on a payer whose channel is closed, the credit the
+	// payee has yet to return.
+	CreditDueSat uint64
 	// Reanchor is the state of the re-anchor under way ("" when none):
 	// proposed, signed or released.
 	Reanchor string
@@ -2894,6 +2901,7 @@ func (s *Station) infoLocked() Info {
 	in.NetCreditOpen, in.NetCreditReturned = s.snap.NetCreditOwn, s.snap.NetCreditReturned
 	in.NetCreditOwed, in.NetCreditReturnedPeer = s.snap.NetCreditPeer, s.snap.NetReturnedSat
 	if s.payer != nil {
+		in.Closing, in.CreditDueSat = s.snap.Closing != "" && !s.snap.Closed, creditDue(&s.snap)
 		in.BestSeq, in.BestCum = s.payer.Best()
 		in.ActiveLeg = s.payer.ActiveLeg()
 		in.Pending = len(s.snap.Pending) > 0 || len(s.snap.PendingSettled) > 0 || len(s.snap.PendingFunded) > 0 || s.snap.Reanchor != nil

@@ -153,7 +153,7 @@ func (s *Station) refundLocked(ctx context.Context, leg uint32) (chainhash.Hash,
 		return chainhash.Hash{}, err
 	}
 	if li := s.snap.Legs[leg]; li != nil {
-		li.State, li.RefundTxid = "refunded", tx.TxID().String()
+		li.State, li.RefundTxid, li.RefundDeep = "refunded", tx.TxID().String(), false
 	}
 	s.logLocked("refund", "leg %d refunded: %d sat back to the payer refund key, txid %s", leg, tx.Outputs[0].Satoshis, tx.TxID())
 	return *tx.TxID(), nil
@@ -1312,12 +1312,13 @@ func (s *Station) closeIdlePayerLocked(reason string) error {
 	if err != nil {
 		return err
 	}
-	// What the payee kept above the floor it may yet return, and that pays
-	// for no service: then only the floor the leg settled at is sure to be
-	// paid.
+	// What the payee kept above the floor the leg settled at is on its way
+	// back, or will be: it pays for no service, also when a later floor has
+	// used it up. A leg of a state file with no FloorSat counts only as paid
+	// for late returns: the next leg, or the return, comes first.
 	floor, paid := satAdd(floor, s.snap.LateSat), last.BaseAfter
-	if paid > satAdd(floor, channel.DustSat) {
-		paid = satAdd(last.FloorSat, s.snap.LateSat)
+	if at := satAdd(last.FloorSat, s.snap.LateSat); paid > satAdd(at, channel.DustSat) {
+		paid = at
 	}
 	if floor > paid {
 		return fmt.Errorf("%w: no funded active leg, and %d sat is owed above what leg %d settled: the next leg pays it", ErrNotYet, floor-paid, last.Index)
@@ -1338,6 +1339,33 @@ func (s *Station) closeIdlePayerLocked(reason string) error {
 		s.sendIdleCloseLocked()
 	}
 	return nil
+}
+
+// creditDue is the credit the payee of a payer's closed channel has yet to
+// return: what the last leg kept above the floor it settled at or, after a
+// close commitment, what the payer found short (credit_short).
+func creditDue(sn *snapshot) (sat uint64) {
+	var last *legInfo
+	for _, l := range sn.Legs {
+		if l.State == "settled" && (last == nil || l.Index > last.Index) {
+			last = l
+		}
+	}
+	if !sn.Closed || last == nil {
+		return 0
+	}
+	if sn.ClosedIdle {
+		if at := satAdd(last.FloorSat, sn.LateSat); last.BaseAfter > satAdd(at, channel.DustSat) {
+			return last.BaseAfter - at
+		}
+		return 0
+	}
+	for _, r := range sn.Credits {
+		if r.Leg == last.Index {
+			sat += r.OwedSat
+		}
+	}
+	return sat
 }
 
 // sendIdleCloseLocked tells the payee of a close with no funded leg.
@@ -1377,6 +1405,10 @@ func (s *Station) closeAgainLocked(ctx context.Context) {
 // back too, the leg staying "settled" with the refund's txid.
 func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {
 	for _, l := range s.sortedLegs() {
+		if l.RefundTxid != "" && !l.RefundDeep && (l.State == "refunded" || l.SettledSeq == 0) {
+			s.refundAgainLocked(ctx, l)
+			continue
+		}
 		// A re-anchored leg counts too: until its settlement is seen on
 		// chain the deposit may still be in it (the refund is refused as a
 		// double spend once the re-anchor is mined).
@@ -1399,6 +1431,23 @@ func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {
 				l.State = "refund_failed"
 			}
 		}
+	}
+}
+
+// refundAgainLocked sends the refund of l, which the chain took once, again
+// until it is at depth: the network may drop it.
+func (s *Station) refundAgainLocked(ctx context.Context, l *legInfo) {
+	site := fmt.Sprintf("refund again %d", l.Index)
+	if l.RefundDeep = s.atDepthLocked(ctx, l.RefundTxid); l.RefundDeep {
+		s.forgetLocked(site)
+		return
+	}
+	tx, err := s.payer.Refund(l.Index)
+	if err == nil {
+		err = s.broadcastLocked(ctx, tx)
+	}
+	if err != nil && !chainHolds(err) && !errors.Is(err, ErrNotAnswered) {
+		s.logOnceLocked(site, "refund_refused", "leg %d: refund %s is not at depth and not taken again by the chain; it is sent at every step until it is: %v", l.Index, l.RefundTxid, err)
 	}
 }
 
@@ -1462,6 +1511,15 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 	for _, l := range s.sortedLegs() {
 		if l.State == "acked" && (h < l.RefundLockTime || l.ReanchorOf != 0) {
 			s.fundLocked(ctx, l.Index)
+		}
+		// One the chain took and has not mined is sent again until then:
+		// the network may have dropped it.
+		if l.State == "broadcast" && h != 0 && h < l.RefundLockTime {
+			if tx, err := s.payer.FundingTx(l.Index); err == nil {
+				if err := s.broadcastLocked(ctx, tx); err != nil && !chainHolds(err) && !errors.Is(err, ErrNotAnswered) {
+					s.logOnceLocked(fmt.Sprintf("fund %d", l.Index), "error", "funding of leg %d is not mined and not taken again by the chain; it is sent at every step until it is: %v", l.Index, err)
+				}
+			}
 		}
 	}
 	s.stepReanchorLocked(ctx)

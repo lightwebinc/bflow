@@ -450,6 +450,14 @@ func (s *Station) sendCreditLocked(ctx context.Context, p *pendingTx) bool {
 	if err != nil {
 		return false
 	}
+	deep := s.settledDeepLocked(ctx, p.Leg, r.Inputs)
+	if st, err := transaction.NewTransactionFromHex(p.Raw); deep && p.Raw != "" {
+		deep = err == nil && (slices.Contains(r.Inputs, st.TxID().String()) || s.atDepthLocked(ctx, st.TxID().String()))
+	}
+	if !deep {
+		s.logOnceLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq), "credit", "leg %d: the credit refund of %d sat waits until the settlements that pay for it are at depth", p.Leg, r.RefundSat)
+		return false
+	}
 	err = s.broadcastLocked(ctx, tx)
 	if err != nil && !chainHolds(err) {
 		held, gone := s.fateLocked(ctx, tx, err)

@@ -178,6 +178,14 @@ func (s *Station) returnOwedLocked(ctx context.Context, i int, h uint32) {
 		return
 	}
 	in += cin
+	var spent []string
+	for _, t := range tokens {
+		spent = append(spent, t.Tx.TxID().String())
+	}
+	if !s.settledDeepLocked(ctx, r.Leg, spent) {
+		s.logOnceLocked(site+" depth", "credit", "leg %d: %d sat of credit owed back waits until the settlements that pay for it are at depth", r.Leg, owed)
+		return
+	}
 	var wallet []settle.WalletInput
 	if r.OwedCoin != nil {
 		o, err := r.OwedCoin.params()

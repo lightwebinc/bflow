@@ -9,12 +9,15 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
+	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/summary"
 )
 
 // moodyChain is a chain over a broadcaster whose answers say nothing of what
@@ -353,8 +356,9 @@ func TestCloseOfALegSettledAlready(t *testing.T) {
 
 // TestCreditSettledOnce: credit owed back on leg 2, in an owed return or in a
 // refund the broadcaster refuses, while the payer opens, funds and uses the
-// next legs and closes at a random time. Whatever pays credit back is mined
-// at random points of that, or only after it. The payer pays the floor in
+// next legs and closes at a random time; service goes on after the last
+// settlement too. Whatever pays credit back is mined at random points of
+// that, or only after it, and a settlement is dropped by the network at times. The payer pays the floor in
 // all, both sides agree on what was returned, and every channel closes.
 // BFLOW_CREDIT_SEEDS runs more seeds.
 func TestCreditSettledOnce(t *testing.T) {
@@ -420,6 +424,13 @@ func creditSettledOnce(t *testing.T, seed uint64) {
 		for _, id := range c.ids {
 			_ = r.chain.Evict(id)
 		}
+		qi := r.payee().Info()
+		for _, st := range qi.Settlements { // in time to be sent again
+			if x.IntN(3) == 0 && !st.Verified && r.chain.Height()+2 < qi.Legs[st.Leg-1].RefundLockTime {
+				id, _ := chainhash.NewHashFromHex(st.Txid)
+				_ = r.chain.Evict(*id)
+			}
+		}
 	}
 	free, closeAt, steps := x.IntN(120), x.IntN(100), 40+x.IntN(80)
 	for i := 0; i < steps; i++ {
@@ -432,7 +443,7 @@ func creditSettledOnce(t *testing.T, seed uint64) {
 		for _, l := range r.payer.Info().Legs {
 			if l.State != "settled" && l.State != "opened" {
 				idle = false
-				near = near || r.chain.Height()+15 > l.RefundLockTime
+				near = near || (legStateOf(r.payee().Info(), l.Index) != "settled" && r.chain.Height()+15 > l.RefundLockTime)
 			}
 		}
 		switch {
@@ -451,7 +462,7 @@ func creditSettledOnce(t *testing.T, seed uint64) {
 			r.restart()
 		}
 		pi := r.payer.Info()
-		if pi.ActiveLeg != 0 && !pi.Closed && !r.payee().Info().Closed && i < closeAt && x.IntN(4) == 0 {
+		if !pi.Closed && !r.payee().Info().Closed && i < closeAt && x.IntN(4) == 0 {
 			n++
 			r.period(n, 500_000+uint64(x.IntN(2_000_000)), 10_000)
 		} else {
@@ -465,6 +476,205 @@ func creditSettledOnce(t *testing.T, seed uint64) {
 	r.closesSettled() // credit the next leg settled stays recorded short at the payer
 	if rep := r.audit(r.payeeState()); c.paid() != rep.ReturnedSat {
 		t.Fatalf("%d sat returned on chain, %d on file; %+v; %+v", c.paid(), rep.ReturnedSat, r.payee().Info().Credits, r.payee().Info().OwedReturns)
+	}
+}
+
+// TestIdleCloseCountsNoReturn: service metered after leg 2 settled uses up
+// credit whose return is on its way. The payer does not close on it, however
+// much it was: the next leg pays for it.
+func TestIdleCloseCountsNoReturn(t *testing.T) {
+	t.Parallel()
+	for _, kb := range []uint64{0, 1000, 4060, 4076} {
+		t.Run(fmt.Sprint(kb), func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, nil)
+			r.pcfg.Policy.RefundBlocks = 12
+			n, _, _, hold := r.stuckReturn()
+			r.pcfg.Policy.RefundBlocks = 60
+			r.restart()
+			r.step()
+			if kb > 0 {
+				r.period(n+1, kb*1000, 10_000)
+			}
+			for i := 0; i < 40; i++ {
+				_ = r.payer.Close(r.ctx, "test")
+				r.step()
+				hold()
+				r.mine()
+			}
+			if pi := r.payer.Info(); pi.Closed != (kb == 0) || (kb == 0) != (pi.CreditDueSat != 0) {
+				t.Fatalf("closed %v with %d sat due back", pi.Closed, pi.CreditDueSat)
+			}
+			if kb == 0 { // the closed file is taken again for the credit
+				if err := RefuseClosedState(r.pcfg.StatePath); err != nil {
+					t.Fatal(err)
+				}
+				r.restart()
+			}
+			r.closesAtTheFloor()
+			if due := r.payer.Info().CreditDueSat; due != 0 {
+				t.Fatalf("%d sat due back after all was returned", due)
+			}
+			if err := RefuseClosedState(r.pcfg.StatePath); !errors.Is(err, ErrChannelClosed) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestDroppedSettlementSentAgain: the network drops a settlement after it took
+// it; it is sent again, also once the channel is closed or the payee has
+// restarted, and is mined before the payer's refund can be.
+func TestDroppedSettlementSentAgain(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []string{"roll", "restart", "close"} {
+		t.Run(tc, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, nil)
+			r.pcfg.Policy.RefundBlocks = 14
+			r.qcfg.Policy.MineOnBroadcast = false
+			r.payeeWallet()
+			r.start()
+			last := func() (st Settlement) {
+				if all := r.payee().Info().Settlements; len(all) > 0 {
+					st = all[len(all)-1]
+				}
+				return st
+			}
+			for n := uint64(1); n < 16 && last().Txid == ""; n++ {
+				r.period(n, 2_000_000, 10_000)
+				if tc == "close" && n == 2 {
+					if err := r.payer.Close(r.ctx, "test"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			st := last()
+			if st.Txid == "" || st.Verified {
+				t.Fatalf("settlement %+v", st)
+			}
+			id, err := chainhash.NewHashFromHex(st.Txid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.chain.Evict(*id); err != nil {
+				t.Fatal(err)
+			}
+			if tc == "restart" {
+				r.restart()
+			}
+			for i := 0; i < 20; i++ {
+				r.step()
+				r.mine()
+			}
+			if r.chain.TxStatus(*id).Height == 0 {
+				t.Fatalf("lost: payer %+v, payee %v", r.payer.Info().Legs, r.payee().Events())
+			}
+		})
+	}
+}
+
+// TestDroppedFundingAndRefundSentAgain: the payer's funding, and its refund
+// of a leg the payee never settled, are sent again when the network drops
+// them.
+func TestDroppedFundingAndRefundSentAgain(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	r.pcfg.Policy.MineOnBroadcast = false
+	r.start()
+	r.step()
+	drop := func(s string) chainhash.Hash {
+		t.Helper()
+		id, err := chainhash.NewHashFromHex(s)
+		if err == nil {
+			err = r.chain.Evict(*id)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *id
+	}
+	if st := legStateOf(r.payer.Info(), 1); st != "broadcast" {
+		t.Fatalf("leg 1 %q", st)
+	}
+	drop(r.payer.Info().Legs[0].FundingTxid)
+	for i := 0; i < 3; i++ {
+		r.step()
+		r.mine()
+	}
+	if st := legStateOf(r.payer.Info(), 1); st != "funded" {
+		t.Fatalf("leg 1 %q", st)
+	}
+	r.link.Close()
+	for i := 0; i < 20 && legStateOf(r.payer.Info(), 1) != "refunded"; i++ {
+		r.mine()
+		r.payer.Step(r.ctx)
+	}
+	id := drop(r.payer.Info().Legs[0].RefundTxid)
+	for i := 0; i < 3; i++ {
+		r.payer.Step(r.ctx)
+		r.mine()
+	}
+	if r.chain.TxStatus(id).Height == 0 {
+		t.Fatal("the refund is lost")
+	}
+}
+
+// TestNoRefundBeforeTheSettlement: a credit refund that does not spend the
+// settlement it goes with is not sent before that settlement is at depth.
+func TestNoRefundBeforeTheSettlement(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	r.payeeWallet()
+	r.start()
+	r.rolled(false)
+	q := r.payee()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.snap.Settlements[0].DepthAt, q.snap.Settlements[0].Verified = "", false
+	txid := q.snap.Settlements[0].Txid
+	if !q.settledDeepLocked(r.ctx, 1, nil) {
+		t.Fatal("mined, and not deep")
+	}
+	q.snap.Settlements[0].Txid = strings.Repeat("ab", 32) // one the chain does not have
+	if q.settledDeepLocked(r.ctx, 2, []string{txid}) || !q.settledDeepLocked(r.ctx, 2, []string{q.snap.Settlements[0].Txid}) {
+		t.Fatal("credit paid back on a settlement that may never be mined")
+	}
+}
+
+// TestAgentCountsNoReturn: the verify-only agent does not count credit on its
+// way back as paid: with the return of leg 2 not mined and service used after
+// its settlement, its gate reads what the payee's does, less than is owed.
+func TestAgentCountsNoReturn(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	n, _, _, _ := r.stuckReturn()
+	r.pcfg.Policy.RefundBlocks = 60
+	r.restart()
+	r.period(n+1, 500_000, 10_000) // within the credit
+	q := r.payee()
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	ag, err := NewAgent(AgentConfig{Payee: keys.LabKey("payee").PubKey(), Channel: q.Channel(), Schedules: map[string]*summary.Schedule{ref: ex},
+		Tee: &fakeTee{recs: q.Tee(0, 0).Records}, Now: r.clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ag.Follow(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	ag.mu.Lock()
+	ag.evaluateLocked(r.clock.Now())
+	ag.mu.Unlock()
+	if ag.payee.ActiveLeg() != 0 {
+		t.Fatal("a leg is active")
+	}
+	qg, g := q.Info().Gate, ag.Info().Gate
+	if qg.Inputs.BestSat != g.Inputs.BestSat || g.Inputs.BestSat >= qg.Inputs.OwedSat {
+		t.Fatalf("payee %+v\nagent %+v", qg, g)
 	}
 }
 

@@ -1560,7 +1560,7 @@ func (s *Station) settledLocked(p pendingTx, id chainhash.Hash) {
 	txid := &id
 	s.snap.Settlements = append(s.snap.Settlements, Settlement{
 		Leg: p.Leg, Seq: p.Seq, Txid: txid.String(), Cumulative: p.Cum, Out0Sat: p.Out0, Period: p.Period,
-		SummaryHash: p.SummaryHash, Reason: p.Reason, At: fmtTime(s.now()),
+		SummaryHash: p.SummaryHash, Reason: p.Reason, At: fmtTime(s.now()), Raw: p.Raw,
 	})
 	m := &channel.LegSettled{Leg: p.Leg, Seq: p.Seq, Txid: *txid, LateSat: p.LateSat}
 	net := p.Cum

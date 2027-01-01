@@ -490,6 +490,9 @@ type legInfo struct {
 	// funding may be on chain: such a leg is never treated as unsent.
 	FundingTried bool   `json:"funding_tried,omitempty"`
 	RefundTxid   string `json:"refund_txid,omitempty"`
+	// RefundDeep: payer, the refund is mined to depth; until then it is sent
+	// again at every step.
+	RefundDeep bool `json:"refund_deep,omitempty"`
 	// ShortSat: payer, what the payee kept of the settled leg above the
 	// payer's own settled floor where the credit is not carried to a next
 	// leg, less what later CREDIT_RETURNED gave back: evidence only
@@ -521,6 +524,11 @@ type Settlement struct {
 	// settlement only then (At), the payee at broadcast and DepthAt later.
 	// A dispute window opens from it (disputeWindowLocked).
 	DepthAt string `json:"depth_at,omitempty"`
+	// Raw: payee, the settlement's transaction until it is at depth: sent
+	// again at every step, so that one the network dropped is mined before
+	// the payer's refund of the leg can be. State written before this field
+	// has none: such a settlement is only watched.
+	Raw string `json:"raw,omitempty"`
 }
 
 // OwedReturn is a later return of credit owed back on Leg: what a
