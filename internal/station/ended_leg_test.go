@@ -550,6 +550,48 @@ func TestWriteOffWhileLive(t *testing.T) {
 	}
 }
 
+// silentView answers the tip and nothing else.
+type silentView struct {
+	Chain
+	err error
+}
+
+func (c silentView) AtomicBEEF(context.Context, chainhash.Hash) ([]byte, error) { return nil, c.err }
+
+func (c silentView) SpentBy(context.Context, transaction.Outpoint) (*transaction.Transaction, error) {
+	return nil, c.err
+}
+
+// A settlement that was mined while the chain view does not answer is not
+// written off, forced or not.
+func TestWriteOffNoAnswer(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.rollLost(60)
+	r.link.Close()
+	q := r.payee()
+	for h := uint32(0); h < q.snap.Legs[1].RefundLockTime; h, _ = r.client.CurrentHeight(r.ctx) {
+		r.mine()
+	}
+	tx, err := transaction.NewTransactionFromHex(q.snap.Settlements[0].Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.chain.SubmitAndMine(tx); err != nil {
+		t.Fatal(err)
+	}
+	for _, silent := range []error{ErrNotAnswered, errors.New("502 bad gateway"), errors.New("404 page not found")} {
+		q.mu.Lock()
+		q.cfg.Chain = silentView{r.client, silent}
+		q.mu.Unlock()
+		for _, force := range []bool{false, true} {
+			if sat, err := q.WriteOffSettlement(r.ctx, 1, WriteOff{Why: "test", Force: force}); !errors.Is(err, ErrPolicy) || sat != 0 || q.snap.LostSat != 0 || q.snap.Settlements[0].Lost != "" {
+				t.Fatalf("%v, force %v: a mined settlement is written off: %d, %v", silent, force, sat, err)
+			}
+		}
+	}
+}
+
 // A spender that is not the payer's refund, or a refund not at depth yet,
 // proves nothing.
 func TestLostOnlyOnProof(t *testing.T) {

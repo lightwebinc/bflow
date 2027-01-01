@@ -633,7 +633,7 @@ directory. Running the claim again is safe.
 | `-write-off-owed <leg>` | none | claim nothing; write off the credit still owed back on that leg |
 | `-write-off-settlement <leg>` | none | claim nothing; record that this leg's settlement can never be mined |
 | `-refund-txid <txid>` | none | with `-write-off-settlement`: the payer's mined refund of the leg, checked on the chain |
-| `-force` | off | with `-write-off-settlement`: write it off without proof. If the settlement is mined after all, the payer pays the same use twice |
+| `-force` | off | with `-write-off-settlement`: write it off without proof of the refund. The chain view must still answer that the settlement is not mined. If the settlement is mined after all, the payer pays the same use twice |
 | `-why` | none | with either write-off, **required**: the reason, kept in the state file |
 
 `-write-off-owed` records the owed credit as not returned
@@ -662,8 +662,11 @@ paid is paid by the next leg, if there is one. It is refused:
   it with `-refund-txid`. A leg shown as unspent, or a view that does not
   answer, is a refusal: the settlement can still be mined.
 
-`-force` skips only the last check. If the settlement is mined after all,
-the payer has paid it and may pay the same amount again on the next leg.
+`-force` skips only the last check. The chain view must still answer that
+the settlement is not mined: a view that does not answer, or whose headers are
+behind, is a refusal even with `-force`. Ask again when it answers, or use
+another `-chain-view`. If the settlement is mined after all, the payer has
+paid it and may pay the same amount again on the next leg.
 
 Exit status:
 

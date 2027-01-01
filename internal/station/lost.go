@@ -2,6 +2,7 @@ package station
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
@@ -361,7 +363,8 @@ type WriteOff struct {
 // from the chain. Anything less is refused, an unspent leg and a view that
 // does not answer included, unless the operator forces it. Before the leg's
 // refund lock time, and while the chain view shows the settlement, it is
-// refused in any case. It returns what the settlement would have paid.
+// refused in any case; forced, the view must answer that the settlement is
+// not mined. It returns what the settlement would have paid.
 func (s *Station) WriteOffSettlement(ctx context.Context, leg uint32, w WriteOff) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -414,7 +417,8 @@ func (s *Station) writeOffCheckLocked(ctx context.Context, leg uint32, id string
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrState, err)
 	}
-	if _, err := s.cfg.Chain.AtomicBEEF(ctx, *txid); err == nil {
+	_, unmined := s.cfg.Chain.AtomicBEEF(ctx, *txid)
+	if unmined == nil {
 		return fmt.Errorf("%w: leg %d: the chain view has the settlement %s", ErrPolicy, leg, id)
 	}
 	fund, err := chainhash.NewHashFromHex(li.FundingTxid)
@@ -447,6 +451,11 @@ func (s *Station) writeOffCheckLocked(ctx context.Context, leg uint32, id string
 		doubt = err.Error()
 	}
 	if w.Force {
+		// Without the refund's proof, the view must at least say that the
+		// settlement is not mined: no answer is not that.
+		if !errors.Is(unmined, ErrNotMined) && !errors.Is(unmined, labchain.ErrNotFound) {
+			return fmt.Errorf("%w: leg %d: the chain view does not say whether the settlement %s is mined: %w; ask again when it answers, or use another chain view", ErrPolicy, leg, id, unmined)
+		}
 		s.logLocked("settlement_lost", "leg %d: the settlement %s is written off without proof, on the operator's word (%s): %s", leg, id, w.Why, doubt)
 		return nil
 	}

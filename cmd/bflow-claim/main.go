@@ -36,7 +36,9 @@
 // -refund-txid, and it is checked on the chain. It is refused before the
 // leg's refund lock time, while the chain view has the settlement mined, and
 // without that proof: written off and mined after all, it would be paid
-// twice. -force takes that risk.
+// twice. -force skips that proof and takes the risk. The chain view must
+// still answer that the settlement is not mined: with no answer, or with its
+// headers behind, it is refused, forced or not.
 //
 //	bflow-claim -lab-key payee -state <file> -write-off-settlement 2 -refund-txid <txid> -why "chain view has no spend index"
 //
@@ -77,7 +79,7 @@ func run(args []string) int {
 	writeOff := fs.Uint("write-off-owed", 0, "write off the credit owed back on this leg (not returned; an audit finding) instead of claiming")
 	writeOffSettlement := fs.Uint("write-off-settlement", 0, "record that the settlement of this leg can never be mined (the payer's refund took the leg, and the chain view cannot prove it) instead of claiming")
 	refundTxid := fs.String("refund-txid", "", "with -write-off-settlement: the payer's refund of the leg, mined; it is checked on the chain view")
-	force := fs.Bool("force", false, "with -write-off-settlement: write it off without proof. If the settlement is mined after all, the payer pays the same use twice")
+	force := fs.Bool("force", false, "with -write-off-settlement: write it off without proof of the refund. The chain view must still answer that the settlement is not mined. If the settlement is mined after all, the payer pays the same use twice")
 	why := fs.String("why", "", "with -write-off-owed or -write-off-settlement: the reason, kept in the state file (required)")
 	var real realchain.Flags
 	real.Register(fs, true, false)

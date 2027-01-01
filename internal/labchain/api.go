@@ -199,7 +199,11 @@ func (cl *Client) do(ctx context.Context, method, path string, body []byte, limi
 		return nil, fmt.Errorf("labchain: response above %d bytes", limit)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("labchain: %s %s: %d %s", method, path, resp.StatusCode, bytes.TrimSpace(b))
+		err := fmt.Errorf("labchain: %s %s: %d %s", method, path, resp.StatusCode, bytes.TrimSpace(b))
+		if resp.StatusCode == http.StatusNotFound && bytes.HasPrefix(b, []byte(ErrNotFound.Error())) {
+			err = fmt.Errorf("%w (%w)", err, ErrNotFound)
+		}
+		return nil, err
 	}
 	return b, nil
 }
@@ -269,7 +273,8 @@ func (cl *Client) Mine(ctx context.Context, n int) (uint32, error) {
 	return r.Height, err
 }
 
-// AtomicBEEF fetches a transaction as Atomic BEEF.
+// AtomicBEEF fetches a transaction as Atomic BEEF. One the chain does not
+// know is ErrNotFound.
 func (cl *Client) AtomicBEEF(ctx context.Context, txid chainhash.Hash) ([]byte, error) {
 	return cl.do(ctx, http.MethodGet, "/v1/tx/"+txid.String()+"/beef", nil, maxBEEF)
 }

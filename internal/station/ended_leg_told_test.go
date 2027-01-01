@@ -760,7 +760,7 @@ func (c notMinedChain) AtomicBEEF(ctx context.Context, id chainhash.Hash) ([]byt
 		return nil, err
 	}
 	if tx, err := transaction.NewTransactionFromBEEF(b); err == nil && tx.MerklePath == nil {
-		return nil, errors.New("not mined yet")
+		return nil, fmt.Errorf("not mined yet: %w", ErrNotMined)
 	}
 	return b, nil
 }
