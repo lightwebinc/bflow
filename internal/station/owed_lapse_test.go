@@ -761,7 +761,7 @@ func TestCloseBeforeLateVerified(t *testing.T) {
 	}
 	r.stockRunning(hold)
 	r.period(n+1, 2_000_000, 10_000) // one: the jittered trigger may roll leg 3 after two
-	for i := 0; i < 2; i++ { // mined at last: late
+	for i := 0; i < 2; i++ {         // mined at last: late
 		r.mine()
 		r.step()
 	}
@@ -844,8 +844,14 @@ func (r *rig) agentFollowing() *Agent {
 	q := r.payee()
 	ex := summary.ExampleSchedule()
 	ref, _ := ex.Ref()
+	page := q.Tee(0, 0) // served in pages
+	recs := page.Records
+	for page.Next < page.Last && len(page.Records) > 0 {
+		page = q.Tee(page.Next, 0)
+		recs = append(recs, page.Records...)
+	}
 	ag, err := NewAgent(AgentConfig{Payee: keys.LabKey("payee").PubKey(), Channel: q.Channel(), Schedules: map[string]*summary.Schedule{ref: ex},
-		Tee: &fakeTee{recs: q.Tee(0, 0).Records}, Now: r.clock.Now})
+		Tee: &fakeTee{recs: recs}, Now: r.clock.Now})
 	if err != nil {
 		t.Fatal(err)
 	}
