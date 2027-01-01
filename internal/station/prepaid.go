@@ -71,12 +71,6 @@ func (s *Station) openAheadLocked(ctx context.Context, h uint32) {
 	if ahead == 0 || h == 0 || s.snap.Closed || s.snap.Closing != "" || s.snap.CloseAsk != "" {
 		return
 	}
-	if len(s.snap.Legs) > 0 && !s.openLegsLocked() && len(s.snap.PendingSettled) == 0 {
-		// Every leg has ended and the wallet gave no coin for the next one
-		// when it was wanted: asked again at every step.
-		s.openLegLocked(ctx, "no leg open")
-		return
-	}
 	if li == nil || li.State != "funded" || s.snap.Legs[leg+1] != nil {
 		return
 	}
