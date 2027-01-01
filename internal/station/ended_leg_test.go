@@ -33,8 +33,10 @@ func (c *dropChain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, err
 	if err != nil {
 		return chainhash.Hash{}, err
 	}
+	_, err = c.AtomicBEEF(ctx, *tx.TxID())
+	mined := err == nil // one that is mined cannot be dropped any more
 	for _, in := range tx.Inputs {
-		if id := in.SourceTXID.String(); c.fund[id] || c.lost[id] {
+		if id := in.SourceTXID.String(); !mined && (c.fund[id] || c.lost[id]) {
 			c.lost[tx.TxID().String()] = true
 			if c.say {
 				return *tx.TxID(), nil
@@ -150,6 +152,46 @@ func TestRefusedRefundRetried(t *testing.T) {
 			}
 			r.payerAlone(1)
 		})
+	}
+}
+
+// deafChain takes what spends a leg's funding output and answers it with an
+// error each time.
+type deafChain struct {
+	Chain
+	fund string
+}
+
+func (c deafChain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error) {
+	id, err := c.Chain.Submit(ctx, raw)
+	if tx, perr := transaction.NewTransactionFromBytes(raw); perr == nil && tx.Inputs[0].SourceTXID.String() == c.fund {
+		return chainhash.Hash{}, errors.New("broadcaster: 500 internal error")
+	}
+	return id, err
+}
+
+// A settlement that is mined is settled, whatever the broadcaster answered
+// then and answers now.
+func TestMinedSettlementTaken(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	r.link.Close()
+	q := r.payee()
+	q.mu.Lock()
+	q.cfg.Chain = deafChain{q.cfg.Chain, q.snap.Legs[1].FundingTxid}
+	q.mu.Unlock()
+	_, _ = q.Claim(r.ctx)
+	if in := q.Info(); len(in.Settlements) != 0 {
+		t.Fatalf("settled on a refusal: %+v", in)
+	}
+	for i := 0; i < 4; i++ {
+		r.mine()
+		q.Step(r.ctx)
+	}
+	if in := q.Info(); len(in.Settlements) != 1 || in.Settlements[0].DepthAt == "" {
+		t.Fatalf("the mined settlement is not taken: %+v; events %v", in, q.Events())
 	}
 }
 
