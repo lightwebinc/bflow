@@ -359,7 +359,7 @@ func TestCloseOfALegSettledAlready(t *testing.T) {
 // BFLOW_CREDIT_SEEDS runs more seeds.
 func TestCreditSettledOnce(t *testing.T) {
 	t.Parallel()
-	seeds := uint64(12)
+	seeds := uint64(40)
 	if raceOn {
 		seeds = 2
 	}
