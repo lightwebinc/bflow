@@ -367,6 +367,9 @@ type netClose struct {
 	Moved    bool `json:"moved,omitempty"`
 	Moves    int  `json:"moves,omitempty"`
 	Restarts int  `json:"restarts,omitempty"`
+	// Gone: the peer reconciled nothing more until the contract's end
+	// (closeGone): the close completes without what it holds back.
+	Gone bool `json:"gone,omitempty"`
 }
 
 // maxCloseMoves and maxCloseRestarts bound netClose.Moves and Restarts.
@@ -378,6 +381,9 @@ const (
 // closeGiveWindows is how many credit windows after it was told a peer that
 // is not heard any more is taken to stand by its last notice.
 const closeGiveWindows = 4
+
+// maxClosedSends bounds the resends of own summaries on a closed half.
+const maxClosedSends = 16
 
 // move names p the final period instead.
 func (cl *netClose) move(p uint64, now time.Time) {
@@ -625,7 +631,12 @@ func (s *Station) netClosePayerLocked(reason string) error {
 		return fmt.Errorf("%w: a net-settle half closes through Sovereign.Close, which pays every period first", ErrNotYet)
 	}
 	s.snap.Closed = true
-	s.logLocked("close", "net-settle half closed (%s): the net transactions settled it, there is no leg to settle", reason)
+	next, _, _ := s.netNextLocked()
+	if s.snap.NetUnpaidSaid = s.netUnpaidTextLocked(); s.snap.NetUnpaidSaid != "" {
+		s.logLocked("close", "net-settle half closed (%s), recorded through period %d and not all paid: %s", reason, next-1, s.snap.NetUnpaidSaid)
+		return nil
+	}
+	s.logLocked("close", "net-settle half closed (%s): every period recorded, through %d, is paid by a net transaction; there is no leg to settle", reason, next-1)
 	return nil
 }
 
@@ -1196,6 +1207,8 @@ func (sv Sovereign) Step(ctx context.Context) error {
 	sv.Pays.peerInbox = &sv.Paid.inboxFrom
 	sv.Pays.mu.Unlock()
 	sv.adoptClose()
+	sv.lateFinal()
+	sv.closeGone()
 	sv.noticeClose()
 	sv.record()
 	sv.pay(ctx)
@@ -1204,6 +1217,7 @@ func (sv Sovereign) Step(ctx context.Context) error {
 	sv.control(ctx)
 	sv.closeIfPaid(ctx)
 	sv.creditReturn(ctx)
+	sv.Pays.sayUnpaid()
 	sv.Pays.mu.Lock()
 	sv.Pays.noteNetDepthLocked(ctx)
 	sv.Pays.mu.Unlock()
@@ -3246,7 +3260,10 @@ func (sv Sovereign) adoptClose() {
 				if cl.Period+1 == next {
 					return // it does
 				}
-				if !cl.after(now, 2, cw) || !cl.stands(heard, now, cw) {
+				// A silent one may only be cut off, and take the later
+				// period once it hears of it: it has to have named its own
+				// again (closeGone ends the close when it never does).
+				if !cl.after(now, 2, cw) || !cl.after(heard, 1, cw) {
 					s.logOnceLocked("net close notice", "net_close", "the peer's close names period %d, which is recorded here already: it is asked to close through %d", n.Period, cl.Period)
 					return
 				}
@@ -3403,7 +3420,7 @@ func (sv Sovereign) closeIfPaid(ctx context.Context) {
 		return
 	}
 	next, _, _ := s.netNextLocked()
-	pending := next <= cl.Period || !s.closeSettledLocked(notice, heard)
+	pending := !cl.Gone && (next <= cl.Period || !s.closeSettledLocked(notice, heard))
 	for _, r := range s.snap.Net {
 		if r.State == netOwe {
 			pending = true

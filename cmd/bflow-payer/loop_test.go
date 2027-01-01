@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -205,5 +206,42 @@ func TestClosedChannelKeepsItsDeposit(t *testing.T) {
 	r.until("refunded to depth", refunded)
 	if err := station.RefuseClosedState(r.state); err == nil {
 		t.Fatal("a closed channel with nothing out takes a new contract")
+	}
+}
+
+// TestExitCancelsDial: an exit does not wait for a dial to an address that
+// answers nothing: closing the uplink cancels it, though the daemon's own
+// context goes on (an exit on a closed channel).
+func TestExitCancelsDial(t *testing.T) {
+	r := newRig(t)
+	cl, err := labchain.NewClient(r.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sch, err := station.LoadSchedules(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := station.Restore(t.Context(), station.Config{Role: contract.RolePayer, Deriver: keys.LabDeriver("payer"), Schedules: sch, Chain: cl,
+		StatePath: r.state, Policy: station.Policy{RefundBlocks: 60}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	gone := make(chan struct{})
+	up := &uplink{st: st, addr: ln.Addr().String()}
+	up.keep(t.Context()) // the connection waits in the backlog, never answered
+	if up.dial == nil {
+		t.Fatal("no dial is out")
+	}
+	go func() { up.close(); close(gone) }()
+	select {
+	case <-gone:
+	case <-time.After(15 * time.Second): // the dial's own limit is 30 s
+		t.Fatal("the exit waits for the dial")
 	}
 }

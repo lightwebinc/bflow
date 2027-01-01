@@ -64,7 +64,7 @@ func run(ctx context.Context, args []string) int {
 	chainAddr := fs.String("chain", "127.0.0.1:18332", "local test chain API (loopback). Not with -header-source")
 	listen := fs.String("listen", "127.0.0.1:9600", "payment lane (loopback)")
 	session := fs.String("session", lane.SessionBRC103, "payment lane session: brc103 (BRC-103 mutual authentication, the peer key must be the contract's counterparty) or plain")
-	httpAddr := fs.String("http", "127.0.0.1:9601", "funded-state feed and tee, GET /v1/funded and /v1/tee (loopback; empty disables)")
+	httpAddr := fs.String("http", "127.0.0.1:9601", "funded-state feed and tee, GET /v1/funded, /v1/tee and /metrics (loopback; empty disables)")
 	feedFile := fs.String("feed-file", "", "also write the funded-state feed atomically to this file every tick")
 	stateDir := fs.String("state-dir", "", "one state file per channel; resumed on restart (empty: memory only)")
 	termsDir := fs.String("terms-dir", "", "directory of the agreement documents this payee holds (any file names; each is named by the SHA-256 of its bytes). A version 5 proposal naming a document not held is rejected (terms_not_held)")
@@ -205,6 +205,7 @@ func run(ctx context.Context, args []string) int {
 	if owners != nil {
 		pol.SubjectAllowed = owners.Allowed
 	}
+	pol.MeterServes = func(c *contract.Contract) error { return station.MeterServes(*meterSpec, c) }
 	pol.AcceptContract = func(c *contract.Contract) (string, *contract.Contract) {
 		if err := station.MeterServes(*meterSpec, c); err != nil {
 			fmt.Fprintf(os.Stderr, "bflow-payee: refused the proposal of channel %.8s: %v\n", c.ChannelID, err)
@@ -255,6 +256,7 @@ func run(ctx context.Context, args []string) int {
 		mux := http.NewServeMux()
 		mux.Handle("/v1/funded", board.Handler())
 		mux.Handle("/v1/tee", sv.TeeHandler())
+		mux.Handle("GET /metrics", metrics(sv))
 		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		defer srv.Close()
 		go func() { _ = srv.Serve(ln) }()
@@ -280,10 +282,16 @@ func run(ctx context.Context, args []string) int {
 			if !ok {
 				am, err := station.MeterSpec(*meterSpec, st.Contract(), time.Now)
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "bflow-payee: meter for %.8s: %v: the channel runs with no meter, nothing it carries is counted\n", id, err)
+					st.SetNoMeter(err.Error()) // its gate is closed; tried again next step
+				} else {
+					st.SetNoMeter("")
+					meters[id] = station.NewPoller(am)
 				}
-				a = station.NewPoller(am)
-				meters[id] = a
+				a = meters[id]
+			}
+			if a == nil {
+				st.Step(ctx)
+				continue
 			}
 			if _, err := a.Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
 				fmt.Fprintf(os.Stderr, "bflow-payee: meter %.8s: %v\n", id, err)

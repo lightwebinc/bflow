@@ -647,6 +647,14 @@ type NeighborView struct {
 	Pays       string   // channel id of this station's payer half ("" for none)
 	Paid       []string // ids of the open channels the neighbor pays this station on
 	LastErr    string
+	// Closed: this station's payer half has closed. NetOwed and NetOwing
+	// are what its ledger holds unpaid (Info), closed or not.
+	Closed   bool
+	NetOwed  NetUnpaid
+	NetOwing NetUnpaid
+	// NoMeter maps every open channel with the neighbor to why its
+	// configured meter cannot serve it ("" when it can).
+	NoMeter map[string]string
 }
 
 // Neighbors lists the neighbors by name.
@@ -656,13 +664,21 @@ func (h *Host) Neighbors() []NeighborView {
 	out := make([]NeighborView, 0, len(h.ns))
 	sts := h.sv.Stations()
 	for _, n := range h.ns {
-		v := NeighborView{Name: n.Name, Key: n.key, Relation: n.Relation, Discipline: n.Discipline()}
+		v := NeighborView{Name: n.Name, Key: n.key, Relation: n.Relation, Discipline: n.Discipline(), NoMeter: map[string]string{}}
 		if n.pays != nil {
-			v.Pays = n.pays.Channel().String()
+			in := n.pays.Info()
+			v.Pays, v.Closed, v.NetOwed, v.NetOwing = in.Channel, in.Closed, in.NetOwed, in.NetOwing
+			if !in.Closed {
+				v.NoMeter[in.Channel] = in.NoMeter
+			}
 		}
 		for _, st := range sts {
-			if st.Contract().Parties.Payer.IdentityKey == n.key && !st.Info().Closed {
-				v.Paid = append(v.Paid, st.Channel().String())
+			if st.Contract().Parties.Payer.IdentityKey != n.key {
+				continue
+			}
+			if in := st.Info(); !in.Closed {
+				v.Paid = append(v.Paid, in.Channel)
+				v.NoMeter[in.Channel] = in.NoMeter
 			}
 		}
 		if n.err != nil {

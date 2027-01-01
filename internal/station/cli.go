@@ -183,7 +183,13 @@ const RefuseNoMeter = "contract_not_metered"
 // at all ("" or none) serves any.
 func MeterServes(spec string, c *contract.Contract) error {
 	if kind, _, _ := strings.Cut(spec, ":"); kind == "usagerecord" {
-		return meterSchema(spec, c) // opens no file
+		if err := meterSchema(spec, c); err != nil {
+			return err
+		}
+		_, rest, _ := strings.Cut(spec, ":")
+		path, _, _ := strings.Cut(rest, ":")
+		_, err := os.Stat(path) // not opened: it may be a pipe
+		return err
 	}
 	_, err := MeterSpec(spec, c, time.Now)
 	return err

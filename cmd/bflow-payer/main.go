@@ -355,6 +355,7 @@ type uplink struct {
 	addr string
 	link *station.Link // nil while there is none
 	dial chan dialed   // the dial out; nil for none
+	stop func()        // ends the context of the last dial, and of its link
 }
 
 type dialed struct {
@@ -378,6 +379,10 @@ func (u *uplink) keep(ctx context.Context) {
 	}
 	wait := time.Duration(0)
 	if u.dial == nil {
+		if u.stop != nil {
+			u.stop() // the one before is over
+		}
+		ctx, u.stop = context.WithCancel(ctx)
 		u.dial, wait = make(chan dialed, 1), dialWait
 		go func(out chan<- dialed) {
 			l, err := u.st.Connect(ctx, u.addr)
@@ -398,10 +403,14 @@ func (u *uplink) keep(ctx context.Context) {
 	}
 }
 
-// close ends the lane, and a dial still out (its context has ended, or the
-// dial's own limit ends it).
+// close ends the lane. A dial still out is canceled, not waited for: an
+// address that answers nothing would hold an exit for the dial's own limit.
 func (u *uplink) close() {
+	if u.stop != nil {
+		defer u.stop()
+	}
 	if u.dial != nil {
+		u.stop()
 		if d := <-u.dial; d.err == nil {
 			d.link.Close()
 		}

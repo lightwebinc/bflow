@@ -272,23 +272,23 @@ func TestCloseNoticeLostPastBound(t *testing.T) {
 	if n := noticeOf(l.stB.Paid); n == nil || n.Period != closePeriod(l.stA) || closePeriod(l.stB) == 0 {
 		t.Fatalf("B does not close: notice %+v, its final period %d", n, closePeriod(l.stB))
 	}
-	before, now, _ := read()
+	_, now, _ := read()
 	if now != conns {
 		t.Fatal("the lane was connected again")
 	}
+	pass(20)
+	before, _, _ = read() // A told B its later final period, up to that one's bound
 	pass(20)
 	if n, _, _ := read(); n-before > maxCloseAnswers {
 		t.Fatalf("%d notices to a peer that has answered", n-before)
 	}
 	// B recorded a period past A's final one while it was not told, and A
-	// has closed and records nothing more: B closes through its own last.
-	if !l.stB.Pays.Info().Closed || !l.stB.Paid.Info().Closed {
-		t.Fatalf("B stays open: A's final period %d, B's %d; %+v", closePeriod(l.stA), closePeriod(l.stB), l.stB.Pays.Events())
+	// had closed: both close through B's last one.
+	through, _ := l.stB.Pays.ledgerThrough()
+	if before := uint64(2); through <= before {
+		t.Fatalf("B recorded through %d: the test proves nothing", through)
 	}
-	through, _ := l.stB.NetThrough()
-	if got := closePeriod(l.stB); got <= closePeriod(l.stA) || got != through {
-		t.Fatalf("B closed through %d, recorded through %d, A's final period %d", got, through, closePeriod(l.stA))
-	}
+	l.allPaid(through)
 	for _, v := range append(l.stA.Ledger(), l.stB.Ledger()...) {
 		if v.State == netOwe {
 			t.Fatalf("closed with period %d owed: %+v", v.Period, v)

@@ -113,7 +113,7 @@ key, which also stands in for the claim and treasury keys.
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `-listen` | `127.0.0.1:9600` | the payment lane |
-| `-http` | `127.0.0.1:9601` | serves `GET /v1/funded` (the feed) and `GET /v1/tee` (for agents); empty disables both |
+| `-http` | `127.0.0.1:9601` | serves `GET /v1/funded` (the feed), `GET /v1/tee` (for agents) and `GET /metrics` ([Metrics](#metrics)); empty disables them |
 | `-feed-file` | none | also write the feed to this file every tick |
 | `-state-dir` | none (memory only) | one state file per channel, resumed on restart |
 | `-terms-dir` | none | the agreement documents this payee holds ([Version 5](#version-5-agreement-documents-and-party-limits)) |
@@ -226,8 +226,25 @@ agreement document not in `-terms-dir` is rejected with `terms_not_held`,
 and one whose party limits are looser than the payee's own with
 `party_limits_not_acceptable` ([Version 5](#version-5-agreement-documents-and-party-limits)).
 A proposal whose leaf schema the configured meter does not read is rejected
-with `contract_not_metered`. A channel already on file that the meter cannot
-serve runs on unmetered, and the log says so: start with the right `-meter`.
+with `contract_not_metered`.
+
+A channel already on file that the configured meter cannot serve carries
+nothing until it can. The same holds on a `bflow-station` neighbor with a
+`meter`.
+
+- Its gate is closed: the feed lists it `dropped`, reason `no_meter`.
+- The payee counter-signs no new leg and signs no re-anchor.
+- A commitment over a period that closed with no meter is left unanswered
+  (`commitment_deferred`). The payer sends it again.
+- What was signed before is still settled: the payee settles its best
+  commitment before the leg's refund can be mined at the latest, net payments
+  go out, and the payer can close.
+- The meter is tried again every step. The log says `no_meter` and then
+  `meter` when it serves the channel again, and [the metrics](#metrics) show it.
+
+`-meter none` is the operator's choice to count nothing, and changes none of
+this. A meter that was made and whose source does not answer is not this case:
+its errors are logged, and it is asked again every step.
 
 The admission limits (`station.Limits`) are fixed in code:
 
@@ -806,7 +823,9 @@ How the close runs:
 - One request waits at most 30 s for a step to end.
 
 The answer is JSON with `neighbor`, `channel` and `closed`. `closed` is
-false until the final period is recorded.
+false until the final period is recorded. For a closed link, `unpaid` says
+which side still owes what, and is absent when every period is paid. A link
+can close with a period unpaid ([protocol.md](protocol.md#closing-a-net-settle-link)).
 
 | Status | Meaning |
 | --- | --- |
@@ -860,7 +879,7 @@ changes. SIGINT or SIGTERM stops it (exit 0). A bad config exits 2.
 
 | Member | Default | Meaning |
 | --- | --- | --- |
-| `http` | none | a loopback IP literal and port: `GET /v1/funded`, `GET /v1/tee` and `POST /v1/close` |
+| `http` | none | a loopback IP literal and port: `GET /v1/funded`, `GET /v1/tee`, `GET /metrics` ([Metrics](#metrics)) and `POST /v1/close` |
 | `throttle` | zero | the feed's bucket for a throttled payer: `bytes_per_second` and `packets_per_second`; zero passes nothing while throttled |
 | `escalations` | none | a file the delinquency evidence is appended to, as with `bflow-payee -escalations` |
 | `neighbors[].meter` | none | the meter of every channel with that neighbor |
@@ -1559,6 +1578,21 @@ printf '%s' '{"prices":{"egress.bytes":{"per":1000,"sat":1}},"rounding":"ceil","
 sha256sum rates.json
 # 3887a916450773bc36de4460ae822a69bc5076b0bd9d15d875df7da5c7e77b6b  rates.json
 ```
+
+## Metrics
+
+`GET /metrics` on the daemon's loopback HTTP address is Prometheus text. All
+are gauges.
+
+| Metric | Daemon | Meaning |
+| --- | --- | --- |
+| `bflow_station_closed_unpaid_sat{neighbor,payer}` | `bflow-station` | satoshis a closed link recorded that are not paid. `payer` is who owes them: `neighbor`, or `station` for this one |
+| `bflow_station_closed_unpaid_periods{neighbor,payer}` | `bflow-station` | the periods they are in |
+| `bflow_station_no_meter{neighbor,channel}` | `bflow-station` | 1 when the configured meter cannot serve an open channel ([Admission](#admission)), 0 when it can or there is none |
+| `bflow_payee_no_meter{channel}` | `bflow-payee` | the same for each of its open channels |
+
+Alert on `payer="neighbor"` above 0 for longer than the contract's
+`settle_blocks`, and on any `no_meter` of 1.
 
 ## Other files
 

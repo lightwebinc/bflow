@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -68,7 +69,15 @@ func TestMeterSpecRefusals(t *testing.T) {
 			t.Errorf("%s on %s served: %v", tc.spec, tc.c.Arrangement.LeafSchema, err)
 		}
 	}
-	if err := MeterServes("usagerecord:/nonexistent", usage); err != nil {
-		t.Errorf("a record file is opened to judge a contract: %v", err)
+	if err := MeterServes("usagerecord:/nonexistent", usage); err == nil {
+		t.Error("a record file that is not there serves a contract")
+	}
+	// The file is not opened: one with no writer yet would hold the payee.
+	fifo := filepath.Join(t.TempDir(), "records")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := MeterServes("usagerecord:"+fifo, usage); err != nil {
+		t.Errorf("a pipe: %v", err)
 	}
 }

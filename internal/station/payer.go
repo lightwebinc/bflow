@@ -1131,6 +1131,9 @@ func (s *Station) commitLocked(ctx context.Context, why string) {
 	if s.netSettleLocked() {
 		return // net-settle: no commitments
 	}
+	if s.gateWait {
+		return // the payer's receive counter was never read: nothing is signed on it
+	}
 	if s.snap.Withhold || s.snap.Closed || s.snap.Status != StatusAccepted || len(s.snap.Pending) > 0 {
 		return
 	}

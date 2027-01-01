@@ -361,6 +361,10 @@ func (s *Station) onReanchorProposeLocked(ctx context.Context, body []byte) {
 	switch {
 	case s.snap.Closed || s.snap.Status != StatusAccepted:
 		return
+	case s.noMeter != "":
+		// It makes a new leg. Proposed again, or settled without it.
+		s.logOnceLocked("reanchor unmetered", "reanchor_refused", "leg %d: the configured meter cannot serve this channel, so no new leg is made", m.Leg)
+		return
 	case s.cfg.Policy.RefuseReanchor:
 		s.logOnceLocked("reanchor policy", "reanchor_refused", "leg %d: this payee signs no re-anchor", m.Leg)
 		return
