@@ -284,7 +284,17 @@ func (s *Station) proposeLocked() {
 	if err != nil {
 		return
 	}
+	// On file first, its lane_seq with it: a payer that stops here proposes
+	// again with a higher one, which the payee does not take for a replay.
+	was := s.snap.Status
 	s.snap.Status = StatusProposed
+	s.snap.OutSeq++
+	err = s.durableLocked()
+	s.snap.OutSeq--
+	if err != nil {
+		s.snap.Status = was
+		return
+	}
 	_ = s.sendLocked(contract.TypePropose, b)
 	s.logLocked("contract", "proposed contract %x", s.hash[:6])
 }

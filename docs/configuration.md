@@ -909,8 +909,10 @@ How the close of a link prepaid both ways runs:
   settles what was used and returns unused credit.
 - A half whose neighbor is gone ends alone. The deposit is settled from the
   best commitment or refunded first, which can take `refund_blocks` blocks.
-  36 blocks later the half closes. Reconciled service that was never paid is
-  logged as `close_unpaid`.
+  36 blocks later the half closes.
+- A close pays through the last period both stations reconciled. A half that
+  closes with service unpaid logs `close_unpaid`: the satoshis reconciled and
+  never paid, and those this station alone metered after that period.
 - `closed` in the answer is true once every half has closed and each of this
   station's deposits is settled, or refunded and mined to
   `confirmation_depth`. Keep the station running until then: a closed half

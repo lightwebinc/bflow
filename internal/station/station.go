@@ -561,6 +561,9 @@ type Station struct {
 	// payerClosed: payee, the payer's CLOSE came while this half could not
 	// close yet (a half of a prepaid link then asks for its own, stepLink).
 	payerClosed string
+	// unpaidSaid: a closed half of a prepaid link has said what it leaves
+	// unpaid.
+	unpaidSaid bool
 	// askedConn, askedAt, askedN: a payee half of a prepaid link, the
 	// connection and time of its last CLOSE and how many it sent there.
 	askedConn uint64

@@ -49,6 +49,19 @@ func (p *hostPair) gates() bool {
 	return true
 }
 
+// passes is gates with time for what is on its way between the stations: a
+// gate is throttled from a period's end until that period's commitment comes.
+// It steps nothing and mines nothing, so a gate that waits for a block stays
+// shut.
+func (p *hostPair) passes() bool {
+	for end := time.Now().Add(30 * time.Second); !p.gates(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *hostPair) prepaidClosed() bool {
 	return p.s[0].h.PrepaidClosed(p.s[1].name) && p.s[1].h.PrepaidClosed(p.s[0].name) &&
 		p.s[0].pays.Info().Closed && p.s[1].pays.Info().Closed
@@ -103,7 +116,7 @@ func (p *hostPair) runPrepaid(wait time.Duration, block func()) {
 			t.Fatal("no second leg in 20 periods")
 		}
 		next(2_000_000, 1_000_000)
-		if !p.gates() {
+		if !p.passes() {
 			t.Fatalf("period %d: a gate is not funded", n)
 		}
 	}
@@ -111,7 +124,7 @@ func (p *hostPair) runPrepaid(wait time.Duration, block func()) {
 	p.restart(0)
 	p.until("the second leg funded", wait, func() {
 		mine()
-		if !p.gates() {
+		if !p.passes() {
 			t.Fatal("a gate waits for a block")
 		}
 	}, func() bool { l := a.pays.Info().Legs; return len(l) > 1 && l[1].State == "funded" })

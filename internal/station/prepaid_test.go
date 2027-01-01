@@ -620,7 +620,12 @@ func (l *prepaidNet) closeAll(from string) {
 	l.t.Helper()
 	n := l.nodes[from]
 	for _, v := range n.h.Neighbors() {
-		if err := n.h.CloseNeighbor(l.ctx, v.Name, "operator"); err != nil {
+		err := n.h.CloseNeighbor(l.ctx, v.Name, "operator")
+		if err != nil && n.dead.Load() { // died on it: the operator asks again
+			l.step()
+			err = n.h.CloseNeighbor(l.ctx, v.Name, "operator")
+		}
+		if err != nil {
 			l.t.Fatal(err)
 		}
 	}
@@ -687,12 +692,12 @@ func TestPrepaidNeighborKilled(t *testing.T) {
 	l.down(l.nodes["p1"])
 	l.closeAll("x")
 	l.until("x's side of both halves closed", 1200, func() bool { return q.Info().Closed && out.payer.Info().Closed })
-	if got := ppPaid(q.Info()); got < floor || hasEvent(q.Events(), "close_unpaid", "") {
+	if got := ppPaid(q.Info()); got < floor || !hasEvent(q.Events(), "close_unpaid", "unpaid: 0 sat reconciled, and ") {
 		t.Fatalf("x was paid %d of the %d reconciled\n%s", got, floor, ppDump(q))
 	}
 	// p1 lost its chance at x's commitments: x has its deposit back, and
 	// says what it never paid.
-	if !hasEvent(out.payer.Events(), "close_unpaid", "40000 sat") {
+	if !hasEvent(out.payer.Events(), "close_unpaid", "40000 sat reconciled") {
 		t.Fatalf("x does not report the service it has not paid\n%s", ppDump(out.payer))
 	}
 	if !l.nodes["x"].h.PrepaidClosed("p1") {
@@ -1165,6 +1170,16 @@ func TestPrepaidCrashAtAcceptedClose(t *testing.T) {
 	})
 	if !hit.Load() {
 		t.Fatal("no close was accepted")
+	}
+}
+
+// A payer dies at its first save, its proposal's, before or after it is on
+// file: it proposes again and is accepted.
+func TestPrepaidCrashAtProposal(t *testing.T) {
+	for _, node := range []string{"x", "p1"} {
+		for _, after := range []bool{false, true} {
+			ppCrashRun(t, node, 1, after, 0)
+		}
 	}
 }
 

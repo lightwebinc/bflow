@@ -176,11 +176,14 @@ func (s *Station) stepLink(ctx context.Context) {
 	if s.role == contract.RolePayer {
 		if !s.snap.Closed {
 			s.closeAskedPayerLocked(ctx)
-			s.finishLocked()
 		}
-		return
+	} else {
+		s.closeAskedPayeeLocked(ctx)
 	}
-	s.closeAskedPayeeLocked(ctx)
+	if s.snap.Closed {
+		s.reportUnpaidLocked()
+	}
+	s.finishLocked()
 }
 
 // closeDueLocked reports whether the close may be signed: the period it is
@@ -261,20 +264,6 @@ func (s *Station) givenUpLocked(ctx context.Context) bool {
 // settled any more: a payer's deposits are back, a payee holds no
 // commitment the chain would still take.
 func (s *Station) endLocked(why string) {
-	unpaid := uint64(0)
-	if s.payee != nil {
-		unpaid = s.settledFloorLocked()
-		unpaid -= min(unpaid, s.payee.Enforceable())
-	} else if lat, _ := s.latestLocked(); lat != nil {
-		unpaid, _ = s.rateLocked(lat)
-		paid := uint64(0)
-		for _, l := range s.sortedLegs() {
-			if l.State == "settled" {
-				paid = l.BaseAfter
-			}
-		}
-		unpaid -= min(unpaid, paid)
-	}
 	s.snap.Closing, s.snap.Closed, s.snap.Status = s.snap.CloseAsk, true, StatusClosed
 	s.snap.Pending = nil
 	if s.role == contract.RolePayer {
@@ -291,11 +280,49 @@ func (s *Station) endLocked(why string) {
 	} else {
 		s.gate.Close(s.now())
 	}
-	if unpaid > 0 {
-		s.logLocked("close_unpaid", "channel closed on this side (%s): %d sat of reconciled service was never paid", why, unpaid)
+	s.logLocked("close", "channel closed on this side: %s", why)
+	s.reportUnpaidLocked()
+}
+
+// unpaidLocked is the service of the half that nothing paid: of the periods
+// both sides reconciled, and what this station alone has metered since. What
+// a settlement that was never mined would have paid counts as unpaid, though
+// the cumulative holds it (Snap.LostSat, TakenSat).
+func (s *Station) unpaidLocked() (reconciled, metered uint64) {
+	floor, paid := uint64(0), uint64(0)
+	if s.payee != nil {
+		floor, paid = s.settledFloorLocked(), s.payee.Enforceable()
+		paid -= min(paid, s.snap.LostSat)
+	} else {
+		if lat, _ := s.latestLocked(); lat != nil {
+			floor, _ = s.rateLocked(lat)
+		}
+		for _, l := range s.sortedLegs() {
+			if l.State == "settled" {
+				paid = l.BaseAfter
+			}
+		}
+		paid -= min(paid, s.snap.TakenSat)
+	}
+	paid -= min(paid, s.snap.LateSat) // given back, or to be
+	used := floor
+	if own, err := s.owedLocked(); err == nil {
+		used = max(used, own)
+	}
+	reconciled = floor - min(floor, paid)
+	return reconciled, used - min(used, paid) - reconciled
+}
+
+// reportUnpaidLocked names, once, what a closed half leaves unpaid. A close
+// pays through the last period both sides reconciled.
+func (s *Station) reportUnpaidLocked() {
+	if s.unpaidSaid {
 		return
 	}
-	s.logLocked("close", "channel closed on this side: %s", why)
+	s.unpaidSaid = true
+	if rec, own := s.unpaidLocked(); rec+own > 0 {
+		s.logLocked("close_unpaid", "the channel closed with service unpaid: %d sat reconciled, and %d sat this station metered after the last reconciled period (%d)", rec, own, s.rec.Last())
+	}
 }
 
 // closeAskedPayeeLocked tells the payer to close its half, again with a
