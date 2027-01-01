@@ -941,6 +941,46 @@ func TestHungMeterDoesNotHoldTheLoop(t *testing.T) {
 	}
 }
 
+// TestNeighborMeterTakenOut: the silence of a meter that the neighbor no
+// longer has in the config ends, on both halves.
+func TestNeighborMeterTakenOut(t *testing.T) {
+	r := newRig(t)
+	c, err := station.LoadContract(r.cpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := labchain.NewClient(r.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	now := time.Now()
+	st, err := station.NewPayer(station.Config{Role: contract.RolePayer, NetSettle: true, Deriver: keys.LabDeriver("bflow-station x"), Chain: chain,
+		Contract: c, Schedules: map[string]*summary.Schedule{ref: ex}, Wallet: &station.LabWallet{}, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{c.Parties.Payer.IdentityKey, c.Parties.Payee.IdentityKey} {
+		for i := 0; i < 20; i++ {
+			now = now.Add(time.Hour)
+			st.MeterAnswered(errors.New("refused"))
+		}
+		if st.Info().MeterSilent == "" {
+			t.Fatal("not silent: the test proves nothing")
+		}
+		m := newMeters([]Neighbor{{Name: "p", Key: key}}, t.Logf)
+		if key == c.Parties.Payer.IdentityKey {
+			m.feed(context.Background(), []*station.Station{st}, nil)
+		} else {
+			m.feed(context.Background(), nil, []*half{{name: "p", st: st}})
+		}
+		if in := st.Info(); in.MeterSilent != "" || in.MeterSilentCause != "" {
+			t.Fatalf("still silent: %+v", in)
+		}
+	}
+}
+
 // TestMeterCannotServeAContract: a contract the neighbor's meter does not
 // read is not proposed (exit 2) and, from the neighbor, not accepted; a
 // channel on file that has one is stepped with no meter.

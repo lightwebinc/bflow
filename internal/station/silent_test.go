@@ -75,6 +75,43 @@ func TestMeterSilentThrottles(t *testing.T) {
 	}
 }
 
+// TestMeterTakenOut: a payee restarted with no meter does not stay throttled
+// for the silence of the one it had.
+func TestMeterTakenOut(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	p := NewPoller(&gauge{err: errors.New("connection refused")})
+	hold := enforce.TermsOf(r.c).StaleHold()
+	for i := 0; i < 12; i++ {
+		r.clock.Set(r.clock.Now().Add(hold / 10))
+		_ = p.FeedStation(r.ctx, r.payee())
+		r.step()
+	}
+	r.restart()
+	if a, why := r.feedAction(); a != enforce.ActionThrottled || why != enforce.ReasonMeterSilent {
+		t.Fatalf("with the meter: gate %s (%s)", a, why)
+	}
+	none, err := MeterSpec("none", r.c, r.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p = NewPoller(none)
+	for i := 0; i < 3; i++ {
+		r.clock.Set(r.clock.Now().Add(hold / 10))
+		_ = p.FeedStation(r.ctx, r.payee())
+		r.step()
+		if a, why := r.feedAction(); a != enforce.ActionFunded {
+			t.Fatalf("with none: gate %s (%s)", a, why)
+		}
+	}
+	r.restart()
+	if in := r.payee().Info(); in.MeterSilent != "" || in.MeterSilentCause != "" || countEvents(r.payee(), "meter", "no meter is configured") != 1 {
+		t.Fatalf("%+v; %+v", in, r.payee().Events())
+	}
+}
+
 // TestMeterSilentNet: the same on a net-settle link, whose gate follows the
 // chain: blocks go on and the payments are on time.
 func TestMeterSilentNet(t *testing.T) {

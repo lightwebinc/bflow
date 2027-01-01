@@ -662,9 +662,6 @@ func (m *meters) serves(c *contract.Contract) error {
 // (keyed by its payer) and of every payer half (keyed by its payee). A meter
 // that does not answer holds up nothing (station.Poller).
 func (m *meters) feed(ctx context.Context, paid []*station.Station, halves []*half) {
-	if len(m.spec) == 0 {
-		return
-	}
 	for _, st := range paid {
 		m.one(ctx, st, st.Contract().Parties.Payer.IdentityKey)
 	}
@@ -676,6 +673,7 @@ func (m *meters) feed(ctx context.Context, paid []*station.Station, halves []*ha
 func (m *meters) one(ctx context.Context, st *station.Station, neighbor string) {
 	spec, ok := m.spec[neighbor]
 	if !ok {
+		st.MeterNone()
 		return
 	}
 	id := st.Channel().String()

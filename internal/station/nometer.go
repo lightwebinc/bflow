@@ -3,6 +3,7 @@ package station
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/meter"
@@ -68,9 +69,14 @@ var SilentCauses = []string{SilentNoAnswer, SilentRefused}
 var errNoAnswer = errors.New("no answer yet")
 
 // FeedStation is Feed into st, and tells st whether its meter answered. A
-// daemon calls it before every step of the channel.
+// daemon calls it before every step of the channel, with no meter too
+// (MeterNone).
 func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
-	if p == nil || p.a == nil || ctx.Err() != nil {
+	if ctx.Err() != nil {
+		return nil
+	}
+	if p == nil || p.a == nil {
+		st.MeterNone()
 		return nil
 	}
 	p.read, p.held = false, nil
@@ -106,15 +112,7 @@ func (s *Station) MeterAnswered(err error) {
 	now := s.now()
 	if err == nil {
 		s.meterSeen = now
-		if s.snap.MeterSilent == "" {
-			return
-		}
-		s.logLocked("meter", "the configured meter answers again (last at %s)", s.snap.MeterSilent)
-		s.snap.MeterSilent, s.snap.MeterSilentCause = "", ""
-		if s.gate != nil {
-			s.gate.SetHold(now, "") // the next evaluation decides
-		}
-		s.finishLocked()
+		s.endSilentLocked("the configured meter answers again")
 		return
 	}
 	if s.meterSeen.IsZero() {
@@ -138,6 +136,29 @@ func (s *Station) MeterAnswered(err error) {
 		then = "Nothing used since then is counted here"
 	}
 	s.logLocked("meter_silent", "the configured meter has given no usable answer since %s (%s): %v. %s", s.snap.MeterSilent, cause, err, then)
+	s.finishLocked()
+}
+
+// MeterNone tells the station that its channel has no meter configured: a
+// silence on file is that of a meter that was taken out, and ends.
+func (s *Station) MeterNone() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.meterSeen = time.Time{}
+	s.endSilentLocked("no meter is configured any more")
+}
+
+// endSilentLocked ends a silence, if there is one: the next evaluation of
+// the gate decides.
+func (s *Station) endSilentLocked(why string) {
+	if s.snap.MeterSilent == "" {
+		return
+	}
+	s.logLocked("meter", "%s (last answer at %s)", why, s.snap.MeterSilent)
+	s.snap.MeterSilent, s.snap.MeterSilentCause = "", ""
+	if s.gate != nil {
+		s.gate.SetHold(s.now(), "")
+	}
 	s.finishLocked()
 }
 
