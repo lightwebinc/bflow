@@ -288,22 +288,32 @@ func TestLegRefundedWithCarriedCredit(t *testing.T) {
 // not fund a leg on a closed channel.
 func TestCloseNeverMined(t *testing.T) {
 	t.Parallel()
-	r := newRig(t, nil)
-	r.pcfg.Policy.RefundBlocks = 12
-	r.payeeWallet()
-	r.start()
-	r.rolled(false)
-	r.loses(2, false)
-	r.restart()
-	if err := r.payer.Close(r.ctx, "test"); err != nil {
-		t.Fatal(err)
+	for _, again := range []bool{false, true} { // also asked for at every step
+		t.Run(fmt.Sprint(again), func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, nil)
+			r.pcfg.Policy.RefundBlocks = 12
+			r.payeeWallet()
+			r.start()
+			r.rolled(false)
+			r.loses(2, false)
+			r.restart()
+			if err := r.payer.Close(r.ctx, "test"); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 30; i++ {
+				r.idle(1)
+				if again {
+					_ = r.payer.Close(r.ctx, "test")
+				}
+			}
+			pi, qi := r.payer.Info(), r.payee().Info()
+			if !pi.Closed || !qi.Closed || len(pi.Legs) != 2 || pi.CreditDueSat != 0 {
+				t.Fatalf("payer %+v\npayee %+v\nevents %v\n%v", pi, qi, r.payer.Events(), r.payee().Events())
+			}
+			r.replayAgree()
+		})
 	}
-	r.idle(30)
-	pi, qi := r.payer.Info(), r.payee().Info()
-	if !pi.Closed || !qi.Closed || len(pi.Legs) != 2 || pi.CreditDueSat != 0 {
-		t.Fatalf("payer %+v\npayee %+v\nevents %v\n%v", pi, qi, r.payer.Events(), r.payee().Events())
-	}
-	r.replayAgree()
 }
 
 // editPayee changes the payee's state file while it is down.
