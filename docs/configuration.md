@@ -201,10 +201,15 @@ channel's tokens and its credit change, then from the wallet.
   chain view shows it can never be mined. A refund not taken in 144 blocks
   is given up, so a close ends with the credit owed
   ([protocol.md](protocol.md#prepaid-credit)).
-- The payer's next leg waits for the return for at most 144 blocks
-  (`credit_return_lapsed`). It never waits so long that the open's refund
-  lock time could no longer be taken (`open_undeferred`).
-- A return mined after that leg opened is late (`credit_returned_late`).
+- The payer's next leg waits until the return is mined to depth, or can
+  never be mined (`open_deferred`). Until then no new service is paid for.
+  To stop waiting, close the channel and open another. The payer can replace
+  an open that goes stale while it waits only with `-refund-blocks` of at
+  least twice the payee's minimum refund window plus 3.
+- After 144 blocks the return lapses (`credit_return_lapsed`): the operator
+  may write the credit off. The return is still sent.
+- A state file of an earlier version may hold a next leg opened before the
+  return was mined. Such a return is late (`credit_returned_late`).
   The payee keeps the leg's net and deducts the return from the next credit
   due. The close and every own settlement pay at least the floor plus the
   late returns. The payer's commitments target the floor, plus the late
@@ -363,6 +368,8 @@ hold up what a re-anchor carries on
   verifies them.
 - A close that is not yet possible is retried every tick. For example, a
   leg that has just rolled owes nothing yet.
+- With every leg settled and none funded, the channel closes without a
+  transaction. It waits only while service is owed above what was settled.
 - The payer exits `0` once the channel is closed on chain.
 - Opt a 1BSV channel-mode consumer out first. Close only after the boundary
   the broker returns for the opt-out has passed. Otherwise the edge agent

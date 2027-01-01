@@ -278,12 +278,14 @@ The tee also serves two payee-signed documents that are not lane messages:
   BEEF from its own chain source and verifies it by SPV. When the payee
   returned unused credit, it also names the credit refund (`refund_txid`,
   `refund_sat`), and `late_sat`, what it deducted for late returns (for
-  information). See [Prepaid credit](#prepaid-credit).
+  information). It is sent again naming the refund when one the payee had
+  given up is mined after all. See [Prepaid credit](#prepaid-credit).
 - `CREDIT_RETURNED` (`leg`, `n`, `refund_txid`, `refund_sat`) names the
   n-th later return of credit owed on a settled leg. The payee sends it once
   the return is mined to `confirmation_depth`, and again on every
   reconnect. It carries no BEEF. `late: true` means the return was mined
-  after the payee counter-signed the next leg on the old base.
+  after the payee counter-signed the next leg on the old base, which only
+  versions before this rule did.
 - On a net-settle half-channel, a `CLOSE` with `final_period` is a close
   notice.
 
@@ -680,10 +682,14 @@ found dead.
 - **Refund never taken.** After 144 blocks the payee gives it up
   (`open_refund`): it sends `LEG_SETTLED` without the refund and the whole
   credit is owed, so a close ends. The owed return then spends a token of
-  the refund it replaces. If the refund is mined after all, it pays the
-  credit and nothing more is owed. The payee signs no next leg while the
-  refund may be mined, or once it was: the payer was not told of it.
-  A refund is not given up when the next leg was already signed.
+  the refund it replaces. If the refund is mined to depth after all, it
+  pays the credit and nothing more is owed: the payee lowers the leg's net
+  and sends `LEG_SETTLED` again, naming the refund. The payer checks it as
+  ever and lowers the net too. While the refund may be mined and is not
+  announced, the payee signs no next leg. A refund is not given up while a
+  next leg signed on its net can still be funded.
+- **Refund dropped.** A refund `LEG_SETTLED` named is sent again at every
+  step until it is mined to depth.
 
 Either way the payee adjusts the leg's net (journaled) before
 `LEG_SETTLED`.
@@ -703,10 +709,11 @@ closed channel:
 | Sending | Filed first, then broadcast each step until at `confirmation_depth` (re-sent if evicted). |
 | Fee bump | Unmined after 6 blocks: once, a child spends the change to `"<channel_id> credit-owed-bump <leg> <n>"`, raising the pair to 1000 sat/kB with at most the change above 20 sat. |
 | Announcing | Mined to depth: the payee lowers the leg's net (journaled) and the owed amount, and sends `CREDIT_RETURNED` on each connection. |
-| Next leg | Until announced, the payee holds back the next leg's `CHANNEL_OPEN` (its base would move): at most 144 blocks, and never past the open's refund window plus one block. |
-| Lapsed | Unmined 144 blocks after it was sent, or after it was built when the chain never took it: the open is no longer held and the operator may write the credit off. The return is still sent. One that is mined, or whose state cannot be read, does not lapse. |
-| Late | Mined after the payee signed the next leg on the old base (`late: true`). No net moves. Both add it to the late total (`late_sat`): later settlements except rolls pay floor plus that total, and the payee signs no re-anchor while it is not 0. A payer that closes below the floor plus the late total, before it has verified the return, is refused (`close_not_final`) and closes again once it has. A covered write-off is reversed. |
-| Refused | Kept on file and sent again. Only a dead one (see above) is dropped and rebuilt, without the inputs found spent; a wallet coin among them is given up. One the chain never took is not sent again once a later leg carries the credit. |
+| Next leg | Until the return is announced, or dead, the payee holds back the next leg's `CHANNEL_OPEN` (`open_deferred`) and keeps funding evidence of one signed before. There is no time limit: on the old base, the next leg or the close would pay back credit the return may still pay. The payer replaces an open that goes stale meanwhile. |
+| Lapsed | Unmined 144 blocks after it was sent, or after it was built when the chain never took it: the operator may write the credit off. The return is still sent, and the next leg is still held. One that is mined, or whose state cannot be read, does not lapse. |
+| Gate | Credit on its way back is not counted as paid. |
+| Late | Mined after the payee signed the next leg on the old base (`late: true`). Only a state file of an earlier version holds such a leg. No net moves. Both add it to the late total (`late_sat`): later settlements except rolls pay floor plus that total, and the payee signs no re-anchor while it is not 0. A payer that closes below the floor plus the late total, before it has verified the return, is refused (`close_not_final`) and closes again once it has. A covered write-off is reversed. |
+| Refused | Kept on file and sent again. Only a dead one (see above) is dropped and rebuilt, without the inputs found spent; a wallet coin among them is given up. In a state file of an earlier version, one the chain never took is not sent again once a later leg carries the credit. |
 | Limits | One build per step; at most 4 wallet coins per credit. With no inputs and no wallet, the credit stays owed and is an audit finding. |
 | Dust | Owed credit under 20 sat is recorded (`dust_sat`), not returned. |
 | Write-off | Operator only (`bflow-claim -write-off-owed <leg> -why ...`). Recorded as `unreturned_sat`, still an audit finding. Refused while a return of the leg is in flight and not lapsed. |
@@ -1091,7 +1098,7 @@ really tried to pay count:
 | The step had no turn for it (at most 8 payments are built a step), or was stopped | starts again |
 | The wallet could not be reached, or has not answered yet | starts again |
 | The broadcaster gave no verdict: down, a broken connection, a timeout, any other HTTP error (401, 403, 404, 408, 409, 425, 429, every 5xx) | starts again |
-| A payment not taken before was sent again, and the broadcaster has not answered yet | goes on |
+| A payment was sent again, and the broadcaster has not answered yet | as its last answer for that payment |
 | The broadcaster has not answered yet, and gave no answer before | starts again |
 | No header tip could be read, or the state file could not be saved | stands still |
 
@@ -1416,6 +1423,14 @@ earlier commitment. Its credit refund returns credit that earlier rolls
 carried ([Prepaid credit](#prepaid-credit)). The contract names no close
 output ([Contract](#contract)).
 
+**No leg funded.** When every leg is settled and the next one is not funded,
+there is nothing to sign: the payer sends `CLOSE` alone and both sides close.
+This is the way out while a return of credit is not mined. The payer refuses
+such a close while service is owed above what the last leg settled; the next
+leg pays that. Credit still owed back is returned on the closed channel, and
+the payee names it to the payer again on each new connection. A close signed
+on a leg the payee had settled by itself ends the same way.
+
 **Nothing owed.** A leg with nothing owed above its base (as on a leg just
 rolled to) still closes cooperatively. The close pays the base plus a 21
 sat token (one above `bflow-sweep`'s 20 sat dust floor) to the close key,
@@ -1488,7 +1503,9 @@ settlements match what was metered:
    `refund_sat` in output 0; each owed return is proven and pays its
    `refund_sat` in output 0. The paid amount is net of credit returned
    (`returned_sat`). Credit still owed (`owed_sat`), an unannounced owed
-   return, and written-off credit (`unreturned_sat`) are findings.
+   return, and written-off credit (`unreturned_sat`) are findings. So is a
+   late return (`late: true`) that no later settlement took off the credit
+   it paid back: that credit was returned twice.
 
 It exits 0 when all checks pass, 1 with any finding, and 3 when the state
 file has no settlement to check. It also builds a single-leaf proof from a
