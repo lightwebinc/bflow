@@ -401,8 +401,15 @@ summaries ([protocol.md](protocol.md#audit)).
 best_commitment.cumulative_sat >= owed + lookahead_periods * expected_period_spend
 ```
 
-Owed is the station's own meter, including the period in progress. Expected
-spend is the largest owed delta over the last 3 periods.
+Owed is the station's own meter, including the period in progress, less the
+metering difference forgiven so far. Expected spend is the largest delta of
+the own meter, rated, over the last 3 periods.
+
+The two meters of a path with ordinary loss differ a little every period.
+The prepay gates of the payee and the agent forgive that difference, up to
+`reconciliation_tolerance_bp` of each reconciled period's own use and never
+more than the gap there is ([protocol.md](protocol.md#enforcement)). Without
+this it would add up until an honest payer's gate lapsed.
 
 | Gate state | Meaning |
 | --- | --- |
