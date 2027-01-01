@@ -939,6 +939,7 @@ func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
 		return
 	}
 	if a.payee.ActiveLeg() != m.Leg {
+		a.refundToldLocked(m)
 		return
 	}
 	// A roll settles the best (Freeze, with the next leg funded); a
@@ -959,12 +960,36 @@ func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
 			}
 		}
 	}
+	if m.RefundSat != 0 {
+		a.returned[m.RefundTxid] = true
+	}
 	if err != nil || m.RefundSat != 0 || a.payee.ActiveLeg() == m.Leg {
 		if _, err := a.payee.SettleLeg(m.Leg, m.Seq, m.RefundSat); err != nil {
 			a.logLocked("error", "leg %d settled: %v", m.Leg, err)
 		}
 	}
 	a.logLocked("leg", "leg %d settled by seq %d (payee-signed LEG_SETTLED)", m.Leg, m.Seq)
+}
+
+// refundToldLocked mirrors a LEG_SETTLED sent again for a settled leg, now
+// naming a credit refund mined after the first one: the leg's net moves down
+// by it, once.
+func (a *Agent) refundToldLocked(m *channel.LegSettled) {
+	if m.RefundSat == 0 || a.returned[m.RefundTxid] {
+		return
+	}
+	if _, ok := a.payee.FundingTxid(m.Leg + 1); ok {
+		return
+	}
+	net, ok := a.payee.Net(m.Leg)
+	if !ok {
+		return
+	}
+	if err := a.payee.Rebase(m.Leg, net-min(m.RefundSat, net)); err != nil {
+		a.logLocked("error", "leg %d credit refund: %v", m.Leg, err)
+		return
+	}
+	a.returned[m.RefundTxid] = true
 }
 
 // closeBoundLocked is how many periods one Follow may close: the

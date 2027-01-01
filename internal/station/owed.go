@@ -45,16 +45,19 @@ import (
 //     verifies it on its own chain and moves its net down by the same
 //     amount.
 //
-// While a return of a leg is built and not announced the payee
-// counter-signs no CHANNEL_OPEN of the next leg (that leg's base would move
-// under it), for at most maxReturnWaitBlocks after it went to the chain:
-// past that the return has lapsed (OwedReturn.Lapsed), the next leg opens
-// on the old base, and an operator may write the credit off; the return is
-// still sent. One mined after the payee counter-signed the next leg is late
-// (OwedReturn.Late): the net is not moved, it is taken off the next
-// credit due back (Snap.LateSat), and CREDIT_RETURNED says so; no credit is kept. Credit owed below dust is
-// recorded, not returned (DustSat). Only an operator writes owed credit off
-// (WriteOffOwed: UnreturnedSat).
+// One credit is settled once, by the return or by a later leg, never both:
+// while a return of a leg is built and neither announced nor dead the payee
+// counter-signs no CHANNEL_OPEN of the next leg and takes no funding of it
+// (creditOutLocked), however long that takes. The payer replaces an open
+// that waits too long and pays nothing into it meanwhile; either side's
+// operator may end the channel. maxReturnWaitBlocks after it went to the
+// chain the return has lapsed (OwedReturn.Lapsed): an operator may write the
+// credit off; the return is still sent. Earlier versions opened the next leg
+// after that: a return of such a state file mined later is late
+// (OwedReturn.Late): the net is not moved, it is taken off the next credit
+// due back (Snap.LateSat), and CREDIT_RETURNED says so. Credit owed below
+// dust is recorded, not returned (DustSat). Only an operator writes owed
+// credit off (WriteOffOwed: UnreturnedSat).
 
 // stepOwedLocked is the payee's owed-credit work, every step.
 func (s *Station) stepOwedLocked(ctx context.Context) {
@@ -74,6 +77,7 @@ func (s *Station) stepOwedLocked(ctx context.Context) {
 		}
 		i++
 	}
+	s.stepSentRefundsLocked(ctx)
 	for i := range s.snap.Credits {
 		r := &s.snap.Credits[i]
 		if s.progressOpenLocked(ctx, r) || r.OwedSat == 0 || s.owedPendingLocked(r.Leg) || s.carriedLocked(r.Leg, h) {
@@ -84,8 +88,7 @@ func (s *Station) stepOwedLocked(ctx context.Context) {
 }
 
 // owedInFlightLocked reports whether an owed return of leg is built, not
-// yet announced, and not lapsed: it defers the next leg's CHANNEL_OPEN and
-// a write-off.
+// yet announced, and not lapsed: it defers a write-off.
 func (s *Station) owedInFlightLocked(leg uint32) bool {
 	for _, o := range s.snap.Owed {
 		if o.Leg == leg && !o.Announced && !o.Lapsed {
@@ -114,13 +117,14 @@ func (s *Station) owedSentLocked(leg uint32) bool {
 
 // carriedLocked reports whether a later leg carries leg's net as its base:
 // one counter-signed and not dead (an acked leg past its refund lock time is
-// never funded: the payee takes no funding evidence for it).
+// never funded: the payee takes no funding evidence for it; nor is one of a
+// closed channel).
 func (s *Station) carriedLocked(leg uint32, h uint32) bool {
 	next := s.snap.Legs[leg+1]
 	if next == nil {
 		return false
 	}
-	return next.State != "acked" || h == 0 || h < next.RefundLockTime
+	return next.State != "acked" || (!s.snap.Closed && (h == 0 || h < next.RefundLockTime))
 }
 
 // nextOwedNLocked numbers the next owed return of leg.
@@ -453,7 +457,7 @@ func (s *Station) unknownLocked(ctx context.Context, tx *transaction.Transaction
 // dropped.
 func (s *Station) progressOwedLocked(ctx context.Context, i int, h uint32) bool {
 	o := &s.snap.Owed[i]
-	if o.Sent && s.atDepthLocked(ctx, o.Txid) {
+	if s.atDepthLocked(ctx, o.Txid) { // also one the chain is not known to have taken
 		s.announceOwedLocked(ctx, i, h)
 		return false
 	}
@@ -472,9 +476,6 @@ func (s *Station) progressOwedLocked(ctx context.Context, i int, h uint32) bool 
 	if !o.Sent && s.carriedLocked(o.Leg, h) {
 		// A later leg carries the credit now and the chain never took this
 		// return: it is not offered again, only watched.
-		if s.atDepthLocked(ctx, o.Txid) {
-			s.announceOwedLocked(ctx, i, h)
-		}
 		return false
 	}
 	site := fmt.Sprintf("owed send %d %d", o.Leg, o.N)
@@ -518,7 +519,7 @@ func (s *Station) progressOwedLocked(ctx context.Context, i int, h uint32) bool 
 func (s *Station) lapseOwedLocked(ctx context.Context, o *OwedReturn, h uint32) {
 	if since := max(o.SentHeight, o.BuiltHeight); !o.Lapsed && h != 0 && since != 0 && h >= since+maxReturnWaitBlocks && s.unminedLocked(ctx, o.Txid) {
 		o.Lapsed = true
-		s.logLocked("credit_return_lapsed", "leg %d: owed credit return %d (%d sat, txid %s) is not mined %d blocks after it was built or went to the chain: leg %d's CHANNEL_OPEN is no longer deferred for it and the operator may write the credit off; it is still sent, and if mined after leg %d opens it is taken off the next credit due back", o.Leg, o.N, o.RefundSat, o.Txid, maxReturnWaitBlocks, o.Leg+1, o.Leg+1)
+		s.logLocked("credit_return_lapsed", "leg %d: owed credit return %d (%d sat, txid %s) is not mined %d blocks after it was built or went to the chain: the operator may write the credit off; it is still sent, and leg %d's CHANNEL_OPEN waits until it is mined or can never be (or close the channel and propose a new one)", o.Leg, o.N, o.RefundSat, o.Txid, maxReturnWaitBlocks, o.Leg+1)
 		_ = s.durableLocked()
 	}
 }
@@ -655,9 +656,9 @@ func (s *Station) owedDeadLocked(i int, gone map[string]bool, why error) {
 
 // announceOwedLocked takes the owed return Owed[i], on chain to depth at
 // tip h: the leg's net moves down by it (journaled), the credit owed is
-// that much less, and CREDIT_RETURNED goes to the payer. A late one (the
-// payee counter-signed the next leg meanwhile, on the old base: it lapsed
-// first) moves no net: it is added to Snap.LateSat, taken off the next
+// that much less, and CREDIT_RETURNED goes to the payer. A late one (an
+// earlier version counter-signed the next leg meanwhile, on the old base)
+// moves no net: it is added to Snap.LateSat, taken off the next
 // credit due back, and CREDIT_RETURNED says so.
 func (s *Station) announceOwedLocked(ctx context.Context, i int, h uint32) {
 	o := &s.snap.Owed[i]
@@ -831,6 +832,13 @@ func (s *Station) onCreditReturnedLocked(ctx context.Context, body []byte) {
 // A return above the shortfall this payer recorded is taken (it pays the
 // payer's own key) and logged as evidence.
 func (s *Station) creditReturnedLocked(m *channel.CreditReturned) {
+	s.creditBackLocked(m, 0, fmt.Sprintf("owed credit returned (%d)", m.N), keys.CreditOwedKeyID(s.ch, m.Leg, m.N))
+}
+
+// creditBackLocked is creditReturnedLocked for a return to the payer's key
+// keyID, recorded with the settlement seq it goes with (0: an owed return)
+// and why.
+func (s *Station) creditBackLocked(m *channel.CreditReturned, seq uint32, why, keyID string) {
 	li := s.snap.Legs[m.Leg]
 	old := li.BaseAfter
 	if m.Late {
@@ -859,14 +867,20 @@ func (s *Station) creditReturnedLocked(m *channel.CreditReturned) {
 		}
 	}
 	s.snap.Credits = append(s.snap.Credits, CreditRec{
-		Leg: m.Leg, RefundSat: m.RefundSat, Txid: m.RefundTxid.String(), Sent: true, Why: fmt.Sprintf("owed credit returned (%d)", m.N), At: fmtTime(s.now()),
+		Leg: m.Leg, Seq: seq, RefundSat: m.RefundSat, Txid: m.RefundTxid.String(), Sent: true, Why: why, At: fmtTime(s.now()),
 	})
-	s.logLocked("credit_returned", "leg %d: the payee returned %d sat of credit it owed, txid %s, to the payer's %q key: SPV verified to depth %d", m.Leg, m.RefundSat, m.RefundTxid, keys.CreditOwedKeyID(s.ch, m.Leg, m.N), s.c.Settlement.ConfirmationDepth)
+	s.logLocked("credit_returned", "leg %d: the payee returned %d sat of credit it owed, txid %s, to the payer's %q key: SPV verified to depth %d", m.Leg, m.RefundSat, m.RefundTxid, keyID, s.c.Settlement.ConfirmationDepth)
 }
 
 // returnHoldsLocked reports whether a CREDIT_RETURNED waiting for the chain
-// holds the payer's commitments (holdsLocked).
+// holds the payer's commitments (holdsLocked), or a credit refund named after
+// its leg was settled (onRefundToldLocked) does.
 func (s *Station) returnHoldsLocked() bool {
+	for _, b := range s.pendingSettledLocked() {
+		if m, err := channel.DecodeLegSettled(b); err == nil && s.snap.Legs[m.Leg] != nil && s.snap.Legs[m.Leg].State == "settled" && s.snap.Legs[m.Leg+1] != nil && !s.payer.SignedOn(m.Leg+1) {
+			return true
+		}
+	}
 	for _, p := range s.snap.PendingReturned {
 		if s.holdsLocked(p.Body) {
 			return true

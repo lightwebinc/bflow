@@ -495,6 +495,9 @@ type legInfo struct {
 	// leg, less what later CREDIT_RETURNED gave back: evidence only
 	// (a return above it is taken and logged).
 	ShortSat uint64 `json:"short_sat,omitempty"`
+	// FloorSat is, on the payer, the settled floor of the period the leg
+	// settled at: what is paid for service whatever credit comes back later.
+	FloorSat uint64 `json:"floor_sat,omitempty"`
 	// OpenBody and FundedBody are the payer's CHANNEL_OPEN and
 	// CHANNEL_FUNDED bodies, kept for resends.
 	OpenBody   json.RawMessage `json:"open_body,omitempty"`
@@ -642,14 +645,13 @@ type CreditRec struct {
 }
 
 // OpenRefund is a credit refund LEG_SETTLED does not name, that may still be
-// mined. Mined: it was.
+// mined.
 type OpenRefund struct {
 	Txid      string   `json:"txid"`
 	Raw       string   `json:"raw,omitempty"`
 	RefundSat uint64   `json:"refund_sat"`
 	ChangeSat uint64   `json:"change_sat,omitempty"`
 	Inputs    []string `json:"inputs,omitempty"`
-	Mined     bool     `json:"mined,omitempty"`
 }
 
 // same reports whether q and p are one entry: the same settlement, or the
@@ -799,6 +801,9 @@ type snapshot struct {
 	ClosePeriod  uint64 `json:"close_period,omitempty"`
 	CloseAgain   int    `json:"close_again,omitempty"`
 	CloseLateSat uint64 `json:"close_late_sat,omitempty"`
+	// ClosedIdle: payer, the channel was closed with no funded leg, by a
+	// CLOSE alone.
+	ClosedIdle bool `json:"closed_idle,omitempty"`
 	// FloorSat: payee, the settled floor, the rated latest reconciled
 	// summary (the lower count). Credit is what settlements paid above it;
 	// the tokens that hold it are kept from the sweeper (Tokens) until the

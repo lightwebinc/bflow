@@ -1505,6 +1505,13 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 		}
 		return
 	}
+	if s.snap.Closed && !s.gone && s.role == contract.RolePayee && !s.netSettleLocked() {
+		// Nothing of it is kept, but the payer on a new connection is sent
+		// the last LEG_SETTLED and every return of credit it may have
+		// missed (authenticatedLocked).
+		_ = s.admitLocked(e, false)
+		return
+	}
 	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && e.Type != channel.TypeCreditReturned && !(netMsg && s.netSettleLocked())) {
 		return
 	}

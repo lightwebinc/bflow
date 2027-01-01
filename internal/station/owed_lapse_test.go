@@ -18,9 +18,10 @@ import (
 )
 
 // An owed return the chain does not mine: bumped once by
-// a child from its change; past maxReturnWaitBlocks it no longer defers
-// the next leg, and mined after that leg opened it is late: no net moves,
-// on either side. A payer holding commitments for a return keeps it past
+// a child from its change; past maxReturnWaitBlocks the operator may write
+// it off. No next leg opens until it is mined or dead. In a state file of an
+// earlier version one may have (leg3OnOldBase): the return, mined then, is
+// late: no net moves, on either side. A payer holding commitments for a return keeps it past
 // the bound; a payee wallet hold is cleared by the operator.
 
 // stuckReturn sets the payee's owed return of leg 2 sent and not mined:
@@ -160,11 +161,38 @@ func TestOwedReturnBumpedThenMined(t *testing.T) {
 	r.replayAgree()
 }
 
-// A return never mined, even bumped: until maxReturnWaitBlocks after it
-// went to the chain the payer's CHANNEL_OPEN of leg 3 waits (its refund
-// lock time far enough out) and no write-off is taken; then it lapses,
-// leg 3 opens on the old base and holds commitments, and the credit is
-// written off. Mined at last, the return is late (lateAfterLeg3).
+// leg3OnOldBase leaves the payee as an earlier version did: leg 3
+// counter-signed and funded on leg 2's old net while the owed return of leg
+// 2 is not mined (this version opens no such leg). The return is off the
+// file meanwhile.
+func (r *rig) leg3OnOldBase(hold func()) {
+	r.t.Helper()
+	q := r.payee()
+	hold()
+	q.mu.Lock()
+	owed, credits := q.snap.Owed, append([]CreditRec(nil), q.snap.Credits...)
+	q.snap.Owed = nil
+	for i := range q.snap.Credits {
+		q.snap.Credits[i].OwedSat = 0
+	}
+	q.mu.Unlock()
+	for i := 0; i < 60; i++ {
+		if li := q.Info().Legs; len(li) > 2 && li[2].State == "funded" {
+			break
+		}
+		r.step()
+		r.mine()
+	}
+	q.mu.Lock()
+	q.snap.Owed, q.snap.Credits = owed, credits
+	q.mu.Unlock()
+}
+
+// A return never mined, even bumped: the payer's CHANNEL_OPEN of leg 3
+// waits, before and after it lapses maxReturnWaitBlocks after it went to the
+// chain, and no write-off is taken before that. With leg 3 open on the old
+// base all the same (an earlier version's state) and the credit written off,
+// the return is mined at last: it is late (lateAfterLeg3).
 func TestOwedReturnLapsedThenMinedLate(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
@@ -175,8 +203,6 @@ func TestOwedReturnLapsedThenMinedLate(t *testing.T) {
 	if _, err := q.WriteOffOwed(2, "test"); !errors.Is(err, ErrPolicy) {
 		t.Fatalf("written off with a return on its way: %v", err)
 	}
-	// The payer is back, its next refund lock time far out: leg 3 waits
-	// for the whole bound.
 	r.pcfg.Policy.RefundBlocks = 3 * maxReturnWaitBlocks
 	r.restart()
 	last := o.SentHeight + maxReturnWaitBlocks - 1
@@ -190,75 +216,122 @@ func TestOwedReturnLapsedThenMinedLate(t *testing.T) {
 		r.step()
 	}
 	q = r.payee()
-	if qi := q.Info(); len(qi.Legs) != 2 || qi.OwedReturns[0].Lapsed || !hasEvent(q.Events(), "open_deferred", "owed credit return of leg 2") {
+	if qi := q.Info(); len(qi.Legs) != 2 || qi.OwedReturns[0].Lapsed || !hasEvent(q.Events(), "open_deferred", "a return of credit of leg 2") {
 		t.Fatalf("one block short of the bound: legs %+v, owed %+v", qi.Legs, qi.OwedReturns)
 	}
 	if _, err := q.WriteOffOwed(2, "test"); !errors.Is(err, ErrPolicy) {
 		t.Fatalf("written off one block short of the bound: %v", err)
 	}
-	hold()
-	r.mine()
-	r.step()
-	r.step()
-	q = r.payee()
-	qi := q.Info()
-	if got := qi.OwedReturns[0]; !got.Lapsed || got.Announced || !hasEvent(q.Events(), "credit_return_lapsed", o.Txid) {
-		t.Fatalf("not lapsed: %+v", got)
-	}
-	if len(qi.Legs) < 3 || qi.Legs[2].Base != before {
-		t.Fatalf("leg 3 not opened on the old base %d after the lapse: %+v", before, qi.Legs)
-	}
-	if sat, err := q.WriteOffOwed(2, "test: never mined"); err != nil || sat != owed {
-		t.Fatalf("write-off after the lapse: %d, %v", sat, err)
-	}
-	r.lateAfterLeg3(n, before, o, hold)
-	r.closeLessLate(o)
-}
-
-// A return not mined while the payer's CHANNEL_OPEN of leg 3 waits: once
-// the open's refund lock time nears the tip it is counter-signed (on the
-// old base), before the return lapses, so the payer is never left with an
-// open nobody can take. Mined later, the return is late (lateAfterLeg3).
-func TestOwedReturnOpenNotLeftToGoStale(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, nil)
-	r.pcfg.Policy.RefundBlocks = 12
-	n, before, _, hold := r.stuckReturn()
-	o := r.payee().Info().OwedReturns[0]
-	r.pcfg.Policy.RefundBlocks = 30
-	r.restart()
-	r.step()
-	q := r.payee()
-	if !hasEvent(q.Events(), "open_deferred", "owed credit return of leg 2") {
-		t.Fatalf("leg 3 not deferred: %+v", q.Info().Legs)
-	}
-	for i := 0; i < 40 && !hasEvent(r.payee().Events(), "open_undeferred", ""); i++ {
+	for i := 0; i < 3; i++ {
 		hold()
 		r.mine()
 		r.step()
 	}
 	q = r.payee()
 	qi := q.Info()
-	if !hasEvent(q.Events(), "open_undeferred", "") || qi.OwedReturns[0].Lapsed || qi.OwedReturns[0].Announced || len(qi.Legs) < 3 || qi.Legs[2].Base != before {
-		t.Fatalf("legs %+v, owed %+v, events %v", qi.Legs, qi.OwedReturns, q.Events())
+	if got := qi.OwedReturns[0]; !got.Lapsed || got.Announced || !hasEvent(q.Events(), "credit_return_lapsed", o.Txid) {
+		t.Fatalf("not lapsed: %+v", got)
 	}
-	if _, err := q.WriteOffOwed(2, "test"); !errors.Is(err, ErrPolicy) {
-		t.Fatalf("written off before the lapse: %v", err)
+	if len(qi.Legs) != 2 {
+		t.Fatalf("leg 3 opened with the return not mined: %+v", qi.Legs)
 	}
+	if sat, err := q.WriteOffOwed(2, "test: never mined"); err != nil || sat != owed {
+		t.Fatalf("write-off after the lapse: %d, %v", sat, err)
+	}
+	r.leg3OnOldBase(hold)
 	r.lateAfterLeg3(n, before, o, hold)
-	// Leg 3, opened near its refund lock time, is short: the channel goes
-	// on to leg 4.
+	r.closeLessLate(o)
+}
+
+// A return not mined while the payer's CHANNEL_OPEN of leg 3 waits: the
+// payee never counter-signs it meanwhile, and the payer replaces the open,
+// from the same coin, each time its refund lock time comes near. Mined, the
+// return moves leg 2's net and leg 3 opens on it; the channel goes on and
+// closes, and the payer pays the floor in all.
+func TestOpenWaitsForTheReturn(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	n, before, owed, hold := r.stuckReturn()
+	o := r.payee().Info().OwedReturns[0]
+	r.pcfg.Policy.RefundBlocks = 30
 	r.restart()
-	for k := n + 7; k < n+20 && r.payer.Info().ActiveLeg < 4; k++ {
+	for i := 0; i < 70; i++ {
+		hold()
+		r.mine()
+		r.step()
+	}
+	q := r.payee()
+	if k := countEvents(r.payer, "open_replaced", "leg 3"); k < 2 || len(q.Info().Legs) != 2 || r.payer.Info().Legs[2].State != "opened" {
+		t.Fatalf("replaced %d times; payer %+v, payee %+v", k, r.payer.Info().Legs, q.Info().Legs)
+	}
+	for i := 0; i < 20 && r.payer.Info().ActiveLeg != 3; i++ {
+		r.mine()
+		r.step()
+	}
+	qi := q.Info()
+	if len(qi.Legs) != 3 || qi.Legs[2].Base != before-o.RefundSat || o.RefundSat != owed || qi.LateSat != 0 {
+		t.Fatalf("leg 3 on base %d, want %d; %+v, events %v", qi.Legs[2].Base, before-o.RefundSat, qi.Legs, q.Events())
+	}
+	for k := n + 1; k < n+4; k++ {
 		r.period(k, 2_000_000, 10_000)
+	}
+	r.closesAtTheFloor()
+}
+
+// closesAtTheFloor: closesSettled, and the payer misses no credit.
+func (r *rig) closesAtTheFloor() {
+	r.t.Helper()
+	r.closesSettled()
+	if pi := r.payer.Info(); pi.Results["credit_short"] != 0 {
+		r.t.Fatalf("credit short: %+v; events %v", pi.Credits, r.payer.Events())
+	}
+}
+
+// closesSettled closes the channel and checks that the payer paid the
+// floor in all (and the token of a zero-owed close), nothing left owed.
+func (r *rig) closesSettled() {
+	t := r.t
+	t.Helper()
+	var err error
+	for i := 0; i < 400 && (!r.payer.Info().Closed || !r.payee().Info().Closed); i++ {
+		if !r.payer.Info().Closed {
+			if e := r.payer.Close(r.ctx, "test"); e != nil {
+				err = e
+			}
+		}
+		r.step()
+		r.mine()
+	}
+	for i := 0; i < 20; i++ {
+		r.step()
 		r.mine()
 	}
 	pi, qi := r.payer.Info(), r.payee().Info()
-	bad := channel.Reason(channel.ErrSignature)
-	if pi.ActiveLeg < 4 || qi.Results[bad] != 0 || pi.Results[bad] != 0 {
-		t.Fatalf("payer %+v; payee results %v", pi, qi.Results)
+	if !pi.Closed || !qi.Closed {
+		t.Fatalf("not closed: payer %v, payee %v: %v; payer legs %+v, payee legs %+v, credits %+v, returns %+v; payer events %v\npayee events %v", pi.Closed, qi.Closed, err, pi.Legs, qi.Legs, qi.Credits, qi.OwedReturns, r.payer.Events(), r.payee().Events())
 	}
-	r.closeLessLate(o)
+	want, most := qi.Floor, qi.Floor
+	if st := qi.Settlements[len(qi.Settlements)-1]; st.Out0Sat == channel.CloseTokenSat {
+		most += channel.CloseTokenSat // over the leg's base, which may be a little below the floor
+	}
+	for _, c := range qi.Credits {
+		want, most = want+c.DustSat, most+c.DustSat // recorded, not worth an output
+	}
+	rep := r.audit(r.payeeState())
+	if !rep.OK() || rep.PaidSat < want || rep.PaidSat > most {
+		t.Fatalf("audit: paid %d, want %d (floor %d), returned %d; %v; credits %+v, returns %+v, late %d; payee events %v", rep.PaidSat, want, qi.Floor, rep.ReturnedSat, rep.Findings, qi.Credits, qi.OwedReturns, qi.LateSat, r.payee().Events())
+	}
+	var back uint64
+	for _, c := range pi.Credits {
+		if c.Sent {
+			back += c.RefundSat
+		}
+	}
+	if back != rep.ReturnedSat {
+		t.Fatalf("the payer has %d sat of credit back, the payee returned %d; %+v; events %v", back, rep.ReturnedSat, pi.Credits, r.payer.Events())
+	}
+	r.replayAgree()
 }
 
 // lateAfterLeg3 runs leg 3, opened on the old base with the owed return o
@@ -509,8 +582,8 @@ func (r *rig) closeLessLate(o OwedReturn) {
 }
 
 // lateOnLongLeg runs TestOwedReturnLapsedThenMinedLate's path in short: the
-// owed return of leg 2 lapses, leg 3 (a long refund window) opens on the
-// old base, and the return is mined late. The payer is back with one
+// owed return of leg 2 lapses, leg 3 (a long refund window) is open on the
+// old base (leg3OnOldBase), and the return is mined late. The payer is back with one
 // period of headroom, less than the return, and holds the late total; the
 // channel may have rolled on meanwhile.
 func lateOnLongLeg(t *testing.T) (*rig, OwedReturn, uint64) {
@@ -525,7 +598,7 @@ func lateOnLongLeg(t *testing.T) (*rig, OwedReturn, uint64) {
 		r.mineN(10)
 		r.step()
 	}
-	r.step()
+	r.leg3OnOldBase(hold)
 	r.lateAfterLeg3(n, before, o, hold)
 	// One period of headroom: less than the late return.
 	r.pcfg.Policy.HeadroomPeriods = 1
@@ -668,6 +741,7 @@ func TestCloseBeforeLateVerified(t *testing.T) {
 		r.mineN(10)
 		r.step()
 	}
+	r.leg3OnOldBase(hold)
 	for i := 0; i < 3; i++ {
 		r.step()
 		hold()
@@ -780,4 +854,39 @@ func (r *rig) agentFollowing() *Agent {
 		t.Fatal(err)
 	}
 	return ag
+}
+
+// TestAuditFindsLateNotTaken: a state file of an earlier version, leg 3 open
+// on the old base with the return of leg 2 not mined, closes before the
+// return is mined. Mined then, no settlement is left to take it off: the
+// audit says so.
+func TestAuditFindsLateNotTaken(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	n, _, _, hold := r.stuckReturn()
+	o := r.payee().Info().OwedReturns[0]
+	r.pcfg.Policy.RefundBlocks = 40
+	r.restart()
+	r.leg3OnOldBase(hold)
+	r.period(n+1, 2_000_000, 10_000)
+	if err := r.payer.Close(r.ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 8; i++ {
+		r.step()
+		hold()
+		r.mine()
+	}
+	if !r.payee().Info().Closed || r.payee().Info().OwedReturns[0].Announced {
+		t.Fatalf("closed %v, returns %+v", r.payee().Info().Closed, r.payee().Info().OwedReturns)
+	}
+	for i := 0; i < 6; i++ {
+		r.step()
+		r.mine()
+	}
+	rep := r.audit(r.payeeState())
+	if qi := r.payee().Info(); qi.LateSat != o.RefundSat || rep.OK() || !strings.Contains(strings.Join(rep.Findings, "; "), "no settlement took it off") {
+		t.Fatalf("late %d, paid %d of %d, findings %v", qi.LateSat, rep.PaidSat, rep.FloorSat, rep.Findings)
+	}
 }

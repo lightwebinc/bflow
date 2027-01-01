@@ -221,7 +221,7 @@ func TestOwedReturnAnnouncedAtDepth(t *testing.T) {
 		r.step()
 	}
 	q = r.payee()
-	if qi := q.Info(); len(qi.Legs) != 2 || qi.OwedReturns[0].Announced || !hasEvent(q.Events(), "open_deferred", "owed credit return of leg 2") {
+	if qi := q.Info(); len(qi.Legs) != 2 || qi.OwedReturns[0].Announced || !hasEvent(q.Events(), "open_deferred", "a return of credit of leg 2") {
 		t.Fatalf("legs %+v, owed %+v, events %v", qi.Legs, qi.OwedReturns, q.Events())
 	}
 	if pi := r.payer.Info(); len(pi.Legs) > 2 && pi.Legs[2].State != "opening" && pi.Legs[2].State != "" {

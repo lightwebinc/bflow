@@ -469,6 +469,33 @@ func (s *Station) sendCreditLocked(ctx context.Context, p *pendingTx) bool {
 	return true
 }
 
+// stepSentRefundsLocked sends again every credit refund LEG_SETTLED named
+// that is not mined to depth yet: one the network dropped would leave the
+// payer with a settlement it can never verify.
+func (s *Station) stepSentRefundsLocked(ctx context.Context) {
+	for i := range s.snap.Credits {
+		r := &s.snap.Credits[i]
+		if !r.Sent || r.Raw == "" {
+			continue
+		}
+		if s.atDepthLocked(ctx, r.Txid) {
+			r.Raw = ""
+			continue
+		}
+		raw, err := hex.DecodeString(r.Raw)
+		if err != nil {
+			continue
+		}
+		tx, err := transaction.NewTransactionFromBytes(raw)
+		if err != nil {
+			continue
+		}
+		if err := s.broadcastLocked(ctx, tx); err != nil && !chainHolds(err) {
+			s.logOnceLocked("credit again "+r.Txid, "error", "credit refund %s of leg %d is not mined yet and the broadcaster did not take it again; it is sent at every step until it is mined", r.Txid, r.Leg)
+		}
+	}
+}
+
 // One credit is paid once. A transaction that pays a credit back (a credit
 // refund, an owed return) and that a broadcaster refused may still be with
 // the network: a broadcaster answers an error of its own for a transaction it
@@ -515,9 +542,9 @@ func (s *Station) fateLocked(ctx context.Context, tx *transaction.Transaction, w
 // giveUpRefundLocked stops waiting for p's credit refund, which the chain
 // has not taken maxReturnWaitBlocks after it was first sent: the settlement
 // is announced without it, and the whole credit is owed. The refund may still
-// be mined: it stays on the credit's record (CreditRec.Open). A leg that a
-// next leg was opened on already is not given up: that leg's base counts on
-// the refund.
+// be mined: it stays on the credit's record (CreditRec.Open). While a live
+// next leg rests on the leg it is not given up: that leg's base counts on the
+// refund.
 func (s *Station) giveUpRefundLocked(ctx context.Context, p *pendingTx, why error) bool {
 	r := p.Refund
 	h, err := s.cfg.Chain.CurrentHeight(ctx)
@@ -527,7 +554,7 @@ func (s *Station) giveUpRefundLocked(ctx context.Context, p *pendingTx, why erro
 	if r.TriedHeight == 0 {
 		r.TriedHeight = h
 	}
-	if h < r.TriedHeight+maxReturnWaitBlocks || (!p.Close && s.snap.Legs[p.Leg+1] != nil) {
+	if h < r.TriedHeight+maxReturnWaitBlocks || (!p.Close && s.carriedLocked(p.Leg, h)) {
 		return false
 	}
 	rec := *r
@@ -543,20 +570,43 @@ func (s *Station) giveUpRefundLocked(ctx context.Context, p *pendingTx, why erro
 	return true
 }
 
-// openRefundLocked reports whether a credit refund of leg was given up and
-// may still be mined, or was mined after all: the payer was told of none, so
-// the leg's end is not agreed and no next leg opens on it.
-func (s *Station) openRefundLocked(leg uint32) bool {
-	return slices.ContainsFunc(s.snap.Credits, func(r CreditRec) bool { return r.Leg == leg && r.Open != nil })
+// creditOutLocked reports whether a transaction that pays credit of leg back
+// may still be mined and the payer was not told of it: an owed return, sent
+// or not, lapsed or not, or a given up refund. Until it is mined to depth
+// (and announced) or dead, no later leg is taken on that leg's net: a leg
+// that carried the credit would pay it a second time, with its settlement or
+// the close.
+func (s *Station) creditOutLocked(leg uint32) bool {
+	return s.owedPendingLocked(leg) || slices.ContainsFunc(s.snap.Credits, func(r CreditRec) bool { return r.Leg == leg && r.Open != nil })
+}
+
+// creditOutSatLocked is what is on its way back to the payer while no leg is
+// active: the net still counts it, and it pays for no service.
+func (s *Station) creditOutSatLocked() (sat uint64) {
+	if s.payee.ActiveLeg() != 0 {
+		return 0
+	}
+	for _, o := range s.snap.Owed {
+		if !o.Announced {
+			sat += o.RefundSat
+		}
+	}
+	for _, r := range s.snap.Credits {
+		if r.Open != nil && !s.owedPendingLocked(r.Leg) {
+			sat += r.Open.RefundSat
+		}
+	}
+	return sat
 }
 
 // progressOpenLocked follows the given up refund of the credit r. Mined to
-// depth after all, it returned the credit. Dead, it is dropped. Else it is
-// sent again while no owed return takes its place, and wait is true when the
+// depth after all, it returned the credit: the net moves down by it and the
+// payer is told (refundToldLocked). Dead, it is dropped. Else it is sent
+// again while no owed return takes its place, and wait is true when the
 // network has it, or may: then no owed return is built.
 func (s *Station) progressOpenLocked(ctx context.Context, r *CreditRec) (wait bool) {
 	o := r.Open
-	if o == nil || o.Mined {
+	if o == nil {
 		return false
 	}
 	raw, err := hex.DecodeString(o.Raw)
@@ -568,17 +618,17 @@ func (s *Station) progressOpenLocked(ctx context.Context, r *CreditRec) (wait bo
 		return true
 	}
 	if s.atDepthLocked(ctx, o.Txid) {
+		if !s.moveNetLocked(r, o.RefundSat) {
+			return true
+		}
 		took := min(o.RefundSat, r.OwedSat)
 		r.OwedSat -= took
 		r.UnreturnedSat -= min(o.RefundSat-took, r.UnreturnedSat)
 		r.Txid, r.RefundSat, r.ChangeSat, r.Inputs, r.Sent = o.Txid, o.RefundSat, o.ChangeSat, o.Inputs, true
 		r.Why = joinWhy(r.Why, "mined after all")
-		o.Mined, o.Raw = true, ""
-		if r.Seq == settle.SeqClose {
-			r.Open = nil // no leg follows a close
-		}
+		r.Open = nil
 		s.logLocked("credit_returned", "leg %d: the credit refund %s, given up before, is mined: %d sat is with the payer's %q key (%d sat still owed)", r.Leg, r.Txid, r.RefundSat, keys.CreditRefundKeyID(s.ch, r.Leg), r.OwedSat)
-		_ = s.durableLocked()
+		s.refundToldLocked(r)
 		return false
 	}
 	held, gone := s.fateLocked(ctx, tx, nil)
@@ -597,11 +647,30 @@ func (s *Station) progressOpenLocked(ctx context.Context, r *CreditRec) (wait bo
 	return chainHolds(err) || errors.Is(err, ErrNotAnswered)
 }
 
+// refundToldLocked tells the payer of the credit refund r, mined after
+// LEG_SETTLED went out without it: the same LEG_SETTLED again, now naming
+// the refund. No later leg is settled meanwhile (creditOutLocked), so it is
+// the last one sent.
+func (s *Station) refundToldLocked(r *CreditRec) {
+	m, err := channel.DecodeLegSettled(s.snap.LastSettled)
+	if err == nil && m.Leg == r.Leg && m.Seq == r.Seq && m.RefundSat == 0 {
+		if id, err := chainhash.NewHashFromHex(r.Txid); err == nil {
+			m.RefundTxid, m.RefundSat = *id, r.RefundSat
+			if b, err := m.Encode(); err == nil {
+				s.snap.LastSettled = b
+			}
+		}
+	}
+	if s.durableLocked() == nil && len(s.snap.LastSettled) > 0 {
+		_ = s.sendLocked(channel.TypeLegSettled, s.snap.LastSettled)
+	}
+}
+
 // openTokensLocked is the tokens the given up refund of r spends, for an owed
 // return of the same credit: it spends at least one, so the chain takes only
 // one of the two. ok is false when none can be read now.
 func (s *Station) openTokensLocked(ctx context.Context, r *CreditRec) (out []settle.WalletInput, in uint64, ok bool) {
-	if r.Open == nil || r.Open.Mined {
+	if r.Open == nil {
 		return nil, 0, true
 	}
 	for _, e := range s.snap.Settlements {
