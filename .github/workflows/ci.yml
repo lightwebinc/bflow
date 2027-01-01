@@ -21,17 +21,16 @@ jobs:
       # Pinned here so the toolchain moves with this repository.
       go-version: "1.27.5"
       # Under -race the station package runs a smoke set of the fault
-      # model's seeds (internal/station/net_model_test.go); the model job
-      # below runs the full set. On a GitHub-hosted runner the station
-      # package alone runs past 15 minutes under -race.
+      # model's seeds (internal/station/net_model_test.go) and leaves out the
+      # tests of sizes (sizeTest); the model job below runs them all.
       test-timeout: 45m
       gofmt: true
       tidy-check: true
       licences-check: true
 
-  # The seeded fault model's full seed set, on every pull request, without
-  # the race detector (which slows it about tenfold; the go job runs its
-  # smoke set under -race).
+  # The whole station package with the fault model's full seed set, on every
+  # pull request, without the race detector (which slows it about tenfold; the
+  # go job runs a smoke set under -race).
   model:
     name: fault model (all seeds)
     runs-on: ubuntu-latest
@@ -46,4 +45,4 @@ jobs:
       - name: fault model
         env:
           GOWORK: "off"
-        run: go test -count=1 -timeout 25m -run '^TestNetModel$' ./internal/station/
+        run: go test -count=1 -timeout 25m ./internal/station/

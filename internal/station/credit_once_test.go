@@ -93,7 +93,11 @@ func (c *moodyChain) paid() (sat uint64) {
 // more than its credit; once the services work again it has paid all of it.
 func TestCreditPaidOnce(t *testing.T) {
 	t.Parallel()
-	for seed := uint64(1); seed <= 12; seed++ {
+	seeds := uint64(12)
+	if raceOn {
+		seeds = 4
+	}
+	for seed := uint64(1); seed <= seeds; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
 			creditPaidOnce(t, seed)

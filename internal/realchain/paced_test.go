@@ -277,7 +277,7 @@ func TestPacedRefusalsInOneStep(t *testing.T) {
 	time.Sleep(2 * callWait)
 	for i := 0; i < 8; i++ {
 		p.Pass()
-		if a, b := ask("try 1"), i > 0 && ask("try 2"); i > 1 && !(a && b) {
+		if a, b := ask("try 1"), i > 0 && ask("try 2"); i > 1 && (!a || !b) {
 			t.Fatalf("step %d: try 1 refused %v, try 2 refused %v", i, a, b)
 		}
 		time.Sleep(2 * callWait)

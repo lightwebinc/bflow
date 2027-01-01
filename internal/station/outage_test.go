@@ -124,6 +124,9 @@ func TestNetOutageRecovers(t *testing.T) {
 	t.Parallel()
 	for _, n := range []int{10, 2*maxPeerAhead + 12, maxNetOpen + 44} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			if n > 10 {
+				sizeTest(t)
+			}
 			t.Parallel()
 			l := newNetLink(t, nil)
 			var ws []*coinCounter
@@ -294,6 +297,9 @@ func TestPrepayOutageRecovers(t *testing.T) {
 	t.Parallel()
 	for _, n := range []uint64{10, 2*maxPeerAhead + 12, 300} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			if n > 10 {
+				sizeTest(t)
+			}
 			t.Parallel()
 			r := newRig(t, nil)
 			r.start()
