@@ -227,9 +227,25 @@ var ErrNotAnswered = errors.New("station: no answer yet")
 var ErrNotReached = fmt.Errorf("station: not reached: %w", ErrNotAnswered)
 
 // ErrAskedAgain is a broadcaster that did not take a transaction, was asked
-// again and has not answered yet: as ErrNotAnswered, but the give-up count of
-// a period that waits for it is not started again (pay).
-var ErrAskedAgain = fmt.Errorf("station: asked again: %w", ErrNotAnswered)
+// again and has not answered yet: an ErrNotAnswered that carries what it said
+// last. Only the net payments look at that (lastSaid): a payment of credit
+// is never judged by it.
+type ErrAskedAgain struct{ Last error }
+
+// Error does not quote Last: its text would pass for an answer.
+func (ErrAskedAgain) Error() string { return "station: asked again, no answer yet" }
+
+// Is makes it an ErrNotAnswered. Last is not part of its chain.
+func (ErrAskedAgain) Is(target error) bool { return target == ErrNotAnswered }
+
+// lastSaid is err, or what the broadcaster said last when err is an
+// ErrAskedAgain.
+func lastSaid(err error) error {
+	if e := (ErrAskedAgain{}); errors.As(err, &e) {
+		return e.Last
+	}
+	return err
+}
 
 // Passer is an optional part of a Chain: one that answers from what it was
 // asked in an earlier step (realchain.Paced). A Host tells it when each of

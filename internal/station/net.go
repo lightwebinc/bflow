@@ -1580,8 +1580,8 @@ func hash32Hex(s string) ([32]byte, error) {
 // payment withheld (lab) counts too. Not a try: the step had built its
 // netBuildsPerStep; the context had ended; the wallet could not be reached
 // or has not answered (ErrNotAnswered); the broadcaster gave no verdict
-// (down, an error, no answer yet; one asked again after a refusal,
-// ErrAskedAgain, does not start the count again). With no tip, or a state file that cannot
+// (down, an error, no answer yet; one asked again counts as it answered
+// last, lastSaid). With no tip, or a state file that cannot
 // be saved, no step counts at all.
 func (sv Sovereign) pay(ctx context.Context) {
 	s := sv.Pays
@@ -1645,7 +1645,7 @@ func (sv Sovereign) pay(ctx context.Context) {
 			sent := r.State == netSent
 			if sent {
 				// followed first: one mined is never given up
-				if err := s.sentLocked(ctx, r); (!chainHolds(err) && !chainRefuses(err) && !errors.Is(err, ErrAskedAgain)) || ctx.Err() != nil {
+				if err := lastSaid(s.sentLocked(ctx, r)); (!chainHolds(err) && !chainRefuses(err)) || ctx.Err() != nil {
 					untried(r)
 				}
 			} else if len(r.Vers) > 0 {
@@ -1731,7 +1731,9 @@ func (s *Station) repayLocked(r *netRec, tip uint32) {
 // earlierOutLocked puts the newest version of every try of r before the
 // current one to its chain again, and reports whether the chain holds any
 // (mined or accepted) or gives no definite refusal: a re-pay never abandons
-// an earlier try.
+// an earlier try. A broadcaster asked again and not yet heard counts as it
+// answered last (lastSaid): the tries of a slow one are never all answered in
+// one step.
 func (s *Station) earlierOutLocked(ctx context.Context, r *netRec) bool {
 	last := map[int]netTx{}
 	for _, v := range r.Vers {
@@ -1745,7 +1747,7 @@ func (s *Station) earlierOutLocked(ctx context.Context, r *netRec) bool {
 		if err != nil {
 			continue
 		}
-		switch err := s.submitNetLocked(ctx, raw); {
+		switch err := lastSaid(s.submitNetLocked(ctx, raw)); {
 		case chainHolds(err):
 			held = true
 		default:

@@ -222,6 +222,13 @@ func TestPacedLongSteps(t *testing.T) {
 
 var _ station.Chain = (*Paced)(nil)
 
+// askedAgain reports whether err says the broadcaster was asked again and had
+// answered last before.
+func askedAgain(err, last error) bool {
+	e := station.ErrAskedAgain{}
+	return errors.As(err, &e) && errors.Is(e.Last, last)
+}
+
 // TestPacedRefusalToldOnce: what the broadcaster said against a transaction
 // is told once. Sent again, the transaction has no verdict until the
 // broadcaster answers, and then the new answer counts.
@@ -239,7 +246,7 @@ func TestPacedRefusalToldOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
-		if _, err := p.call(life, broadcaster, "k", slow); !errors.Is(err, station.ErrAskedAgain) || errors.Is(err, refused) {
+		if _, err := p.call(life, broadcaster, "k", slow); !askedAgain(err, refused) || !errors.Is(err, station.ErrNotAnswered) || errors.Is(err, refused) {
 			t.Fatalf("asked again: %v", err)
 		}
 	}
@@ -252,5 +259,27 @@ func TestPacedRefusalToldOnce(t *testing.T) {
 		if errors.Is(err, refused) || time.Now().After(end) {
 			t.Fatalf("after it was taken: %v", err)
 		}
+	}
+}
+
+// TestPacedRefusalsInOneStep: two transactions refused at every ask by a
+// broadcaster slower than a step waits, first asked in different steps: from
+// then on every step shows the last answer of both.
+func TestPacedRefusalsInOneStep(t *testing.T) {
+	p := Pace(t.Context(), chainOver(newNetwork(t, 61), &lagging{}))
+	refused := errors.New("refused")
+	slow := func(context.Context) (any, error) { time.Sleep(slowAnswer); return nil, refused }
+	ask := func(k string) bool {
+		_, err := p.call(t.Context(), broadcaster, k, slow)
+		return errors.Is(err, refused) || askedAgain(err, refused)
+	}
+	_ = ask("warm") // slow from here
+	time.Sleep(2 * callWait)
+	for i := 0; i < 8; i++ {
+		p.Pass()
+		if a, b := ask("try 1"), i > 0 && ask("try 2"); i > 1 && !(a && b) {
+			t.Fatalf("step %d: try 1 refused %v, try 2 refused %v", i, a, b)
+		}
+		time.Sleep(2 * callWait)
 	}
 }

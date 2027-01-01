@@ -81,10 +81,6 @@ const (
 // ErrNoAnswer is a service that has not answered yet. Ask again.
 var ErrNoAnswer = fmt.Errorf("realchain: %w", station.ErrNotAnswered)
 
-// ErrAgain is a broadcaster that did not take the transaction, was asked
-// again and has not answered yet.
-var ErrAgain = fmt.Errorf("realchain: %w", station.ErrAskedAgain)
-
 const (
 	headerSource = iota
 	broadcaster
@@ -193,7 +189,7 @@ func (p *Paced) call(ctx context.Context, svc int, key string, f func(context.Co
 		if svc == broadcaster && a.err != nil && !errors.Is(a.err, ErrNoAnswer) {
 			// Asked again: what it said before may be over (it takes a
 			// transaction it refused, or its error was its own).
-			return nil, fmt.Errorf("%w: %s", ErrAgain, serviceName[svc])
+			return nil, fmt.Errorf("realchain: %s: %w", serviceName[svc], station.ErrAskedAgain{Last: a.err})
 		}
 		return a.val, a.err
 	}
