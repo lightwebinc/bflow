@@ -210,6 +210,10 @@ type AgentConfig struct {
 	// when that is more, so the backlog always shrinks (as the station's
 	// Policy.CatchUpPeriods). The rest close in later calls.
 	CatchUpPeriods int
+	// Metered: the caller polls a meter and reports each poll
+	// (MeterAnswered). The agent closes no period before the first answer,
+	// so that the history a meter hands over counts in its own periods.
+	Metered bool
 	// StepInterval is how often the caller runs Follow (0: unknown, the
 	// bound is CatchUpPeriods alone).
 	StepInterval time.Duration
@@ -459,7 +463,7 @@ func (a *Agent) Follow(ctx context.Context) error {
 	if a.gate != nil {
 		a.holdLocked(now)
 		a.gate.SetHeaderStale(a.hdr.staleSince(a.headerStale, now))
-		closed := a.closePeriodsLocked()
+		closed := (a.answered || !a.cfg.Metered) && a.closePeriodsLocked()
 		if ended && closed && !a.gap && !a.keyGap {
 			a.joinLocked()
 		}
@@ -851,8 +855,8 @@ func (a *Agent) reconcileLocked() {
 		a.results[n] = res
 		delete(a.use, n)
 		if floor, err := a.rateLocked(res.Summary); err == nil {
-			a.forgiven.reconciled(n, floor)
-			a.forgiven.settle(a.m.Closed(), a.c.Settlement.ReconciliationToleranceBp)
+			a.forgiven.reconciled(n, floor, res.Summary.Units())
+			a.settleLocked()
 		}
 		delete(a.results, n-4)
 	}

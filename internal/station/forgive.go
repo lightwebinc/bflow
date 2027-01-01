@@ -2,8 +2,11 @@ package station
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/internal/leaf"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
@@ -16,28 +19,127 @@ import (
 //	forgiven(n) = min(forgiven(n-1) + own delta sat(n) * reconciliation_tolerance_bp / 10000, gap(n))
 //
 // own sat(n) is this side's own meter at the close of n, each period's use
-// rated at that period's price (ownRate). It moves only when a period
-// reconciles, so nothing is forgiven ahead, and a payer that stops reporting
-// gets no more. Held to the gap, it banks nothing over periods with no
-// difference. It changes the gate only, never what is settled. The payee's
-// station and the agent both use it, each on its own meter.
+// rated at that period's price (ownRate). Use the payer reports late settles,
+// and is billed, at the price in force then, whatever it was when it flowed:
+// so once the contract has had a price change, own sat(n) is the settled
+// floor and what is still missing from it, at the prices it was metered at
+// (missing). It moves only when a period reconciles, so nothing is forgiven
+// ahead, and a payer that stops reporting gets no more. Held to the gap, it
+// banks nothing over periods with no difference. It changes the gate only,
+// never what is settled. The payee's station and the agent both use it, each
+// on its own meter.
 type forgiveness struct {
 	Sat uint64 `json:"sat,omitempty"` // forgiven(n)
 	Rem uint64 `json:"rem,omitempty"` // of the allowance, under 1 sat: 1/10000 sat
-	// Own is own sat at the close of each period not reconciled yet; Prev at
-	// the last one reconciled, nil when it is not known (a state file from
-	// before this was kept).
-	Own  map[uint64]uint64 `json:"own_sat,omitempty"`
-	Prev *uint64           `json:"prev_sat,omitempty"`
-	Rate ownRate           `json:"rate,omitzero"`
+	// Own is this side's own cumulative at the close of each period not
+	// reconciled yet; Prev own sat at the last one reconciled, nil when it is
+	// not known (a state file from before this was kept).
+	Own     map[uint64]ownAt `json:"own_at,omitempty"`
+	Prev    *uint64          `json:"prev_sat,omitempty"`
+	Rate    ownRate          `json:"rate,omitzero"`
+	Missing missing          `json:"missing,omitempty"`
 	// floor is the settled floor of the last period worked through; sums are
 	// the reconciled periods that wait for this side's own close: an agent
 	// reads the payee's tee before it closes its meter.
 	floor uint64
-	sums  []periodFloor
+	sums  []settledAt
+	// lacked is what was settled beyond this side's own meter, which can only
+	// be use of before it started: an agent that has joined the channel
+	// (raise) adds it to what it meters (Agent.settleLocked).
+	raise  bool
+	lacked map[string]uint64
 }
 
-type periodFloor struct{ n, sat uint64 }
+// ownAt is a side's own cumulative at the close of a period.
+type ownAt struct {
+	Sat   uint64            `json:"sat"`
+	Units map[string]uint64 `json:"units"`
+}
+
+// settledAt is what is settled through period n.
+type settledAt struct {
+	n, floor uint64
+	units    map[string]uint64
+}
+
+// missing is the use this side metered and the parties have not settled, per
+// rating dimension, oldest first by the price segment it came in.
+type missing map[string][]missingLot
+
+type missingLot struct {
+	Seg   int    `json:"seg"`
+	Units uint64 `json:"units"`
+}
+
+// update takes own and settled units at the close of a period of segment seg.
+// What is new is of that segment; what settled late is the newest missing.
+func (m missing) update(seg int, own, settled map[string]uint64) {
+	for d, u := range own {
+		now, lots, was := u-min(settled[d], u), m[d], uint64(0)
+		for _, l := range lots {
+			was = satAdd(was, l.Units)
+		}
+		if now > was {
+			m.add(seg, map[string]uint64{d: now - was})
+			continue
+		}
+		for less := was - now; less > 0; {
+			l := &lots[len(lots)-1]
+			took := min(less, l.Units)
+			l.Units, less = l.Units-took, less-took
+			if l.Units == 0 {
+				lots = lots[:len(lots)-1]
+			}
+		}
+		if len(lots) == 0 {
+			delete(m, d)
+		} else {
+			m[d] = lots
+		}
+	}
+}
+
+// add adds units of segment seg.
+func (m missing) add(seg int, units map[string]uint64) {
+	for d, u := range units {
+		if u == 0 {
+			continue
+		}
+		lots := m[d]
+		i, ok := slices.BinarySearchFunc(lots, seg, func(l missingLot, s int) int { return l.Seg - s })
+		if ok {
+			lots[i].Units += u
+		} else {
+			m[d] = slices.Insert(lots, i, missingLot{seg, u})
+		}
+	}
+}
+
+// sat rates what is missing, each part at the price of its segment.
+func (m missing) sat(c *contract.Contract, sched map[string]*summary.Schedule) (uint64, error) {
+	bySeg := map[int]map[string]uint64{}
+	for d, lots := range m {
+		for _, l := range lots {
+			if bySeg[l.Seg] == nil {
+				bySeg[l.Seg] = map[string]uint64{}
+			}
+			bySeg[l.Seg][d] = l.Units
+		}
+	}
+	var total uint64
+	for seg, units := range bySeg {
+		sc, err := segmentSchedule(c, seg, sched)
+		if err != nil {
+			return 0, err
+		}
+		v, err := summary.RateUnits(units, summary.SegmentBase{}, sc)
+		if err != nil {
+			return 0, err
+		}
+		total = satAdd(total, v)
+	}
+	return total, nil
+}
 
 // ownRate rates this side's own meter over a contract's price segments: use
 // metered before a price change keeps the price it had, so neither owed nor
@@ -115,41 +217,143 @@ func (o *ownRate) close(n uint64, units map[string]uint64, c *contract.Contract,
 	return sat, nil
 }
 
-// close records own sat at the close of n.
-func (f *forgiveness) close(n, own uint64) {
-	if f.Own == nil {
-		f.Own = map[uint64]uint64{}
+// close records own units at the close of n, and rates them.
+func (f *forgiveness) close(n uint64, units map[string]uint64, c *contract.Contract, sched map[string]*summary.Schedule) error {
+	sat, err := f.Rate.close(n, units, c, sched)
+	if err != nil {
+		return err
 	}
-	f.Own[n] = own
+	if f.Own == nil {
+		f.Own = map[uint64]ownAt{}
+	}
+	f.Own[n] = ownAt{sat, units}
+	return nil
 }
 
-// reconciled takes period n's settled floor.
-func (f *forgiveness) reconciled(n, floor uint64) {
-	f.sums = append(f.sums, periodFloor{n, floor})
+// start starts the rating at the latest reconciled period last, whose summary
+// is lat, for a side that closed periods without it: units are its own at the
+// close of closed, use what each period since last used (nil: not known).
+// Each of them is rated at its own price.
+func (f *forgiveness) start(c *contract.Contract, sched map[string]*summary.Schedule, last uint64, lat *summary.Summary, closed uint64, units map[string]uint64, use func(uint64) map[string]uint64) error {
+	f.Rate.from(c, last, lat)
+	f.Own, f.Missing = nil, nil
+	at := make([]map[string]uint64, closed-min(last, closed)) // at the close of last+1+i
+	for i := len(at) - 1; i >= 0; i-- {
+		at[i] = units
+		of := use(last + 1 + uint64(i))
+		before := make(map[string]uint64, len(units))
+		for d, u := range units {
+			before[d] = u - min(of[d], u)
+		}
+		units = before
+	}
+	if last > 0 {
+		if _, err := f.Rate.close(last, units, c, sched); err != nil {
+			return err
+		}
+	}
+	for i, u := range at {
+		if err := f.close(last+1+uint64(i), u, c, sched); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reconciled takes what is settled through period n.
+func (f *forgiveness) reconciled(n, floor uint64, units map[string]uint64) {
+	f.sums = append(f.sums, settledAt{n, floor, units})
 }
 
 // settle works through the reconciled periods this side has closed.
-func (f *forgiveness) settle(closed, bp uint64) {
+func (f *forgiveness) settle(closed uint64, c *contract.Contract, sched map[string]*summary.Schedule) {
 	for len(f.sums) > 0 && f.sums[0].n <= closed {
 		p := f.sums[0]
 		f.sums = f.sums[1:]
 		if p.n == 1 && f.Prev == nil {
 			f.Prev = new(uint64)
 		}
-		f.floor = p.sat
-		if own, ok := f.Own[p.n]; ok {
-			if f.Prev != nil {
-				f.allow(own-min(*f.Prev, own), bp)
-			}
-			f.Prev = &own
-			f.clamp()
-		} else {
-			f.Prev = nil
-		}
+		f.floor = p.floor
+		own, ok := f.Own[p.n]
 		for n := range f.Own {
 			if n <= p.n {
 				delete(f.Own, n)
 			}
+		}
+		if !ok {
+			f.Prev = nil
+			continue
+		}
+		if f.Prev != nil {
+			f.allow(own.Sat-min(*f.Prev, own.Sat), c.Settlement.ReconciliationToleranceBp)
+		}
+		f.Prev = &own.Sat
+		f.reprice(p, &own, f.raise && f.lack(p, &own), closed, c, sched)
+		f.clamp()
+	}
+}
+
+// lack raises own to what is settled, and what came after with it, and
+// reports whether it did.
+func (f *forgiveness) lack(p settledAt, own *ownAt) bool {
+	more := map[string]uint64{}
+	for d, u := range p.units {
+		if has := own.Units[d]; u > has && !derived(d) {
+			more[d] = u - has
+		}
+	}
+	if len(more) == 0 {
+		return false
+	}
+	if f.lacked == nil {
+		f.lacked = map[string]uint64{}
+	}
+	own.Units = plus(own.Units, more)
+	f.lacked = plus(f.lacked, more)
+	for n, o := range f.Own {
+		f.Own[n] = ownAt{o.Sat, plus(o.Units, more)}
+	}
+	return true
+}
+
+// derived reports whether rating dimension d is worked out when a period
+// settles, and never metered.
+func derived(d string) bool { return strings.HasSuffix(d, "."+leaf.ClassUnattributed) }
+
+// plus is a + b.
+func plus(a, b map[string]uint64) map[string]uint64 {
+	out := make(map[string]uint64, len(a))
+	for d, u := range a {
+		out[d] = u
+	}
+	for d, u := range b {
+		out[d] = satAdd(out[d], u)
+	}
+	return out
+}
+
+// reprice sets own, this side's cumulative at the close of the reconciled
+// period p, to what is settled and what is missing, and rates what came after
+// from there. Without a price change, and unless own was raised, that is what
+// own is already.
+func (f *forgiveness) reprice(p settledAt, own *ownAt, raised bool, closed uint64, c *contract.Contract, sched map[string]*summary.Schedule) {
+	if f.Missing == nil {
+		f.Missing = missing{}
+	}
+	seg := segmentOf(c, p.n)
+	f.Missing.update(seg, own.Units, p.units)
+	if seg == 0 && !raised {
+		return
+	}
+	gap, err := f.Missing.sat(c, sched)
+	if err != nil {
+		return
+	}
+	own.Sat = satAdd(p.floor, gap)
+	f.Rate.Base, f.Rate.Seg = &summary.SegmentBase{Sat: own.Sat, Units: own.Units}, segmentOf(c, p.n+1)
+	for n := p.n + 1; n <= closed; n++ {
+		if o, ok := f.Own[n]; ok {
+			_ = f.close(n, o.Units, c, sched)
 		}
 	}
 }
@@ -170,11 +374,19 @@ func (f *forgiveness) clamp() {
 	}
 }
 
-// shift moves every own cumulative up by sat: use of the periods before them
-// that this side's meter did not have.
-func (f *forgiveness) shift(sat uint64) {
-	for n := range f.Own {
-		f.Own[n] = satAdd(f.Own[n], sat)
+// shift moves every own cumulative up by units, worth sat at the price of
+// segment seg: use of the periods before them that this side's meter did not
+// have, and the parties have not settled.
+func (f *forgiveness) shift(seg int, sat uint64, units map[string]uint64) {
+	if f.Missing == nil {
+		f.Missing = missing{}
+	}
+	f.Missing.add(seg, units)
+	if b := f.Rate.Base; b != nil {
+		f.Rate.Base = &summary.SegmentBase{Sat: satAdd(b.Sat, sat), Units: plus(b.Units, units)}
+	}
+	for n, o := range f.Own {
+		f.Own[n] = ownAt{satAdd(o.Sat, sat), plus(o.Units, units)}
 	}
 	if f.Prev != nil {
 		p := satAdd(*f.Prev, sat)

@@ -1646,7 +1646,11 @@ included) + lookahead_periods * expected_period_spend`, where expected
 spend is the largest delta of the payee's meter, rated, over the last 3
 periods. The agent reads it from the payee's signed summaries. Each period's
 use is rated at the price in force in that period, so a price change moves
-neither what is owed for earlier use nor the expected spend.
+neither what is owed for earlier use nor the expected spend. Use the payer
+reports late is billed at the price in force when it settles. The gate follows
+the bill: once the price has changed, own sat is the settled floor plus what
+has not settled yet, each part at the price of the period it came in. So when
+everything has settled, owed is what was billed.
 
 **What the gate forgives.** The lower meter settles, and the gate reads the
 payee's own. On a path with ordinary loss the two differ a little every
@@ -1691,7 +1695,9 @@ on top, as before. Set the tolerance to the loss you accept giving away.
 
 A verified commitment that makes the predicate true restores `funded` at
 once. A delinquent prepay gate also needs a commitment above its best when
-it escalated. The gate never turns a throttle into a drop by itself: the
+it escalated, or a best that covers owed with no less lookahead than it had
+then. The second case is late use billed at a lower price: the payer then has
+nothing more to commit. The gate never turns a throttle into a drop by itself: the
 `Escalator` decides from `delinquency_action` and writes an evidence record
 (`notify` keeps the lapse action; `suspend` and `close` drop).
 

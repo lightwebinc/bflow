@@ -378,26 +378,31 @@ func TestForgivenRule(t *testing.T) {
 	c.Pricing.RateScheduleRef = cheap
 	c.Segments = []contract.Segment{{EffectiveFrom: canon.FormatTime(e), RateScheduleRef: dear}}
 
+	c.Settlement.ReconciliationToleranceBp = bp
+
 	// 30 sat a period: 0.3 sat of allowance each. Rounding never costs more
 	// than 1 sat in all.
 	var f, g forgiveness
+	dim := func(cum uint64) map[string]uint64 { return map[string]uint64{"egress.bytes": cum} }
 	own := func(n, cum uint64) {
 		t.Helper()
-		sat, err := f.Rate.close(n, map[string]uint64{"egress.bytes": cum}, c, sched)
-		if err != nil {
-			t.Fatal(err)
+		for _, x := range []*forgiveness{&f, &g} {
+			if err := x.close(n, dim(cum), c, sched); err != nil {
+				t.Fatal(err)
+			}
 		}
-		f.close(n, sat)
-		g.close(n, sat)
+	}
+	settle := func(n, floor, settled uint64) {
+		f.reconciled(n, floor, dim(settled))
+		f.settle(n, c, sched)
 	}
 	for n := uint64(1); n <= 100; n++ {
 		floor := (n*297 + 9) / 10 // rated up
 		own(n, n*30_000)
-		f.reconciled(n, floor)
-		f.settle(n, bp)
-		g.reconciled(n, floor)
-		g.settle(n-1, bp)
-		g.settle(n, bp)
+		settle(n, floor, n*29_700)
+		g.reconciled(n, floor, dim(n*29_700))
+		g.settle(n-1, c, sched)
+		g.settle(n, c, sched)
 		gap := n*30 - floor
 		if f.Sat > gap || f.Sat+1 < gap || g.Sat != f.Sat || g.Rem != f.Rem || len(f.Own) != 0 || len(g.sums) != 0 {
 			t.Fatalf("period %d: %+v, in the agent's order %+v", n, f, g)
@@ -406,22 +411,26 @@ func TestForgivenRule(t *testing.T) {
 	// A dear segment with no new use: the gap is worth what it was.
 	was := f.Sat
 	own(101, 3_000_000)
-	f.reconciled(101, 2_970)
-	f.settle(101, bp)
+	settle(101, 2_970, 2_970_000)
 	if f.Sat != was || *f.Prev != 3_000 || f.Rate.Seg != 1 {
 		t.Fatalf("%+v at a new price, %d sat before", f, was)
 	}
 	// Use in it has the new price, and so has its allowance: 1% of 10,000.
 	own(102, 3_100_000)
-	f.reconciled(102, 2_970+9_900)
-	f.settle(102, bp)
+	settle(102, 2_970+9_900, 3_069_000)
 	if f.Sat != was+100 || *f.Prev != 13_000 {
 		t.Fatalf("%+v after dear use", f)
 	}
-	// The gap closes: nothing is left to forgive.
+	// The 30,000 bytes missing since before the change settle late, at the new
+	// price: what is owed is what is billed, and 1,000 bytes are missing.
 	own(103, 3_100_000)
-	f.reconciled(103, 13_000)
-	f.settle(103, bp)
+	settle(103, 2_970+12_900, 3_099_000)
+	if *f.Prev != 15_870+1 || f.Sat != 1 {
+		t.Fatalf("%+v after late use", f)
+	}
+	// The gap closes: nothing is left to forgive.
+	own(104, 3_100_000)
+	settle(104, 15_970, 3_100_000)
 	if f.Sat != 0 || f.Rem != 0 {
 		t.Fatalf("%+v with no gap", f)
 	}

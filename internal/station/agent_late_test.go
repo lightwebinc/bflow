@@ -3,7 +3,9 @@ package station
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -332,7 +334,7 @@ func TestUnseenCommitmentHoldIsBounded(t *testing.T) {
 // payee has not forgiven yet, and never less than the settled floor.
 func TestLateAgentRandom(t *testing.T) {
 	t.Parallel()
-	seeds := uint64(6)
+	seeds := uint64(8)
 	if raceOn {
 		seeds = 1
 	}
@@ -349,11 +351,25 @@ func TestLateAgentRandom(t *testing.T) {
 				from    uint64
 			}
 			var ags []*late
+			late0 := uint64(0)
+			out := uint64(0) // the payer reports nothing through this period
 			for n := uint64(1); n <= 50; n++ {
-				r.period(n, 200_000+x.Uint64N(2_000_000), 9_050+x.Uint64N(950))
+				bytes, bp := 200_000+x.Uint64N(2_000_000), 9_050+x.Uint64N(950)
+				if out < n && n <= 40 && (n == 19 || x.IntN(6) == 0) {
+					out = n + x.Uint64N(3)
+				}
+				if n <= out {
+					late0 += bytes * bp / 10_000 // it reads its meter later
+					bp = 0
+				} else if late0 > 0 {
+					bp += late0 * 10_000 / bytes
+					late0 = 0
+				}
+				r.period(n, bytes, bp)
 				r.mine()
 				if n%4 == 0 {
 					l := &late{ag: newTestAgent(t, r, r.payee()), from: n, history: x.IntN(2) == 0}
+					l.ag.cfg.Metered = l.history // as the daemon: its first poll comes after it read the tee
 					if !l.history || x.IntN(2) == 0 {
 						l.at = r.follow(l.ag, len(r.reads))
 						if l.history {
@@ -364,9 +380,13 @@ func TestLateAgentRandom(t *testing.T) {
 				}
 				p := r.payee().Info()
 				for _, l := range ags {
+					if l.ag.c == nil {
+						l.at = r.follow(l.ag, l.at)
+					}
+					l.ag.MeterAnswered(nil)
 					l.at = r.follow(l.ag, l.at)
 					a := l.ag.Info().Gate
-					if p.Gate.State != enforce.StateFunded || a.State != enforce.StateFunded || a.Inputs.LookaheadSat > p.Gate.Inputs.LookaheadSat {
+					if n > 45 && p.Gate.State != enforce.StateFunded || p.Gate.State == enforce.StateFunded && a.State != enforce.StateFunded || a.Inputs.LookaheadSat > p.Gate.Inputs.LookaheadSat {
 						t.Fatalf("seed %d, period %d, started at %d (history %v): payee %s %+v, agent %s %+v", seed, n, l.from, l.history, p.Gate.State, p.Gate.Inputs, a.State, a.Inputs)
 					}
 					if a.Inputs.OwedSat > p.Gate.Inputs.OwedSat+2 || a.Inputs.OwedSat+2 < p.Floor {
@@ -380,6 +400,11 @@ func TestLateAgentRandom(t *testing.T) {
 
 // priceRig is a loss rig whose price changes at the end of period 20.
 func priceRig(t *testing.T, before, after summary.Price) *rig {
+	t.Helper()
+	return priceRigWith(t, before, after, nil)
+}
+
+func priceRigWith(t *testing.T, before, after summary.Price, mutate func(*contract.Contract)) *rig {
 	t.Helper()
 	first, second := summary.ExampleSchedule(), summary.ExampleSchedule()
 	first.Prices["egress.bytes"], second.Prices["egress.bytes"] = before, after
@@ -395,6 +420,9 @@ func priceRig(t *testing.T, before, after summary.Price) *rig {
 		c.Pricing.RateScheduleRef = ref(first)
 		_, e, _ := summary.PeriodBounds(c, 20)
 		c.Segments = []contract.Segment{{EffectiveFrom: canon.FormatTime(e), RateScheduleRef: ref(second)}}
+		if mutate != nil {
+			mutate(c)
+		}
 	})
 	for _, s := range []*summary.Schedule{first, second} {
 		r.qcfg.Schedules[ref(s)] = s
@@ -461,6 +489,7 @@ func TestAgentMeterSilent(t *testing.T) {
 	for _, asked := range []bool{true, false} {
 		r := lateRig(t, 20, false)
 		ag, g := newTestAgent(t, r, r.payee()), &reads{}
+		ag.cfg.Metered = true
 		p, at := NewPoller(g), 0
 		step := func() {
 			t.Helper()
@@ -516,5 +545,141 @@ func TestAgentMeterSilent(t *testing.T) {
 				t.Fatalf("period %d: agent %+v, payee %+v", n, a, q)
 			}
 		}
+	}
+}
+
+// A payer whose meter gives nothing for the last k periods before a price
+// change, and everything in the one after, is billed its late use at the new
+// price. Having paid that it is funded again and stays so, at the payee, at
+// an agent that followed, and at one started afterwards.
+func TestLateUseOverPriceChange(t *testing.T) {
+	t.Parallel()
+	dear, cheap := summary.Price{Per: 1_000, Sat: 3}, summary.Price{Per: 5_000, Sat: 1}
+	for _, c := range []struct {
+		name          string
+		before, after summary.Price
+	}{{"cut", dear, cheap}, {"rise", cheap, dear}} {
+		for k := uint64(1); k <= 6; k++ {
+			if raceOn && k != 2 {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s %d", c.name, k), func(t *testing.T) {
+				t.Parallel()
+				r := priceRigWith(t, c.before, c.after, func(c *contract.Contract) {
+					c.Settlement.ReconciliationToleranceBp = 100
+					c.Enforcement.LapseAction = contract.LapseDrop
+				})
+				ag, at := newTestAgent(t, r, r.payee()), 0
+				var late *Agent
+				for n := uint64(1); n <= 70; n++ {
+					bp := uint64(10_000)
+					switch {
+					case n > 20-k && n <= 20:
+						bp = 0
+					case n == 21:
+						bp *= k + 1
+					}
+					r.period(n, lossBytes, bp)
+					r.mine()
+					at = r.follow(ag, at)
+					if n < 25 {
+						continue
+					}
+					if late == nil {
+						late = newTestAgent(t, r, r.payee())
+					}
+					r.follow(late, at-1)
+					r.sameAs(ag, fmt.Sprintf("period %d", n))
+					r.sameAs(late, fmt.Sprintf("period %d, started late", n))
+					i := r.payee().Info()
+					for _, in := range []enforce.Inputs{i.Gate.Inputs, ag.Info().Gate.Inputs, late.Info().Gate.Inputs} {
+						if in.OwedSat != i.Floor {
+							t.Fatalf("period %d: owed %d with all use settled at %d", n, in.OwedSat, i.Floor)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// A payer away over a price change: an agent without history, started
+// meanwhile, and a payee on a state file from before its own rating was kept,
+// rate each period since the last reconciled one at its own price.
+func TestBacklogOverPriceChange(t *testing.T) {
+	t.Parallel()
+	dear, cheap := summary.Price{Per: 1_000, Sat: 3}, summary.Price{Per: 5_000, Sat: 1}
+	for _, p := range [][2]summary.Price{{dear, cheap}, {cheap, dear}} {
+		for k := uint64(1); k <= 6; k++ { // periods away before the change
+			if raceOn && k != 2 {
+				continue
+			}
+			t.Run("", func(t *testing.T) {
+				t.Parallel()
+				r := priceRig(t, p[0], p[1])
+				n := uint64(1)
+				for ; n <= 20-k; n++ {
+					r.period(n, lossBytes, 10_000)
+				}
+				for ; n <= 23; n++ {
+					r.cum["payer"] += lossBytes
+					r.payerGone(n)
+				}
+				was := r.payee().Info().Gate
+				same := func(when string, got enforce.Status) {
+					t.Helper()
+					if (got.State == enforce.StateFunded) != (was.State == enforce.StateFunded) || got.Inputs.OwedSat != was.Inputs.OwedSat || got.Inputs.LookaheadSat != was.Inputs.LookaheadSat {
+						t.Fatalf("%d periods before the change, %s: %s %+v, want %s %+v", k, when, got.State, got.Inputs, was.State, was.Inputs)
+					}
+				}
+				ag := newTestAgent(t, r, r.payee())
+				at := r.follow(ag, len(r.reads))
+				same("agent", *ag.Info().Gate)
+				r.link.Close()
+				r.sv.Close()
+				r.editPayee(func(sn map[string]any) { delete(sn, "forgiven") })
+				var err error
+				if r.sv, err = NewServer(r.ctx, r.qcfg, filepath.Join(r.dir, "payee")); err != nil {
+					t.Fatal(err)
+				}
+				q := r.payee()
+				q.mu.Lock()
+				owed, err := q.owedLocked()
+				q.mu.Unlock()
+				if err != nil || owed != was.Inputs.OwedSat {
+					t.Fatalf("%d periods before the change, old file: owed %d, want %d: %v", k, owed, was.Inputs.OwedSat, err)
+				}
+				r.sv.Close()
+				r.start()
+				for ; n <= 34; n++ {
+					r.period(n, lossBytes, 10_000)
+					at = r.follow(ag, at)
+				}
+				r.sameAs(ag, "the payer back")
+			})
+		}
+	}
+}
+
+// A meter that never answers after the agent starts: the agent has nothing to
+// judge by, holds as long, throttles and never drops.
+func TestAgentMeterNeverAnswers(t *testing.T) {
+	t.Parallel()
+	r := lateRig(t, 20, false)
+	ag := newTestAgent(t, r, r.payee())
+	ag.cfg.Metered = true
+	p := NewPoller(&gauge{err: errors.New("connection refused")})
+	terms := enforce.TermsOf(r.payer.Contract())
+	from, hold := r.clock.Now(), terms.Period+terms.StaleHold()
+	for r.clock.Now().Sub(from) < 5*hold {
+		if err := ag.Follow(r.ctx); err != nil {
+			t.Fatal(err)
+		}
+		_ = p.FeedAgent(r.ctx, ag)
+		g, on := ag.Info().Gate, r.clock.Now().Sub(from)
+		if g.State != enforce.StateFunded || g.Action == enforce.ActionDropped || (on > hold) != (g.Action == enforce.ActionThrottled) {
+			t.Fatalf("%v on, hold %v: %+v", on, hold, g)
+		}
+		r.clock.Set(r.clock.Now().Add(5 * time.Second))
 	}
 }

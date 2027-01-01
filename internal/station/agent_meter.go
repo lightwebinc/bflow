@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/lightwebinc/bflow/internal/leaf"
 	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -22,8 +21,11 @@ type agentMeter struct {
 	lift   map[string]uint64
 	early  map[string]uint64 // of the meter's Early, taken into account
 	// silence is the meter's, silent the cause once it has passed the hold.
-	silence Silence
-	silent  string
+	silence  Silence
+	silent   string
+	answered bool
+	// joinSeg is the price segment of the period it joined at.
+	joinSeg int
 }
 
 // MeterAnswered tells the agent how the last poll of its meter went, as
@@ -38,6 +40,7 @@ func (a *Agent) MeterAnswered(err error) {
 	}
 	now := a.cfg.Now()
 	past := a.silence.Poll(now, err, SilentHold(a.c))
+	a.answered = a.answered || err == nil
 	switch {
 	case err == nil && a.silent != "":
 		a.silent = ""
@@ -78,13 +81,9 @@ func (a *Agent) reportedLocked(n uint64, env json.RawMessage) {
 	if err != nil {
 		return
 	}
-	leaves := make([]leaf.Leaf, 0, len(ms.Leaves))
-	for _, b := range ms.Leaves {
-		l, err := leaf.DecodeAny(b)
-		if err != nil {
-			return
-		}
-		leaves = append(leaves, l)
+	leaves, err := summaryLeaves(ms)
+	if err != nil {
+		return
 	}
 	a.reported, a.use[n] = n, meter.Deltas(leaves)
 	if use, err := periodUse(a.c, n, leaves, a.sched); err == nil {
@@ -99,7 +98,7 @@ func (a *Agent) joinLocked() {
 	if a.joined || closed < last {
 		return
 	}
-	a.joined = true
+	a.joined, a.forgiven.raise = true, true
 	want, n := map[string]uint64{}, last
 	if lat := a.rec.Latest(); last > 0 && lat != nil {
 		want = lat.Units()
@@ -111,27 +110,31 @@ func (a *Agent) joinLocked() {
 	}
 	has, lift := a.m.Through(n), map[string]uint64{}
 	for d, w := range want {
-		if h := has[d]; w > h {
+		if h := has[d]; w > h && !derived(d) {
 			lift[d] = w - h
 		}
 	}
 	if len(lift) == 0 {
 		return // it has the whole history
 	}
-	was, err := a.owedLocked()
-	if err != nil || a.m.Join(n) != nil {
+	if a.m.Join(n) != nil {
 		return
 	}
-	a.lift = lift
-	// The price of what it takes from the parties is theirs.
-	o := &a.forgiven.Rate
-	o.from(a.c, last, a.rec.Latest())
-	if _, err := o.close(closed, a.ownLocked(a.m.ClosedUnits()), a.c, a.sched); err != nil {
+	a.lift, a.joinSeg = lift, segmentOf(a.c, n)
+	// What it takes from the parties has the price they gave it: what is
+	// settled the floor, each period reported since its own.
+	f := &a.forgiven
+	f.Sat, f.Rem, f.sums = 0, 0, nil
+	if err := f.start(a.c, a.sched, last, a.rec.Latest(), closed, a.ownLocked(a.m.ClosedUnits()), func(k uint64) map[string]uint64 { return a.use[k] }); err != nil {
+		a.logLocked("error", "the meter joins at period %d: %v", last, err)
 		return
 	}
-	if now, err := a.owedLocked(); err == nil && now > was {
-		a.forgiven.shift(now - was)
+	f.floor = 0
+	if last > 0 {
+		f.floor, _ = a.rateLocked(a.rec.Latest())
 	}
+	prev := f.floor
+	f.Prev = &prev
 	a.logLocked("meter", "this agent's meter does not hold all the use reconciled through period %d: it goes on from there", last)
 }
 
@@ -172,12 +175,12 @@ func (a *Agent) earlyLocked() {
 			}
 		}
 	}
-	sc, err := segmentSchedule(a.c, a.forgiven.Rate.Seg, a.sched)
+	sc, err := segmentSchedule(a.c, a.joinSeg, a.sched)
 	if err != nil {
 		return
 	}
 	if more, err := summary.RateUnits(over, summary.SegmentBase{}, sc); err == nil {
-		a.forgiven.shift(more)
+		a.forgiven.shift(a.joinSeg, more, over)
 		a.forgiven.allow(most, a.c.Settlement.ReconciliationToleranceBp)
 		a.forgiven.clamp()
 	}
@@ -186,13 +189,29 @@ func (a *Agent) earlyLocked() {
 // ownCloseLocked records this agent's own cumulative at the close of n.
 func (a *Agent) ownCloseLocked(n uint64) {
 	a.earlyLocked()
-	own, err := a.forgiven.Rate.close(n, a.ownLocked(a.m.ClosedUnits()), a.c, a.sched)
-	if err != nil {
+	if err := a.forgiven.close(n, a.ownLocked(a.m.ClosedUnits()), a.c, a.sched); err != nil {
 		a.logLocked("error", "period %d: %v", n, err)
 		return
 	}
-	a.forgiven.close(n, own)
-	a.forgiven.settle(n, a.c.Settlement.ReconciliationToleranceBp)
+	a.settleLocked()
+}
+
+// settleLocked works through the reconciled periods this agent has closed.
+// What they settle beyond its own meter is use the payer reported late, from
+// before the agent started: it was missing when it joined.
+func (a *Agent) settleLocked() {
+	f := &a.forgiven
+	f.settle(a.m.Closed(), a.c, a.sched)
+	if len(f.lacked) == 0 {
+		return
+	}
+	if a.lift == nil && a.m.Join(a.m.Closed()) != nil {
+		return
+	}
+	if a.lift == nil {
+		a.joinSeg = segmentOf(a.c, a.m.Closed())
+	}
+	a.lift, f.lacked = plus(a.lift, f.lacked), nil
 }
 
 // owedLocked is owed(c) on this agent's meter, as Station.owedLocked.

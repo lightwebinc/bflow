@@ -404,7 +404,9 @@ best_commitment.cumulative_sat >= owed + lookahead_periods * expected_period_spe
 Owed is the station's own meter, including the period in progress, less the
 metering difference forgiven so far. Expected spend is the largest delta of
 the payee's meter, rated, over the last 3 periods; the agent reads it from
-the payee's signed summaries. Use is rated at the price of its own period.
+the payee's signed summaries. Use is rated at the price of its own period,
+and use reported late at the price it is billed at
+([protocol.md](protocol.md#enforcement)).
 
 The two meters of a path with ordinary loss differ a little every period.
 The prepay gates of the payee and the agent forgive that difference, up to
@@ -423,8 +425,9 @@ this it would add up until an honest payer's gate lapsed.
 - The gate never turns a throttle into a drop by itself. The
   `enforce.Escalator` decides from `delinquency_action` and writes an
   evidence record (`-escalations`).
-- A delinquent prepay or agent gate lifts only on a commitment above the
-  best one it held at escalation. A decaying spend estimate or a restart
+- A delinquent prepay or agent gate lifts on a commitment above the
+  best one it held at escalation, or when that best covers owed again with no
+  less lookahead than it had then (late use billed at a lower price). A decaying spend estimate or a restart
   does not lift it.
 - A net-settle gate recovers when its overdue amount is settled.
 

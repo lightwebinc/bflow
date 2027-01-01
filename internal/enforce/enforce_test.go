@@ -741,6 +741,47 @@ func TestStopFloorPersisted(t *testing.T) {
 	}
 }
 
+// What is owed falls once late use is billed at a lower price, and the payer
+// has nothing more to commit. A held stop lifts when its best covers that with
+// the lookahead it had at the stop, and not for a smaller lookahead alone.
+func TestStopLiftsWhenCovered(t *testing.T) {
+	c := &clock{t0}
+	newStop := func() *Gate {
+		return newGateHold(c, terms(contract.LapseThrottle, "suspend"), &RecordEscalator{}, true)
+	}
+	g := newStop()
+	g.Evaluate(c.add(time.Second), Inputs{BestSat: 3750, OwedSat: 4000, LookaheadSat: 300})
+	g.ControlSeen(c.add(181 * time.Second))
+	if st := g.Tick(c.t); st.State != StateDelinquent {
+		t.Fatalf("not stopped: %+v", st)
+	}
+	snap := g.Snapshot()
+	re, old := newStop(), newStop()
+	if err := re.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	snap.EscLookahead = nil
+	if err := old.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range []Inputs{{BestSat: 3750, OwedSat: 3451}, {BestSat: 3750, OwedSat: 3450, LookaheadSat: 301}} {
+		for _, gg := range []*Gate{g, re, old} {
+			if st := gg.Evaluate(c.add(time.Second), in); st.State != StateDelinquent {
+				t.Fatalf("lifted at %+v: %+v", in, st)
+			}
+		}
+	}
+	in := Inputs{BestSat: 3750, OwedSat: 3450}
+	for _, gg := range []*Gate{g, re} {
+		if st := gg.Evaluate(c.add(time.Second), in); st.State != StateFunded {
+			t.Fatalf("covered, not lifted: %+v", st)
+		}
+	}
+	if st := old.Evaluate(c.add(time.Second), in); st.State != StateDelinquent {
+		t.Fatalf("an old snapshot lifted with no new commitment: %+v", st)
+	}
+}
+
 // A net-settle gate (no HoldStop) commits nothing ahead: it recovers when
 // its overdue amount is settled, live and restored.
 func TestNetSettleRecovers(t *testing.T) {

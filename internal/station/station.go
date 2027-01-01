@@ -1795,6 +1795,9 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		if s.role == contract.RolePayee {
 			off = s.m.OffMarks(n)
 		}
+		if s.role == contract.RolePayee && !s.netSettleLocked() {
+			s.forgivenLocked() // as of the last close
+		}
 		leaves, err := s.m.Close(n)
 		if err != nil {
 			s.logLocked("error", "close period %d: %v", n, err)
@@ -1809,8 +1812,8 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 			}
 			if s.netSettleLocked() {
 				s.netOwnLocked(n)
-			} else if own, err := s.ownRateLocked().close(n, s.m.ClosedUnits(), s.c, s.sched); err == nil {
-				s.snap.Forgiven.close(n, own)
+			} else if err := s.forgivenLocked().close(n, s.m.ClosedUnits(), s.c, s.sched); err != nil {
+				s.logLocked("error", "rate period %d: %v", n, err)
 			}
 		}
 		ms, err := summary.BuildMeterSummary(s.c, n, leaves)
@@ -2561,6 +2564,9 @@ func (s *Station) reconcileNextLocked() bool {
 		}
 		// The reconciled summary carries the period number as its seq; a
 		// commitment re-issues it under its own seq (summary.WithSeq).
+		if s.role == contract.RolePayee && !s.netSettleLocked() {
+			s.forgivenLocked() // as of the last reconciled period
+		}
 		res, err := s.reconcileSides(n, uint32(n), payerEnv, payeeEnv)
 		if err != nil {
 			s.logLocked("error", "reconcile period %d: %v", n, err)
@@ -2579,8 +2585,8 @@ func (s *Station) reconcileNextLocked() bool {
 		if s.role == contract.RolePayee && s.netSettleLocked() {
 			s.netMeterLocked(n, floor)
 		} else if s.role == contract.RolePayee {
-			s.snap.Forgiven.reconciled(n, floor)
-			s.snap.Forgiven.settle(n, s.c.Settlement.ReconciliationToleranceBp)
+			s.snap.Forgiven.reconciled(n, floor, res.Summary.Units())
+			s.snap.Forgiven.settle(n, s.c, s.sched)
 		}
 		if len(res.Flags) > 0 {
 			s.snap.Flagged++
@@ -2684,17 +2690,46 @@ func (s *Station) owedLocked() (uint64, error) {
 	if s.netSettleLocked() {
 		return s.owedOfLocked(s.m.Units())
 	}
-	return s.ownRateLocked().sat(s.m.Units(), s.c, s.sched)
+	return s.forgivenLocked().Rate.sat(s.m.Units(), s.c, s.sched)
 }
 
-// ownRateLocked is the prepay payee's rating of its own meter. A state file
-// from before it was kept starts it at the latest reconciled period.
-func (s *Station) ownRateLocked() *ownRate {
-	o := &s.snap.Forgiven.Rate
-	if o.Base == nil {
-		o.from(s.c, s.rec.Last(), s.rec.Latest())
+// forgivenLocked is the prepay payee's rating of its own meter and what it
+// forgives. A state file from before the rating was kept starts it at the
+// latest reconciled period, with the use of each period since from this side's
+// own summaries.
+func (s *Station) forgivenLocked() *forgiveness {
+	f := &s.snap.Forgiven
+	if f.Rate.Base != nil {
+		return f
 	}
-	return o
+	err := f.start(s.c, s.sched, s.rec.Last(), s.rec.Latest(), s.m.Closed(), s.m.ClosedUnits(), func(n uint64) map[string]uint64 {
+		ms, err := storedSummary(s.snap.Own[n], nil)
+		if err != nil {
+			return nil
+		}
+		leaves, err := summaryLeaves(ms)
+		if err != nil {
+			return nil
+		}
+		return meter.Deltas(leaves)
+	})
+	if err != nil {
+		s.logLocked("error", "rate this side's meter: %v", err)
+	}
+	return f
+}
+
+// summaryLeaves decodes the leaves of a METER_SUMMARY.
+func summaryLeaves(ms *summary.MeterSummary) ([]leaf.Leaf, error) {
+	out := make([]leaf.Leaf, 0, len(ms.Leaves))
+	for _, b := range ms.Leaves {
+		l, err := leaf.DecodeAny(b)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, nil
 }
 
 // periodUse rates the use of period n in the leaves of its METER_SUMMARY, at

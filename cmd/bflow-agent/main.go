@@ -141,7 +141,7 @@ func run(args []string) int {
 	for _, ch := range chs {
 		ag, err := station.NewAgent(station.AgentConfig{
 			Payee: payee, Channel: ch, Schedules: sch, Tee: tee, Board: board, Tracker: tracker,
-			Escalator: esc, StaleAfter: *staleAfter,
+			Escalator: esc, StaleAfter: *staleAfter, Metered: *meterSpec != "none",
 			Log: func(e station.Event) { fmt.Fprintf(os.Stderr, "%s agent %.8s %-20s %s\n", e.At, ch, e.Kind, e.Detail) },
 		})
 		if err != nil {
