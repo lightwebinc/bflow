@@ -364,6 +364,7 @@ func (l *prepaidNet) quiesce() {
 	deadline = deadline.Add(-quiesceMargin)
 	var prev []lane.Stats
 	for {
+		l.dropEnded()
 		cur := read()
 		ok := slices.Equal(prev, cur)
 		for i := 0; ok && i < len(cur); i += 2 {
@@ -378,6 +379,23 @@ func (l *prepaidNet) quiesce() {
 		}
 		prev = cur
 		time.Sleep(200 * time.Microsecond)
+	}
+}
+
+// dropEnded forgets a lane that an end has closed; the next connect dials
+// again, as the daemon does.
+func (l *prepaidNet) dropEnded() {
+	for _, hf := range l.halves {
+		if hf.conn == nil {
+			continue
+		}
+		select {
+		case <-hf.conn.Done():
+			l.t.Logf("period %d: %s: the lane was closed: %v", l.period, hf.link, hf.payer.Info().LastErr)
+			hf.conn.Close()
+			hf.conn = nil
+		default:
+		}
 	}
 }
 
