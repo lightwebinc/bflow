@@ -761,7 +761,7 @@ func TestCloseBeforeLateVerified(t *testing.T) {
 	}
 	r.stockRunning(hold)
 	r.period(n+1, 2_000_000, 10_000) // one: the jittered trigger may roll leg 3 after two
-	for i := 0; i < 2; i++ { // mined at last: late
+	for i := 0; i < 2; i++ {         // mined at last: late
 		r.mine()
 		r.step()
 	}
