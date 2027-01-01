@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -735,9 +736,49 @@ func TestLateReturnThenSeqZero(t *testing.T) {
 // payee refuses it as not final. Once the payer verifies the return its
 // late total has grown past the one the close was signed with, and it
 // closes again, no new period needed: at the floor plus the late return.
-// The payer pays the floor in all.
+// With leg 3 rolled before the close, leg 4 already carries more than the
+// floor plus the late return, so the payee takes the close as signed. The
+// payer pays the floor in all, either way.
+//
+// Leg 3 rolls on its elapsed trigger, 3 periods plus or minus 20%, and the
+// close comes exactly 3 periods in: the draw decides, so the test sets it.
 func TestCloseBeforeLateVerified(t *testing.T) {
 	t.Parallel()
+	t.Run("leg 3 open", func(t *testing.T) {
+		t.Parallel()
+		closeBeforeLateVerified(t, false)
+	})
+	t.Run("leg 3 rolled", func(t *testing.T) {
+		t.Parallel()
+		closeBeforeLateVerified(t, true)
+	})
+}
+
+// drawElapsed sets the payee's trigger of a leg not open yet to fire
+// before (early) or after its nominal elapsed bound.
+func (r *rig) drawElapsed(leg uint32, early bool) {
+	r.t.Helper()
+	q := r.payee()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if _, drawn := q.snap.Seeds[leg]; drawn {
+		r.t.Fatalf("leg %d's trigger is drawn already", leg)
+	}
+	nominal := time.Duration(q.c.Settlement.MaxUnsettledPeriods*q.c.Settlement.IntervalSec) * time.Second
+	for seed := uint64(1); ; seed++ {
+		q.snap.Seeds[leg] = seed
+		delete(q.trig, leg)
+		tr, err := q.triggerLocked(leg)
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		if e, _, _ := tr.Thresholds(); early && e < nominal || !early && e > nominal {
+			return
+		}
+	}
+}
+
+func closeBeforeLateVerified(t *testing.T, rolled bool) {
 	r := newRig(t, nil)
 	r.pcfg.Policy.RefundBlocks = 12
 	n, _, _, hold := r.stuckReturn()
@@ -753,6 +794,7 @@ func TestCloseBeforeLateVerified(t *testing.T) {
 		r.mineN(10)
 		r.step()
 	}
+	r.drawElapsed(3, rolled)
 	r.leg3OnOldBase(hold)
 	for i := 0; i < 3; i++ {
 		r.step()
@@ -760,20 +802,26 @@ func TestCloseBeforeLateVerified(t *testing.T) {
 		r.mine()
 	}
 	r.stockRunning(hold)
-	r.period(n+1, 2_000_000, 10_000) // one: the jittered trigger may roll leg 3 after two
-	for i := 0; i < 2; i++ {         // mined at last: late
+	for k := n + 1; k < n+3; k++ {
+		r.period(k, 2_000_000, 10_000)
+	}
+	for i := 0; i < 2; i++ { // mined at last: late
 		r.mine()
 		r.step()
 	}
 	if qi, pi := r.payee().Info(), r.payer.Info(); qi.LateSat != o.RefundSat || pi.LateSat != 0 || !r.payer.payer.SignedOn(3) {
 		t.Fatalf("late: payee %d, payer %d, want %d and 0; payee legs %+v", qi.LateSat, pi.LateSat, o.RefundSat, qi.Legs)
 	}
+	if leg := r.payer.Info().ActiveLeg; (leg == 4) != rolled {
+		t.Fatalf("closing on leg %d, leg 3 rolled: want %v", leg, rolled)
+	}
 	if err := r.payer.Close(r.ctx, "test"); err != nil {
 		t.Fatal(err)
 	}
 	r.step()
-	if r.payee().Info().Closed || !hasEvent(r.payee().Events(), "commitment_refused", "late owed returns") || r.payer.Info().Results[channel.Reason(channel.ErrCloseNotFinal)] == 0 {
-		t.Fatalf("a close below the floor plus the late return was taken: payee %v", r.payee().Events())
+	refused := hasEvent(r.payee().Events(), "commitment_refused", "late owed returns")
+	if r.payee().Info().Closed != rolled || refused == rolled || (r.payer.Info().Results[channel.Reason(channel.ErrCloseNotFinal)] == 0) != rolled {
+		t.Fatalf("a close below the floor plus the late return was taken, or one above it refused (leg 3 rolled %v): payee %v", rolled, r.payee().Events())
 	}
 	fl.on.Store(false)
 	for i := 0; i < 8 && (!r.payer.Info().Closed || !r.payee().Info().Closed); i++ {
