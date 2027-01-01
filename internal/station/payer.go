@@ -433,10 +433,6 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 				_ = s.askCloseLocked("the payee asked: " + cl.Reason) // stepLink signs it
 				return
 			}
-			if s.snap.ClosedIdle {
-				s.sendIdleCloseLocked() // the payee has not heard of it
-				return
-			}
 			_ = s.closeLocked(ctx, "payee_requested")
 		}
 	case channel.TypeNetAck:
@@ -1355,7 +1351,7 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	// cooperatively, paying the payee the minimal commitment token and the
 	// payer the rest less the settle fee.
 	zero := channel.ZeroOwedClose(settle.SeqClose, cum, li.Base, floor+s.snap.LateSat)
-	if b, err := (&channel.Close{Reason: reason}).Encode(); err == nil {
+	if b, err := (&channel.Close{Reason: channel.ReasonToken(reason)}).Encode(); err == nil {
 		_ = s.sendLocked(channel.TypeClose, b)
 	}
 	sum, err := s.commitSummaryLocked(lat, settle.SeqClose)
@@ -1490,7 +1486,7 @@ func creditDue(sn *snapshot) (sat uint64) {
 
 // sendIdleCloseLocked tells the payee of a close with no funded leg.
 func (s *Station) sendIdleCloseLocked() {
-	if b, err := (&channel.Close{Reason: s.snap.Closing}).Encode(); err == nil && s.snap.ClosedIdle {
+	if b, err := (&channel.Close{Reason: channel.ReasonToken(s.snap.Closing)}).Encode(); err == nil && s.snap.ClosedIdle {
 		_ = s.sendLocked(channel.TypeClose, b)
 	}
 }

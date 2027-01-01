@@ -1597,7 +1597,15 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 		// Nothing of it is kept, but the payer on a new connection is sent
 		// the last LEG_SETTLED and every return of credit it may have
 		// missed (authenticatedLocked).
-		_ = s.admitLocked(e, false)
+		if s.admitLocked(e, false) && e.Type == channel.TypeClose {
+			s.closeHeard = s.now() // the payer has ended its side too
+		}
+		return
+	}
+	if s.snap.Closed && !s.gone && s.role == contract.RolePayer && s.snap.ClosedIdle && e.Type == channel.TypeClose {
+		if s.admitLocked(e, false) {
+			s.sendIdleCloseLocked() // the payee has not heard of this close
+		}
 		return
 	}
 	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && e.Type != channel.TypeCreditReturned && !(netMsg && s.netSettleLocked())) {

@@ -338,7 +338,7 @@ func (s *Station) closeAskedPayeeLocked(ctx context.Context) {
 			s.askedN, s.askedConn, s.askedAt = 0, s.attaches, time.Time{}
 		}
 		if s.askedAt.IsZero() || now.Sub(s.askedAt) >= cw/2<<min(s.askedN, closeTellMax) {
-			if b, err := (&channel.Close{Reason: s.snap.CloseAsk}).Encode(); err == nil {
+			if b, err := (&channel.Close{Reason: channel.ReasonToken(s.snap.CloseAsk)}).Encode(); err == nil {
 				_ = s.sendLocked(channel.TypeClose, b)
 			}
 			s.askedAt = now

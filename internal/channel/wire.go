@@ -96,6 +96,27 @@ func validReason(s string) bool {
 	return true
 }
 
+// ReasonToken is text as a CLOSE may carry it: an operator's words, or a
+// station's own, in the token's letters (validReason).
+func ReasonToken(text string) string {
+	b := make([]byte, 0, len(text))
+	for _, c := range []byte(strings.ToLower(text)) {
+		ok := c >= 'a' && c <= 'z' || len(b) > 0 && (c >= '0' && c <= '9' || c == '_' || c == '-')
+		if !ok && (len(b) == 0 || b[len(b)-1] == '_') {
+			continue
+		}
+		if !ok {
+			c = '_'
+		}
+		b = append(b, c)
+	}
+	t := strings.TrimRight(string(b[:min(len(b), MaxReasonLen)]), "_")
+	if t == "" {
+		return "closed"
+	}
+	return t
+}
+
 type openWire struct {
 	ContractHash   string `json:"contract_hash"`
 	DepositSat     uint64 `json:"deposit_sat"`

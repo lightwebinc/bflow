@@ -881,6 +881,63 @@ func TestPrepaidReturnsToEndedLink(t *testing.T) {
 	}
 }
 
+// x has ended the half p1 pays alone, and p1 comes back: x asks p1 to close
+// until it hears p1's own close, and no longer. p1's close is heard too when
+// its first one is lost on a connection that stays up: p1 answers x's next.
+func TestPrepaidEndedHalfHearsClose(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprint("first lost ", lost), func(t *testing.T) {
+			t.Parallel()
+			l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+			l.start()
+			l.run(40, map[string]uint64{"link-x-p1": 1_000_000, "link-p1-x": 1_000_000})
+			l.down(l.nodes["p1"])
+			l.closeAll("x")
+			l.until("x ended alone", 400, func() bool { return l.nodes["x"].h.PrepaidClosed("p1") })
+			hf := l.half("p1", "x")
+			if !hf.paid().snap.EndedAlone {
+				t.Fatal("x's paid half did not end alone: the test proves nothing")
+			}
+			l.up(l.nodes["p1"])
+			var sent, asked atomic.Int64
+			p, q := hf.payer, hf.paid()
+			p.mu.Lock()
+			wasP := p.sendDrop
+			p.sendDrop = func(typ string) bool {
+				if typ == channel.TypeClose && sent.Add(1) == 1 && lost {
+					return true
+				}
+				return wasP != nil && wasP(typ)
+			}
+			p.mu.Unlock()
+			q.mu.Lock()
+			wasQ := q.sendDrop
+			q.sendDrop = func(typ string) bool {
+				if typ == channel.TypeClose {
+					asked.Add(1)
+				}
+				return wasQ != nil && wasQ(typ)
+			}
+			q.mu.Unlock()
+			l.connect()
+			heard := func() bool {
+				q.mu.Lock()
+				defer q.mu.Unlock()
+				return !q.closeHeard.IsZero()
+			}
+			l.until("x hears p1's close", 400, heard)
+			if lost && sent.Load() < 2 {
+				t.Fatal("no close of p1 was lost: the test proves nothing")
+			}
+			n := asked.Load()
+			l.mine(200)
+			if got := asked.Load(); got != n {
+				t.Fatalf("x asked %d times more after it heard p1's close", got-n)
+			}
+		})
+	}
+}
+
 // p1 meters and answers but signs no commitment any more. x's gate stops
 // it, x settles its best commitment before the lock time, and the other
 // half, which x pays, goes on.

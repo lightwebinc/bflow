@@ -780,7 +780,6 @@ func (s *Station) handlePayeeLocked(ctx context.Context, e *lane.Envelope, raw [
 				break
 			}
 			if s.snap.Closed {
-				s.closeHeard = s.now() // the payer has ended its side too
 				break
 			}
 			if s.netSettleLocked() {
