@@ -660,11 +660,6 @@ func endedLegRun(t *testing.T, seed uint64) {
 	}
 	r.replayAgree()
 	ag := r.agentFollowing()
-	for i := 0; i < 100 && !ag.CaughtUp(); i++ { // a long tee comes in pages
-		if err := ag.Follow(r.ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
 	for k := range qi.Legs {
 		leg := uint32(k + 1)
 		want, ok := r.payee().payee.Net(leg)
