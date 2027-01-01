@@ -299,7 +299,7 @@ func (h *Host) Attach(name string, pays *Station) error {
 		}
 		if n.pays != nil && n.pays != pays {
 			n.pays.mu.Lock()
-			live := liveLegs(&n.pays.snap)
+			live := depositsOut(&n.pays.snap)
 			n.pays.mu.Unlock()
 			if live > 0 {
 				return fmt.Errorf("%w: neighbor %s: the attached half %s still has %d deposits out; wait until each is settled or refunded", ErrConfig, name, n.pays.Channel(), live)
@@ -738,10 +738,11 @@ type NetState struct {
 	// CreditDue: a payer's closed channel whose payee has yet to return
 	// credit (Info.CreditDueSat).
 	CreditDue uint64
+	// DepositsOut is how many legs of a payer may still hold their deposit
+	// (Station.DepositsOut).
+	DepositsOut int
 	// Discipline is the channel's.
 	Discipline string
-	// Live: the legs of a payer's file that may still hold a deposit.
-	Live int
 	// Unstarted: a payer's contract that was refused or died, with no
 	// deposit out: nothing more comes of it.
 	Unstarted bool
@@ -754,14 +755,14 @@ var ErrChannelClosed = errors.New("station: channel closed")
 // RefuseClosedState refuses a state file whose channel is closed, for a
 // payer given a contract to propose: resuming it would only see the
 // closed channel and exit, the new contract unused. One with credit still to
-// come back is not refused: it is resumed for that alone. Other read errors
+// come back, or a deposit, is not refused: it is resumed for that alone. Other read errors
 // are returned as they are (Restore reports them in full).
 func RefuseClosedState(path string) error {
 	ns, err := StateNet(path)
 	if err != nil {
 		return err
 	}
-	if ns.Closed && ns.CreditDue == 0 {
+	if ns.Closed && ns.CreditDue == 0 && ns.DepositsOut == 0 {
 		return fmt.Errorf("%w: state file %s holds channel %s, which is closed, and a closed channel takes no new contract; give a new -state path to open a channel on the contract, or drop -contract to resume the closed one", ErrChannelClosed, path, ns.Channel)
 	}
 	return nil
@@ -783,14 +784,10 @@ func StateNet(path string) (NetState, error) {
 	if err != nil {
 		return NetState{}, fmt.Errorf("%w: %v", ErrState, err)
 	}
-	due := uint64(0)
+	due, deposits := uint64(0), 0
 	if contract.Role(sf.Role) == contract.RolePayer {
-		due = creditDue(&sf.Snap)
+		due, deposits = creditDue(&sf.Snap), depositsOut(&sf.Snap)
 	}
-	live := 0
-	if contract.Role(sf.Role) == contract.RolePayer {
-		live = liveLegs(&sf.Snap)
-	}
-	return NetState{Discipline: c.Arrangement.Discipline, CreditDue: due, Live: live, Unstarted: live == 0 && !sf.Snap.Closed && (sf.Snap.Status == StatusRejected || sf.Snap.Status == StatusDead), Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
+	return NetState{Discipline: c.Arrangement.Discipline, CreditDue: due, DepositsOut: deposits, Unstarted: deposits == 0 && !sf.Snap.Closed && (sf.Snap.Status == StatusRejected || sf.Snap.Status == StatusDead), Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
 		Open: len(sf.Snap.Net), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
 }

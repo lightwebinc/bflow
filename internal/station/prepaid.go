@@ -103,36 +103,6 @@ func checkPrepaidHalf(pays *Station) error {
 	return nil
 }
 
-// liveLegs is how many legs of a payer's state may still hold a deposit: its
-// funding may be on chain, and neither a settlement nor the refund has been
-// seen at depth. A leg settled with nothing on it holds its whole deposit
-// until the refund.
-func liveLegs(sn *snapshot) (n int) {
-	for _, l := range sn.Legs {
-		if l.RefundLost != "" {
-			continue // the chain proved the deposit spent, to depth
-		}
-		switch l.State {
-		case "opened":
-		case "acked":
-			if l.FundingTried || l.ReanchorOf != 0 {
-				n++
-			}
-		case "settled":
-			if l.SettledSeq == 0 && l.SettleTxid == "" && !l.RefundDeep {
-				n++
-			}
-		case "refunded":
-			if !l.RefundDeep {
-				n++
-			}
-		default: // broadcast, funded, reanchored, refund_failed
-			n++
-		}
-	}
-	return n
-}
-
 // whyCloseOwes opens the leg a close needs (closeAskedPayerLocked).
 const whyCloseOwes = "the close pays what is owed"
 
@@ -228,7 +198,7 @@ func (s *Station) closeAskedPayerLocked(ctx context.Context) {
 	if s.snap.Status != StatusAccepted {
 		// Never accepted, or dead before its first leg: nothing to sign. A
 		// deposit that may be out comes back by its refund first.
-		if liveLegs(&s.snap) == 0 {
+		if depositsOut(&s.snap) == 0 {
 			s.endLocked("the contract is " + orWord(s.snap.Status, "not proposed yet"))
 		}
 		return
@@ -461,7 +431,7 @@ func (h *Host) PrepaidClosed(name string) bool {
 	sts := h.prepaidHalves(n)
 	for _, st := range sts {
 		st.mu.Lock()
-		over := st.snap.Closed && (st.role != contract.RolePayer || liveLegs(&st.snap) == 0)
+		over := st.snap.Closed && (st.role != contract.RolePayer || depositsOut(&st.snap) == 0)
 		st.mu.Unlock()
 		if !over {
 			return false

@@ -940,3 +940,39 @@ func TestHungMeterDoesNotHoldTheLoop(t *testing.T) {
 		t.Fatal("no meter: the test proves nothing")
 	}
 }
+
+// TestMeterCannotServeAContract: a contract the neighbor's meter does not
+// read is not proposed (exit 2) and, from the neighbor, not accepted; a
+// channel on file that has one is stepped with no meter.
+func TestMeterCannotServeAContract(t *testing.T) {
+	r := newRig(t)
+	cfg := r.cfg
+	cfg.Neighbors = append([]Neighbor{}, cfg.Neighbors...)
+	cfg.Neighbors[0].Meter = "bgw-tap:http://127.0.0.1:1/tap" // the contract is flow5-v1
+	var log syncBuf
+	if code := run(context.Background(), r.write("bad.json", cfg), "", &log); code != 2 || !strings.Contains(log.String(), "needs a gateway-v1 contract") {
+		t.Fatalf("exit %d: %s", code, log.String())
+	}
+	c, err := station.LoadContract(r.cpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Parties.Payer, c.Parties.Payee = c.Parties.Payee, c.Parties.Payer
+	m := newMeters(cfg.Neighbors, func(string, ...any) {})
+	if why, _ := m.accept(c); why != station.RefuseNoMeter {
+		t.Fatalf("accepted: %q", why)
+	}
+	m.spec[c.Parties.Payer.IdentityKey] = "flow5-tap:http://127.0.0.1:1/tap"
+	if why, _ := m.accept(c); why != "" {
+		t.Fatalf("refused: %q", why)
+	}
+	// A half on file, proposed before the meter was changed.
+	d := start(t, r.write("good.json", r.cfg))
+	d.waitFor("proposing channel ")
+	d.waitFor("connect:")
+	d.stop()
+	d = start(t, r.write("changed.json", cfg))
+	d.waitFor("the channel runs with no meter")
+	d.waitFor("connect:")
+	d.stop()
+}

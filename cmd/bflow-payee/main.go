@@ -55,9 +55,9 @@ import (
 	"github.com/lightwebinc/bflow/internal/station"
 )
 
-func main() { os.Exit(run(os.Args[1:])) }
+func main() { os.Exit(run(context.Background(), os.Args[1:])) }
 
-func run(args []string) int {
+func run(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("bflow-payee", flag.ExitOnError)
 	keyFile := fs.String("key-file", "", "identity private key, 32 bytes as hex")
 	labKey := fs.String("lab-key", "", "test chain only: a fixed test identity, by label")
@@ -125,7 +125,7 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 		return 2
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var owners *station.Owners
 	if *ownersSrc != "" {
@@ -205,6 +205,13 @@ func run(args []string) int {
 	if owners != nil {
 		pol.SubjectAllowed = owners.Allowed
 	}
+	pol.AcceptContract = func(c *contract.Contract) (string, *contract.Contract) {
+		if err := station.MeterServes(*meterSpec, c); err != nil {
+			fmt.Fprintf(os.Stderr, "bflow-payee: refused the proposal of channel %.8s: %v\n", c.ChannelID, err)
+			return station.RefuseNoMeter, nil
+		}
+		return "", nil
+	}
 	if err := retention(&pol); err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 		return 2
@@ -273,7 +280,7 @@ func run(args []string) int {
 			if !ok {
 				am, err := station.MeterSpec(*meterSpec, st.Contract(), time.Now)
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "bflow-payee: meter for %.8s: %v\n", id, err)
+					fmt.Fprintf(os.Stderr, "bflow-payee: meter for %.8s: %v: the channel runs with no meter, nothing it carries is counted\n", id, err)
 				}
 				a = station.NewPoller(am)
 				meters[id] = a

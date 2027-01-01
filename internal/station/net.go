@@ -3238,6 +3238,23 @@ func (sv Sovereign) adoptClose() {
 	case n.Period < cl.Period:
 		if !s.closeFitsLocked(n.Period) {
 			next, _, _ := s.netNextLocked()
+			if n.Period+1 < next {
+				// Recorded past the peer's final period here: the two can no
+				// longer make the same one final. A peer that stands records
+				// nothing more, so no later period can be reconciled: this
+				// station closes through the last one it recorded.
+				if cl.Period+1 == next {
+					return // it does
+				}
+				if !cl.after(now, 2, cw) || !cl.stands(heard, now, cw) {
+					s.logOnceLocked("net close notice", "net_close", "the peer's close names period %d, which is recorded here already: it is asked to close through %d", n.Period, cl.Period)
+					return
+				}
+				s.logLocked("net_close", "the peer still names period %d and records nothing past it; recorded here through %d, which is this station's final period", n.Period, next-1)
+				cl.move(next-1, now)
+				s.writeOffCarryLocked()
+				break
+			}
 			if n.Period+1 != next || !cl.after(now, 2, cw) || !cl.stands(heard, now, cw) {
 				s.logOnceLocked("net close notice", "net_close", "the peer's close names period %d, which is recorded here already: it is asked to close through %d", n.Period, cl.Period)
 				return

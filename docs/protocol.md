@@ -240,7 +240,9 @@ tells the cases apart by whether the core ran ECDSA on that call.
 subject another payer's open channel holds (`subject_held`), when a
 gateway-v1 subject is not the payer's own key (`subject_not_payer`), when
 an operator's owners record does not list the subject for its payer
-(`subject_not_owned`, [configuration.md](configuration.md#subject-owners)), or past
+(`subject_not_owned`, [configuration.md](configuration.md#subject-owners)),
+when the payee's meter does not read the contract's leaf schema
+(`contract_not_metered`), or past
 the server's limits on stations and unfunded contracts per server, payer
 and connection (`station.Limits`). A contract whose first leg is not funded
 within `UnfundedTTL` expires with its state file. The pre-contract replay
@@ -1321,9 +1323,10 @@ period's document only when it carries a change below the minimum.
 This gives both stations one final period as long as each hears the other
 within those times. Notices that stay lost for longer while other messages
 pass can leave the two with different final periods. Each then still pays
-every period it recorded. A peer that recorded a period past this station's
-final one before it was told may also wait, still open, for a period this
-station no longer records.
+every period it recorded. A station told of a close only after it recorded
+periods past the peer's final one asks for a later period. When the peer
+still names its own two credit windows later, it records nothing more, and
+the station closes through the last period it recorded.
 
 A peer that never names a final period does not hold the close open. A
 peer that does not send its last `METER_SUMMARY` does: the period cannot be

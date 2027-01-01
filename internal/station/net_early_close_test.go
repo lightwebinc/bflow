@@ -280,4 +280,18 @@ func TestCloseNoticeLostPastBound(t *testing.T) {
 	if n, _, _ := read(); n-before > maxCloseAnswers {
 		t.Fatalf("%d notices to a peer that has answered", n-before)
 	}
+	// B recorded a period past A's final one while it was not told, and A
+	// has closed and records nothing more: B closes through its own last.
+	if !l.stB.Pays.Info().Closed || !l.stB.Paid.Info().Closed {
+		t.Fatalf("B stays open: A's final period %d, B's %d; %+v", closePeriod(l.stA), closePeriod(l.stB), l.stB.Pays.Events())
+	}
+	through, _ := l.stB.NetThrough()
+	if got := closePeriod(l.stB); got <= closePeriod(l.stA) || got != through {
+		t.Fatalf("B closed through %d, recorded through %d, A's final period %d", got, through, closePeriod(l.stA))
+	}
+	for _, v := range append(l.stA.Ledger(), l.stB.Ledger()...) {
+		if v.State == netOwe {
+			t.Fatalf("closed with period %d owed: %+v", v.Period, v)
+		}
+	}
 }

@@ -161,8 +161,54 @@ func (s *Strings) Set(v string) error { *s = append(*s, v); return nil }
 //	flow5-tap:<url>                       a bgateway site gateway's link meter over loopback (flow5-v1)
 //	flow5:<link>:<seed>[:<scale_bp>]      synthetic flow5-v1 readings, one period per contract period
 //
-// now is the daemon's clock, for the synthetic source.
+// now is the daemon's clock, for the synthetic source. With an error the
+// adapter is nil.
 func MeterSpec(spec string, c *contract.Contract, now func() time.Time) (meter.Adapter, error) {
+	if err := meterSchema(spec, c); err != nil {
+		return nil, err
+	}
+	a, err := meterSpec(spec, c, now)
+	if err != nil {
+		return nil, err // never the nil pointer a constructor returned, which is not a nil Adapter
+	}
+	return a, nil
+}
+
+// RefuseNoMeter is the CONTRACT_REJECT reason of a payee whose configured
+// meter cannot serve the contract.
+const RefuseNoMeter = "contract_not_metered"
+
+// MeterServes reports why the meter spec names cannot serve contract c, nil
+// when it can: a payee accepts no contract it would never count. No meter
+// at all ("" or none) serves any.
+func MeterServes(spec string, c *contract.Contract) error {
+	if kind, _, _ := strings.Cut(spec, ":"); kind == "usagerecord" {
+		return meterSchema(spec, c) // opens no file
+	}
+	_, err := MeterSpec(spec, c, time.Now)
+	return err
+}
+
+// meterSchema refuses a contract whose leaf schema spec's meter does not
+// read.
+func meterSchema(spec string, c *contract.Contract) error {
+	kind, _, _ := strings.Cut(spec, ":")
+	want := ""
+	switch kind {
+	case "usagerecord", "usage-tee":
+		want = contract.SchemaUsageV1
+	case "bgw-tap":
+		want = contract.SchemaBgwV1
+	case "flow5-tap", "flow5":
+		want = contract.SchemaFlow5V1
+	}
+	if want != "" && (c == nil || c.Arrangement.LeafSchema != want) {
+		return fmt.Errorf("meter %s needs a %s contract", kind, want)
+	}
+	return nil
+}
+
+func meterSpec(spec string, c *contract.Contract, now func() time.Time) (meter.Adapter, error) {
 	kind, rest, _ := strings.Cut(spec, ":")
 	switch kind {
 	case "", "none":
@@ -188,13 +234,6 @@ func MeterSpec(spec string, c *contract.Contract, now func() time.Time) (meter.A
 			URL:               rawURL, Token: os.Getenv("BFLOW_TEE_TOKEN"), Client: cl,
 		})
 	case "bgw-tap", "flow5-tap":
-		want := contract.SchemaBgwV1
-		if kind == "flow5-tap" {
-			want = contract.SchemaFlow5V1
-		}
-		if c == nil || c.Arrangement.LeafSchema != want {
-			return nil, fmt.Errorf("meter %s needs a %s contract", kind, want)
-		}
 		return meter.NewBgwTapHTTP(meter.BgwTapConfig{Contract: c, URL: rest})
 	case "flow5":
 		parts := strings.Split(rest, ":")

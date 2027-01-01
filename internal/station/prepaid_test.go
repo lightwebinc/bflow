@@ -743,7 +743,7 @@ func TestPrepaidRefundNeighborGone(t *testing.T) {
 			}
 			x.refuse.Store(nil)
 			l.mine(1)
-			if liveLegs(&out.payer.snap) == 0 {
+			if depositsOut(&out.payer.snap) == 0 {
 				t.Fatal("the refund counts before it is mined")
 			}
 			for i := 0; i < 50 && !x.h.PrepaidClosed("p1"); i++ {

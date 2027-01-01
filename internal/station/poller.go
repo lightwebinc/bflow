@@ -12,9 +12,10 @@ const meterWait = 250 * time.Millisecond
 
 // Poller reads a meter without making a daemon's loop wait for it: one poll
 // at most is out, on its own, and a meter that takes longer than meterWait
-// has its answer taken by a later Feed. Once one did, nobody waits for it
-// until it has answered in time again. Nothing read is lost: the next poll
-// starts only once the answer of the one before was taken.
+// has its answer taken by a later Feed, which starts the next poll at once,
+// so that a slow meter too is read at every Feed. Once one was slow, nobody
+// waits for it until it has answered in time again. Nothing read is lost:
+// the next poll starts only once the answer of the one before was taken.
 type Poller struct {
 	a    meter.Adapter
 	out  chan polled // the poll out; nil for none
@@ -38,12 +39,7 @@ func (p *Poller) Feed(ctx context.Context, ingest func(meter.Reading) error) (in
 		return 0, nil
 	}
 	if p.out == nil {
-		p.out = make(chan polled, 1)
-		go func(a meter.Adapter, out chan<- polled) {
-			from := time.Now()
-			rs, err := a.Poll(ctx)
-			out <- polled{rs, err, time.Since(from)}
-		}(p.a, p.out)
+		p.poll(ctx)
 	}
 	var r polled
 	if p.slow {
@@ -63,7 +59,20 @@ func (p *Poller) Feed(ctx context.Context, ingest func(meter.Reading) error) (in
 		}
 	}
 	p.out, p.slow = nil, r.took > meterWait
+	if p.slow {
+		p.poll(ctx)
+	}
 	return Feed(ctx, answered(r), ingest)
+}
+
+// poll starts a poll.
+func (p *Poller) poll(ctx context.Context) {
+	p.out = make(chan polled, 1)
+	go func(a meter.Adapter, out chan<- polled) {
+		from := time.Now()
+		rs, err := a.Poll(ctx)
+		out <- polled{rs, err, time.Since(from)}
+	}(p.a, p.out)
 }
 
 // answered is an adapter that has been polled.

@@ -555,7 +555,9 @@ type Station struct {
 	noticed      uint64
 	noticedAt    time.Time
 	closeAnswers int
-	closeHeard   time.Time
+	// gateWait: the payer's receive counter was never read (GateMeter).
+	gateWait   bool
+	closeHeard time.Time
 	// payerClosed: payee, the payer's CLOSE came while this half could not
 	// close yet (a half of a prepaid link then asks for its own, stepLink).
 	payerClosed string
@@ -1685,6 +1687,9 @@ func (s *Station) closeDelayLocked(n uint64) time.Duration {
 func (s *Station) closePeriodsLocked(ctx context.Context) {
 	if s.snap.Closed && s.netSettleLocked() {
 		return // nothing past the final period is reconciled any more
+	}
+	if s.gateWait {
+		return // the meter was never read: the period would close with nothing
 	}
 	now := s.now()
 	limit := s.closeBoundLocked()
