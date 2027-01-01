@@ -155,8 +155,12 @@ func (p *hostPair) step() {
 
 // meter feeds period n on every station that meters it, and sets the clock
 // past its end: a's bytes are the carriage a pays for, b's the ones b does.
+// The first period waits for the pairing, however slow the machine is.
 func (p *hostPair) meter(n, a, b uint64) {
 	p.t.Helper()
+	if n == 1 {
+		p.paired(time.Minute)
+	}
 	for i, bytes := range []uint64{a, b} {
 		x := p.s[i]
 		x.cum += bytes
@@ -202,6 +206,16 @@ func (p *hostPair) until(what string, wait time.Duration, block func(), cond fun
 	}
 }
 
+// paired waits until each station holds both halves of the link.
+func (p *hostPair) paired(wait time.Duration) {
+	p.t.Helper()
+	p.until("the pairing", wait, func() {}, func() bool {
+		_, x := p.s[0].h.Link(p.s[1].name)
+		_, y := p.s[1].h.Link(p.s[0].name)
+		return x && y
+	})
+}
+
 func proven(v station.NetView) bool { return v.State == "mined" || v.State == "settled" }
 
 // agreed: period n is proven on both stations, by one transaction of one
@@ -218,11 +232,7 @@ func (p *hostPair) run(wait time.Duration, block func()) {
 	t := p.t
 	t.Helper()
 	a, b := p.s[0], p.s[1]
-	p.until("the pairing", wait, func() {}, func() bool {
-		_, x := a.h.Link(b.name)
-		_, y := b.h.Link(a.name)
-		return x && y
-	})
+	p.paired(wait)
 	// Period 1: a pays 600 net. Its station restarts with the payment sent.
 	p.meter(1, 900_000, 300_000)
 	p.until("the net payment of period 1", wait, func() {}, func() bool { return p.view(0, 1).Txid != "" })
