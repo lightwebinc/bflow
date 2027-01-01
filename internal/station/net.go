@@ -3283,7 +3283,10 @@ func (s *Station) closeSettledLocked(notice uint64, heard time.Time) bool {
 // peer records the final period once this station's notice names it (or
 // two credit windows after it set it). Past the bound a peer that names
 // another period is answered, twice a credit window and maxCloseAnswers
-// times at most: it has to know where this station stands.
+// times at most: it has to know where this station stands. One that has
+// named no period yet is told again twice a credit window for as long as its
+// connection is up: the notices may have been lost on a connection that
+// never broke.
 func (sv Sovereign) noticeClose() {
 	var heard time.Time
 	var notice uint64
@@ -3304,11 +3307,18 @@ func (sv Sovereign) noticeClose() {
 	}
 	cw, now := enforce.TermsOf(s.c).CreditWindow(), s.now()
 	if bound, ok := s.netResendBoundLocked(); ok && now.After(bound) && s.attaches == s.noticed {
-		if notice == 0 || notice == cl.Period || s.closeAnswers >= maxCloseAnswers ||
-			!heard.After(s.noticedAt) || now.Before(s.noticedAt.Add(cw/2)) {
+		switch {
+		case notice == cl.Period || now.Before(s.noticedAt.Add(cw/2)):
 			return
+		case notice == 0:
+			if !s.connLiveLocked() {
+				return
+			}
+		case s.closeAnswers >= maxCloseAnswers || !heard.After(s.noticedAt):
+			return
+		default:
+			s.closeAnswers++
 		}
-		s.closeAnswers++
 	}
 	if s.durableLocked() != nil {
 		return // a restart would not know of the close the peer acts on

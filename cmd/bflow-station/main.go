@@ -462,7 +462,7 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 		// Looked at before each pass: the select below may take a tick
 		// although the context has ended too.
 		if ctx.Err() != nil {
-			h.CollectWallets(stopWait)
+			h.CollectWallets(station.StopWait)
 			say("stopped")
 			return 0
 		}
@@ -489,11 +489,6 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 		}
 	}
 }
-
-// stopWait is how long a stopping daemon waits for what its wallets answer
-// to a payment they were asked for. The calls end with the daemon, so a
-// payment that was not answered is on file as held.
-const stopWait = 2 * time.Second
 
 // maxStep is the longest step interval on a real chain. A service that is
 // slow is read by the step after the one that asked it, and the gate, the
@@ -623,13 +618,13 @@ func load(path string) (*Config, error) {
 type meters struct {
 	spec  map[string]string // neighbor key: meter spec
 	name  map[string]string // neighbor key: name
-	by    map[string]meter.Adapter
+	by    map[string]*station.Poller
 	tried map[string]bool
 	say   func(string, ...any)
 }
 
 func newMeters(ns []Neighbor, say func(string, ...any)) *meters {
-	m := &meters{spec: map[string]string{}, name: map[string]string{}, by: map[string]meter.Adapter{}, tried: map[string]bool{}, say: say}
+	m := &meters{spec: map[string]string{}, name: map[string]string{}, by: map[string]*station.Poller{}, tried: map[string]bool{}, say: say}
 	for _, n := range ns {
 		k, err := keys.ParsePubKeyHex(n.Key)
 		if err != nil || n.Meter == "" {
@@ -641,7 +636,8 @@ func newMeters(ns []Neighbor, say func(string, ...any)) *meters {
 }
 
 // feed polls the meter of every channel a neighbor pays this station on
-// (keyed by its payer) and of every payer half (keyed by its payee).
+// (keyed by its payer) and of every payer half (keyed by its payee). A meter
+// that does not answer holds up nothing (station.Poller).
 func (m *meters) feed(ctx context.Context, paid []*station.Station, halves []*half) {
 	if len(m.spec) == 0 {
 		return
@@ -666,9 +662,9 @@ func (m *meters) one(ctx context.Context, st *station.Station, neighbor string) 
 		if err != nil {
 			m.say("neighbor %s: meter for %.8s: %v", m.name[neighbor], id, err)
 		}
-		m.by[id] = a
+		m.by[id] = station.NewPoller(a)
 	}
-	if _, err := station.Feed(ctx, m.by[id], func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
+	if _, err := m.by[id].Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
 		m.say("neighbor %s: meter %.8s: %v", m.name[neighbor], id, err)
 	}
 }

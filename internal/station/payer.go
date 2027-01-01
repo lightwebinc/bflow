@@ -671,7 +671,9 @@ func (s *Station) fundLocked(ctx context.Context, leg uint32) {
 		}
 		// An attempt that failed, or got no verdict, is made again at each
 		// step: the chain is asked first what became of the transaction.
-		if err := s.broadcastLocked(ctx, ftx); err != nil {
+		if err := s.broadcastLocked(ctx, ftx); errors.Is(err, ErrNotAnswered) {
+			return // no verdict: asked again at the next step
+		} else if err != nil {
 			s.logOnceLocked(fmt.Sprintf("fund %d", leg), "error", "broadcast funding leg %d (tried again at each step; it may be on chain): %v", leg, err)
 			return
 		}
@@ -1426,14 +1428,16 @@ func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {
 			continue
 		}
 		if nothing {
-			if _, err := s.refundLocked(ctx, l.Index); err != nil {
+			if _, err := s.refundLocked(ctx, l.Index); err != nil && !errors.Is(err, ErrNotAnswered) {
 				s.logOnceLocked(fmt.Sprintf("refund %d", l.Index), "refund_refused", "leg %d (settled with nothing on it): %v", l.Index, err)
 			}
 			l.State = "settled"
 			continue
 		}
 		was := l.State
-		if _, err := s.refundLocked(ctx, l.Index); err != nil {
+		if _, err := s.refundLocked(ctx, l.Index); errors.Is(err, ErrNotAnswered) || (err != nil && ctx.Err() != nil) {
+			continue // no verdict: asked again at the next step
+		} else if err != nil {
 			s.logOnceLocked(fmt.Sprintf("refund %d", l.Index), "refund_refused", "leg %d: %v", l.Index, err)
 			if was == "funded" {
 				l.State = "refund_failed"
