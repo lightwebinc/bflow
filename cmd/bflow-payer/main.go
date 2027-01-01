@@ -42,6 +42,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lightwebinc/bcommon/sigbackend"
@@ -128,10 +129,11 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
 		return 2
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var chain station.Chain
 	var wallet station.Wallet
+	pass := func() {} // a step begins
 	if real.Real() {
 		real.Note = func(format string, a ...any) { fmt.Fprintf(os.Stderr, "bflow-payer: "+format+"\n", a...) }
 		rc, err := realchain.Open(ctx, real.Config)
@@ -147,7 +149,10 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "bflow-payer:", err)
 			return 2
 		}
-		chain, wallet, *mine = rc, rw, false
+		// Neither makes a step wait: their calls are the daemon's own.
+		rw.Life = ctx
+		paced := realchain.Pace(ctx, rc)
+		chain, wallet, pass, *mine = paced, rw, paced.Pass, false
 	} else {
 		client, err := labchain.NewClient(*chainAddr)
 		if err != nil {
@@ -242,6 +247,7 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payer: meter: usage-tee over https is the operator's seam; a payer meters what it received, on loopback")
 		return 2
 	}
+	defer st.CollectWallet(station.StopWait)
 	am, err := station.MeterSpec(*meterSpec, st.Contract(), time.Now)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)
@@ -254,7 +260,7 @@ func run(args []string) int {
 			link.Close()
 		}
 	}()
-	started := time.Now()
+	started, poller := time.Now(), station.NewPoller(am)
 	closing, creditSaid := closer{}, false
 	// The meter is checked before the payee is reached, so before any
 	// commitment: a receive counter that does not count what the contract
@@ -265,8 +271,10 @@ func run(args []string) int {
 	for {
 		select {
 		case <-ctx.Done():
-			return 0
 		case <-t.C:
+		}
+		if ctx.Err() != nil { // the select may take a tick after the end
+			return 0
 		}
 		if !gated && !st.Info().Closed {
 			err := st.GateMeter(ctx, am)
@@ -294,10 +302,11 @@ func run(args []string) int {
 			}
 		}
 		if !st.Info().Closed {
-			if _, err := station.Feed(ctx, am, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
+			if _, err := poller.Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
 				fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)
 			}
 		}
+		pass()
 		st.Step(ctx)
 		if *closeAfter > 0 && time.Since(started) > *closeAfter {
 			closing.ask(ctx, st)

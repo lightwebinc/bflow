@@ -1,0 +1,72 @@
+package station
+
+import (
+	"context"
+	"time"
+
+	"github.com/lightwebinc/bflow/internal/meter"
+)
+
+// meterWait is how long a Poller's caller waits for a meter that answers.
+const meterWait = 250 * time.Millisecond
+
+// Poller reads a meter without making a daemon's loop wait for it: one poll
+// at most is out, on its own, and a meter that takes longer than meterWait
+// has its answer taken by a later Feed. Once one did, nobody waits for it
+// until it has answered in time again. Nothing read is lost: the next poll
+// starts only once the answer of the one before was taken.
+type Poller struct {
+	a    meter.Adapter
+	out  chan polled // the poll out; nil for none
+	slow bool
+}
+
+type polled struct {
+	rs   []meter.Reading
+	err  error
+	took time.Duration
+}
+
+// NewPoller is a Poller over a (nil for no meter). One goroutine uses it,
+// and nothing else polls a.
+func NewPoller(a meter.Adapter) *Poller { return &Poller{a: a} }
+
+// Feed is the function Feed over the meter's answer, if it is there; no
+// answer yet is no error. ctx is the daemon's: it ends the poll.
+func (p *Poller) Feed(ctx context.Context, ingest func(meter.Reading) error) (int, error) {
+	if p == nil || p.a == nil || ctx.Err() != nil {
+		return 0, nil
+	}
+	if p.out == nil {
+		p.out = make(chan polled, 1)
+		go func(a meter.Adapter, out chan<- polled) {
+			from := time.Now()
+			rs, err := a.Poll(ctx)
+			out <- polled{rs, err, time.Since(from)}
+		}(p.a, p.out)
+	}
+	var r polled
+	if p.slow {
+		select {
+		case r = <-p.out:
+		default:
+			return 0, nil
+		}
+	} else {
+		t := time.NewTimer(meterWait)
+		defer t.Stop()
+		select {
+		case r = <-p.out:
+		case <-t.C:
+			p.slow = true
+			return 0, nil
+		}
+	}
+	p.out, p.slow = nil, r.took > meterWait
+	return Feed(ctx, answered(r), ingest)
+}
+
+// answered is an adapter that has been polled.
+type answered polled
+
+func (r answered) Poll(context.Context) ([]meter.Reading, error) { return r.rs, r.err }

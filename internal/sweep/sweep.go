@@ -179,7 +179,12 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 			skip(t, "bad payer key")
 			continue
 		}
-		if st, err := ch.TxStatus(ctx, *id); err != nil || !st.Known || st.Confirmations < minConf {
+		st, err := ch.TxStatus(ctx, *id)
+		if err != nil {
+			skip(t, fmt.Sprintf("fewer than %d confirmations known: %v", minConf, err))
+			continue
+		}
+		if !st.Known || st.Confirmations < minConf {
 			skip(t, fmt.Sprintf("fewer than %d confirmations", minConf))
 			continue
 		}

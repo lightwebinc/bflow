@@ -2624,6 +2624,11 @@ func (s *Station) recordWalletLocked() {
 	if !ok {
 		return
 	}
+	if aw, ok := rw.(AnsweringWallet); ok {
+		// Not at the next step: a crash before it would leave the hold of a
+		// payment that was answered.
+		aw.OnAnswer(func() { s.CollectWallet(0) })
+	}
 	rw.Record(s.snap.Wallet, func(rec WalletRecord, durable bool) error {
 		// Called from inside Wallet.Inputs and Collect, which run under
 		// the station's lock.

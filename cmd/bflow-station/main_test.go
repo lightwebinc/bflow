@@ -895,3 +895,48 @@ func TestStationRealChainRefusals(t *testing.T) {
 		}
 	}
 }
+
+// TestHungMeterDoesNotHoldTheLoop: a neighbor's meter tap that takes calls
+// and never answers costs the daemon's loop one short wait, not the tap's
+// timeout at every pass.
+func TestHungMeterDoesNotHoldTheLoop(t *testing.T) {
+	r := newRig(t)
+	stop := make(chan struct{})
+	tap := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, q *http.Request) {
+		select {
+		case <-stop:
+		case <-q.Context().Done():
+		}
+	}))
+	defer tap.Close()
+	defer close(stop)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, err := station.LoadContract(r.cpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := labchain.NewClient(r.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	st, err := station.NewPayer(station.Config{Role: contract.RolePayer, NetSettle: true, Deriver: keys.LabDeriver("bflow-station x"), Chain: chain,
+		Contract: c, Schedules: map[string]*summary.Schedule{ref: ex}, Wallet: &station.LabWallet{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newMeters([]Neighbor{{Name: "p", Key: c.Parties.Payee.IdentityKey, Meter: "flow5-tap:" + tap.URL}},
+		func(format string, a ...any) { t.Logf(format, a...) })
+	from := time.Now()
+	for i := 0; i < 5; i++ {
+		m.feed(ctx, nil, []*half{{name: "p", st: st}})
+	}
+	if took := time.Since(from); took > 3*time.Second {
+		t.Fatalf("5 passes took %s", took)
+	}
+	if m.by[st.Channel().String()] == nil {
+		t.Fatal("no meter: the test proves nothing")
+	}
+}

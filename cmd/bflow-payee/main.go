@@ -125,7 +125,7 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 		return 2
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var owners *station.Owners
 	if *ownersSrc != "" {
@@ -148,6 +148,7 @@ func run(args []string) int {
 	var chain station.Chain
 	var labWallet station.Wallet
 	var newWallet func() station.Wallet
+	pass := func() {} // a step begins
 	if real.Real() {
 		real.Note = func(format string, a ...any) { fmt.Fprintf(os.Stderr, "bflow-payee: "+format+"\n", a...) }
 		rc, err := realchain.Open(ctx, real.Config)
@@ -155,7 +156,10 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 			return 2
 		}
-		chain, *mine = rc, false
+		// Neither the chain nor a wallet makes a step wait: their calls are
+		// the daemon's own.
+		paced := realchain.Pace(ctx, rc)
+		chain, pass, *mine = paced, paced.Pass, false
 		if real.WalletURL != "" {
 			rw, err := realchain.OpenWallet(real.WalletURL, real.Regtest, d, real.WalletBudget, rc, real.Note)
 			if err == nil {
@@ -165,6 +169,7 @@ func run(args []string) int {
 				fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 				return 2
 			}
+			rw.Life = ctx
 			newWallet = func() station.Wallet { return rw.ForChannel() }
 		}
 	} else {
@@ -248,26 +253,32 @@ func run(args []string) int {
 		go func() { _ = srv.Serve(ln) }()
 	}
 	fmt.Fprintf(os.Stderr, "bflow-payee: lane %s, identity %x, signature backend %s\n", sv.Addr(), d.IdentityKey().Compressed(), sigbackend.Name())
-	meters := map[string]meter.Adapter{}
+	meters := map[string]*station.Poller{}
 	t := time.NewTicker(*tick)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return 0
 		case <-t.C:
 		}
+		if ctx.Err() != nil { // the select may take a tick after the end
+			sv.CollectWallets(station.StopWait)
+			return 0
+		}
+		pass()
 		sv.Sweep(ctx)
 		for _, st := range sv.Stations() {
 			id := st.Channel().String()
 			a, ok := meters[id]
 			if !ok {
-				if a, err = station.MeterSpec(*meterSpec, st.Contract(), time.Now); err != nil {
+				am, err := station.MeterSpec(*meterSpec, st.Contract(), time.Now)
+				if err != nil {
 					fmt.Fprintf(os.Stderr, "bflow-payee: meter for %.8s: %v\n", id, err)
 				}
+				a = station.NewPoller(am)
 				meters[id] = a
 			}
-			if _, err := station.Feed(ctx, a, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
+			if _, err := a.Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
 				fmt.Fprintf(os.Stderr, "bflow-payee: meter %.8s: %v\n", id, err)
 			}
 			st.Step(ctx)

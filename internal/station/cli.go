@@ -139,6 +139,11 @@ func LoadContract(path string) (*contract.Contract, error) {
 	return c, c.Validate()
 }
 
+// StopWait is how long a stopping daemon waits for what its wallets answer
+// to a payment they were asked for. The calls end with the daemon, so a
+// payment that was not answered is on file as held.
+const StopWait = 2 * time.Second
+
 // Strings is a repeatable flag.
 type Strings []string
 

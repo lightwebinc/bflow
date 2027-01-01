@@ -428,8 +428,16 @@ func (h *Host) payerHalves() []*Station {
 // CollectWallets is Station.CollectWallet for every channel, all within
 // wait: the last thing a stopping daemon asks of its host.
 func (h *Host) CollectWallets(wait time.Duration) {
+	collectWallets(append(h.payerHalves(), h.sv.Stations()...), wait)
+}
+
+// CollectWallets is Station.CollectWallet for every channel of the server,
+// all within wait.
+func (sv *Server) CollectWallets(wait time.Duration) { collectWallets(sv.Stations(), wait) }
+
+func collectWallets(sts []*Station, wait time.Duration) {
 	end := time.Now().Add(wait)
-	for _, st := range append(h.payerHalves(), h.sv.Stations()...) {
+	for _, st := range sts {
 		st.CollectWallet(time.Until(end))
 	}
 }

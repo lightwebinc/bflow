@@ -128,11 +128,20 @@ type Wallet struct {
 	ask     *walletAsk // the payment out, or answered and not taken yet
 	rec     station.WalletRecord
 	keep    func(rec station.WalletRecord, durable bool) error
+	told    func() // OnAnswer
 	failed  time.Time
 	denials int // in a row
 }
 
-var _ station.RecordedWallet = (*Wallet)(nil)
+var _ station.AnsweringWallet = (*Wallet)(nil)
+
+// OnAnswer implements station.AnsweringWallet. It is not called once Life has
+// ended: a daemon that stops collects its wallets itself.
+func (w *Wallet) OnAnswer(answered func()) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.told = answered
+}
 
 // Record implements station.RecordedWallet: rec is what the state file
 // holds, keep puts a new record there.
@@ -455,7 +464,12 @@ func (w *Wallet) Inputs(ctx context.Context, sats uint64) ([]settle.WalletInput,
 	if w.Life != nil {
 		// Not the caller's context: a step or a request that ends does not
 		// end the time the wallet's user has.
-		go w.pay(w.Life, a)
+		go func(life context.Context, told func()) {
+			w.pay(life, a)
+			if told != nil && life.Err() == nil {
+				told()
+			}
+		}(w.Life, w.told)
 		if !a.answered(callWait) {
 			return nil, nil, fmt.Errorf("%w (%d sat to key id %q)", ErrWalletAsked, sats, a.id)
 		}
