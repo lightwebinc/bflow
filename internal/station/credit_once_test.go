@@ -327,8 +327,8 @@ func TestOwedMinedNotLapsed(t *testing.T) {
 }
 
 // TestCloseOfALegSettledAlready: the payer, cut off, signs a close on a leg
-// the payee settled by itself. The close can never be taken; the channel
-// closes with no leg funded once the payer learns of the settlement.
+// the payee settled by itself. That close can never be taken. Asked again, the
+// channel closes: with no leg funded, or on the next leg if it opened first.
 func TestCloseOfALegSettledAlready(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
@@ -346,6 +346,10 @@ func TestCloseOfALegSettledAlready(t *testing.T) {
 	r.restart()
 	for i := 0; i < 10; i++ {
 		r.step()
+		if !r.payer.Info().Closed {
+			// asked again as bflow-payer does: leg 3 may have opened first
+			_ = r.payer.Close(r.ctx, "test")
+		}
 		r.mine()
 	}
 	if pi, qi := r.payer.Info(), r.payee().Info(); !pi.Closed || !qi.Closed {
@@ -547,6 +551,9 @@ func TestDroppedSettlementSentAgain(t *testing.T) {
 					if err := r.payer.Close(r.ctx, "test"); err != nil {
 						t.Fatal(err)
 					}
+					// before another period asks for leg 2, whose wallet coin
+					// mines a block on the lab chain
+					r.step()
 				}
 			}
 			st := last()
