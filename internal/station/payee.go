@@ -1217,8 +1217,9 @@ func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 	}
 	// What funds service is what the payee can take on chain: credit a
 	// settlement returned, or a re-anchor did not take, no longer counts.
-	// Late owed returns are owed on top: the payer has them back.
-	in := enforce.Inputs{OwedSat: satAdd(owed, s.snap.LateSat), LookaheadSat: enforce.TermsOf(s.c).Lookahead(s.snap.Spend.Expected()), BestSat: s.payee.Enforceable()}
+	// Late owed returns are owed on top: the payer has them back. Metering
+	// differences within the contract's tolerance are not held against it.
+	in := enforce.Inputs{OwedSat: satAdd(owed-min(s.snap.Forgiven.Sat, owed), s.snap.LateSat), LookaheadSat: enforce.TermsOf(s.c).Lookahead(s.snap.Spend.Expected()), BestSat: s.payee.Enforceable()}
 	in.BestSat -= min(in.BestSat, s.creditOutSatLocked())
 	s.settledFloorLocked()
 	for n := s.rec.Last(); n > 0 && n+2 > s.rec.Last(); n-- {
