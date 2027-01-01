@@ -16,6 +16,7 @@ import (
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/station"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -105,7 +106,7 @@ func TestMeterCannotServeAChannel(t *testing.T) {
 		t.Helper()
 		w := httptest.NewRecorder()
 		metrics(sv).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-		if got := w.Body.String(); strings.Count(got, "bflow_payee_meter_silent{channel=") != 2 || strings.Count(got, "} 1\n") != n {
+		if got := w.Body.String(); strings.Count(got, "bflow_payee_meter_silent{channel=") != 4 || strings.Count(got, "} 1\n") != n {
 			t.Fatalf("want %d silent meters: %s", n, got)
 		}
 	}
@@ -115,6 +116,11 @@ func TestMeterCannotServeAChannel(t *testing.T) {
 	skew.Store(int64(24 * time.Hour))
 	st.MeterAnswered(errors.New("refused"))
 	silent(1)
+	st.MeterAnswered(meter.ErrTeePeriod)
+	silent(1)
+	if in := st.Info(); in.MeterSilentCause != station.SilentRefused {
+		t.Fatalf("cause %q", in.MeterSilentCause)
+	}
 	st.MeterAnswered(nil)
 	silent(0)
 	sv.Close()

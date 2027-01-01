@@ -2,12 +2,18 @@ package station
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/summary"
 )
 
 // gauge is a meter that answers with nothing new, or with err.
@@ -130,5 +136,163 @@ func TestMeterNeverAnswers(t *testing.T) {
 	}
 	if a, why := r.feedAction(); a != enforce.ActionThrottled || why != enforce.ReasonMeterSilent {
 		t.Fatalf("gate %s (%s)", a, why)
+	}
+}
+
+// shapedTee is a usage tee that answers every read: with the records of a
+// contract's channel in next, once, or none.
+type shapedTee struct{ next []map[string]any }
+
+func (f *shapedTee) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	recs := f.next
+	if f.next = nil; recs == nil {
+		recs = []map[string]any{}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"cursor": 0, "generation": 1, "usage": recs})
+}
+
+// shaped is a record of c's channel for period n, sec seconds late, with or
+// without the channel's own totals, or stamped for another channel.
+func shaped(c *contract.Contract, n, bytes, total uint64, sec int, totals bool, channel string) map[string]any {
+	start, end, _ := summary.PeriodBounds(c, n)
+	late := time.Duration(sec) * time.Second
+	m := map[string]any{"consumer_id": subject, "edge_id": "lab-edge-1", "epoch": 1, "bytes": bytes, "bytes_total": total,
+		"record_id": fmt.Sprintf("r-%d-%d-%v", n, sec, totals), "channel_id": channel,
+		"period_start": start.Add(late).Format(time.RFC3339), "period_end": end.Add(late).Format(time.RFC3339),
+		"classes": map[string]any{"tx": map[string]any{"bytes": bytes}}}
+	if totals {
+		m["channel_series"], m["channel_bytes_total"], m["channel_packets_total"], m["channel_txs_total"] = 1, total, 0, 0
+	}
+	return m
+}
+
+// TestMeterRefusedThrottles: a tee that answers every read, with records of
+// this channel the payee cannot use, is no meter: the gate is held, then
+// throttled, and says why. Records of another channel do not end it; the
+// first one that can be used does, and the idle time after it counts as
+// answered.
+func TestMeterRefusedThrottles(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		sec    int
+		totals bool
+		why    string
+	}{"period": {15, true, "not aligned"}, "channel totals": {0, false, "no channel-local totals"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, nil)
+			r.start()
+			r.period(1, 2_000_000, 10_000)
+			f := &shapedTee{}
+			srv := httptest.NewServer(f)
+			t.Cleanup(srv.Close)
+			q := r.payee()
+			tee, err := meter.NewUsageTee(meter.UsageTeeConfig{UsageRecordConfig: meter.UsageRecordConfig{Contract: q.Contract()}, URL: srv.URL + "/v1/usage/tee"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hold, period := enforce.TermsOf(r.c).StaleHold(), r.c.Period()
+			p := NewPoller(tee)
+			feed := func() { // until the answer of this read was taken
+				for p.read = false; !p.read; {
+					_ = p.FeedStation(r.ctx, q)
+				}
+			}
+			n := uint64(1)
+			// run passes d, with next sent at the end of each period.
+			run := func(d time.Duration, next func(n uint64) map[string]any) {
+				t.Helper()
+				for end := r.clock.Now().Add(d); r.clock.Now().Before(end); {
+					r.clock.Set(r.clock.Now().Add(period / 4))
+					if _, e, _ := summary.PeriodBounds(r.c, n+1); !r.clock.Now().Before(e) {
+						n++
+						if next != nil {
+							f.next = []map[string]any{next(n)}
+						}
+					}
+					feed()
+					r.step()
+				}
+			}
+			bad := func(n uint64) map[string]any {
+				return shaped(r.c, n, 2_000_000, n*2_000_000, tc.sec, tc.totals, r.c.ChannelID)
+			}
+			feed()
+			run(3*hold, nil) // idle
+			if a, why := r.feedAction(); a != enforce.ActionFunded {
+				t.Fatalf("idle: gate %s (%s)", a, why)
+			}
+			other := r.c.ChannelID[:len(r.c.ChannelID)-4] + "0000"
+			turn := false
+			run(4*hold+2*period, func(n uint64) map[string]any {
+				if turn = !turn; turn {
+					return bad(n)
+				}
+				return shaped(r.c, n, 1, n, 0, true, other)
+			})
+			in := q.Info()
+			if a, why := r.feedAction(); a != enforce.ActionThrottled || why != enforce.ReasonMeterSilent {
+				t.Fatalf("refused: gate %s (%s); %+v", a, why, q.Events())
+			}
+			if in.MeterSilent == "" || in.MeterSilentCause != SilentRefused || countEvents(q, "meter_silent", tc.why) != 1 {
+				t.Fatalf("not said: %+v; %+v", in, q.Events())
+			}
+			run(period+period/4, func(n uint64) map[string]any {
+				return shaped(r.c, n, 1000, 1000, 0, true, r.c.ChannelID)
+			})
+			run(3*hold, nil)
+			if in := q.Info(); in.MeterSilent != "" || in.MeterSilentCause != "" || countEvents(q, "meter", "answers again") != 1 {
+				t.Fatalf("after a good record: %+v; %+v", in, q.Events())
+			}
+			if a, why := r.feedAction(); why == enforce.ReasonMeterSilent {
+				t.Fatalf("after a good record: gate %s (%s)", a, why)
+			}
+		})
+	}
+}
+
+// heldGauge answers every poll with nothing new and no error, and holds an
+// alarm.
+type heldGauge struct{ held error }
+
+func (g *heldGauge) Poll(context.Context) ([]meter.Reading, error) { return nil, nil }
+func (g *heldGauge) Held() error                                   { return g.held }
+
+// TestMeterRefusedNet: the same on both halves of a net-settle link.
+func TestMeterRefusedNet(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	l.next(900_000, 300_000)
+	g := &heldGauge{}
+	paid, pays := NewPoller(g), NewPoller(g)
+	hold := enforce.TermsOf(l.ab.c).StaleHold()
+	run := func(d time.Duration) enforce.Action {
+		t.Helper()
+		for end := l.clock.Now().Add(d); l.clock.Now().Before(end); {
+			l.clock.Set(l.clock.Now().Add(hold / 10))
+			_ = paid.FeedStation(l.ctx, l.stB.Paid)
+			_ = pays.FeedStation(l.ctx, l.stB.Pays)
+			l.step()
+		}
+		return l.stB.Paid.Info().Gate.Action
+	}
+	if a := run(2 * hold); a != enforce.ActionFunded {
+		t.Fatalf("idle: gate %s", a)
+	}
+	g.held = meter.ErrTeePeriod
+	if a := run(hold); a != enforce.ActionFunded {
+		t.Fatalf("within the hold: gate %s", a)
+	}
+	if a := run(hold); a != enforce.ActionThrottled {
+		t.Fatalf("past the hold: gate %s", a)
+	}
+	for _, st := range []*Station{l.stB.Paid, l.stB.Pays} {
+		if in := st.Info(); in.MeterSilentCause != SilentRefused || countEvents(st, "meter_silent", SilentRefused) != 1 {
+			t.Fatalf("not said: %+v", in)
+		}
+	}
+	g.held = nil
+	if a := run(hold); a != enforce.ActionFunded {
+		t.Fatalf("with good records: gate %s", a)
 	}
 }

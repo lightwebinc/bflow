@@ -26,12 +26,14 @@ func metrics(h *station.Host) http.Handler {
 				}
 				_, _ = fmt.Fprintf(&meter, "bflow_station_no_meter{neighbor=\"%s\",channel=\"%.8s\"} %d\n", name, ch, n)
 			}
-			for ch, since := range v.MeterSilent {
-				n := 0
-				if since != "" {
-					n = 1
+			for ch, why := range v.MeterSilent {
+				for _, cause := range station.SilentCauses {
+					n := 0
+					if why == cause {
+						n = 1
+					}
+					_, _ = fmt.Fprintf(&silent, "bflow_station_meter_silent{neighbor=\"%s\",channel=\"%.8s\",cause=\"%s\"} %d\n", name, ch, cause, n)
 				}
-				_, _ = fmt.Fprintf(&silent, "bflow_station_meter_silent{neighbor=\"%s\",channel=\"%.8s\"} %d\n", name, ch, n)
 			}
 			if !v.Closed {
 				continue
@@ -50,6 +52,6 @@ func metrics(h *station.Host) http.Handler {
 		gauge("bflow_station_closed_unpaid_sat", "Satoshis of those periods.", sat.String())
 		gauge("bflow_station_closed_unrecorded_periods", "Periods of a closed link never recorded with the neighbor: their worth is not agreed.", open.String())
 		gauge("bflow_station_no_meter", "1 when the configured meter cannot serve an open channel with the neighbor.", meter.String())
-		gauge("bflow_station_meter_silent", "1 when the meter of an open channel has not answered for longer than the stale hold.", silent.String())
+		gauge("bflow_station_meter_silent", "1 when the meter of an open channel has given no usable answer for longer than the stale hold.", silent.String())
 	})
 }

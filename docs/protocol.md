@@ -1659,8 +1659,9 @@ it escalated. The gate never turns a throttle into a drop by itself: the
 (`notify` keeps the lapse action; `suspend` and `close` drop).
 
 **Stale control.** An outage alone never drops or escalates. A silent meter
-freezes the owed amount. So once a payee's own meter has not answered for
-`stale_windows` credit windows, prepaid or net-settle, its gate throttles
+freezes the owed amount. So once a payee's own meter has given no usable
+answer for `stale_windows` credit windows (none at all, or only records of the
+channel it must refuse), prepaid or net-settle, its gate throttles
 (`meter_silent`) until the meter answers, with new records or none. A
 restart does not start that time again once it has run out. A stale control
 input (for the agent, the tee) holds the last state for `stale_windows`

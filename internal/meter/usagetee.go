@@ -297,7 +297,7 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 	channel := t.cfg.Contract.ChannelID
 	var out []Reading
 	var bad string
-	var lacking, read int
+	var lacking, read, aligned int
 	for i := range pr.Usage {
 		t.stats.Records++
 		w := &pr.Usage[i]
@@ -348,9 +348,11 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 				continue
 			}
 			t.stats.Split++
+			aligned++
 			out = append(out, parts...)
 			continue
 		}
+		aligned++
 		out = append(out, r)
 	}
 	var errs []error
@@ -367,8 +369,10 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 		t.alarmed = bad
 		errs = append(errs, fmt.Errorf("%w: %s, contract interval_sec %d (%s); records refused (set the listener -meter-period to the contract interval)",
 			ErrTeePeriod, bad, uint64(want/time.Second), want))
-	case bad == "" && len(out) > 0:
-		t.alarmed = "" // aligned again: a later misalignment alarms anew
+	case bad == "" && aligned > 0:
+		// Aligned again on this channel (a record of another says nothing):
+		// a later misalignment alarms anew.
+		t.alarmed = ""
 	}
 	return out, errors.Join(errs...)
 }

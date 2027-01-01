@@ -423,7 +423,7 @@ spend is the largest owed delta over the last 3 periods.
 **Fail functional.**
 
 - A silent meter freezes owed, so a payee treats one that is built and does
-  not answer as a stale control input: the gate serves on for `stale_windows`
+  not answer, or whose records for the channel are refused, as a stale control input: the gate serves on for `stale_windows`
   credit windows since the last answer, then throttles (`meter_silent`),
   until the meter answers. An answer with no new record counts, so an idle
   payer is not throttled. The predicate goes on underneath, and may still

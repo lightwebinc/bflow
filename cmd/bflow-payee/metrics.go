@@ -25,12 +25,14 @@ func metrics(sv *station.Server) http.Handler {
 				n = 1
 			}
 			_, _ = fmt.Fprintf(w, "bflow_payee_no_meter{channel=\"%.8s\"} %d\n", in.Channel, n)
-			n = 0
-			if in.MeterSilent != "" {
-				n = 1
+			for _, cause := range station.SilentCauses {
+				n = 0
+				if in.MeterSilentCause == cause {
+					n = 1
+				}
+				silent += fmt.Sprintf("bflow_payee_meter_silent{channel=\"%.8s\",cause=\"%s\"} %d\n", in.Channel, cause, n)
 			}
-			silent += fmt.Sprintf("bflow_payee_meter_silent{channel=\"%.8s\"} %d\n", in.Channel, n)
 		}
-		_, _ = fmt.Fprint(w, "# HELP bflow_payee_meter_silent 1 when the meter of an open channel has not answered for longer than the stale hold; its gate is throttled.\n# TYPE bflow_payee_meter_silent gauge\n"+silent)
+		_, _ = fmt.Fprint(w, "# HELP bflow_payee_meter_silent 1 when the meter of an open channel has given no usable answer for longer than the stale hold; its gate is throttled.\n# TYPE bflow_payee_meter_silent gauge\n"+silent)
 	})
 }

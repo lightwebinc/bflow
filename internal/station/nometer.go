@@ -55,6 +55,15 @@ func (s *Station) unmeteredLocked(n uint64) bool {
 	return s.noMeter != "" && n >= s.snap.NoMeterFrom
 }
 
+// Why a meter is silent (Info.MeterSilentCause).
+const (
+	SilentNoAnswer = "no_answer"       // it cannot be read
+	SilentRefused  = "records_refused" // it is read, and this channel's records cannot be used
+)
+
+// SilentCauses lists them.
+var SilentCauses = []string{SilentNoAnswer, SilentRefused}
+
 // errNoAnswer: a poll of the meter is out and not answered.
 var errNoAnswer = errors.New("no answer yet")
 
@@ -64,22 +73,27 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 	if p == nil || p.a == nil || ctx.Err() != nil {
 		return nil
 	}
-	p.read = false
+	p.read, p.held = false, nil
 	_, err := p.Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err })
 	if ctx.Err() != nil {
 		return err // stopping: it says nothing about the meter
 	}
 	said := err
-	if err == nil && !p.read {
+	switch {
+	case err != nil:
+	case !p.read:
 		said = errNoAnswer
+	default:
+		said = p.held // it answers, and this channel's records are refused
 	}
 	st.MeterAnswered(said)
 	return err
 }
 
 // MeterAnswered tells the station how the poll of its meter before this step
-// went: nil for an answer, with new readings or none, else why there is
-// none. A meter that is built and does not answer is a stale control input:
+// went: nil for a usable answer, with new readings or none, else why there is
+// none: no answer, or records of this channel that the adapter refuses, which
+// it says until it reads good ones. Such a meter is a stale control input:
 // what is owed stands still meanwhile, so use goes on that nobody counts. It
 // is held for stale_windows credit windows since the last answer
 // (Terms.StaleHold), then a payee's gate shows no better than throttled,
@@ -96,7 +110,7 @@ func (s *Station) MeterAnswered(err error) {
 			return
 		}
 		s.logLocked("meter", "the configured meter answers again (last at %s)", s.snap.MeterSilent)
-		s.snap.MeterSilent = ""
+		s.snap.MeterSilent, s.snap.MeterSilentCause = "", ""
 		if s.gate != nil {
 			s.gate.SetHold(now, "") // the next evaluation decides
 		}
@@ -106,16 +120,24 @@ func (s *Station) MeterAnswered(err error) {
 	if s.meterSeen.IsZero() {
 		s.meterSeen = now
 	}
-	if s.snap.MeterSilent != "" || s.snap.Closed || now.Sub(s.meterSeen) <= enforce.TermsOf(s.c).StaleHold() {
+	cause := SilentNoAnswer
+	if errors.Is(err, meter.ErrTeePeriod) || errors.Is(err, meter.ErrTeeChannelTotals) {
+		cause = SilentRefused
+	}
+	if s.snap.Closed || s.snap.MeterSilentCause == cause ||
+		(s.snap.MeterSilent == "" && now.Sub(s.meterSeen) <= enforce.TermsOf(s.c).StaleHold()) {
 		return
 	}
-	s.snap.MeterSilent = fmtTime(s.meterSeen)
-	s.holdSilentLocked()
-	if s.gate == nil {
-		s.logLocked("meter_silent", "the configured meter has not answered since %s: %v. Nothing used since then is counted here", s.snap.MeterSilent, err)
-	} else {
-		s.logLocked("meter_silent", "the configured meter has not answered since %s: %v. The gate is throttled until it does", s.snap.MeterSilent, err)
+	if s.snap.MeterSilent == "" {
+		s.snap.MeterSilent = fmtTime(s.meterSeen)
 	}
+	s.snap.MeterSilentCause = cause
+	s.holdSilentLocked()
+	then := "The gate is throttled until it does"
+	if s.gate == nil {
+		then = "Nothing used since then is counted here"
+	}
+	s.logLocked("meter_silent", "the configured meter has given no usable answer since %s (%s): %v. %s", s.snap.MeterSilent, cause, err, then)
 	s.finishLocked()
 }
 

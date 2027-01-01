@@ -2975,10 +2975,12 @@ type Info struct {
 	// NoMeter is why the channel's configured meter cannot serve it (""
 	// when it can, or none is configured).
 	NoMeter string `json:"no_meter,omitempty"`
-	// MeterSilent is when the configured meter last answered, set once it
-	// has not for longer than a stale control input is held, until it does
-	// (MeterAnswered). A payee's gate is no better than throttled meanwhile.
-	MeterSilent string `json:"meter_silent,omitempty"`
+	// MeterSilent is when the configured meter last gave a usable answer,
+	// set once it has not for longer than a stale control input is held,
+	// until it does (MeterAnswered), and MeterSilentCause why it does not
+	// (SilentCauses). A payee's gate is no better than throttled meanwhile.
+	MeterSilent      string `json:"meter_silent,omitempty"`
+	MeterSilentCause string `json:"meter_silent_cause,omitempty"`
 	// Net-settle, this station's paying half: NetOwed is what the peer owes
 	// it in periods with no proof of payment here, NetOwing what this
 	// station owes in periods whose payment is not mined. A link may close
@@ -3052,7 +3054,7 @@ func (s *Station) infoLocked() Info {
 	in.SaveFailing = s.saveErr != nil
 	in.NoMeter = s.noMeter
 	if !s.snap.Closed {
-		in.MeterSilent = s.snap.MeterSilent
+		in.MeterSilent, in.MeterSilentCause = s.snap.MeterSilent, s.snap.MeterSilentCause
 	}
 	in.NetOwed, in.NetOwing = s.netUnpaidLocked()
 	in.NetOpen = s.netOpenLocked()

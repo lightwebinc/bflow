@@ -278,13 +278,16 @@ nothing until it can. The same holds on a `bflow-station` neighbor with a
 this. A meter that was made and whose source does not answer is not this case:
 
 - Its errors are logged, and it is asked again every step.
-- After `stale_windows` credit windows with no answer the log says
-  `meter_silent` and the feed lists the channel `throttled`, reason
+- After `stale_windows` credit windows with no usable answer the log says
+  `meter_silent` with the cause and the feed lists the channel `throttled`, reason
   `meter_silent`. It is never dropped for this alone.
+- Cause `no_answer`: the meter cannot be read. Cause `records_refused`: the
+  tee answers, but this channel's records have the wrong period length or no
+  channel totals, so nothing is counted. That lasts until it reads good ones.
 - An answer with no new record counts, so an idle customer is not throttled.
   A `usagerecord` pipe answers only when a record comes: use a tee for live
   traffic.
-- The gate recovers at the first answer (`meter` in the log).
+- The gate recovers at the first usable answer (`meter` in the log).
 - On a paying half, and in `bflow-payer`, which have no gate, it is only
   said.
 
@@ -1669,8 +1672,8 @@ are gauges.
 | `bflow_station_closed_unrecorded_periods{neighbor}` | `bflow-station` | periods of a closed link not recorded with the neighbor. What they are worth is not agreed, so they are in neither metric above |
 | `bflow_station_no_meter{neighbor,channel}` | `bflow-station` | 1 when the configured meter cannot serve an open channel ([Admission](#admission)), 0 when it can or there is none |
 | `bflow_payee_no_meter{channel}` | `bflow-payee` | the same for each of its open channels |
-| `bflow_station_meter_silent{neighbor,channel}` | `bflow-station` | 1 when the meter of an open channel has not answered for longer than the stale hold, until it does |
-| `bflow_payee_meter_silent{channel}` | `bflow-payee` | the same for each of its open channels |
+| `bflow_station_meter_silent{neighbor,channel,cause}` | `bflow-station` | 1 when the meter of an open channel has given no usable answer for longer than the stale hold, until it does. `cause` is `no_answer` or `records_refused` |
+| `bflow_payee_meter_silent{channel,cause}` | `bflow-payee` | the same for each of its open channels |
 
 Alert on `payer="neighbor"` above 0 for longer than the contract's
 `settle_blocks`, on `closed_unrecorded_periods` above 0 for as long, and on
