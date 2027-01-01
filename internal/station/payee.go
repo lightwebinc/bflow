@@ -1473,7 +1473,9 @@ func (s *Station) publishLocked(ctx context.Context, p pendingTx) {
 	if err != nil {
 		return
 	}
-	if err := s.broadcastLocked(ctx, tx); err != nil && !strings.Contains(err.Error(), labchain.ErrKnown.Error()) {
+	// A refusal of a settlement the chain has to depth says nothing: an
+	// earlier try was taken.
+	if err := s.broadcastLocked(ctx, tx); err != nil && !strings.Contains(err.Error(), labchain.ErrKnown.Error()) && !s.atDepthLocked(ctx, tx.TxID().String()) {
 		held := false
 		for _, q := range s.snap.Unbroadcast {
 			held = held || q.same(p)
