@@ -1644,6 +1644,8 @@ payment on it would show as a gap between the chain and the cumulative.
 `best_commitment.cumulative_sat >= owed(own meter, the period in progress
 included) + lookahead_periods * expected_period_spend`, where expected
 spend is the largest delta of the own meter, rated, over the last 3 periods.
+Use counted in a later period than its own enters it as the average of the
+periods it is of.
 
 **What the gate forgives.** The lower meter settles, and the gate reads the
 payee's own. On a path with ordinary loss the two differ a little every
@@ -1677,6 +1679,10 @@ The first line is the exposure a prepay gate always had. The second is the
 tolerance of all the use on the channel, which the lower meter never bills
 (`TestMostFreeCarriage`). What flows before a lapsed gate is enforced comes
 on top, as before. Set the tolerance to the loss you accept giving away.
+After a stop of the payee, or an outage of its meter, the use of the periods it
+reported late comes on top too, until the payer signs over them or the wait of
+a silent meter is over (`stale_windows` credit windows, at least two periods
+and 15 seconds, from the close of the last of them).
 
 | Gate state | Meaning |
 | --- | --- |

@@ -153,6 +153,13 @@ periods, plus `-settle-delay`. With the record in, the period closes 2 s
 after its end. Without it, the period closes when the wait ends. Only the
 close and the summary wait. The feed follows the live meter.
 
+After a stop, or an outage of the meter, a period also waits until the meter
+has read its source past the period's end (`usage-tee`, `bgw-tap` and
+`flow5-tap`). If the meter gets no further for the wait of a silent meter, the
+log says `meter_behind` and the period closes with what was read. Use the
+payee reported late is not held against the payer for that same wait; then the
+log says `backlog` ([rules](architecture.md)).
+
 - The record is an accepted reading that covers the period's end. It starts
   before that end and ends at or after it. A reading wholly in the next
   period does not count.
@@ -284,7 +291,8 @@ this. A meter that was made and whose source does not answer is not this case:
   wait is at least two periods and at least 15 seconds.
 - Only time in which the meter was asked counts. A suspended host, or a clock
   set forward, does not throttle a channel: each failed poll adds at most a
-  quarter of the wait.
+  quarter of the wait. So it takes at least five failed polls in a row, also
+  when they are far apart.
 - Started with `-meter none`, or with no meter for the neighbor, a channel
   that was throttled for this is throttled no more.
 - Cause `no_answer`: the meter cannot be read. Cause `records_refused`: the
