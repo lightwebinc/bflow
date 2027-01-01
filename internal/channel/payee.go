@@ -536,13 +536,18 @@ func (p *Payee) Enforceable() uint64 {
 		}
 		return l.SettledBase
 	}
-	var paid uint64
+	// No active leg: the net of the last one settled. An earlier leg's may be
+	// higher: a roll's credit, returned since.
+	var last *payeeLeg
 	for _, l := range p.legs {
-		if l.frozen && l.baseAfter > paid {
-			paid = l.baseAfter
+		if l.frozen && (last == nil || l.Index > last.Index) {
+			last = l
 		}
 	}
-	return paid
+	if last == nil {
+		return 0
+	}
+	return last.baseAfter
 }
 
 // observeLocked raises the payee's view of the tip.

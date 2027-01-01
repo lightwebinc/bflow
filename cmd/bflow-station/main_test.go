@@ -111,7 +111,7 @@ func start(t *testing.T, path string) *daemon {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &daemon{t: t, done: make(chan int, 1), cancel: cancel}
-	go func() { d.done <- run(ctx, path, &d.log) }()
+	go func() { d.done <- run(ctx, path, "", &d.log) }()
 	return d
 }
 
@@ -181,7 +181,7 @@ func TestStationLocksPayerHalf(t *testing.T) {
 	other := r.cfg
 	other.StateDir = filepath.Join(r.dir, "state2")
 	var log syncBuf
-	if code := run(context.Background(), r.write("host2.json", other), &log); code != 2 || !strings.Contains(log.String(), "in use") {
+	if code := run(context.Background(), r.write("host2.json", other), "", &log); code != 2 || !strings.Contains(log.String(), "in use") {
 		t.Fatalf("second daemon: exit %d: %s", code, log.String())
 	}
 	if _, err := station.LockState(r.stPath); !errors.Is(err, station.ErrLocked) {
@@ -210,7 +210,7 @@ func TestStationPaysStateRefusals(t *testing.T) {
 	pays.State = filepath.Join(in.StateDir, "payee", "x-p.json")
 	in.Neighbors[0].Pays = &pays
 	var log syncBuf
-	if code := run(context.Background(), r.write("in.json", in), &log); code != 2 || !strings.Contains(log.String(), "inside") {
+	if code := run(context.Background(), r.write("in.json", in), "", &log); code != 2 || !strings.Contains(log.String(), "inside") {
 		t.Fatalf("inside payee: exit %d: %s", code, log.String())
 	}
 	loop := filepath.Join(r.dir, "loop.json")
@@ -223,7 +223,7 @@ func TestStationPaysStateRefusals(t *testing.T) {
 	p2.State = loop
 	bad.Neighbors[0].Pays = &p2
 	log = syncBuf{}
-	if code := run(context.Background(), r.write("loop-host.json", bad), &log); code != 1 || strings.Contains(log.String(), "proposing") {
+	if code := run(context.Background(), r.write("loop-host.json", bad), "", &log); code != 1 || strings.Contains(log.String(), "proposing") {
 		t.Fatalf("stat error: exit %d: %s", code, log.String())
 	}
 }
@@ -274,7 +274,7 @@ func TestStationChangeGuards(t *testing.T) {
 	change.Neighbors[0].Pays = &pays
 	editState(t, r.stPath, true, true)
 	var log syncBuf
-	if code := run(context.Background(), r.write("change.json", change), &log); code != 2 || !strings.Contains(log.String(), "wait until that channel settles") || strings.Contains(log.String(), "proposing") {
+	if code := run(context.Background(), r.write("change.json", change), "", &log); code != 2 || !strings.Contains(log.String(), "wait until that channel settles") || strings.Contains(log.String(), "proposing") {
 		t.Fatalf("old channel not final: exit %d: %s", code, log.String())
 	}
 	if _, err := os.Stat(pays.State); !errors.Is(err, os.ErrNotExist) {
@@ -319,7 +319,7 @@ func TestStationInsideSymlink(t *testing.T) {
 	pays.State = filepath.Join(link, "x-p.json")
 	cfg.Neighbors[0].Pays = &pays
 	var log syncBuf
-	if code := run(context.Background(), r.write("alias.json", cfg), &log); code != 2 || !strings.Contains(log.String(), "inside") {
+	if code := run(context.Background(), r.write("alias.json", cfg), "", &log); code != 2 || !strings.Contains(log.String(), "inside") {
 		t.Fatalf("exit %d: %s", code, log.String())
 	}
 }
@@ -366,7 +366,7 @@ func TestStationConfigRefused(t *testing.T) {
 	_ = os.WriteFile(unknown, []byte(`{"chian":"x"}`), 0o600)
 	for _, p := range []string{"", filepath.Join(dir, "none.json"), bad, unknown} {
 		var log syncBuf
-		if code := run(context.Background(), p, &log); code != 2 {
+		if code := run(context.Background(), p, "", &log); code != 2 {
 			t.Fatalf("%q: exit %d", p, code)
 		}
 	}
@@ -386,7 +386,7 @@ func TestStationOldPayerOpen(t *testing.T) {
 	change.Neighbors[0].Pays = &pays
 	editState(t, r.stPath, false, false)
 	var log syncBuf
-	if code := run(context.Background(), r.write("change.json", change), &log); code != 2 || !strings.Contains(log.String(), "is not closed") {
+	if code := run(context.Background(), r.write("change.json", change), "", &log); code != 2 || !strings.Contains(log.String(), "is not closed") {
 		t.Fatalf("old channel open: exit %d: %s", code, log.String())
 	}
 }
@@ -489,7 +489,7 @@ func TestStationFeedAndMeter(t *testing.T) {
 	bad.Neighbors = append([]Neighbor(nil), cfg.Neighbors...)
 	bad.Neighbors[0].Meter = "carrier-pigeon:x"
 	var log syncBuf
-	if code := run(context.Background(), r.write("bad.json", bad), &log); code != 2 || !strings.Contains(log.String(), "unknown meter") {
+	if code := run(context.Background(), r.write("bad.json", bad), "", &log); code != 2 || !strings.Contains(log.String(), "unknown meter") {
 		t.Fatalf("unknown meter: exit %d: %s", code, log.String())
 	}
 
@@ -761,7 +761,7 @@ func TestStationCloseCommand(t *testing.T) {
 		t.Fatalf("loose token: exit %d %q", code, errb.String())
 	}
 	var log syncBuf
-	if code := run(ctx, path, &log); code != 2 || !strings.Contains(log.String(), "0600") {
+	if code := run(ctx, path, "", &log); code != 2 || !strings.Contains(log.String(), "0600") {
 		t.Fatalf("loose token at start: exit %d %s", code, log.String())
 	}
 }
@@ -796,5 +796,102 @@ func TestCloseTokenFile(t *testing.T) {
 	}
 	if _, err := closeToken(dcfg, false); err == nil || !strings.Contains(err.Error(), "regular") {
 		t.Fatalf("directory: %v", err)
+	}
+}
+
+// realRig is newRig's config on a real chain: a header source that serves
+// one tip, a wallet that says it is on a test network and answers nothing
+// else, and a broadcaster and a chain view that nothing answers for.
+func realRig(t *testing.T) *rig {
+	t.Helper()
+	r := newRig(t)
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.URL.Path != "/v1/tip" {
+			http.NotFound(w, q)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"hash":"%064x","height":900,"known":true}`, 7)
+	}))
+	t.Cleanup(hs.Close)
+	r.cfg.Chain, r.cfg.LabMine = "", false
+	r.cfg.HeaderSource, r.cfg.Regtest = hs.URL, true // lab_key needs regtest
+	r.cfg.Settle, r.cfg.ChainView = "arcade:http://127.0.0.1:1", "asset:http://127.0.0.1:1"
+	r.cfg.Wallet, r.cfg.WalletBudget = "json+"+walletOn(t, "testnet"), 100_000
+	return r
+}
+
+// walletOn is a wallet that only names its network.
+func walletOn(t *testing.T, network string) string {
+	t.Helper()
+	ws := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.URL.Path != "/getNetwork" {
+			http.NotFound(w, q)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"network":%q}`, network)
+	}))
+	t.Cleanup(ws.Close)
+	return ws.URL
+}
+
+// TestStationRealChain: on a real chain the daemon proposes and steps a
+// net-settle channel with its broadcaster and chain view down and a wallet
+// that pays nothing,
+// spends nothing, stops, and resumes the channel.
+func TestStationRealChain(t *testing.T) {
+	r := realRig(t)
+	path := r.write("host.json", r.cfg)
+	for _, want := range []string{"proposing channel ", "resumed channel "} {
+		d := start(t, path)
+		d.waitFor("listening on 127.0.0.1:")
+		d.waitFor("no open net channel to this station")
+		d.stop()
+		if !strings.Contains(d.log.String(), want) {
+			t.Fatalf("no %q: %s", want, d.log.String())
+		}
+	}
+	b, err := os.ReadFile(r.stPath)
+	if err != nil || strings.Contains(string(b), `"asked_sat"`) {
+		t.Fatalf("the wallet was asked: %v", err)
+	}
+}
+
+// TestStationRealChainRefusals: a config that mixes the chains, lacks a
+// part of a real one, or names a wallet hold nobody has exits 2 before
+// anything is proposed.
+func TestStationRealChainRefusals(t *testing.T) {
+	r := realRig(t)
+	for i, tc := range []struct {
+		edit func(*Config)
+		hold string
+		want string
+	}{
+		{func(c *Config) { c.Chain = r.chain }, "", "chain is a local test chain"},
+		{func(c *Config) { c.LabMine = true }, "", "lab_mine is for a local test chain"},
+		{func(c *Config) { c.Regtest = false }, "", "lab_key is a key anyone can derive"},
+		{func(c *Config) { c.Settle = "" }, "", "header_source needs settle and chain_view"},
+		{func(c *Config) { c.ChainView = "" }, "", "header_source needs settle and chain_view"},
+		{func(c *Config) { c.Wallet = "" }, "", "wallet_budget needs wallet"},
+		{func(c *Config) { c.Wallet, c.Neighbors = "", nil }, "", "wallet_budget needs wallet"},
+		{func(c *Config) { c.Wallet, c.WalletBudget = "", 0 }, "", "header_source needs wallet and wallet_budget"},
+		{func(c *Config) { c.WalletBudget = 0 }, "", "header_source needs wallet and wallet_budget"},
+		{func(c *Config) { c.HeaderSource = "" }, "", "header_source (a real chain) is required"},
+		{func(c *Config) { c.HeaderSource, c.Regtest, c.Chain = "", false, r.chain }, "", "settle needs header_source"},
+		{func(c *Config) { c.Wallet = "json+http://192.0.2.1:3321" }, "", "loopback"},
+		{func(c *Config) { c.Wallet = "json+" + walletOn(t, "mainnet") }, "", "it says mainnet"},
+		{func(c *Config) { c.Step = "31s" }, "", "at most 30s on a real chain"},
+		{func(*Config) {}, "net 1", "hold"},
+		{func(c *Config) {
+			c.Chain, c.HeaderSource, c.Regtest, c.Settle, c.ChainView = r.chain, "", false, "", ""
+			c.Wallet, c.WalletBudget = "", 0
+		}, "net 1", "for a wallet on a real chain"},
+	} {
+		cfg := r.cfg
+		tc.edit(&cfg)
+		var log syncBuf
+		code := run(context.Background(), r.write(fmt.Sprintf("bad%d.json", i), cfg), tc.hold, &log)
+		if code != 2 || !strings.Contains(log.String(), tc.want) || strings.Contains(log.String(), "proposing") {
+			t.Errorf("case %d (%s): exit %d: %s", i, tc.want, code, log.String())
+		}
 	}
 }

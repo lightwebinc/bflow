@@ -28,7 +28,7 @@ signature backend. There is also a [container image](#container-image).
 | [`bflow-payee`](#bflow-payee) | the payee daemon: payment lane, one station per channel, feed and tee |
 | [`bflow-payer`](#bflow-payer) | the payer daemon |
 | [`bflow-agent`](#bflow-agent) | the verify-only edge agent; it holds no private key |
-| [`bflow-station`](#bflow-station) | a station with one channel per neighbor (local test chain only) |
+| [`bflow-station`](#bflow-station) | a station with one channel per neighbor |
 | [`bflow-claim`](#bflow-claim) | settles a channel's open leg for the payee |
 | [`bflow-audit`](#bflow-audit) | checks a channel's settlements, with no key |
 | [`bflow-sweep`](#bflow-sweep) | collects a station's commitment tokens into its wallet (local test chain only) |
@@ -196,10 +196,21 @@ channel's tokens and its credit change, then from the wallet.
   `bflow-claim -write-off-owed` stops it.
 - A return not mined within 6 blocks is bumped once by a child transaction
   from its change.
-- The payer's next leg waits for the return for at most 144 blocks
-  (`credit_return_lapsed`). It never waits so long that the open's refund
-  lock time could no longer be taken (`open_undeferred`).
-- A return mined after that leg opened is late (`credit_returned_late`).
+- A refund or return that the broadcaster refuses is kept and sent again: a
+  broadcaster can refuse a transaction it took. It is replaced only once the
+  chain view shows it can never be mined. A refund not taken in 144 blocks
+  is given up, so a close ends with the credit owed
+  ([protocol.md](protocol.md#prepaid-credit)).
+- The payer's next leg waits until the return is mined to depth, or can
+  never be mined (`open_deferred`). Until then no new service is paid for.
+  A payer that used no service after the last settlement can stop waiting:
+  it closes the channel and opens another ([Closing](#closing)). The payer can replace
+  an open that goes stale while it waits only with `-refund-blocks` of at
+  least twice the payee's minimum refund window plus 3.
+- After 144 blocks the return lapses (`credit_return_lapsed`): the operator
+  may write the credit off. The return is still sent.
+- A state file of an earlier version may hold a next leg opened before the
+  return was mined. Such a return is late (`credit_returned_late`).
   The payee keeps the leg's net and deducts the return from the next credit
   due. The close and every own settlement pay at least the floor plus the
   late returns. The payer's commitments target the floor, plus the late
@@ -358,7 +369,20 @@ hold up what a re-anchor carries on
   verifies them.
 - A close that is not yet possible is retried every tick. For example, a
   leg that has just rolled owes nothing yet.
-- The payer exits `0` once the channel is closed on chain.
+- With every leg settled and none funded, the channel closes without a
+  transaction.
+- If service was used after the last settlement, that close is refused: only
+  a next leg can pay for it, and the next leg waits for a return of credit
+  that is not mined. Leave both sides running: once the return is mined, or
+  can never be, the next leg opens, pays and closes. Or stop the payer: it
+  has no deposit in the channel then. The channel stays open on file, the
+  payee is not paid for that service, and its daemon still sends the return.
+- A close of a leg the payee had settled by itself is dropped. The payer
+  asks again until the channel is closed.
+- The payer exits `0` once the channel is closed. If the payee has yet to
+  return credit, the payer says how much and runs on until it has verified
+  the return, or until it is stopped. It can be started again with the same
+  `-state` to go on waiting, also with `-contract`, which is then ignored.
 - Opt a 1BSV channel-mode consumer out first. Close only after the boundary
   the broker returns for the opt-out has passed. Otherwise the edge agent
   serves the channel as `dropped`/`closed`, and delivery to the consumer is
@@ -409,7 +433,8 @@ These are example values in `station.Policy`:
   transaction. It asks its wallet for three fees more than the net. That
   leaves room for two replacements on the same coin, each with a higher
   fee. The net payee sets no fee floor: a net transaction counts once it is
-  mined and proven.
+  mined and proven. A net-settle half opens no leg, so the wallet budget is
+  not checked against a leg's need.
 
 ## bflow-agent
 
@@ -608,8 +633,8 @@ Exit status:
 
 ## bflow-station
 
-A station with many channels (`station.Host`), on the local test chain
-only. It runs:
+A station with many channels (`station.Host`), on the local test chain or a
+real chain. It runs:
 
 - one payee lane for every channel a neighbor pays it on;
 - its own payer half for each net-settle neighbor;
@@ -626,7 +651,8 @@ only. It runs:
   {"name":"c","key":"<33-byte hex>","relation":"customer","standing":false}]}
 ```
 
-- `step` is how often the daemon steps its channels (default `1s`).
+- `step` is how often the daemon steps its channels (default `1s`, at most
+  `30s` on a real chain).
 - `relation` is `customer`, `provider` or `peer`. A customer without
   `standing` prepays. Every other neighbor net-settles and names `pays`,
   the payer half.
@@ -642,13 +668,82 @@ only. It runs:
   version 5 the same party limits. A proposal whose version or limits differ
   from the attached payer half is rejected (`terms_not_mirror_of_payer_half`).
 
+**On a real chain.** Leave out `chain` and `lab_mine`, and name the parts of
+[a real chain](#a-real-chain) instead. Each member has the meaning, the
+forms and the rules of the flag of the same name.
+
+```json
+{"key_file":"station.key","listen":"127.0.0.1:9700",
+ "header_source":"http://127.0.0.1:8090",
+ "settle":"arcade:http://192.0.2.10:8080","chain_view":"asset:http://192.0.2.11:8090",
+ "wallet":"json+http://127.0.0.1:3321","wallet_budget":500000,
+ "state_dir":"/var/lib/bflow-station","step":"10s","neighbors":[]}
+```
+
+| Member | Flag | Needed |
+| --- | --- | --- |
+| `header_source` | `-header-source` | always |
+| `settle` | `-settle` | always |
+| `chain_view` | `-chain-view` | always |
+| `wallet`, `wallet_budget` | `-wallet`, `-wallet-budget` | when any neighbor has `pays`; otherwise optional, for owed credit returns to a prepay customer |
+| `regtest` | `-regtest` | on a test chain with no work floor |
+
+- `wallet_budget` is per channel, not for the whole station. Each channel
+  keeps its own count in its state file. A net payment asks for the net
+  amount and three settle fees, once per try. When the budget is spent, net
+  payments wait and the neighbor's gate lapses by the contract. Give a
+  larger budget and start again. A `wallet_budget` without a `wallet` is
+  refused.
+- The count starts at zero in a new `pays.state`. Each new channel to a
+  neighbor may take the whole `wallet_budget` again.
+- What neighbors pay the station, and the change of its own payments, stays
+  at keys derived from the station's key. No program here moves it to a
+  wallet on a real chain: [`bflow-sweep`](#bflow-sweep) runs on the local
+  test chain only.
+- Without `chain`, `header_source` is required. A config that names both is
+  refused.
+- Use a longer `step` than on the local test chain, such as `10s`. Every
+  period not yet mined costs a few HTTP requests per step. A `step` above
+  `30s` is refused at start: the header tip, the payments and the gates are
+  looked at once a step.
+- A service that does not answer never holds up the station. Steps, gates,
+  meters and redials go on for every neighbor. A step waits at most 250 ms
+  for each of the broadcaster, the chain view and the header source, and as
+  long for each channel's wallet that it asks for a payment. The call goes
+  on by itself (30 s at most, 2 minutes for the wallet), and a later step
+  takes its answer. Until then, the last answer to the same question may be
+  used while it is less than 1 minute old, or for 3 steps when steps are
+  further apart. A payment that waits for a service waits alone.
+- A header source that cannot be read changes no gate at once. What is
+  counted in blocks (overdue payments, stale periods) stands still. The gate
+  of a net-settle neighbor stays as it is for `stale_windows` credit
+  windows, then throttles until a tip is read again. The gate of a prepay
+  customer follows the customer's payments and does not wait for a tip.
+  Under version 5 every gate also throttles when the tip has not moved for
+  the contract's `header_stale_sec`. Versions 3 and 4 have no such limit.
+- The time a station was down does not count as time without a tip. After a
+  start the `stale_windows` credit windows count from the start, once:
+  another start before a tip was read does not begin them again.
+- One payment at a time is asked of each channel's wallet, so a user who
+  takes his time holds up only that channel's later payments. A payment the
+  wallet makes after the need for it is gone is kept in the state file
+  (`coins`) and used for the next payment it covers.
+- A daemon that stops asks the wallet for nothing new. If the wallet still
+  has a payment to answer, its hold stays on file: look in the wallet, then
+  clear it ([Holds](#what-changes-on-a-real-chain)).
+- `bflow-station -config <file> -wallet-clear-hold "<key id>"` drops one
+  wallet hold, for one start, as the flag does on the payer and the payee.
+  The station drops it in the one channel whose state file holds it. It
+  exits `2` when no channel holds it.
+
 **Catching up.** A channel whose contract window opened long before the
 station started catches up over several steps. Each step closes at most 64
 periods, or the periods one step spans plus one if that is more. So the
-backlog always shrinks, and requests are answered between steps. Summaries
-go no further ahead than the neighbor keeps: 64 periods past what it has
-reconciled or closed. The rest follow as it catches up, without a
-reconnect.
+backlog always shrinks, and requests are answered between steps. A station
+sends its summaries at most 64 periods past the last period it has
+reconciled. The rest follow as it catches up, without a reconnect. The
+same rule brings a link back after an outage of any length
+([protocol.md](protocol.md#after-an-outage)).
 
 **State files and locks.** The payee channels live in `<state_dir>/payee`,
 locked while the daemon runs. Each `pays.state` is locked too, as
@@ -679,19 +774,26 @@ stops the start (exit 2). The endpoint requires the token as
 
 How the close runs:
 
-- The host runs it under the neighbor's step lock (`Host.CloseNeighbor`,
-  `Sovereign.Close`), never inside a step.
+- The request only records the close and tells the neighbor
+  (`Host.CloseNeighbor`, `Sovereign.AskClose`). It pays nothing and asks no
+  wallet. The daemon's own steps do the rest. It runs under the neighbor's
+  step lock, never inside a step.
 - This station names the final period: the current one, never one already
   recorded. Both stations settle on the earlier of the two final periods.
 - The link pays the net of the two halves' reconciled summaries through
-  that period. The final period's change is paid even below
-  `pricing.minimum_settlement_sat`.
+  that period. A final change below `pricing.minimum_settlement_sat` is
+  written off under version 5, and carried and never paid under versions 3
+  and 4.
+- A link that is not paired yet (the neighbor accepted this station's half
+  and has not proposed its own) can close too. The neighbor is told at
+  once. The link closes once both halves exist and have reconciled through
+  the final period.
 - A payment in flight (sent and not mined, or awaiting the neighbor's
   proof) stays on the ledger and settles in later steps. Both halves close
   once the final period is recorded and paid.
 - The neighbor's station closes too, by its own close or by adopting the
   close notice.
-- One request runs for at most 30 s, including the wait for the step locks.
+- One request waits at most 30 s for a step to end.
 
 The answer is JSON with `neighbor`, `channel` and `closed`. `closed` is
 false until the final period is recorded.
@@ -700,7 +802,7 @@ false until the final period is recorded.
 | --- | --- |
 | `200` | accepted; `closed` says whether the final period is recorded |
 | `404` | unknown neighbor |
-| `409` | a prepay customer (its payer closes the channel), a link not paired yet, or a link already closed |
+| `409` | a prepay customer (its payer closes the channel), a link whose paying half the neighbor has not accepted yet, or a link already closed |
 | `500` | any other error, including the 30 s running out |
 
 A `500` may come after the close was recorded. The close then carries on
@@ -858,16 +960,19 @@ Exit status:
 
 `-header-source` moves a daemon from the local test chain to a real chain.
 Values use the same forms as the other applications built on bcommon.
+`bflow-station` takes them as members of its config file, with underscores
+([On a real chain](#bflow-station)); only `-wallet-clear-hold` is a flag
+there too.
 
 | Flag | On | Meaning |
 | --- | --- | --- |
-| `-header-source` | payee, payer, agent, claim, audit | the SPV header source |
-| `-regtest` | payee, payer, agent, claim, audit | the chain is a test chain with no work floor |
-| `-settle` | payee, payer, claim | the broadcaster: `arcade:<url>` or `arc:<url>`; **required** |
-| `-chain-view` | payee, payer, claim, audit | where transactions and proofs are read by txid; **required** |
-| `-wallet` | payer; payee, optional | the BRC-100 wallet on this host; **required** on the payer |
-| `-wallet-budget` | payer; payee with `-wallet` | the most satoshis a channel may take from the wallet; **required** |
-| `-wallet-clear-hold <key id>` | payer; payee with `-wallet` | drop a wallet hold, for one start |
+| `-header-source` | payee, payer, station, agent, claim, audit | the SPV header source |
+| `-regtest` | payee, payer, station, agent, claim, audit | the chain is a test chain with no work floor |
+| `-settle` | payee, payer, station, claim | the broadcaster: `arcade:<url>` or `arc:<url>`; **required** |
+| `-chain-view` | payee, payer, station, claim, audit | where transactions and proofs are read by txid; **required** |
+| `-wallet` | payer; station; payee, optional | the BRC-100 wallet on this host; **required** on the payer, and on a station that pays a neighbor |
+| `-wallet-budget` | payer; station and payee with `-wallet` | the most satoshis a channel may take from the wallet; **required** |
+| `-wallet-clear-hold <key id>` | payer; station and payee with `-wallet` | drop a wallet hold, for one start |
 
 **`-header-source`** takes one of two kinds:
 
@@ -897,12 +1002,16 @@ The daemon must know the network took a transaction.
 `woc:test`, or several of these separated by commas. Every proof it returns
 is checked against the header source.
 
-**`-wallet`** funds each leg (payer), or an owed credit return the
-channel's tokens do not cover (payee). Use `json+http://127.0.0.1:3321` for
+**`-wallet`** funds each leg (payer), each net payment (station), or an
+owed credit return the channel's tokens do not cover (payee). Use `json+http://127.0.0.1:3321` for
 a desktop wallet's JSON interface, or `http://127.0.0.1:<port>` for the
 wallet wire. The host must be a loopback IP literal. A wallet on another
 machine (`auth+https://...`) is refused at start. The wallet may ask its
-user to approve each payment.
+user to approve each payment. At start it is asked which network it is on
+(`getNetwork`) and must say `mainnet`, or `testnet` with `-regtest`. A
+wallet that does not answer within 15 seconds does not stop the program: the
+log says so, and the wallet is asked again before its first payment. No
+payment is asked of a wallet that has not named the right network.
 
 **`-wallet-budget`** has no default.
 
@@ -915,6 +1024,8 @@ user to approve each payment.
 - On the payee, it is the most satoshis each channel may take for owed
   credit returns, kept in that channel's state file. It is required with
   `-wallet`. A channel asks for at most 4 coins per credit.
+- On a station, it is the most satoshis each channel may take for net
+  payments and credit returns, kept in that channel's state file.
 
 **`-wallet-clear-hold`** drops the hold left by a payment the wallet may
 have made and the station does not hold. Its value is the hold's key id, as
@@ -935,11 +1046,15 @@ Refused at start, exit `2`:
 - any of these flags without `-header-source`;
 - `-header-source` with `-chain` or `-lab-mine=true`;
 - a missing required flag;
+- `-wallet-budget` without `-wallet`;
 - `-lab-key` without `-regtest`;
 - a bare-URL header source that is not a loopback IP literal;
 - a header source of a network with no work floor (`woc:test`) without
   `-regtest`;
-- a wallet that is not on this host;
+- `-regtest` with a header source whose tip header carries mainnet's work;
+- a wallet that is not on this host, or that says it is on another network;
+- a `step` above `30s` (station);
+- `-wallet-clear-hold` with a config on the local test chain (station);
 - a `-wallet-budget` below one leg's need.
 
 ### What is trusted
@@ -952,11 +1067,17 @@ Every other header source must show its work. Its tip is still only its
 word. So before a transaction counts as `confirmation_depth` deep, the
 daemon reads the header of the transaction's block and of each block on
 top of it. It checks the work of each, and checks that each names the one
-below as its parent.
+below as its parent. A net payment is shown the same way before it is
+final, 6 blocks deep, on the paying and on the paid side.
 
 With `-regtest`, a header need only meet its own target, which on a test
 chain is close to nothing. There, `confirmation_depth` protects against
 accidents, not against someone who mines.
+
+So `-regtest` must never be set on a chain with real money. A source that
+serves header fields shows it, and the start is refused. A header daemon
+named by a bare URL serves none, so the daemon cannot tell. It logs a line
+that starts with `WARNING: regtest is set`. Check the chain yourself.
 
 ### What changes on a real chain
 
@@ -973,6 +1094,10 @@ accidents, not against someone who mines.
   Nothing was spent, so the amount goes back to the budget. The payer waits
   30 seconds before asking again, doubling after each further denial in a
   row, up to 10 minutes. A payment resets the wait.
+- **A wallet that is down.** When no connection to it can be made, or it
+  does not say which network it is on, it was asked for nothing: the amount
+  goes back to the budget, no hold is set, and it is asked again at a later
+  step.
 - **Other wallet failures** may mean the wallet paid: a broken connection,
   any other error (other texts with "denied" included), a payment it could
   not finish sending, the 2-minute wait ending, or an answer that is not
@@ -1346,18 +1471,28 @@ tests.
   [Evidence retention](#evidence-retention) for how long it keeps them.
 - **Period length.** The period must be long compared with the block time.
   Otherwise periods pile up unpaid to the 256-period cap and the link
-  throttles.
+  throttles. The cap counts periods not final, and periods this station
+  paid whose proof the neighbor has not acknowledged. No later period is
+  recorded, so none is paid, until one leaves the count.
 - **Giving up.** The payer gives up a net transaction that its chain has
   not mined and does not hold, and records the period as unsettled. It
   does so only once its own tip has risen by
   `settle_blocks` × (1 + `stale_windows`) + 6 blocks since the final
   period's end (or since the period was recorded or left mined, if later).
   It counts at most one block per step. A tip that does not move gives
-  nothing up.
+  nothing up. A block counts only when the wallet answered without giving
+  a coin (denied, on hold, over its budget) or the network definitely
+  refused the transaction. The count starts again when the payment had no
+  turn, when the wallet is down or has not answered, and when the
+  broadcaster gives no verdict (down, a timeout, an error such as 401, 429
+  or 503). So nothing is given up to a dead broadcaster: the payments stay on
+  file and are sent once it is back
+  ([protocol.md](protocol.md#net-settle-sovereign-links)).
 - **Close notices** are sent until the end of the final period, plus the
   stale hold and one credit window. If the close names a period earlier
   than the contract's last, the count starts from the later of that end and
-  two credit windows after the close.
+  two credit windows after the neighbor was first told. After that, one
+  notice goes out on each new connection.
 
 ## Rate-schedule file
 

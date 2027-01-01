@@ -415,6 +415,30 @@ func TestNetCreditReturnedAfterFinal(t *testing.T) {
 	if countEvents(l.stA.Pays, "net_credit_returned", "verified on chain") != 1 || countEvents(l.stB.Pays, "net_close_credit", "credit open for the peer 0 sat (600 returned to it)") != 1 {
 		t.Fatal("return or close credit not logged")
 	}
+	// The same announcement to a station whose header source is five
+	// blocks behind the return's: it waits, and is taken once that catches
+	// up, with nothing sent again.
+	id, _ := chainhash.NewHashFromHex(rets[0].Txid)
+	body, err := (&channel.NetCreditReturned{N: 1, Txid: *id, ReturnSat: 600}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := l.stA.Pays
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	view := newHeaderView(p.cfg.Chain)
+	p.cfg.Chain = view
+	view.cap.Store(int64(tx.MerklePath.BlockHeight) - 5)
+	p.snap.NetReturnsTaken, p.snap.NetCreditReturned, p.snap.NetCreditOwn = nil, 0, 600
+	p.onNetCreditReturnedLocked(l.ctx, body)
+	if len(p.snap.NetReturnsWait) != 1 || p.snap.NetCreditOwn != 600 {
+		t.Fatalf("behind: %d wait, %d sat open", len(p.snap.NetReturnsWait), p.snap.NetCreditOwn)
+	}
+	view.cap.Store(-1)
+	p.retryReturnsLocked(l.ctx)
+	if len(p.snap.NetReturnsWait) != 0 || p.snap.NetCreditOwn != 0 || p.snap.NetCreditReturned != 600 {
+		t.Fatalf("caught up: %d wait, %d sat open", len(p.snap.NetReturnsWait), p.snap.NetCreditOwn)
+	}
 }
 
 // TestNetInboxCapPerPeriod: a payee holds at most keys.MaxNetTries
@@ -541,5 +565,50 @@ func TestNetUnsettledRestoresCredit(t *testing.T) {
 	}
 	if own, _, _ := netCredits(l.stA.Pays); own != 600 {
 		t.Fatalf("the credit used by an unsettled period not restored: %d", own)
+	}
+}
+
+// TestNetFinalKeepsPaidTry: a period paid by an earlier try than its
+// newest keeps that try's number once it is final and its versions are
+// dropped, so the try is not taken for another one when the peer credits
+// it.
+func TestNetFinalKeepsPaidTry(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	s := l.stA.Pays
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next, _, _ := s.netNextLocked()
+	s.netPutLocked(&netRec{Period: next, Self: true, Payer: "a", State: netSettled, Txid: "aa", Try: 3,
+		Vers: []netTx{{Txid: "aa", Try: 1}, {Txid: "bb", Try: 2}, {Txid: "cc", Try: 3}}})
+	if r := s.netRecAtLocked(next); r == nil || r.Vers != nil || paidTry(r) != 1 {
+		t.Fatalf("final record %+v", r)
+	}
+}
+
+// TestNetCreditStatementBeforeAck: a credit the peer's statement brought is
+// not counted again when its delayed NET_ACK comes; one the statement did
+// not hold still is.
+func TestNetCreditStatementBeforeAck(t *testing.T) {
+	t.Parallel()
+	p := newNetLink(t, nil).stA.Pays
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	one, two := chainhash.Hash{1}, chainhash.Hash{2}
+	p.snap.NetLate = []*netLate{{Period: 1, Try: 2, Mined: one.String(), Sat: 600}, {Period: 2, Try: 2, Mined: two.String(), Sat: 700}}
+	body, err := (&channel.NetCreditOwed{FinalPeriod: 9, CreditSat: 600}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.onNetCreditOwedLocked(body, []byte("{}"))
+	for i := 0; i < 2; i++ {
+		p.onNetCreditLocked(&channel.NetAck{Period: 1, Txid: one, CreditSat: 600})
+		if p.snap.NetCreditOwn != 600 {
+			t.Fatalf("%d sat open after the ack, want the 600 the statement brought", p.snap.NetCreditOwn)
+		}
+	}
+	p.onNetCreditLocked(&channel.NetAck{Period: 2, Txid: two, CreditSat: 700})
+	if p.snap.NetCreditOwn != 1_300 {
+		t.Fatalf("%d sat open, want 1300", p.snap.NetCreditOwn)
 	}
 }

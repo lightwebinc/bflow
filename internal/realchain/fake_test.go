@@ -7,12 +7,14 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 
+	"github.com/lightwebinc/bcommon/headers"
 	"github.com/lightwebinc/bcommon/nodeapi"
 	"github.com/lightwebinc/bcommon/producer"
 	"github.com/lightwebinc/bcommon/publish"
@@ -28,7 +30,7 @@ func TestMain(m *testing.M) {
 }
 
 var _ station.Chain = (*Chain)(nil)
-var _ station.Wallet = (*Wallet)(nil)
+var _ station.LateWallet = (*Wallet)(nil)
 var _ ProofSource = producer.Proofs{}
 var _ StatusSource = (*publish.Arcade)(nil)
 
@@ -51,11 +53,39 @@ type network struct {
 	block      chan struct{}     // when set, Of waits for it or the context
 	skew       uint32            // Of answers a height this much above the proof's
 	spentBy    map[string]string // "txid.vout": the spender Spender answers
+	hangSubmit chan struct{}     // Submit and Status wait for it
+	hangView   chan struct{}     // Of, TxRaw and Spender wait for it
+	slow       time.Duration     // every call takes this long
+}
+
+// wait is a service that takes a call and never answers: until hang is
+// closed (nil: not hung) or the caller gives up.
+func wait(ctx context.Context, hang chan struct{}) error {
+	if hang == nil {
+		return nil
+	}
+	select {
+	case <-hang:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (n *network) waitFor(ctx context.Context, hang *chan struct{}) error {
+	n.mu.Lock()
+	h, slow := *hang, n.slow
+	n.mu.Unlock()
+	time.Sleep(slow)
+	return wait(ctx, h)
 }
 
 // Spender is the chain view's word on what spent an output: the lab
 // chain's, unless the test forces one.
-func (n *network) Spender(_ context.Context, txid string, vout uint32) (string, error) {
+func (n *network) Spender(ctx context.Context, txid string, vout uint32) (string, error) {
+	if err := n.waitFor(ctx, &n.hangView); err != nil {
+		return "", err
+	}
 	n.mu.Lock()
 	by, ok := n.spentBy[fmt.Sprintf("%s.%d", txid, vout)]
 	n.mu.Unlock()
@@ -83,7 +113,10 @@ func newNetwork(t *testing.T, seed uint64) *network {
 
 func (n *network) Name() string { return "fake" }
 
-func (n *network) Submit(_ context.Context, tx *transaction.Transaction) error {
+func (n *network) Submit(ctx context.Context, tx *transaction.Transaction) error {
+	if err := n.waitFor(ctx, &n.hangSubmit); err != nil {
+		return err
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.sent[tx.TxID().String()]++
@@ -100,7 +133,10 @@ func (n *network) Submit(_ context.Context, tx *transaction.Transaction) error {
 	return nil
 }
 
-func (n *network) Status(_ context.Context, txid string) (*publish.ArcadeStatus, error) {
+func (n *network) Status(ctx context.Context, txid string) (*publish.ArcadeStatus, error) {
+	if err := n.waitFor(ctx, &n.hangSubmit); err != nil {
+		return nil, err
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.statusErr != nil {
@@ -124,6 +160,9 @@ func (n *network) Status(_ context.Context, txid string) (*publish.ArcadeStatus,
 }
 
 func (n *network) Of(ctx context.Context, txid string) (*transaction.MerklePath, uint32, error) {
+	if err := n.waitFor(ctx, &n.hangView); err != nil {
+		return nil, 0, err
+	}
 	n.mu.Lock()
 	perr, hide, block, skew := n.proofErr, n.hideProofs, n.block, n.skew
 	n.mu.Unlock()
@@ -151,7 +190,10 @@ func (n *network) Of(ctx context.Context, txid string) (*transaction.MerklePath,
 	return tx.MerklePath, tx.MerklePath.BlockHeight + skew, nil
 }
 
-func (n *network) TxRaw(_ context.Context, txid string) ([]byte, error) {
+func (n *network) TxRaw(ctx context.Context, txid string) ([]byte, error) {
+	if err := n.waitFor(ctx, &n.hangView); err != nil {
+		return nil, err
+	}
 	n.mu.Lock()
 	terr, wrong := n.txErr, n.wrongTx
 	n.mu.Unlock()
@@ -191,9 +233,37 @@ type lagging struct {
 	mu  sync.Mutex
 	cap uint32 // 0: no cap
 	err error
+
+	hang   chan struct{} // every call waits for it
+	slow   time.Duration // every call takes this long
+	above  uint32        // it names a tip this far above the chain's
+	depth  error         // ProveDepth answers this
+	depths int           // calls of it
 }
 
-func (l *lagging) limit() (uint32, error) {
+// ProveDepth is a source that shows its headers, or answers depth.
+func (l *lagging) ProveDepth(ctx context.Context, height, depth uint32, _ chainhash.Hash) error {
+	tip, err := l.CurrentHeight(ctx)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.depths++
+	if l.depth == nil && height+depth-1 > tip {
+		return headers.ErrUnknownHeight
+	}
+	return l.depth
+}
+
+func (l *lagging) limit(ctx context.Context) (uint32, error) {
+	l.mu.Lock()
+	h, slow := l.hang, l.slow
+	l.mu.Unlock()
+	time.Sleep(slow)
+	if err := wait(ctx, h); err != nil {
+		return 0, err
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.cap, l.err
@@ -206,7 +276,7 @@ func (l *lagging) setCap(h uint32) {
 }
 
 func (l *lagging) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, h uint32) (bool, error) {
-	c, err := l.limit()
+	c, err := l.limit(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -217,7 +287,7 @@ func (l *lagging) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash
 }
 
 func (l *lagging) CurrentHeight(ctx context.Context) (uint32, error) {
-	c, err := l.limit()
+	c, err := l.limit(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -225,7 +295,9 @@ func (l *lagging) CurrentHeight(ctx context.Context) (uint32, error) {
 	if err == nil && c != 0 && h > c {
 		h = c
 	}
-	return h, err
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return h + l.above, err
 }
 
 // chainOver is a Chain whose every service is n, with headers hs.
@@ -235,8 +307,8 @@ func chainOver(n *network, hs *lagging) *Chain {
 
 // fakeWallet is a BRC-100 wallet that pays from the lab chain's faucet
 // (faucet: only on the local test chain, for development and tests).
-// Only CreateAction is implemented; any other call panics on the nil
-// embedded interface.
+// Only CreateAction and GetNetwork are implemented; any other call panics
+// on the nil embedded interface.
 type fakeWallet struct {
 	sdkwallet.Interface
 	c *labchain.Chain
@@ -247,10 +319,28 @@ type fakeWallet struct {
 	noBEEF  bool
 	short   bool // pays one satoshi less
 	garbage bool
-	block   bool // waits for the context to end
+	block   bool          // waits for the context to end
+	hang    chan struct{} // waits for it, or the context to end
 	// otherLock pays another locking script; otherTxid answers the txid of
 	// another transaction than the one in the BEEF.
 	otherLock, otherTxid bool
+	network              sdkwallet.Network // GetNetwork answers it, or err
+	paid                 []chainhash.Hash  // every payment made
+}
+
+func (w *fakeWallet) paidTxids() []chainhash.Hash {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]chainhash.Hash(nil), w.paid...)
+}
+
+func (w *fakeWallet) GetNetwork(context.Context, any, string) (*sdkwallet.GetNetworkResult, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err != nil {
+		return nil, w.err
+	}
+	return &sdkwallet.GetNetworkResult{Network: w.network}, nil
 }
 
 func (w *fakeWallet) CreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, originator string) (*sdkwallet.CreateActionResult, error) {
@@ -263,6 +353,14 @@ func (w *fakeWallet) CreateAction(ctx context.Context, args sdkwallet.CreateActi
 	if w.block {
 		<-ctx.Done()
 		return nil, ctx.Err()
+	}
+	if h := w.hang; h != nil {
+		w.mu.Unlock()
+		err := wait(ctx, h)
+		w.mu.Lock()
+		if err != nil {
+			return nil, err
+		}
 	}
 	if w.err != nil {
 		return nil, w.err
@@ -283,6 +381,7 @@ func (w *fakeWallet) CreateAction(ctx context.Context, args sdkwallet.CreateActi
 	if err != nil {
 		return nil, err
 	}
+	w.paid = append(w.paid, *tx.TxID())
 	res := &sdkwallet.CreateActionResult{Txid: *tx.TxID()}
 	if w.otherTxid {
 		res.Txid[0] ^= 1

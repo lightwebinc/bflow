@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -20,7 +21,8 @@ import (
 // Credit still open after the final period (version 5). A further try of a
 // period that mines after another paid it is credit of its payer
 // (creditLateLocked), used by that station's next net payments. Credit
-// still open once the final period is final is returned, never kept:
+// still open once the final period is final, and a close naming it has
+// completed, is returned, never kept:
 //
 //   - the station that owes it (the holding station, NetCreditPeer) sends
 //     NET_CREDIT_OWED, a signed statement of all the credit it counted for
@@ -68,11 +70,16 @@ type netReturnTaken struct {
 }
 
 // netFinalDoneLocked reports whether the ledger's final period (the
-// contract's last, or a close's) is final, with every period before it.
+// contract's last, or a close's) is final, with every period before it, and
+// stays the final one: a close may still move to a later period, whose
+// payment uses the open credit, until this station has closed. That wait
+// ends: with every period final, only closeSettledLocked holds a close open,
+// for closeGiveWindows credit windows after its last move at most.
 func (s *Station) netFinalDoneLocked() (uint64, bool) {
 	f := s.finalPeriodLocked()
 	b := s.snap.NetBase
-	return f, f > 0 && b != nil && b.Period >= f
+	moves := s.snap.NetClose != nil && f < lastPeriod(s.c) && !s.snap.Closed
+	return f, f > 0 && b != nil && b.Period >= f && !moves
 }
 
 // netCreditStatementLocked is this station's statement of the credit it
@@ -120,8 +127,10 @@ func (sv Sovereign) creditReturn(ctx context.Context) {
 	if !pending && s.snap.NetCreditPeer > 0 {
 		s.buildNetReturnLocked(ctx, q)
 	}
-	// The statement: when it changes, on every new connection, and again
-	// with backoff, while any credit is open or a return is on its way.
+	// The statement: when it changes, and while any credit is open or a
+	// return is on its way on every new connection and again with backoff.
+	// After a return on every new connection still: its announcement may
+	// have been lost with the one before.
 	st := s.netCreditStatementLocked(final)
 	body, err := st.Encode()
 	now := s.now()
@@ -129,9 +138,8 @@ func (sv Sovereign) creditReturn(ctx context.Context) {
 		changed := hex.EncodeToString(body) != s.snap.NetOwedSent
 		open := s.snap.NetCreditPeer > 0 || pending
 		fresh := conn != s.netOwedConn
-		if changed || (open && (fresh || !now.Before(s.netOwedNext))) {
+		if changed || (fresh && (open || len(s.snap.NetReturns) > 0)) || (open && !now.Before(s.netOwedNext)) {
 			s.netOwedConn = conn
-			msgs = append(msgs, peerMsg{channel.TypeNetCreditOwed, body})
 			if changed {
 				s.snap.NetOwedSent = hex.EncodeToString(body)
 				s.netOwedEvery = 0
@@ -141,12 +149,13 @@ func (sv Sovereign) creditReturn(ctx context.Context) {
 			s.netOwedEvery = min(max(s.netOwedEvery*2, cw/16), cw/2)
 			s.netOwedNext = now.Add(s.netOwedEvery)
 			// Announced returns go with the statement, so a lost one is
-			// said again.
+			// said again; before it, as it counts them.
 			for _, r := range s.snap.NetReturns {
 				if m, ok := netReturnedMsg(r); ok && r.Announced {
 					msgs = append(msgs, m)
 				}
 			}
+			msgs = append(msgs, peerMsg{channel.TypeNetCreditOwed, body})
 		}
 	}
 	s.finishLocked()
@@ -194,6 +203,9 @@ func (s *Station) buildNetReturnLocked(ctx context.Context, q *Station) {
 	lock, err := settle.P2PKH(pub)
 	if err != nil {
 		return
+	}
+	if _, err := s.cfg.Chain.CurrentHeight(ctx); err != nil || ctx.Err() != nil {
+		return // as a net payment: the wallet is not asked now
 	}
 	ins, change, err := s.cfg.Wallet.Inputs(ctx, open+fee)
 	if err != nil {
@@ -276,11 +288,12 @@ func (s *Station) onNetCreditOwedLocked(body, raw []byte) {
 	stated, counted := m.CreditSat-m.UsedSat, s.snap.NetCreditOwn+s.snap.NetCreditReturned+s.snap.NetWrittenOffOwn
 	if stated > counted {
 		s.snap.NetCreditOwn += stated - counted
+		s.snap.NetCreditAdopted += stated - counted
 		s.creditGrantedLocked()
 		s.logLocked("net_credit_adopted", "the peer states %d sat of credit for this station not yet used (credit %d, used %d); this station counted %d: the statement is taken, %d sat open", stated, m.CreditSat, m.UsedSat, counted, s.snap.NetCreditOwn)
 	}
 	// Written-off dust stays in the statement's open credit (it was stated
-	// open, and is never returned).
+	// open, and is not returned by itself).
 	open := m.CreditSat - m.UsedSat - m.ReturnedSat
 	if open != s.snap.NetCreditOwn+s.snap.NetWrittenOffOwn {
 		s.logOnceLocked(fmt.Sprintf("net credit owed %d %d", open, s.snap.NetCreditOwn), "net_credit_disagrees",
@@ -341,8 +354,8 @@ func (s *Station) creditGrantedLocked() {
 // onNetCreditReturnedLocked takes NET_CREDIT_RETURNED (paying station):
 // verified by SPV on its own chain to the contract's depth, the return
 // pays exactly return_sat at output 0 to this station's key of return n,
-// once per txid and never more than the credit counted open; it is then
-// taken off that credit. One not on its chain to depth yet is said again
+// once per txid and never more than the credit counted open, dust written
+// off included; it is then taken off that credit. One not on its chain to depth yet is said again
 // with the next statement.
 func (s *Station) onNetCreditReturnedLocked(ctx context.Context, body []byte) {
 	m, err := channel.DecodeNetCreditReturned(body)
@@ -366,7 +379,9 @@ func (s *Station) onNetCreditReturnedLocked(ctx context.Context, body []byte) {
 		}
 		s.logOnceLocked("net return wait "+txid, "net_credit_return_wait", "credit return %d (%s, %d sat) waits: %s", m.N, short(txid), m.ReturnSat, why)
 	}
-	if m.ReturnSat > s.snap.NetCreditOwn {
+	// Dust written off here may be returned after all: credit granted since
+	// (a try mined late) reached the peer before it wrote its own off.
+	if m.ReturnSat > s.snap.NetCreditOwn+s.snap.NetWrittenOffOwn {
 		// The peer's statement may yet show more credit than counted here.
 		wait(fmt.Sprintf("above the %d sat of credit open here", s.snap.NetCreditOwn))
 		return
@@ -378,7 +393,9 @@ func (s *Station) onNetCreditReturnedLocked(ctx context.Context, body []byte) {
 	}
 	pf, err := settle.VerifyAtomicBEEF(ctx, beef, &m.Txid, s.recTrackerLocked(), max(uint32(s.c.Settlement.ConfirmationDepth), 1))
 	if err != nil {
-		if settle.Retryable(err) {
+		// The transaction is on this station's own chain: a header source
+		// however far behind it is waited for (at most maxNetReturnsWait).
+		if settle.Retryable(err) || errors.Is(err, settle.ErrAhead) {
 			wait(err.Error())
 			return
 		}
@@ -401,7 +418,9 @@ func (s *Station) onNetCreditReturnedLocked(ctx context.Context, body []byte) {
 		return
 	}
 	s.unwaitReturnLocked(body)
-	s.snap.NetCreditOwn -= m.ReturnSat
+	take := min(m.ReturnSat, s.snap.NetCreditOwn)
+	s.snap.NetCreditOwn -= take
+	s.snap.NetWrittenOffOwn -= m.ReturnSat - take
 	s.snap.NetReturnsTaken = append(s.snap.NetReturnsTaken, netReturnTaken{N: m.N, Txid: txid, Sat: m.ReturnSat})
 	s.snap.NetCreditReturned += m.ReturnSat
 	s.logLocked("net_credit_returned", "credit return %d from the peer, %d sat (txid %s), verified on chain; %d sat of credit still open at the peer", m.N, m.ReturnSat, short(txid), s.snap.NetCreditOwn)

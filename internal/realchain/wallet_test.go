@@ -3,11 +3,15 @@ package realchain
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
+
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/settle"
@@ -295,5 +299,109 @@ func TestWalletRecord(t *testing.T) {
 	}
 	if _, _, err := w3.Inputs(ctx, 6_000); err != nil || w3.Asked() != 60_000 {
 		t.Fatalf("within the budget: %v", err)
+	}
+}
+
+// TestWalletDown: a wallet nothing listens for was asked nothing: no amount
+// is counted, no hold is kept, and the station waits for it
+// (station.ErrNotAnswered), so a period it was to pay is not given up. A
+// connection that broke later may have carried the request, and holds.
+func TestWalletDown(t *testing.T) {
+	w, err := OpenWallet("json+http://127.0.0.1:1", false, keys.LabDeriver("payer"), 5_000, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := OpenWallet("http://127.0.0.1:1", false, keys.LabDeriver("payer"), 5_000, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []*Wallet{w, wire} {
+		for i := 0; i < 2; i++ {
+			if _, _, err := w.Inputs(t.Context(), 1_000); !errors.Is(err, ErrWalletDown) || !errors.Is(err, station.ErrNotAnswered) {
+				t.Fatal(err)
+			}
+		}
+		if w.Asked() != 0 || w.Held() != nil {
+			t.Fatalf("%d sat counted, hold %+v", w.Asked(), w.Held())
+		}
+	}
+	n := newNetwork(t, 27)
+	fw := &fakeWallet{c: n.c, err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}}
+	w = &Wallet{D: keys.LabDeriver("payer"), W: fw, Budget: 5_000}
+	if _, _, err := w.Inputs(t.Context(), 1_000); !errors.Is(err, ErrWalletHeld) || errors.Is(err, station.ErrNotAnswered) {
+		t.Fatal(err)
+	}
+}
+
+// TestWalletNetwork: no payment is asked of a wallet that has not named the
+// chain's network. At start a wrong answer is refused; a wallet that does
+// not answer is not, and is asked again before its first payment, once for
+// all channels.
+func TestWalletNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		network sdkwallet.Network
+		err     error
+		want    sdkwallet.Network
+		start   bool  // CheckNetwork takes it
+		pay     error // what Inputs answers
+	}{
+		{sdkwallet.NetworkTestnet, nil, sdkwallet.NetworkTestnet, true, nil},
+		{sdkwallet.NetworkMainnet, nil, sdkwallet.NetworkTestnet, false, ErrWalletNetwork},
+		{sdkwallet.NetworkMainnet, nil, sdkwallet.NetworkMainnet, true, nil},
+		{sdkwallet.NetworkTestnet, nil, sdkwallet.NetworkMainnet, false, ErrWalletNetwork},
+		{"", nil, sdkwallet.NetworkTestnet, true, ErrWalletDown},
+		{sdkwallet.NetworkTestnet, errors.New("locked"), sdkwallet.NetworkTestnet, true, ErrWalletDown},
+	} {
+		fw := &fakeWallet{c: newNetwork(t, 28).c, network: tc.network, err: tc.err}
+		w := &Wallet{D: keys.LabDeriver("payer"), W: fw, Budget: 5_000, net: &walletNetwork{want: tc.want}}
+		if err := w.CheckNetwork(t.Context()); (err == nil) != tc.start {
+			t.Errorf("%q (%v), want %s: at start %v", tc.network, tc.err, tc.want, err)
+		}
+		if _, _, err := w.Inputs(t.Context(), 1_000); !errors.Is(err, tc.pay) {
+			t.Errorf("%q (%v), want %s: a payment: %v", tc.network, tc.err, tc.want, err)
+		}
+		if tc.pay == nil {
+			continue
+		}
+		if fw.calls != 0 || w.Asked() != 0 || w.Held() != nil {
+			t.Fatalf("%q: %d payments asked, %d sat counted, hold %+v", tc.network, fw.calls, w.Asked(), w.Held())
+		}
+		// Right by now: the next payment is made, on every channel.
+		fw.mu.Lock()
+		fw.network, fw.err = tc.want, nil
+		fw.mu.Unlock()
+		for _, x := range []*Wallet{w, w.ForChannel()} {
+			if _, _, err := x.Inputs(t.Context(), 1_000); err != nil {
+				t.Fatalf("once it answers: %v", err)
+			}
+		}
+	}
+	w := &Wallet{D: keys.LabDeriver("payer"), Budget: 5, Life: t.Context()}
+	w.rec.AskedSat = 3
+	if x := w.ForChannel(); x.Budget != 5 || x.Life == nil || x.Asked() != 0 {
+		t.Errorf("another channel's wallet: %+v", x)
+	}
+}
+
+// muteWallet takes the connection and does not answer getNetwork (locked).
+type muteWallet struct{ sdkwallet.Interface }
+
+func (muteWallet) GetNetwork(ctx context.Context, _ any, _ string) (*sdkwallet.GetNetworkResult, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestWalletMute: one step that asks a mute wallet for many payments waits
+// once, not once for each.
+func TestWalletMute(t *testing.T) {
+	w := &Wallet{D: keys.LabDeriver("payer"), W: muteWallet{}, Budget: 1 << 40, Life: t.Context(), net: &walletNetwork{want: sdkwallet.NetworkMainnet}}
+	from := time.Now()
+	for i := 0; i < 40; i++ {
+		if _, _, err := w.Inputs(t.Context(), 1_000); !errors.Is(err, ErrWalletNoNetwork) || !errors.Is(err, station.ErrNotAnswered) {
+			t.Fatal(err)
+		}
+	}
+	if d := time.Since(from); d > 8*callWait {
+		t.Fatalf("40 asks in one step held the caller %s", d)
 	}
 }

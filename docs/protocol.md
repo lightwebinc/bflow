@@ -278,12 +278,14 @@ The tee also serves two payee-signed documents that are not lane messages:
   BEEF from its own chain source and verifies it by SPV. When the payee
   returned unused credit, it also names the credit refund (`refund_txid`,
   `refund_sat`), and `late_sat`, what it deducted for late returns (for
-  information). See [Prepaid credit](#prepaid-credit).
+  information). It is sent again naming the refund when one the payee had
+  given up is mined after all. See [Prepaid credit](#prepaid-credit).
 - `CREDIT_RETURNED` (`leg`, `n`, `refund_txid`, `refund_sat`) names the
   n-th later return of credit owed on a settled leg. The payee sends it once
   the return is mined to `confirmation_depth`, and again on every
   reconnect. It carries no BEEF. `late: true` means the return was mined
-  after the payee counter-signed the next leg on the old base.
+  after the payee counter-signed the next leg on the old base, which only
+  versions before this rule did.
 - On a net-settle half-channel, a `CLOSE` with `final_period` is a close
   notice.
 
@@ -656,12 +658,44 @@ skipped. An unreadable token makes the settlement wait while the refund
 window leaves a block to spare. At the last block the payee settles with
 what it can read and records the rest as owed (`owed_sat`). It broadcasts
 the refund right after the settlement and sends `LEG_SETTLED` once the
-chain has both. If the chain refuses the refund for good (input spent,
-conflict, policy), the payee rebuilds it without the named tokens, at most
-4 times, keeping the skip set on file. After that, or with no token left,
-the credit is owed. Either way the payee adjusts the leg's net (journaled)
-before `LEG_SETTLED`. At the close, the refund waits at most 60 steps for
-every token to be readable.
+chain has both. At the close, the refund waits at most 60 steps for every
+token to be readable.
+
+**A credit is paid once.** A broadcaster can answer an error for a
+transaction it took. So no answer, no text and no count of failed reads
+lets the payee pay the same credit from other coins. This holds for credit
+refunds and owed returns. The payee keeps the transaction on file and sends
+it again at every step. It builds another one for the same credit only when:
+
+- the chain view shows an input of the earlier one spent by a different
+  transaction, mined to `confirmation_depth` (the earlier one is dead); or
+- the new one spends an input of the earlier one, so the chain takes only
+  one of the two.
+
+When the view shows an input spent by the transaction itself, the network
+has it, whatever the broadcaster said. With no spend view, none is ever
+found dead.
+
+- **Dead refund.** The payee rebuilds it without the tokens found spent, at
+  most 4 times, keeping the skip set on file. After that, or with no token
+  left, the credit is owed.
+- **Refund never taken.** After 144 blocks the payee gives it up
+  (`open_refund`): it sends `LEG_SETTLED` without the refund and the whole
+  credit is owed, so a close ends. The owed return then spends a token of
+  the refund it replaces. If the refund is mined to depth after all, it
+  pays the credit and nothing more is owed: the payee lowers the leg's net
+  and sends `LEG_SETTLED` again, naming the refund. The payer checks it as
+  ever and lowers the net too. While the refund may be mined and is not
+  announced, the payee signs no next leg. A refund is not given up while a
+  next leg signed on its net can still be funded.
+- **Paid for first.** A refund or an owed return is sent only once every
+  settlement up to its leg is at `confirmation_depth`, unless it spends that
+  settlement's output and so can only be mined with it.
+- **Refund dropped.** A refund `LEG_SETTLED` named is sent again at every
+  step until it is mined to depth.
+
+Either way the payee adjusts the leg's net (journaled) before
+`LEG_SETTLED`.
 
 **Owed credit is returned later.** No credit is kept for good. Credit not
 returned with its settlement is recorded as owed (`owed_sat`). If a later
@@ -674,14 +708,15 @@ closed channel:
 | --- | --- |
 | Key | Return n of a leg (from 1) pays output 0 to the payer's `"<channel_id> credit-owed <leg> <n>"` key. Only owed returns pay it, so the payer owns any coin there. |
 | Inputs | Settlement and close tokens first, then the payee's credit change, then its wallet (`bflow-payee -wallet`; the faucet on the test chain). The payee pays the fee; change goes to `"<channel_id> credit-owed-change <leg> <n>"`. |
-| Partial | With too little, the payee returns part, never leaving under 20 sat owed. The next n sends the rest. |
+| Partial | With too little, the payee returns part, never leaving under 20 sat owed. The next n sends the rest. While the chain view or the wallet has been asked and has not answered, nothing is asked or built. |
 | Sending | Filed first, then broadcast each step until at `confirmation_depth` (re-sent if evicted). |
 | Fee bump | Unmined after 6 blocks: once, a child spends the change to `"<channel_id> credit-owed-bump <leg> <n>"`, raising the pair to 1000 sat/kB with at most the change above 20 sat. |
 | Announcing | Mined to depth: the payee lowers the leg's net (journaled) and the owed amount, and sends `CREDIT_RETURNED` on each connection. |
-| Next leg | Until announced, the payee holds back the next leg's `CHANNEL_OPEN` (its base would move): at most 144 blocks, and never past the open's refund window plus one block. |
-| Lapsed | Unmined after 144 blocks: the open is no longer held and the operator may write the credit off. The return is still sent. |
-| Late | Mined after the payee signed the next leg on the old base (`late: true`). No net moves. Both add it to the late total (`late_sat`): later settlements except rolls pay floor plus that total, and the payee signs no re-anchor while it is not 0. A payer that closes below the floor plus the late total, before it has verified the return, is refused (`close_not_final`) and closes again once it has. A covered write-off is reversed. |
-| Refused | Dropped and rebuilt, same n, without inputs shown spent (all, with no spend view); a wallet coin among them is given up. |
+| Next leg | Until the return is announced, or dead, the payee holds back the next leg's `CHANNEL_OPEN` (`open_deferred`) and keeps funding evidence of one signed before. There is no time limit: on the old base, the next leg or the close would pay back credit the return may still pay. The payer replaces an open that goes stale meanwhile. |
+| Lapsed | Unmined 144 blocks after it was sent, or after it was built when the chain never took it: the operator may write the credit off. The return is still sent, and the next leg is still held. One that is mined, or whose state cannot be read, does not lapse. |
+| Gate | Credit on its way back is not counted as paid. The verify-only agent, with no leg active, counts no more than the floor the last leg settled at. |
+| Late | Mined after the payee signed the next leg on the old base (`late: true`). Only a state file of an earlier version holds such a leg. No net moves. Both add it to the late total (`late_sat`): later settlements except rolls pay floor plus that total, and the payee signs no re-anchor while it is not 0. A payer that closes below the floor plus the late total, before it has verified the return, is refused (`close_not_final`) and closes again once it has. A covered write-off is reversed. |
+| Refused | Kept on file and sent again. Only a dead one (see above) is dropped and rebuilt, without the inputs found spent; a wallet coin among them is given up. In a state file of an earlier version, one the chain never took is not sent again once a later leg carries the credit. |
 | Limits | One build per step; at most 4 wallet coins per credit. With no inputs and no wallet, the credit stays owed and is an audit finding. |
 | Dust | Owed credit under 20 sat is recorded (`dust_sat`), not returned. |
 | Write-off | Operator only (`bflow-claim -write-off-owed <leg> -why ...`). Recorded as `unreturned_sat`, still an audit finding. Refused while a return of the leg is in flight and not lapsed. |
@@ -941,7 +976,7 @@ coin is saved with the period before anything spends it, and every version
 of the try spends it, so at most one version of a try can be mined. Each
 version is on file before it leaves. Signing is deterministic, so a restart
 resends the same transaction. Nothing is built or sent while the state file
-cannot be saved.
+cannot be saved. At most 8 periods are built in a step, oldest first.
 
 **Replacement.** The payer sends the current version each step until a
 version is mined. On a final refusal:
@@ -959,13 +994,19 @@ proof that checks against its own headers, the payer sends
 `NET_SETTLEMENT {period, beef}` on its lane: the Atomic BEEF with the
 proof, rebuilt from its chain each time.
 
-- Oldest period first, at most 8 a step. Each is resent after a sixteenth
-  of a credit window, doubling to half a window, until a
+- Oldest period first, at most 8 a step, from at most 32 chain lookups.
+  Each is resent after a sixteenth of a credit window, doubling to half a window, until a
   `NET_ACK {period, txid}` naming that transaction comes back. An ack for
   another transaction is ignored.
 - Buried 6 blocks, the period is final for the payer, acked or not. The
   transaction's bytes and coin are dropped; txid and height are kept.
   Unacked periods are still sent, after the final period and the close too.
+  They stay in the ledger past the newest 64 final periods until acked, at
+  most 4,096 of them (`net_unacked_dropped` past that).
+- Unacked periods count toward the 256 open periods. A peer that
+  acknowledges nothing is paid no further. The station's own close is
+  exempt, so the peer cannot hold it open, and so is any close whose final
+  period has ended. A peer's close notice for a later period lifts nothing.
 - It never sends a BEEF without a proof: the payee keeps the newest per
   transaction, at most four per period, and an unmined one would take a
   place for nothing.
@@ -998,7 +1039,11 @@ period) and counts its output 0 as credit of the payer (`net_credit`),
 answering `NET_ACK {period, txid, credit_sat}`. A try is credited at most
 once: one credit per try of a period (at most 3), kept while the period is
 held, so a repeated proof gets the same answer and a further version of a
-credited try is refused. A try that is no credit (a version of the paying
+credited try is refused. A period past the newest 64 final ones is rebuilt
+from its payment on the chain, so a late try is still credited after a long
+backlog. An earlier try whose coin cannot be spent back to the wallet
+(no change lock, or too little for the fee) is watched only while its period
+is held. A try that is no credit (a version of the paying
 try, a version of a try credited already, or a period no longer held) is
 answered `NET_REFUSED` (`paid_by_this_try`, `try_credited`, `not_held`)
 and no longer sent. The payer's next payment, in a
@@ -1008,21 +1053,35 @@ output 0 against its own credit, which is never lower than what the payer
 was told. The net documents do not change.
 
 **Returning credit (version 5).** Credit still open once the final period
-is final is returned, never kept (`netcredit.go`):
+is final is returned, never kept (`netcredit.go`). A close that names an
+earlier period than the contract's last can still move to a later one,
+whose payment would use the credit. So the statement, the return, the
+write-off below dust and the deadline all wait until the station's own
+close has completed. That wait ends: once every period is final, a close
+waits at most four credit windows after its final period last changed.
+A close whose final period can never be recorded (the peer withholds its
+last `METER_SUMMARY`) does not complete, and the credit waits with it. The
+peer then holds up only its own credit.
 
 | Step | Detail |
 | --- | --- |
-| Statement | The station that owes it sends `NET_CREDIT_OWED {final_period, credit_sat, used_sat, returned_sat}`: all the credit it counted for the peer, what the peer's payments used, what it returned. The owed station keeps the latest signed envelope as evidence. When the statement shows more credit than it counts (a lost `NET_ACK`), it takes the statement's word; less is logged as a fault (`net_credit_disagrees`) and both are kept. Sent once the final period is final, after each credit or return, on every new connection, and again with the proofs' backoff while any is open. |
+| Statement | The station that owes it sends `NET_CREDIT_OWED {final_period, credit_sat, used_sat, returned_sat}`: all the credit it counted for the peer, what the peer's payments used, what it returned. The owed station keeps the latest signed envelope as evidence. When the statement shows more credit than it counts (a lost `NET_ACK`), it takes the statement's word; less is logged as a fault (`net_credit_disagrees`) and both are kept. Sent once the final period is final and the close has completed, after each credit or return, on every new connection while any is open or once any was returned, and again with the proofs' backoff while any is open. |
 | Return | A transaction from the owing station's wallet: output 0 pays the open credit in full to the owed station's key `"<channel_id> net-return <n>"` (n from 1; the channel is the half on which the owed station pays), change to the wallet. The owing station pays the fee from its own coins, never from the credit. It is on file before it leaves and is put to the chain every step. |
-| Announce | Mined to `confirmation_depth`, it is taken off the open credit and `NET_CREDIT_RETURNED {n, txid, return_sat}` goes to the peer, again with each statement. |
+| Announce | Mined to `confirmation_depth`, it is taken off the open credit and `NET_CREDIT_RETURNED {n, txid, return_sat}` goes to the peer, again with each statement, and before it. |
 | Check | The owed station verifies it by SPV on its own chain to the same depth: output 0 pays exactly `return_sat` to its key of return n, each txid once, never more than the credit it counts open. A return not yet on its chain, or above that credit, waits and is checked again each step. |
-| Dust | Open credit below 20 sat is stated once and then written off by both stations (`net_credit_written_off`): the owing station once its statement says so, the owed station once it holds the statement. Written-off credit stays in the statement's open amount, is never returned, and no longer holds back collection. |
-| Deadline | Credit of 20 sat or more still open `settle_blocks` x (1 + `stale_windows`) blocks after the final period is final, or after credit was last granted when that is later, is recorded by the owed station as unpaid, a fault of the peer (`net_credit_unpaid`), once. The credit stays open and its evidence is kept. A try that shares a coin with the try that paid is never ended, only watched. |
+| Dust | Open credit below 20 sat is stated once and then written off by both stations (`net_credit_written_off`): the owing station once its statement says so, the owed station once it holds the statement. Written-off credit stays in the statement's open amount, is not returned by itself, and no longer holds back collection. When later credit makes the owing station return that dust after all, the owed station takes it back from what it wrote off. |
+| Deadline | Credit of 20 sat or more still open `settle_blocks` x (1 + `stale_windows`) blocks after the final period is final, after the close completed, or after credit was last granted, whichever is latest, is recorded by the owed station as unpaid, a fault of the peer (`net_credit_unpaid`), once. The credit stays open and its evidence is kept. A try that shares a coin with the try that paid is never ended, only watched. |
 
 Each station's credit is returned on its own: credit owed each way is
 never netted. Late credit after a return adds to the open credit and gets a
 further return. `Info`, the audit report and the close log (`net_close_credit`)
 show the credit open each way and what was returned.
+
+State written by v0.11.0 lacks two records. At every start this version
+rebuilds the list of credited tries from the tokens it kept, so no late try
+is credited twice. It also takes the tries it still watches as counted in
+the peer's last statement. A close that v0.11.0 already returned credit for
+keeps its final period.
 
 **Giving up, by blocks only.** From its first step after the final period
 ends by the clock, the payer reads its header tip and counts steps that see
@@ -1032,16 +1091,37 @@ there, or from when it is recorded or leaves mined, if later. A period not
 mined after `settle_blocks * (1 + stale_windows) + 6` blocks is recorded
 final but unsettled (`net_unsettled`), on the payer only, and no longer
 sent. A period with any try mined or held by the chain is never given up.
-A tip that does not move gives nothing up. The tries of an unsettled
-period are still watched: one that mines and that the payee counts as the
-payment makes the period paid after all, and the credit it used is taken
-again.
+A tip that does not move gives nothing up. Only blocks in which the payer
+really tried to pay count:
+
+| In this step | The period's count |
+| --- | --- |
+| The wallet answered and gave no coin: denied, on hold, over its budget, on another network, any other error of its own | goes on |
+| The network definitely refused the transaction: invalid, or an input is spent. So does a broadcaster that answers 400, 413, 422 or 460 to 475, unless it says it holds the transaction | goes on |
+| The step had no turn for it (at most 8 payments are built a step), or was stopped | starts again |
+| The wallet could not be reached, or has not answered yet | starts again |
+| The broadcaster gave no verdict: down, a broken connection, a timeout, any other HTTP error (401, 403, 404, 408, 409, 425, 429, every 5xx) | starts again |
+| A payment was sent again, and the broadcaster has not answered yet | as its last answer for that payment |
+| The broadcaster has not answered yet, and gave no answer before | starts again |
+| No header tip could be read, or the state file could not be saved | stands still |
+
+So a broadcaster that never comes back gives nothing up. A close stays open,
+its gate closed, while a period has no payment built. Once every payment is
+built the close completes. The payments stay on file and are sent at every
+step until the broadcaster takes them.
+
+The tries of an unsettled period are still watched: one that mines and that
+the payee counts as the payment makes the period paid after all, and the
+credit it used is taken again.
 
 Close notices are resent until `stale_windows` plus one credit window after
 the final period ends, or after the close records its final period (at
-most two credit windows after setting it), whichever is later. A close
-naming the contract's last period needs no agreement and does not move
-this limit.
+most two credit windows after the peer was told), whichever is later. A
+close naming the contract's last period needs no agreement and does not
+move this limit. Past the limit, one notice goes out on each new
+connection, since the lane may have been down until then. A peer whose
+notice then names another period is answered, at most twice a credit window
+and 16 times in all.
 
 #### The net payee
 
@@ -1073,7 +1153,10 @@ payee's log):
 
 A payer that stops sending the transaction that pays a period still in
 its ledger pays the period again at once with its next try (re-pay),
-while tries are left. `proof_failed` is not final: a proof fails while
+while tries are left. There is one exception: `not_held`,
+`paid_by_this_try` and `try_credited` are sent only by a peer that has the
+period as paid. The payer then takes the period as acknowledged and never
+pays it again. `proof_failed` is not final: a proof fails while
 the payee's headers follow another branch, and the transaction may be
 mined in the branch that wins, so the payer sends it again with the
 backoff.
@@ -1092,9 +1175,14 @@ refusal, with the backoff and at most 8 a step, until a proof checks again.
 A header source error changes nothing. On `NET_REFUSED {period, txid,
 proof_failed}` the payer clears the ack and resends at once, at most once
 per half credit window per period; extra refusals are counted and ignored.
+That holds for a period past the final ones it keeps too: after an outage
+many periods become final at once, while the payee's headers may be behind.
 
 **Deadlines in blocks.** For each period the payee records `h_p`, its tip
-at its first step after the period ends, reconciled or not.
+at its first step after the period ends, reconciled or not. It never
+moves, so a header source that dips for a moment costs an honest peer
+nothing. One falsely high tip delays the deadline of the periods first seen
+at it, and later periods get their own.
 
 | Tip reaches | Unpaid period becomes |
 | --- | --- |
@@ -1111,8 +1199,10 @@ at its first step after the period ends, reconciled or not.
   still carried at the final period. An owed period stays owed until
   proven; no limit or payer give-up clears it.
 - After the final period, the gate is closed for good.
-- The control input is as fresh as the last sovereign step: a stopped step
-  goes stale, held `stale_windows` credit windows, then throttled. While
+- The control input is as fresh as the last sovereign step that read a
+  header tip, or as the first start after it: the time a station was down does
+  not count. When steps stop or no tip can be read, it goes stale: the gate
+  is held `stale_windows` credit windows, then throttled. While
   the state file cannot be saved, the gate only tightens.
 
 **Shortfall check.** The payee also applies prepay's funded predicate to
@@ -1142,16 +1232,46 @@ Both stations must make the same period final. Being final changes a
 period's document only when it carries a change below the minimum.
 
 - The final period is recorded once the peer's notice names it too, or two
-  credit windows after this station set it, so a silent peer cannot hold
-  the close open.
+  credit windows after the peer was told. The peer is told when the notice
+  first leaves; when none could leave, the time counts from the close. A
+  new connection starts the two windows again when less than one of them is
+  left, since the notice may have left on a dead connection. That happens
+  at most 8 times, so a peer that keeps reconnecting cannot hold the close
+  open.
 - The earlier of two final periods wins while it fits on both. A station
-  adopts an earlier notice if its own final period is unrecorded, or is the
-  last recorded and carried nothing.
-- A station that recorded the peer's earlier period with a carry keeps or
-  names a later one: its next unrecorded period. The peer gives way a
-  credit window after its own notice, if its final period would not change
-  by not being final.
+  adopts an earlier notice if it has not recorded that period, or if it is
+  the last one it recorded and that period carried no change.
+- Otherwise it names a later one: its next unrecorded period. The peer
+  gives way a credit window after its own notice, if its final period would
+  not change by not being final.
+- A peer that recorded its final period and wrote a change off cannot give
+  way. When it still names that period two credit windows after it was told
+  the later one, and it is the last period recorded here, this station
+  follows it. Under version 5 it then writes off the change it carried, as
+  the peer did.
+- A station whose final period changed after the peer was told another one
+  completes the close only once the peer names the same period, more than a
+  credit window after it was told, or after four credit windows without
+  that. Until then a write-off can be undone: if the peer moved to the
+  later period meanwhile, the change is carried again.
+- A station's final period changes at most 8 times.
+
+This gives both stations one final period as long as each hears the other
+within those times. Notices that stay lost for longer while other messages
+pass can leave the two with different final periods. Each then still pays
+every period it recorded.
+
+A peer that never names a final period does not hold the close open. A
+peer that does not send its last `METER_SUMMARY` does: the period cannot be
+reconciled, so there is nothing to record or pay. The gate is closed for
+good once the final period ends, so the peer gets no service meanwhile.
+
 - A notice past the contract's last period is refused.
+- A close before period 1 ends names period 1, and the notice goes out at
+  once. This includes a link the peer has not paired yet: the notice goes
+  out over this station's paying half as soon as the peer has accepted it.
+- A net-settle contract too short to hold one whole period has no period to
+  net or to close through. It is refused.
 
 The close completes, closing both halves, once every period through the
 final one is reconciled on both halves, recorded, and paid for by its own
@@ -1161,6 +1281,51 @@ carries it on (`Sovereign.Closing`). Afterwards a paying half still sends
 proofs until acked, and a payee half still takes proofs for what it is
 owed, gate closed. A net-settle half closes only this way. A peer without
 close notices refuses the notice body (strict canonical decoding).
+
+A closed station sends no summary past its final period. It sends its
+summaries up to that period again when the peer sends one of its own, so a
+peer that was away can finish too.
+
+#### After an outage
+
+While the lanes are down both stations go on closing periods and keep their
+own summaries. When the lanes return, each sends its summaries in order, at
+most 64 periods past the last one it has reconciled. Counting from what it
+has reconciled itself keeps the two sides within the 64 periods a peer
+keeps, however long the outage was. Periods then reconcile in order, are
+recorded, and are paid one by one. Prepay channels recover the same way.
+
+| Bound | Value |
+| --- | --- |
+| Summaries of the peer kept ahead | 64 periods past the last reconciled; the rest are dropped |
+| Own summaries kept | every period not reconciled, and 64 before; the size depends on this station's own meter, never on the peer. Past the 256 MiB state limit saves fail and nothing is paid |
+| Periods open or paid and unacknowledged | 256; no later period is recorded until one leaves |
+| Net payments built, and proofs sent | 8 each a step |
+| Late tries watched | 1,024 |
+
+During the outage the gate throttles and lapses by the block deadlines, so
+the unpaid amount stays limited by the contract, not by the length of the
+outage.
+
+An outage of a station's own services is no different. `bflow-station` waits
+at most 250 ms a step for a broadcaster, a chain view, a header source or a
+wallet that does not answer, and takes the answer in a later step. The
+gates of all its neighbors are judged at every step meanwhile. The one
+exception is the header source: with no tip, block deadlines cannot be
+counted. The gate stays as it is for `stale_windows` credit windows and then
+throttles. A tip that is read and does not move is bounded by version 5's
+`header_stale_sec`, after which the gate throttles.
+
+#### What a peer can float
+
+A net-settle link holds no deposit. A peer can use up to about one period of
+carriage it has not paid for. One way to do so, again and again, is to
+alternate reports: a low count in one period, then a full count in the next. Each
+shortfall is cured before it goes stale, so the gate stays funded. The peer
+pays in full, one period late. It gains the use of the money for one
+period, and if it leaves, it leaves owing about one period more than an
+honest peer would. bflow does not prevent this. Keep periods short, and
+net-settle only with a peer you would extend that much credit.
 
 ### Payment addresses
 
@@ -1242,7 +1407,11 @@ which mines on demand (`-lab-mine`) and mints the BUMPs, and
 reads proofs from it and a chain view, and checks them against a header
 source ([architecture.md](architecture.md#a-real-chain)). There are no
 mined-status callbacks; a station asks each step. A settlement whose
-broadcast fails is kept and retried every step (tested).
+broadcast fails is kept and retried every step (tested). One the chain took
+is sent again every step until it is at `confirmation_depth`, also on a
+closed channel and after a restart, since the network may drop it. So are
+the payer's funding and its refund of a leg. A settlement in a state file
+that does not hold its transaction (v0.11.0 and before) is only watched.
 
 ### Close
 
@@ -1260,6 +1429,19 @@ The close pays what was used: the final settled floor, not the best
 earlier commitment. Its credit refund returns credit that earlier rolls
 carried ([Prepaid credit](#prepaid-credit)). The contract names no close
 output ([Contract](#contract)).
+
+**No leg funded.** When every leg is settled and the next one is not funded,
+there is nothing to sign: the payer sends `CLOSE` alone and both sides close.
+It works while a return of credit is not mined, if no service was used since
+the last settlement. Both sides refuse such a close while service is owed
+above the floor the last leg settled at; the next leg pays that. Credit on
+its way back pays for nothing. So with service used since and a return not
+mined, the channel can neither close nor open a leg until the return is
+mined or can never be. Neither side has a deposit at risk then: the payee may
+lose the service its gate let through, and the payer is still sent its
+credit. Credit still owed back is returned on the closed channel, and
+the payee names it to the payer again on each new connection. A close signed
+on a leg the payee had settled by itself ends the same way.
 
 **Nothing owed.** A leg with nothing owed above its base (as on a leg just
 rolled to) still closes cooperatively. The close pays the base plus a 21
@@ -1333,7 +1515,9 @@ settlements match what was metered:
    `refund_sat` in output 0; each owed return is proven and pays its
    `refund_sat` in output 0. The paid amount is net of credit returned
    (`returned_sat`). Credit still owed (`owed_sat`), an unannounced owed
-   return, and written-off credit (`unreturned_sat`) are findings.
+   return, and written-off credit (`unreturned_sat`) are findings. So is a
+   late return (`late: true`) that no later settlement took off the credit
+   it paid back: that credit was returned twice.
 
 It exits 0 when all checks pass, 1 with any finding, and 3 when the state
 file has no settlement to check. It also builds a single-leaf proof from a
@@ -1568,7 +1752,7 @@ An agent that finds records missing reports `ErrTeeGap` and holds its gate
 | Actuation | Shown only by the simulation's stand-in for the listener: a throttled payer's next period arrives at the feed's token-bucket rate. | The listener admission input and the broker's suspend primitive. |
 | Meter | At most 65,536 keys per channel (64 pages of 1,024 leaves), never retired. No eBPF/XDP meter. | Folding excess keys into one leaf; retiring idle keys. |
 | Persistence | The journal is bounded by evidence collection for meter and reconcile entries; channel entries (commitments, legs) still grow with the channel (limit 256 MiB), and the file is rewritten whole each step. A meter keeps 64 periods of folded volume for late off marks, so its checkpoint grows for the first 64 periods. | Compacting channel entries, replication and HA. |
-| Net settlement | Runs on the test chain. | A real chain; replacing a neighbor's channel in place. |
+| Net settlement | Runs on the local test chain and on a real chain. No deposit on either half. A peer that alternates low and full reports floats about one period ([What a peer can float](#what-a-peer-can-float)). | Deposits as security; replacing a neighbor's channel in place. |
 
 ## The simulation's invariants
 

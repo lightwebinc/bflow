@@ -221,7 +221,7 @@ func TestOwedReturnAnnouncedAtDepth(t *testing.T) {
 		r.step()
 	}
 	q = r.payee()
-	if qi := q.Info(); len(qi.Legs) != 2 || qi.OwedReturns[0].Announced || !hasEvent(q.Events(), "open_deferred", "owed credit return of leg 2") {
+	if qi := q.Info(); len(qi.Legs) != 2 || qi.OwedReturns[0].Announced || !hasEvent(q.Events(), "open_deferred", "a return of credit of leg 2") {
 		t.Fatalf("legs %+v, owed %+v, events %v", qi.Legs, qi.OwedReturns, q.Events())
 	}
 	if pi := r.payer.Info(); len(pi.Legs) > 2 && pi.Legs[2].State != "opening" && pi.Legs[2].State != "" {
@@ -294,9 +294,9 @@ func TestOwedReturnAnnouncedAtDepth(t *testing.T) {
 	}
 }
 
-// The chain refuses the first owed return: it is dropped with the net
-// unmoved and built again, numbered 2 (its own key), without the token the
-// refusal named, from the payee's credit change and its wallet; the payer,
+// The chain refuses the first owed return: it is kept. Once a token it spends
+// is spent by another transaction, and that mined, it is dropped with the net
+// unmoved and built again, numbered 2 (its own key), without that token, from the payee's credit change and its wallet; the payer,
 // back, verifies return 2.
 func TestOwedReturnRefusedIsBuiltAgain(t *testing.T) {
 	t.Parallel()
@@ -314,8 +314,15 @@ func TestOwedReturnRefusedIsBuiltAgain(t *testing.T) {
 	fl.on.Store(false)
 	q := r.payee()
 	q.Step(r.ctx)
+	if qi := q.Info(); len(qi.OwedReturns) != 1 || qi.OwedReturns[0].Sent || qi.Credits[0].OwedRebuilds != 0 {
+		t.Fatalf("refused, and not kept: owed %+v, credits %+v", qi.OwedReturns, qi.Credits)
+	}
+	r.sweepRoll()
+	q.mu.Lock()
+	q.progressOwedLocked(r.ctx, 0, 1)
+	q.mu.Unlock()
 	qi := q.Info()
-	if len(qi.OwedReturns) != 0 || qi.Credits[0].OwedRebuilds != 1 || qi.Credits[0].OwedSat != owed || !hasEvent(q.Events(), "credit", "was refused by the chain") {
+	if len(qi.OwedReturns) != 0 || qi.Credits[0].OwedRebuilds != 1 || qi.Credits[0].OwedSat != owed || !hasEvent(q.Events(), "credit", "is dead") {
 		t.Fatalf("owed %+v, credits %+v, events %v", qi.OwedReturns, qi.Credits, q.Events())
 	}
 	if core, state := r.coreNet(); core != before || state != before {

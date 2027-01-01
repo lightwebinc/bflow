@@ -412,6 +412,19 @@ func TestOpenHeadersChecksWork(t *testing.T) {
 	if ok, _ := hc.IsValidRootForHeight(ctx, &chainhash.Hash{1}, 5); ok {
 		t.Fatal("another root was taken")
 	}
+	// A tip header with real work under regtest is refused; what counts as
+	// real is lowered here to the easiest target of the test's header.
+	if _, err := openHeaders(ctx, spec, true, difficulty(testBits)); err == nil || !strings.Contains(err.Error(), "remove regtest") {
+		t.Fatalf("regtest on a chain with real work: %v", err)
+	}
+	if real, easy := difficulty(0x18100000), difficulty(0x1d00ffff); real < headers.MainnetMinDifficulty || easy != 1 {
+		t.Fatalf("difficulty: %g and %g", real, easy)
+	}
+	// A native source cannot show it: a warning, and only with regtest.
+	native, err := OpenHeaders(ctx, nativeHeaders(t, 900), true)
+	if err != nil || native.RegtestWarning(true) == "" || native.RegtestWarning(false) != "" || hc.RegtestWarning(true) != "" {
+		t.Fatalf("a native source under regtest: %v", err)
+	}
 	forged := serve(strings.Replace(testHeader, `"nonce":4`, `"nonce":5`, 1))
 	if _, err := OpenHeaders(ctx, forged, true); err == nil {
 		t.Fatal("a header that does not hash to its hash was taken")
@@ -474,24 +487,24 @@ func TestOpen(t *testing.T) {
 	if err != nil || hc.Network != headers.Mainnet {
 		t.Fatalf("chaintracks implies %q, %v", hc.Network, err)
 	}
-	if _, err := OpenWallet("", keys.LabDeriver("payer"), 1, nil, nil); !errors.Is(err, ErrConfig) {
+	if _, err := OpenWallet("", false, keys.LabDeriver("payer"), 1, nil, nil); !errors.Is(err, ErrConfig) {
 		t.Fatalf("no wallet url: %v", err)
 	}
-	if _, err := OpenWallet("json+http://127.0.0.1:3321", keys.LabDeriver("payer"), 0, nil, nil); !errors.Is(err, ErrConfig) {
+	if _, err := OpenWallet("json+http://127.0.0.1:3321", false, keys.LabDeriver("payer"), 0, nil, nil); !errors.Is(err, ErrConfig) {
 		t.Fatalf("no budget: %v", err)
 	}
 	for _, far := range []string{
 		"json+http://192.0.2.13:3321", "http://192.0.2.13:3321", "auth+https://wallet.example:3321", "auth+https://127.0.0.1:3321",
 		"json+http://localhost:3321", "127.0.0.1:3321",
 	} {
-		if _, err := OpenWallet(far, keys.LabDeriver("payer"), 1, c, nil); err == nil || !strings.Contains(err.Error(), "this host only") {
+		if _, err := OpenWallet(far, false, keys.LabDeriver("payer"), 1, c, nil); err == nil || !strings.Contains(err.Error(), "this host only") {
 			t.Fatalf("wallet %s: %v", far, err)
 		}
 	}
-	if _, err := OpenWallet("http://[::1]:3321", keys.LabDeriver("payer"), 1, c, nil); err != nil {
+	if _, err := OpenWallet("http://[::1]:3321", false, keys.LabDeriver("payer"), 1, c, nil); err != nil {
 		t.Fatalf("wallet wire on loopback: %v", err)
 	}
-	if w, err := OpenWallet("json+http://127.0.0.1:3321", keys.LabDeriver("payer"), 5, c, nil); err != nil || w.Budget != 5 || w.Keep == nil {
+	if w, err := OpenWallet("json+http://127.0.0.1:3321", false, keys.LabDeriver("payer"), 5, c, nil); err != nil || w.Budget != 5 || w.Keep == nil {
 		t.Fatalf("wallet: %v", err)
 	}
 }
@@ -502,7 +515,7 @@ func TestFlagsCheck(t *testing.T) {
 		fs.String("chain", "127.0.0.1:18332", "")
 		fs.Bool("lab-mine", true, "")
 		var f Flags
-		f.Register(fs, submits, pays)
+		f.Register(fs, submits, true) // a payee may name a wallet too
 		if err := fs.Parse(args); err != nil {
 			t.Fatal(err)
 		}
@@ -533,12 +546,21 @@ func TestFlagsCheck(t *testing.T) {
 		{"no broadcaster", true, false, "", []string{"-header-source", "http://127.0.0.1:8090", "-chain-view", "asset:http://192.0.2.11"}, false, true},
 		{"no chain view", true, false, "", real[:4], false, true},
 		{"payer without a wallet", true, true, "", real, false, true},
+		{"budget without a wallet", true, true, "", append(append([]string{}, real...), wallet[2:]...), false, true},
+		{"payee's budget without a wallet", true, false, "", append(append([]string{}, real...), wallet[2:]...), false, true},
 		{"payer without a budget", true, true, "", append(append([]string{}, real...), wallet[:2]...), false, true},
 	} {
 		f, fs := parse(tc.submits, tc.pays, tc.args...)
 		err := f.Check(fs, tc.submits, tc.pays, tc.labKey)
 		if (err == nil) != tc.ok || f.Real() != tc.real {
 			t.Errorf("%s: err %v, real %v", tc.name, err, f.Real())
+		}
+		// The same settings from a config file, where only what is set
+		// counts: a chain not named and mining turned off are not given.
+		set := map[string]string{}
+		fs.Visit(func(x *flag.Flag) { set[x.Name] = x.Value.String() })
+		if err := f.CheckConfig(tc.submits, tc.pays, tc.labKey, set["chain"], set["lab-mine"] == "true"); (err == nil) != tc.ok {
+			t.Errorf("%s, from a config file: err %v", tc.name, err)
 		}
 	}
 }

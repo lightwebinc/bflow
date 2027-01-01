@@ -5,11 +5,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"strings"
 	"time"
 
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/headers"
 	"github.com/lightwebinc/bcommon/jsonwallet"
 	"github.com/lightwebinc/bcommon/nodeapi"
@@ -60,8 +62,23 @@ func loopbackURL(raw string) bool {
 // loopback IP literal. Every other kind serves header fields, each hashed
 // and held to its work, and may be anywhere. A source of a network with no
 // work floor (anything but mainnet) is refused unless regtest says that is
-// meant.
+// meant. With regtest, a source whose tip carries mainnet's work is refused
+// too: that is no test chain, and its proofs would be held to nothing. A
+// native source cannot show it (RegtestWarning).
 func OpenHeaders(ctx context.Context, spec string, regtest bool) (*Headers, error) {
+	return openHeaders(ctx, spec, regtest, headers.MainnetMinDifficulty)
+}
+
+// RegtestWarning is the line for an operator who runs regtest on a native
+// header source, or "": nothing the source serves shows which chain it is.
+func (h *Headers) RegtestWarning(regtest bool) string {
+	if !regtest || h.Kind != headers.Native {
+		return ""
+	}
+	return "WARNING: regtest is set and this host's header source serves no header fields, so it cannot be checked that the chain is a test chain. On a chain with real money, stop and remove regtest: it allows a key anyone can derive"
+}
+
+func openHeaders(ctx context.Context, spec string, regtest bool, realWork float64) (*Headers, error) {
 	if spec == "" {
 		return nil, fmt.Errorf("%w: no header source", ErrConfig)
 	}
@@ -93,11 +110,23 @@ func OpenHeaders(ctx context.Context, spec string, regtest bool) (*Headers, erro
 		// Its tip header must carry the work its network asks for, so that
 		// a test chain's source named without regtest, or a source of
 		// another chain, fails here and not at the first proof.
-		if _, err := hc.HeaderAt(ctx, tip); err != nil {
+		hd, err := hc.HeaderAt(ctx, tip)
+		if err != nil {
 			return nil, fmt.Errorf("header source %s: tip header %d: %w", spec, tip, err)
+		}
+		// Not a public test network: its headers may carry any work, and
+		// it is taken with regtest only.
+		if regtest && hc.Kind != headers.WhatsOnChain && difficulty(hd.Bits) >= realWork {
+			return nil, fmt.Errorf("header source %s: regtest is set and tip header %d carries mainnet's work: this is no test chain; remove regtest", spec, tip)
 		}
 	}
 	return &Headers{Client: hc}, nil
+}
+
+// difficulty is how many times harder than the easiest mainnet target (bits
+// 0x1d00ffff) the target in bits is.
+func difficulty(bits uint32) float64 {
+	return 0xffff / float64(bits&0x7fffff) * math.Pow(256, 0x1d-float64(bits>>24))
 }
 
 // Open builds a Chain from cfg. The settlement leg must be one that answers
@@ -107,6 +136,9 @@ func Open(ctx context.Context, cfg Config) (*Chain, error) {
 	hs, err := OpenHeaders(ctx, cfg.HeaderSource, cfg.Regtest)
 	if err != nil {
 		return nil, err
+	}
+	if w := hs.RegtestWarning(cfg.Regtest); w != "" && cfg.Note != nil {
+		cfg.Note("%s", w)
 	}
 	if cfg.View == "" {
 		return nil, fmt.Errorf("%w: no chain view", ErrConfig)
@@ -145,6 +177,9 @@ func OpenReader(ctx context.Context, cfg Config) (*Chain, error) {
 	if err != nil {
 		return nil, err
 	}
+	if w := hs.RegtestWarning(cfg.Regtest); w != "" && cfg.Note != nil {
+		cfg.Note("%s", w)
+	}
 	if cfg.View == "" {
 		return nil, fmt.Errorf("%w: no chain view", ErrConfig)
 	}
@@ -163,8 +198,10 @@ func OpenReader(ctx context.Context, cfg Config) (*Chain, error) {
 // json+http://127.0.0.1:PORT for a desktop wallet's JSON interface,
 // http://127.0.0.1:PORT for the wallet wire). The wallet must be on this
 // host: a wallet on another machine behind a gate (auth+https) is not
-// taken.
-func OpenWallet(raw string, d keys.Deriver, budget uint64, c *Chain, note func(string, ...any)) (*Wallet, error) {
+// taken. A wallet knows two networks, the main one and any other: with
+// regtest (a test chain) it must say testnet, and mainnet without it. It is
+// asked at CheckNetwork, or before its first payment.
+func OpenWallet(raw string, regtest bool, d keys.Deriver, budget uint64, c *Chain, note func(string, ...any)) (*Wallet, error) {
 	if raw == "" || d == nil {
 		return nil, fmt.Errorf("%w: wallet", ErrConfig)
 	}
@@ -178,11 +215,21 @@ func OpenWallet(raw string, d keys.Deriver, budget uint64, c *Chain, note func(s
 	if err != nil {
 		return nil, fmt.Errorf("wallet: %w", err)
 	}
-	out := &Wallet{D: d, W: w, Budget: budget, Note: note}
+	want := sdkwallet.NetworkMainnet
+	if regtest {
+		want = sdkwallet.NetworkTestnet
+	}
+	out := &Wallet{D: d, W: w, Budget: budget, Note: note, net: &walletNetwork{want: want}}
 	if c != nil {
 		out.Keep = c.Remember
 	}
 	return out, nil
+}
+
+// ForChannel is another Wallet over the same wallet and budget, with a
+// record of its own: each channel keeps its own.
+func (w *Wallet) ForChannel() *Wallet {
+	return &Wallet{D: w.D, W: w.W, Budget: w.Budget, Keep: w.Keep, Note: w.Note, Life: w.Life, net: w.net}
 }
 
 // Flags are the daemons' real-chain flags. A daemon is on a real chain when
@@ -221,28 +268,52 @@ func (f *Flags) Real() bool { return f.HeaderSource != "" }
 func (f *Flags) Check(fs *flag.FlagSet, submits, pays bool, labKey string) error {
 	set := map[string]bool{}
 	fs.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
+	if fl := fs.Lookup("lab-mine"); fl == nil || fl.Value.String() != "true" {
+		delete(set, "lab-mine")
+	}
+	return f.check(set, submits, pays, labKey, func(name string) string { return "-" + name })
+}
+
+// CheckConfig is Check for a daemon that takes the same settings in a config
+// file, each named as its flag with underscores (header_source): chain is
+// the file's test chain, labMine its lab_mine.
+func (f *Flags) CheckConfig(submits, pays bool, labKey, chain string, labMine bool) error {
+	set := map[string]bool{
+		"regtest": f.Regtest, "settle": f.Settle != "", "chain-view": f.View != "",
+		"wallet": f.WalletURL != "", "wallet-budget": f.WalletBudget != 0, "wallet-clear-hold": f.WalletClearHold != "",
+		"chain": chain != "", "lab-mine": labMine,
+	}
+	return f.check(set, submits, pays, labKey, func(name string) string { return strings.ReplaceAll(name, "-", "_") })
+}
+
+// check is Check over the names of the flags set; say spells a flag's name
+// as the operator gave it.
+func (f *Flags) check(set map[string]bool, submits, pays bool, labKey string, say func(string) string) error {
 	if !f.Real() {
 		for _, name := range []string{"regtest", "settle", "chain-view", "wallet", "wallet-budget", "wallet-clear-hold"} {
 			if set[name] {
-				return fmt.Errorf("-%s needs -header-source", name)
+				return fmt.Errorf("%s needs %s", say(name), say("header-source"))
 			}
 		}
 		return nil
 	}
 	if set["chain"] {
-		return errors.New("-chain is a local test chain; give it or -header-source, not both")
+		return fmt.Errorf("%s is a local test chain; give it or %s, not both", say("chain"), say("header-source"))
 	}
-	if fl := fs.Lookup("lab-mine"); fl != nil && set["lab-mine"] && fl.Value.String() == "true" {
-		return errors.New("-lab-mine is for a local test chain; a real chain is not mined on demand")
+	if set["lab-mine"] {
+		return fmt.Errorf("%s is for a local test chain; a real chain is not mined on demand", say("lab-mine"))
 	}
 	if labKey != "" && !f.Regtest {
-		return errors.New("-lab-key is a key anyone can derive; on a real chain it is allowed only with -regtest")
+		return fmt.Errorf("%s is a key anyone can derive; on a real chain it is allowed only with %s", say("lab-key"), say("regtest"))
 	}
 	if submits && (f.Settle == "" || f.View == "") {
-		return errors.New("-header-source needs -settle and -chain-view")
+		return fmt.Errorf("%s needs %s and %s", say("header-source"), say("settle"), say("chain-view"))
+	}
+	if set["wallet-budget"] && f.WalletURL == "" {
+		return fmt.Errorf("%s needs %s: without a wallet nothing is paid and the budget means nothing", say("wallet-budget"), say("wallet"))
 	}
 	if pays && (f.WalletURL == "" || f.WalletBudget == 0) {
-		return errors.New("-header-source needs -wallet and -wallet-budget")
+		return fmt.Errorf("%s needs %s and %s", say("header-source"), say("wallet"), say("wallet-budget"))
 	}
 	return nil
 }

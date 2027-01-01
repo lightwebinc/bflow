@@ -20,8 +20,27 @@ import (
 // elsewhere, a refund the chain refuses, a token that cannot be read, and
 // the deposit of a leg settled with nothing on it.
 
-// noSpends is a Chain with no view of spends (not a SpendView).
-type noSpends struct{ Chain }
+// lateSpends is a Chain whose view shows no output spent until the chain has
+// refused a transaction.
+type lateSpends struct {
+	Chain
+	on atomic.Bool
+}
+
+func (c *lateSpends) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error) {
+	id, err := c.Chain.Submit(ctx, raw)
+	if chainRefuses(err) {
+		c.on.Store(true)
+	}
+	return id, err
+}
+
+func (c *lateSpends) SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error) {
+	if !c.on.Load() {
+		return nil, nil
+	}
+	return c.Chain.(SpendView).SpentBy(ctx, op)
+}
 
 // flakyBEEF is a Chain whose AtomicBEEF of one txid fails while on.
 type flakyBEEF struct {
@@ -161,7 +180,7 @@ func hasEvent(evs []Event, kind, text string) bool {
 	return false
 }
 
-// The roll's token is swept by hand and the payee's chain shows no spends:
+// The roll's token is swept by hand and the payee's chain shows it late:
 // the refund-safety settlement's credit refund, spending it, is refused and
 // built again from the settlement's own token. The payee core moves the
 // net to match before LEG_SETTLED names the refund, so the payee core, its
@@ -171,7 +190,7 @@ func TestCreditRefusedRebuiltNetsAgree(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
 	r.pcfg.Policy.RefundBlocks = 12
-	r.qcfg.Chain = noSpends{r.qcfg.Chain}
+	r.qcfg.Chain = &lateSpends{Chain: r.qcfg.Chain}
 	r.start()
 	n := r.rolled(false)
 	r.sweepRoll()
@@ -223,7 +242,7 @@ func TestCreditRefusedThenUnsentNothingLeg(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
 	r.pcfg.Policy.RefundBlocks = 12
-	r.qcfg.Chain = noSpends{r.qcfg.Chain}
+	r.qcfg.Chain = &lateSpends{Chain: r.qcfg.Chain}
 	r.start()
 	r.rolled(true)
 	base := r.payee().Info().Legs[1].Base
@@ -600,10 +619,11 @@ func (c *refuseReturns) SpentBy(ctx context.Context, op transaction.Outpoint) (*
 	return c.Chain.(SpendView).SpentBy(ctx, op)
 }
 
-// A chain that refuses every credit return for good: the refund is built
-// again at most once per step and a bounded number of times, never in a
-// loop; the credit is then owed, every owed return is refused too, and the
-// wallet is asked for at most maxCreditRebuilds coins. The credit stays
+// A chain that refuses every credit return for good, with no input shown
+// spent: the refund is kept for maxReturnWaitBlocks blocks, then the
+// settlement is announced without it and the credit is owed. The one owed
+// return built spends a token of the refund, so only one of the two can
+// mine; it is refused too, kept, and lapses. The credit stays
 // owed (an audit finding, its tokens held), never written off on its own;
 // the nets agree. The operator then writes it off: recorded as not
 // returned, still a finding, the tokens released.
@@ -620,40 +640,43 @@ func TestCreditRefusedForGoodIsBounded(t *testing.T) {
 	rc.scripts = r.returnScripts(2, true)
 	r.link.Close() // the payer is gone: nothing carries the credit on
 	r.mineUntil(2)
-	for i := 0; i < 2*maxCreditRebuilds+4; i++ {
-		q.Step(r.ctx)
-		if _, err := r.client.Mine(r.ctx, 1); err != nil {
-			t.Fatal(err)
+	run := func(n int) {
+		for i := 0; i < n; i++ {
+			q.Step(r.ctx)
+			r.mine()
 		}
 	}
+	run(maxReturnWaitBlocks - 2)
+	if qi := q.Info(); len(qi.Settlements) != 1 || len(qi.Credits) != 0 {
+		t.Fatalf("the refund is given up early: %+v", qi.Credits)
+	}
+	run(6)
 	qi := q.Info()
-	if len(qi.Settlements) != 2 || len(qi.Credits) != 1 || len(qi.OwedReturns) != 0 {
+	if len(qi.Settlements) != 2 || len(qi.Credits) != 1 || qi.Credits[0].Open == nil || len(qi.OwedReturns) != 1 ||
+		!slices.Contains(qi.Credits[0].Open.Inputs, qi.OwedReturns[0].Inputs[0]) {
 		t.Fatalf("settlements %+v, credits %+v, owed %+v, events %v", qi.Settlements, qi.Credits, qi.OwedReturns, q.Events())
 	}
 	st, cr := qi.Settlements[1], qi.Credits[0]
-	if cr.Sent || cr.OwedSat != cr.DueSat || cr.UnreturnedSat != 0 || cr.Rebuilds > maxCreditRebuilds || cr.OwedRebuilds < 1 ||
-		w.n.Load() > maxCreditRebuilds || cr.OwedCoins > maxCreditRebuilds {
+	if cr.Sent || cr.OwedSat != cr.DueSat || cr.UnreturnedSat != 0 || cr.Rebuilds != 0 || cr.OwedRebuilds != 0 || w.n.Load() > 1 {
 		t.Fatalf("credit %+v, wallet asked %d times", cr, w.n.Load())
 	}
-	if !hasEvent(q.Events(), "credit", "not asked again") {
-		t.Fatalf("no word of the wallet cap: %v", q.Events())
-	}
+	run(maxReturnWaitBlocks)
 	if core, _ := q.payee.Net(2); core != st.Cumulative || qi.Legs[1].BaseAfter != st.Cumulative {
 		t.Fatalf("net %d (state %d), want the gross %d", core, qi.Legs[1].BaseAfter, st.Cumulative)
 	}
-	held := func() bool {
+	held := func(why string) bool {
 		refs, err := Tokens(r.payeeState())
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, ref := range refs {
-			if strings.Contains(ref.Held, "owed") {
+			if strings.Contains(ref.Held, why) {
 				return true
 			}
 		}
 		return false
 	}
-	if !held() {
+	if !held("owed") {
 		t.Fatal("tokens released with credit still owed")
 	}
 	if rep := r.audit(r.payeeState()); rep.OK() {
@@ -673,7 +696,8 @@ func TestCreditRefusedForGoodIsBounded(t *testing.T) {
 	if cr = q.Info().Credits[0]; cr.OwedSat != 0 || cr.UnreturnedSat != cr.DueSat || !strings.Contains(cr.Why, "written off by the operator: test") {
 		t.Fatalf("after the write-off: %+v", cr)
 	}
-	if held() {
+	// The lapsed return may still be mined: only what it spends stays held.
+	if held("still owed") {
 		t.Fatal("tokens still held after the write-off")
 	}
 	if rep := r.audit(r.payeeState()); rep.OK() {

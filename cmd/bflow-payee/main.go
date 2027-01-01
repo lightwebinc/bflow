@@ -157,14 +157,15 @@ func run(args []string) int {
 		}
 		chain, *mine = rc, false
 		if real.WalletURL != "" {
-			if _, err := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, real.Note); err != nil {
+			rw, err := realchain.OpenWallet(real.WalletURL, real.Regtest, d, real.WalletBudget, rc, real.Note)
+			if err == nil {
+				err = rw.CheckNetwork(ctx)
+			}
+			if err != nil {
 				fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 				return 2
 			}
-			newWallet = func() station.Wallet {
-				w, _ := realchain.OpenWallet(real.WalletURL, d, real.WalletBudget, rc, real.Note) // checked above
-				return w
-			}
+			newWallet = func() station.Wallet { return rw.ForChannel() }
 		}
 	} else {
 		client, err := labchain.NewClient(*chainAddr)

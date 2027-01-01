@@ -64,6 +64,8 @@ type payerLeg struct {
 	// baseAfter is what the successor leg starts from once this leg is
 	// settled.
 	baseAfter uint64
+	// refundNamed: the LEG_SETTLED taken for the leg named its credit refund.
+	refundNamed bool
 	// lastSeq, lastCum and lastSum are the last commitment the payer signed
 	// on this leg: what a re-anchor of the leg settles.
 	lastSeq uint32
@@ -88,6 +90,10 @@ type Payer struct {
 	active  uint32
 	bestSeq uint32
 	bestCum uint64
+	// openSeq, openCum are the best before the close was signed: signing goes
+	// on from them when the payee settled the leg without the close.
+	openSeq uint32
+	openCum uint64
 	closed  bool
 	// tokens are the settlements of this channel the payer has verified
 	// (each output 0 a commitment token of the payee's): the only outputs
@@ -433,12 +439,16 @@ func (p *Payer) Close(cumulativeSat uint64, s Summary) (*Commitment, error) {
 		}
 		p.closed = false
 	}
+	seq, cum := p.bestSeq, p.bestCum
 	cm, err := p.signLocked(settle.SeqClose, cumulativeSat, s)
 	if err != nil {
 		if p.bestSeq == settle.SeqClose {
 			p.closed = true
 		}
 		return nil, err
+	}
+	if seq != settle.SeqClose {
+		p.openSeq, p.openCum = seq, cum
 	}
 	p.closed = true
 	return cm, nil
@@ -529,7 +539,9 @@ func (p *Payer) signLocked(seq uint32, cum uint64, s Summary) (*Commitment, erro
 // A LEG_SETTLED that names a credit refund (RefundSat) is taken only
 // with the refund's Atomic BEEF (refundBEEF) verified to depth too, paying
 // exactly that to the leg's refund key: the leg's settled base after it is
-// then the settlement less the refund, what the payee kept.
+// then the settlement less the refund, what the payee kept. The same message
+// again, for a leg settled already without a refund, may name one mined since
+// (refundLaterLocked).
 func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef, refundBEEF []byte, tracker chaintracker.ChainTracker) error {
 	if m == nil {
 		return fmt.Errorf("%w: nil message", ErrSettlement)
@@ -560,6 +572,9 @@ func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef, refundBEEF 
 		}
 		l.settled, l.left, l.baseAfter = true, false, l.SettledBase+out0
 		return nil
+	}
+	if l != nil && l.settled && m.RefundSat != 0 && !l.refundNamed {
+		return p.refundLaterLocked(ctx, l, m, beef, refundBEEF, tracker)
 	}
 	if l == nil || l.settled || m.Leg != p.active {
 		return fmt.Errorf("%w: leg %d is not the active leg", ErrState, m.Leg)
@@ -597,7 +612,7 @@ func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef, refundBEEF 
 		p.dropReanchorLocked(l)
 	}
 	next := p.legs[m.Leg+1]
-	l.settled = true
+	l.settled, l.refundNamed = true, m.RefundSat != 0
 	l.provisional = m.Seq == 0 && l.signed
 	l.baseAfter = base
 	if m.Seq == settle.SeqClose {
@@ -605,12 +620,48 @@ func (p *Payer) LegSettled(ctx context.Context, m *LegSettled, beef, refundBEEF 
 		p.active = 0
 		return nil
 	}
+	if p.bestSeq == settle.SeqClose {
+		// The close was signed on a leg the payee settled without it: it can
+		// never be taken, and the channel goes on.
+		p.closed, p.bestSeq, p.bestCum = false, p.openSeq, p.openCum
+	}
 	if next == nil || !next.funded {
 		p.active = 0
 		return nil
 	}
 	next.SettledBase = base
 	p.active = m.Leg + 1
+	return nil
+}
+
+// refundLaterLocked takes a LEG_SETTLED of the settled leg l that names a
+// credit refund its first one did not (the payee had given the refund up, and
+// it was mined after all): the same settlement, with the refund verified as
+// ever. The leg ends that much lower, and so does the base of the next leg,
+// which must hold no commitment the payer signed.
+func (p *Payer) refundLaterLocked(ctx context.Context, l *payerLeg, m *LegSettled, beef, refundBEEF []byte, tracker chaintracker.ChainTracker) error {
+	next := p.legs[m.Leg+1]
+	if next != nil && next.signed {
+		return fmt.Errorf("%w: leg %d holds commitments signed on the old base", ErrState, m.Leg+1)
+	}
+	var out0 uint64
+	if m.Seq != 0 {
+		var err error
+		if out0, _, err = p.checkSettlement(ctx, l, m, beef, tracker); err != nil {
+			return err
+		}
+	} else if m.Txid != (chainhash.Hash{}) {
+		return fmt.Errorf("%w: seq 0 names a transaction", ErrSettlement)
+	}
+	back, err := p.checkCreditRefund(ctx, l, m, out0, refundBEEF, tracker)
+	if err != nil {
+		return err
+	}
+	l.refundNamed = true
+	l.baseAfter -= min(back, l.baseAfter)
+	if next != nil && next.funded && p.active == m.Leg+1 {
+		next.SettledBase = l.baseAfter
+	}
 	return nil
 }
 

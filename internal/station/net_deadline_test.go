@@ -77,6 +77,7 @@ func (l *netLink) stepNoPayerAB() {
 // flow past the limit is not metered on this side, and the station says so
 // once.
 func TestNetMeterFullAtSummaryLimit(t *testing.T) {
+	sizeTest(t)
 	t.Parallel()
 	l := newNetLink(t, nil)
 	if !l.stA.SideA() {

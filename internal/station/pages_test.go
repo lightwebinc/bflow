@@ -58,6 +58,7 @@ func leafCount(t *testing.T, st *Station, n uint64) uint64 {
 // reconcile every flow, commit and settle on it, restart from their state
 // files (the journal holds the pages), and carry on.
 func TestPagedSummaryPrepay(t *testing.T) {
+	sizeTest(t)
 	t.Parallel()
 	r := newRig(t, func(c *contract.Contract) {
 		*c = *summary.ExampleContract("paged "+t.Name(), contract.SchemaFlow5V1, []string{netLinkID}, []string{contract.DirEgress})

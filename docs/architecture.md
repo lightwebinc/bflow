@@ -54,7 +54,10 @@ has the rules):
   unrecorded period throttles the gate `settle_blocks` blocks after it ends
   and lapses it `settle_blocks * stale_windows` blocks later. A stalled tip
   lapses nothing.
-- A close notice settles one final period on both stations.
+- A close notice settles one final period on both stations. It goes out
+  even when the link closes before period 1 ends.
+- After an outage the two sides exchange the summaries they missed, in
+  order, and pay every period once ([protocol.md](protocol.md#after-an-outage)).
 
 Only a process that runs the net step accepts a net-settle contract
 (`station.Config.NetSettle`). That is a `Host` (the `bflow-station` daemon),
@@ -248,7 +251,8 @@ closes the gate and sends `LEG_SETTLED`.
 to `"<channel_id> credit-refund <leg>"`, never the deposit refund key.
 Credit a settlement could not return is recorded as owed and returned later
 (`"<channel_id> credit-owed <leg> <n>"`, announced by `CREDIT_RETURNED`). No
-credit is kept for good: only an operator writes it off. A credit below 20
+credit is kept for good: only an operator writes it off. The next leg opens
+only once such a return is mined, or can never be. A credit below 20
 sat after its fee is logged, not sent. See
 [protocol.md](protocol.md#prepaid-credit) for late returns and bumps.
 

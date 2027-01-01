@@ -21,8 +21,9 @@ const MaxBEEFBytes = 512 << 10
 // atomicBEEFMagic is BRC-95's version word, little-endian 0x01010101.
 const atomicBEEFMagic = 0x01010101
 
-// SPV wrapper refusals, testable with errors.Is. ErrUnmined and ErrDepth are
-// retryable (Retryable): the evidence may pass once the chain moves on.
+// SPV wrapper refusals, testable with errors.Is. ErrUnmined, ErrDepth and
+// ErrUnread are retryable (Retryable): the evidence may pass once the chain
+// moves on, or its headers can be read.
 var (
 	ErrNilTracker = errors.New("settle: nil chain tracker (go-sdk would substitute a network tracker)")
 	ErrNilTx      = errors.New("settle: nil transaction")
@@ -32,6 +33,13 @@ var (
 	ErrSPV        = errors.New("settle: SPV verification failed")
 	ErrUnmined    = errors.New("settle: transaction is not mined yet")
 	ErrDepth      = errors.New("settle: transaction is below the confirmation depth")
+	// ErrAhead comes with ErrSPV: the block is more than MaxProofAhead above
+	// the tracker's tip. Evidence read from a station's own chain (not a
+	// counterparty's) may wait for its header source all the same.
+	ErrAhead = errors.New("settle: block is above the tracker tip")
+	// ErrUnread comes with ErrSPV: the tracker gave no answer, so nothing
+	// is known of the evidence.
+	ErrUnread = errors.New("settle: the headers could not be read")
 )
 
 // MaxProofAhead is how far above the tracker's tip a proof's block may be
@@ -62,13 +70,41 @@ type DepthProver interface {
 // ahead is the refusal for evidence whose block is above the tracker's tip.
 func ahead(tip, block uint32) error {
 	if block-tip > MaxProofAhead {
-		return fmt.Errorf("%w: block %d is %d above the tracker tip %d (at most %d waits)", ErrSPV, block, block-tip, tip, MaxProofAhead)
+		return fmt.Errorf("%w: %w: block %d is %d above tip %d (at most %d waits)", ErrSPV, ErrAhead, block, block-tip, tip, MaxProofAhead)
 	}
 	return fmt.Errorf("%w: tracker tip %d below block %d", ErrDepth, tip, block)
 }
 
-// Retryable reports whether err may clear as the chain grows.
-func Retryable(err error) bool { return errors.Is(err, ErrUnmined) || errors.Is(err, ErrDepth) }
+// Retryable reports whether err may clear as the chain grows, or once its
+// headers can be read.
+func Retryable(err error) bool {
+	return errors.Is(err, ErrUnmined) || errors.Is(err, ErrDepth) || errors.Is(err, ErrUnread)
+}
+
+// noting is a tracker that keeps the error it last gave: spv.Verify does not
+// tell a tracker that could not answer from one that said no.
+type noting struct {
+	chaintracker.ChainTracker
+	err error
+}
+
+func (n *noting) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, height uint32) (bool, error) {
+	ok, err := n.ChainTracker.IsValidRootForHeight(ctx, root, height)
+	n.note(err)
+	return ok, err
+}
+
+func (n *noting) CurrentHeight(ctx context.Context) (uint32, error) {
+	h, err := n.ChainTracker.CurrentHeight(ctx)
+	n.note(err)
+	return h, err
+}
+
+func (n *noting) note(err error) {
+	if err != nil {
+		n.err = err
+	}
+}
 
 // Proof is what the wrapper verified.
 type Proof struct {
@@ -125,9 +161,13 @@ func VerifyTx(ctx context.Context, tx *transaction.Transaction, tracker chaintra
 	if tx == nil {
 		return nil, ErrNilTx
 	}
-	// Every refusal (a proof or script, missing ancestry, finality, maturity,
-	// or a tracker that could not answer) is ErrSPV here, as before.
-	if ok, err := spv.Verify(ctx, tx, tracker, nil); err != nil || !ok {
+	// Every refusal (a proof or script, missing ancestry, finality, maturity)
+	// is ErrSPV here, and a tracker that could not answer ErrUnread too.
+	seen := &noting{ChainTracker: tracker}
+	if ok, err := spv.Verify(ctx, tx, seen, nil); err != nil || !ok {
+		if seen.err != nil {
+			return nil, fmt.Errorf("%w: %w: %w", ErrSPV, ErrUnread, seen.err)
+		}
 		// A header source answers "no" both for a root that differs and for
 		// a height it does not hold yet. When the transaction's own proof
 		// names a block above the tracker's tip, the "no" was no verdict:
@@ -149,7 +189,7 @@ func VerifyTx(ctx context.Context, tx *transaction.Transaction, tracker chaintra
 	}
 	tip, err := tracker.CurrentHeight(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w: current height: %v", ErrSPV, err)
+		return nil, fmt.Errorf("%w: %w: current height: %w", ErrSPV, ErrUnread, err)
 	}
 	p.BlockHeight = tx.MerklePath.BlockHeight
 	if tip < p.BlockHeight {
@@ -168,7 +208,7 @@ func VerifyTx(ctx context.Context, tx *transaction.Transaction, tracker chaintra
 			if errors.Is(err, ErrDepthRefuted) {
 				return nil, fmt.Errorf("%w: depth: %v", ErrSPV, err)
 			}
-			return nil, fmt.Errorf("%w: the %d blocks from %d are not shown yet: %v", ErrDepth, depth, p.BlockHeight, err)
+			return nil, fmt.Errorf("%w: the %d blocks from %d are not shown yet: %w", ErrDepth, depth, p.BlockHeight, err)
 		}
 	}
 	return p, nil

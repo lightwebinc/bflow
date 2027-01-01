@@ -2,7 +2,12 @@ package station
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
+	"slices"
 	"time"
+
+	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
@@ -139,14 +144,57 @@ func (s *Station) pruneDisputesLocked(now time.Time) {
 // stepSettledDepthLocked marks each settlement the payee recorded at
 // broadcast once the chain has it at the contract's confirmation depth,
 // SPV-verified (DepthAt, by this station's clock): only then does it open
-// a dispute window.
+// a dispute window. Until then the settlement is sent again at every step,
+// also on a closed channel: the network may drop it after taking it, and
+// from the leg's refund lock time the payer's refund would take the deposit
+// in its place.
 func (s *Station) stepSettledDepthLocked(ctx context.Context) {
 	for i := range s.snap.Settlements {
 		st := &s.snap.Settlements[i]
-		if st.DepthAt != "" || st.Verified || !s.atDepthLocked(ctx, st.Txid) {
+		if st.DepthAt != "" || st.Verified {
 			continue
 		}
-		st.DepthAt, st.Verified = fmtTime(s.now()), true
+		if !s.atDepthLocked(ctx, st.Txid) {
+			if err := s.sendAgainLocked(ctx, st.Raw); err != nil {
+				s.logOnceLocked("settlement again "+st.Txid, "settlement_unmined", "leg %d seq %d, txid %s: not at depth and not taken again by the chain; it is sent at every step until it is: %v", st.Leg, st.Seq, st.Txid, err)
+			}
+			continue
+		}
+		s.forgetLocked("settlement again " + st.Txid)
+		st.DepthAt, st.Verified, st.Raw = fmtTime(s.now()), true, ""
 		s.logLocked("settlement_verified", "leg %d seq %d, txid %s: at depth %d, SPV verified; the dispute windows of the periods it pays for open", st.Leg, st.Seq, st.Txid, s.c.Settlement.ConfirmationDepth)
 	}
+}
+
+// sendAgainLocked broadcasts the transaction raw (hex, "" for none) once
+// more: nil when the chain takes it or has it, or has not answered.
+func (s *Station) sendAgainLocked(ctx context.Context, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	b, err := hex.DecodeString(raw)
+	if err != nil {
+		return err
+	}
+	tx, err := transaction.NewTransactionFromBytes(b)
+	if err != nil {
+		return err
+	}
+	if err := s.broadcastLocked(ctx, tx); err != nil && !chainHolds(err) && !errors.Is(err, ErrNotAnswered) {
+		return err
+	}
+	return nil
+}
+
+// settledDeepLocked reports whether every settlement up to leg is at depth,
+// or is spent by a transaction with the inputs (txids) given: that one can
+// only be mined with it. Credit is paid back only then: a settlement that is
+// never mined paid nothing, and the payer's refund takes its deposit.
+func (s *Station) settledDeepLocked(ctx context.Context, leg uint32, inputs []string) bool {
+	for _, st := range s.snap.Settlements {
+		if st.Leg <= leg && st.DepthAt == "" && !st.Verified && !slices.Contains(inputs, st.Txid) && !s.atDepthLocked(ctx, st.Txid) {
+			return false
+		}
+	}
+	return true
 }

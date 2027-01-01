@@ -238,6 +238,11 @@ func (cfg *Config) assent(c *contract.Contract, role contract.Role, limits bool)
 	if err := cfg.checkTerms(c); err != nil {
 		return err
 	}
+	if c.NetSettle() && lastPeriod(c) == 0 {
+		// Nothing is ever settled on it, and no close notice can name a
+		// final period.
+		return fmt.Errorf("%w: the net-settle contract ends before its first period does", ErrConfig)
+	}
 	if role == contract.RolePayer {
 		p := cfg.Policy
 		p.defaults(c)
@@ -482,6 +487,7 @@ func (w *headerWatch) describe(limit time.Duration) string {
 // gives it (HeaderTimer). The tip and when it moved are kept in the state,
 // so a restart does not reset the measure.
 func (s *Station) observeTipLocked(ctx context.Context, tip uint32, now time.Time) {
+	s.tipRead = true
 	s.hdr.observe(tip, now)
 	if s.headerStale > 0 && s.hdr.wantTime(tip) {
 		t, ok, asked := headerTime(ctx, s.cfg.Chain, tip)

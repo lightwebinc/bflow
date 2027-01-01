@@ -276,7 +276,11 @@ type Agent struct {
 	// commitments that much higher above the floor, and its gate counts
 	// them as owed, as the payee's does.
 	late uint64
-	held string // the hold last applied to the gate
+	// settledAt is the settled floor (with late) when the last leg was
+	// settled: with no leg active, what the payee keeps above it is on its
+	// way back to the payer and pays for no service.
+	settledAt uint64
+	held      string // the hold last applied to the gate
 	// ckptHead and ckptParts: the tee checkpoint being read (its signed
 	// head and the parts so far).
 	ckptHead  string
@@ -939,6 +943,7 @@ func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
 		return
 	}
 	if a.payee.ActiveLeg() != m.Leg {
+		a.refundToldLocked(m)
 		return
 	}
 	// A roll settles the best (Freeze, with the next leg funded); a
@@ -959,12 +964,41 @@ func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
 			}
 		}
 	}
+	if m.RefundSat != 0 {
+		a.returned[m.RefundTxid] = true
+	}
 	if err != nil || m.RefundSat != 0 || a.payee.ActiveLeg() == m.Leg {
 		if _, err := a.payee.SettleLeg(m.Leg, m.Seq, m.RefundSat); err != nil {
 			a.logLocked("error", "leg %d settled: %v", m.Leg, err)
 		}
 	}
+	if lat := a.rec.Latest(); lat != nil {
+		if floor, err := a.rateLocked(lat); err == nil {
+			a.settledAt = satAdd(floor, a.late)
+		}
+	}
 	a.logLocked("leg", "leg %d settled by seq %d (payee-signed LEG_SETTLED)", m.Leg, m.Seq)
+}
+
+// refundToldLocked mirrors a LEG_SETTLED sent again for a settled leg, now
+// naming a credit refund mined after the first one: the leg's net moves down
+// by it, once.
+func (a *Agent) refundToldLocked(m *channel.LegSettled) {
+	if m.RefundSat == 0 || a.returned[m.RefundTxid] {
+		return
+	}
+	if _, ok := a.payee.FundingTxid(m.Leg + 1); ok {
+		return
+	}
+	net, ok := a.payee.Net(m.Leg)
+	if !ok {
+		return
+	}
+	if err := a.payee.Rebase(m.Leg, net-min(m.RefundSat, net)); err != nil {
+		a.logLocked("error", "leg %d credit refund: %v", m.Leg, err)
+		return
+	}
+	a.returned[m.RefundTxid] = true
 }
 
 // closeBoundLocked is how many periods one Follow may close: the
@@ -1030,6 +1064,9 @@ func (a *Agent) evaluateLocked(now time.Time) {
 	}
 	// Late owed returns are owed on top, as at the payee's own gate.
 	in := enforce.Inputs{OwedSat: satAdd(owed, a.late), LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected()), BestSat: a.payee.Enforceable()}
+	if a.payee.ActiveLeg() == 0 {
+		in.BestSat = min(in.BestSat, a.settledAt)
+	}
 	before := a.gate.Status()
 	after := a.gate.Evaluate(now, in)
 	if before.State != after.State || before.Action != after.Action {

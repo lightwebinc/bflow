@@ -363,6 +363,28 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 			r.ReturnedSat += back
 		}
 	}
+	// Credit owed back and returned later (CREDIT_RETURNED): proven to depth
+	// and paying its refund in output 0. Its inputs may be any coin of the
+	// payee's (the payer's key it pays has no other payment). One that is not
+	// late lowered the base the next leg's settlements count on.
+	ownBack := map[int]bool{}
+	owedBack := func(before uint32) {
+		for k, o := range a.sf.Snap.Owed {
+			if ownBack[k] || o.Leg >= before || (o.Late && before != math.MaxUint32) {
+				continue
+			}
+			if !o.Announced {
+				if before == math.MaxUint32 {
+					r.find("leg %d: the owed credit return %d (%.12s) is not mined to depth and announced yet", o.Leg, o.N, o.Txid)
+				}
+				continue
+			}
+			ownBack[k] = true
+			back := a.owedReturned(r, o, verified)
+			r.PaidSat -= min(back, r.PaidSat)
+			r.ReturnedSat += back
+		}
+	}
 	for _, cr := range a.sf.Snap.Credits {
 		if cr.OwedSat > 0 {
 			// Prepaid credit the payee could not return when it settled:
@@ -375,6 +397,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	}
 	for i, st := range a.sf.Snap.Settlements {
 		nothing(st.Leg)
+		owedBack(st.Leg)
 		name := fmt.Sprintf("settlement %d (leg %d seq %d, %.12s)", i+1, st.Leg, st.Seq, st.Txid)
 		if closed {
 			r.find("%s: recorded after the close", name)
@@ -545,19 +568,30 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		prevLeg, prevSeq = st.Leg, st.Seq
 	}
 	nothing(math.MaxUint32)
-	// Credit owed back and returned later (CREDIT_RETURNED): proven
-	// to depth and paying its refund in output 0. Its inputs may be any
-	// coin of the payee's (the payer's key it pays has no other payment).
-	for _, o := range a.sf.Snap.Owed {
-		if !o.Announced {
-			r.find("leg %d: the owed credit return %d (%.12s) is not mined to depth and announced yet", o.Leg, o.N, o.Txid)
-			continue
-		}
-		back := a.owedReturned(r, o, verified)
-		r.PaidSat -= min(back, r.PaidSat)
-		r.ReturnedSat += back
-	}
+	owedBack(math.MaxUint32)
+	a.lateNotTaken(r)
 	return r, nil
+}
+
+// lateNotTaken finds late owed returns no settlement took off: the last one
+// pays the metered floor plus the late returns known to it, so one mined
+// after it (the channel closed, or no leg left to settle) leaves the payer
+// having paid less than was metered.
+func (a *auditState) lateNotTaken(r *AuditReport) {
+	late := a.lateBefore(math.MaxUint32)
+	if late == 0 || len(r.Settlements) == 0 {
+		return
+	}
+	if !a.sf.Snap.Closed {
+		for _, li := range a.sf.Snap.Legs {
+			if li.State != "settled" && li.State != "refunded" {
+				return // a later settlement takes them off
+			}
+		}
+	}
+	if floor := r.Settlements[len(r.Settlements)-1].FloorSat; r.PaidSat < floor {
+		r.find("%d sat of credit was returned late and no settlement took it off: the payer paid %d sat in all of the %d sat metered", min(late, floor-r.PaidSat), r.PaidSat, floor)
+	}
 }
 
 // lateBefore is the total of late owed returns of legs before leg:

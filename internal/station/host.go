@@ -405,16 +405,32 @@ func (h *Host) recoverClose(n *hostNeighbor) {
 // station on) and every attached payer half's step.
 func (h *Host) StepChannels(ctx context.Context) {
 	h.sv.Step(ctx)
+	for _, p := range h.payerHalves() {
+		if ctx.Err() != nil {
+			return
+		}
+		p.Step(ctx)
+	}
+}
+
+func (h *Host) payerHalves() []*Station {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	var pays []*Station
 	for _, n := range h.ns {
 		if n.pays != nil {
 			pays = append(pays, n.pays)
 		}
 	}
-	h.mu.Unlock()
-	for _, p := range pays {
-		p.Step(ctx)
+	return pays
+}
+
+// CollectWallets is Station.CollectWallet for every channel, all within
+// wait: the last thing a stopping daemon asks of its host.
+func (h *Host) CollectWallets(wait time.Duration) {
+	end := time.Now().Add(wait)
+	for _, st := range append(h.payerHalves(), h.sv.Stations()...) {
+		st.CollectWallet(time.Until(end))
 	}
 }
 
@@ -438,9 +454,13 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 	defer n.stepMu.Unlock()
 	h.mu.Lock()
 	sv, err := h.pair(n)
+	pays := n.pays
 	h.mu.Unlock()
-	if err == nil {
+	switch {
+	case err == nil:
 		err = sv.Step(ctx)
+	case errors.Is(err, ErrNotYet) && pays != nil:
+		pays.noticeUnpaired() // a close asked for before the pairing
 	}
 	h.mu.Lock()
 	h.recoverClose(n)
@@ -454,16 +474,21 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 	return err
 }
 
-// CloseNeighbor closes a net-settle neighbor's link (Sovereign.Close):
-// this station names the final period of the close, the link settles the
-// net position through that period from the two halves' reconciled
-// summaries, and both halves close. It runs under the neighbor's step lock,
+// CloseNeighbor closes a net-settle neighbor's link: this station names the
+// final period of the close, puts it on file and tells the neighbor
+// (Sovereign.AskClose). It pays nothing and asks no wallet, so ctx, which
+// may be a request's, bounds only the wait for the locks: the host's own
+// steps settle the net position through that period from the two halves'
+// reconciled summaries, and then close both halves. It runs under the neighbor's step lock,
 // so a close never overlaps a host step or that neighbor's net step: a commitment in
 // flight (a period sent and not yet proven) stays on the ledger and
 // settles in later steps, and the close only fixes which period is final.
 // A prepay neighbor pays this station on a prepay channel this station
-// does not pay, so its close is the payer's (ErrConfig); a link not yet
-// paired is ErrNotYet.
+// does not pay, so its close is the payer's (ErrConfig). A link not yet
+// paired (the neighbor has not proposed its half) is closed by its payer
+// half alone: the neighbor is sent the close notice at once, and the link
+// closes once it is paired and settled; ErrNotYet when there is no payer
+// half or the neighbor has not accepted it.
 func (h *Host) CloseNeighbor(ctx context.Context, name, reason string) error {
 	if reason == "" {
 		reason = "operator"
@@ -494,14 +519,18 @@ func (h *Host) CloseNeighbor(ctx context.Context, name, reason string) error {
 	defer n.stepMu.Unlock()
 	h.mu.Lock()
 	sv, err := h.pair(n)
+	pays := n.pays
 	h.mu.Unlock()
+	if errors.Is(err, ErrNotYet) && pays != nil {
+		return pays.closeUnpaired(reason)
+	}
 	if err != nil {
 		return err
 	}
 	if sv.Pays.Info().Closed {
 		return fmt.Errorf("%w: neighbor %s: channel %s is already closed", ErrNotYet, name, sv.Pays.Channel())
 	}
-	err = sv.Close(ctx, reason)
+	err = sv.AskClose(reason)
 	h.mu.Lock()
 	h.recoverClose(n)
 	n.err = err
@@ -538,13 +567,20 @@ func ledgerFinal(s *Station) bool {
 // Step is one period step of the whole station: every channel's step, then
 // each net-settle neighbor's sovereign step. One neighbor's error does not
 // stop the others: the errors are joined, each named by its neighbor, and
-// a link not yet paired is left out.
+// a link not yet paired is left out. A context that has ended starts
+// nothing more: the step returns its error.
 func (h *Host) Step(ctx context.Context) error {
 	h.stepMu.Lock()
 	defer h.stepMu.Unlock()
+	if p, ok := h.sv.cfg.Chain.(Passer); ok {
+		p.Pass()
+	}
 	h.StepChannels(ctx)
 	var errs []error
 	for _, name := range h.names() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := h.StepNeighbor(ctx, name); err != nil && !errors.Is(err, ErrNotYet) {
 			errs = append(errs, fmt.Errorf("neighbor %s: %w", name, err))
 		}
@@ -570,16 +606,16 @@ func (h *Host) Run(ctx context.Context, every time.Duration, onErr func(error)) 
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
-	for {
-		if err := h.Step(ctx); err != nil && onErr != nil {
+	for ctx.Err() == nil { // the select may take a tick after the end
+		if err := h.Step(ctx); err != nil && onErr != nil && ctx.Err() == nil {
 			onErr(err)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
 		case <-t.C:
 		}
 	}
+	return ctx.Err()
 }
 
 // Link returns a net-settle neighbor's sovereign link once paired.
@@ -642,6 +678,9 @@ type NetState struct {
 	Open    int    // periods on the net ledger not final yet
 	Closed  bool
 	NetPaid string // a payer half's paired paid half ("" for none)
+	// CreditDue: a payer's closed channel whose payee has yet to return
+	// credit (Info.CreditDueSat).
+	CreditDue uint64
 }
 
 // ErrChannelClosed refuses a new contract with the state file of a
@@ -650,14 +689,15 @@ var ErrChannelClosed = errors.New("station: channel closed")
 
 // RefuseClosedState refuses a state file whose channel is closed, for a
 // payer given a contract to propose: resuming it would only see the
-// closed channel and exit, the new contract unused. Other read errors are
-// returned as they are (Restore reports them in full).
+// closed channel and exit, the new contract unused. One with credit still to
+// come back is not refused: it is resumed for that alone. Other read errors
+// are returned as they are (Restore reports them in full).
 func RefuseClosedState(path string) error {
 	ns, err := StateNet(path)
 	if err != nil {
 		return err
 	}
-	if ns.Closed {
+	if ns.Closed && ns.CreditDue == 0 {
 		return fmt.Errorf("%w: state file %s holds channel %s, which is closed, and a closed channel takes no new contract; give a new -state path to open a channel on the contract, or drop -contract to resume the closed one", ErrChannelClosed, path, ns.Channel)
 	}
 	return nil
@@ -679,6 +719,10 @@ func StateNet(path string) (NetState, error) {
 	if err != nil {
 		return NetState{}, fmt.Errorf("%w: %v", ErrState, err)
 	}
-	return NetState{Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
+	due := uint64(0)
+	if contract.Role(sf.Role) == contract.RolePayer {
+		due = creditDue(&sf.Snap)
+	}
+	return NetState{CreditDue: due, Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
 		Open: len(sf.Snap.Net), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
 }

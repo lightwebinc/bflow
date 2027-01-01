@@ -633,6 +633,7 @@ func dirBytes(t *testing.T, statePath string) int64 {
 // BFLOW_COLLECT_PERIODS set the size (defaults 1,500 flows, 16 periods);
 // the disk per period is logged.
 func TestCollectDiskBounded(t *testing.T) {
+	sizeTest(t)
 	t.Parallel()
 	flows, periods := 1_500, uint64(16)
 	if v := os.Getenv("BFLOW_COLLECT_FLOWS"); v != "" {

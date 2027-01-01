@@ -371,7 +371,7 @@ func (p *Payer) reanchorSettledLocked(ctx context.Context, l *payerLeg, m *LegSe
 	if err != nil {
 		return err
 	}
-	l.settled, l.baseAfter = true, l.SettledBase+out0-back
+	l.settled, l.refundNamed, l.baseAfter = true, back != 0, l.SettledBase+out0-back
 	p.dropReanchorLocked(l)
 	return nil
 }

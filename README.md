@@ -94,8 +94,8 @@ signing), `core/contract` and `rxmeter` can be imported.
 | Area | State |
 | --- | --- |
 | Local test chain | every command runs against a local test chain from `bflow-sim chain`, with coins from its faucet. The tests, the simulation and the quickstart use it |
-| Real chain | the payer, payee, agent, claim and audit run on a real chain with `-header-source`: a broadcaster with the ARC interface, SPV against a header source, and a BRC-100 wallet that funds each leg within a budget. Proven on a private test chain with real proof of work; not yet run on mainnet or the public testnet |
-| Not built yet | leftover coin at derived keys is not swept back to a wallet; the payee daemon holds its own key; `bflow-station` and net settlement run on the local test chain only |
+| Real chain | the payer, payee, station, agent, claim and audit run on a real chain (`-header-source`, or `header_source` in the station's config): a broadcaster with the ARC interface, SPV against a header source, and a BRC-100 wallet that funds each leg or net payment within a budget. Proven on a private test chain with real proof of work; not yet run on mainnet or the public testnet |
+| Not built yet | leftover coin at derived keys is not swept back to a wallet; the payee daemon holds its own key; `bflow-sweep` runs on the local test chain only |
 
 The payment lane, the feed and the tee listen on loopback only (`127.0.0.1`,
 `[::1]`). Settling by re-anchor saves a funding transaction per settlement

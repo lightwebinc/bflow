@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -354,6 +355,13 @@ func (s *Station) pastFloorLocked(fc *floorCheck, n uint64) (bool, string) {
 			return true, ""
 		}
 		return false, "not buried"
+	}
+	// A net payment the peer has not acknowledged says nothing of what the
+	// peer holds: after an outage it may still need this side's summaries
+	// through it. Kept until nothing can settle any more.
+	if s.c.NetSettle() && fc.now.Before(s.c.End().Add(time.Duration(s.c.Enforcement.DisputeWindowSec)*time.Second)) &&
+		slices.ContainsFunc(s.snap.NetDone, func(r *netRec) bool { return r.Txid == txid && r.unacked() }) {
+		return false, "the peer has not acknowledged the net payment"
 	}
 	if !s.buriedLocked(fc, txid) {
 		return false, "not buried"

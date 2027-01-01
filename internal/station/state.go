@@ -490,11 +490,17 @@ type legInfo struct {
 	// funding may be on chain: such a leg is never treated as unsent.
 	FundingTried bool   `json:"funding_tried,omitempty"`
 	RefundTxid   string `json:"refund_txid,omitempty"`
+	// RefundDeep: payer, the refund is mined to depth; until then it is sent
+	// again at every step.
+	RefundDeep bool `json:"refund_deep,omitempty"`
 	// ShortSat: payer, what the payee kept of the settled leg above the
 	// payer's own settled floor where the credit is not carried to a next
 	// leg, less what later CREDIT_RETURNED gave back: evidence only
 	// (a return above it is taken and logged).
 	ShortSat uint64 `json:"short_sat,omitempty"`
+	// FloorSat is, on the payer, the settled floor of the period the leg
+	// settled at: what is paid for service whatever credit comes back later.
+	FloorSat uint64 `json:"floor_sat,omitempty"`
 	// OpenBody and FundedBody are the payer's CHANNEL_OPEN and
 	// CHANNEL_FUNDED bodies, kept for resends.
 	OpenBody   json.RawMessage `json:"open_body,omitempty"`
@@ -518,6 +524,11 @@ type Settlement struct {
 	// settlement only then (At), the payee at broadcast and DepthAt later.
 	// A dispute window opens from it (disputeWindowLocked).
 	DepthAt string `json:"depth_at,omitempty"`
+	// Raw: payee, the settlement's transaction until it is at depth: sent
+	// again at every step, so that one the network dropped is mined before
+	// the payer's refund of the leg can be. State written before this field
+	// has none: such a settlement is only watched.
+	Raw string `json:"raw,omitempty"`
 }
 
 // OwedReturn is a later return of credit owed back on Leg: what a
@@ -614,14 +625,15 @@ type CreditRec struct {
 	// DustSat: payee, credit owed below dust (channel.DustSat), not worth an
 	// output of its own: recorded, not returned (the dust rule).
 	DustSat uint64 `json:"dust_sat,omitempty"`
-	// Tried and Rebuilds: payee, the settlements whose tokens refused
-	// refunds spent, left out of the next build, and how many times the
-	// refund was built again (at most maxCreditRebuilds).
+	// Tried and Rebuilds: payee, the settlements whose tokens dead refunds
+	// spent and the chain shows spent elsewhere, left out of the next build,
+	// and how many times the refund was built again (at most
+	// maxCreditRebuilds).
 	Tried    []string `json:"tried,omitempty"`
 	Rebuilds int      `json:"rebuilds,omitempty"`
-	// OwedTried and OwedRebuilds: payee, the inputs refused owed returns of
-	// this credit spent that the chain shows spent elsewhere (or all of
-	// them), left out of the next return, and how many were refused.
+	// OwedTried and OwedRebuilds: payee, the inputs of dead owed returns of
+	// this credit that the chain shows spent elsewhere, left out of the next
+	// return, and how many were dead.
 	OwedTried    []string `json:"owed_tried,omitempty"`
 	OwedRebuilds int      `json:"owed_rebuilds,omitempty"`
 	// OwedN: payee, the owed returns of this leg numbered so far (each its
@@ -632,7 +644,22 @@ type CreditRec struct {
 	OwedN     uint32   `json:"owed_n,omitempty"`
 	OwedCoin  *openRec `json:"owed_coin,omitempty"`
 	OwedCoins int      `json:"owed_coins,omitempty"`
-	At        string   `json:"at"`
+	// TriedHeight: payee, the tip when the refund was first not taken by the
+	// chain. Open: a refund given up maxReturnWaitBlocks later
+	// (giveUpRefundLocked).
+	TriedHeight uint32      `json:"tried_height,omitempty"`
+	Open        *OpenRefund `json:"open_refund,omitempty"`
+	At          string      `json:"at"`
+}
+
+// OpenRefund is a credit refund LEG_SETTLED does not name, that may still be
+// mined.
+type OpenRefund struct {
+	Txid      string   `json:"txid"`
+	Raw       string   `json:"raw,omitempty"`
+	RefundSat uint64   `json:"refund_sat"`
+	ChangeSat uint64   `json:"change_sat,omitempty"`
+	Inputs    []string `json:"inputs,omitempty"`
 }
 
 // same reports whether q and p are one entry: the same settlement, or the
@@ -782,6 +809,9 @@ type snapshot struct {
 	ClosePeriod  uint64 `json:"close_period,omitempty"`
 	CloseAgain   int    `json:"close_again,omitempty"`
 	CloseLateSat uint64 `json:"close_late_sat,omitempty"`
+	// ClosedIdle: payer, the channel was closed with no funded leg, by a
+	// CLOSE alone.
+	ClosedIdle bool `json:"closed_idle,omitempty"`
 	// FloorSat: payee, the settled floor, the rated latest reconciled
 	// summary (the lower count). Credit is what settlements paid above it;
 	// the tokens that hold it are kept from the sweeper (Tokens) until the
@@ -853,7 +883,10 @@ type snapshot struct {
 	// NET_CREDIT_OWED envelope, evidence of what it owes this station.
 	// NetReturnsTaken: the peer's returns verified on chain, and
 	// NetCreditReturned what they returned.
-	NetStatement      json.RawMessage  `json:"net_statement,omitempty"`
+	NetStatement json.RawMessage `json:"net_statement,omitempty"`
+	// NetCreditAdopted (paying station): credit taken from the peer's
+	// statement whose NET_ACK has not come yet.
+	NetCreditAdopted  uint64           `json:"net_credit_adopted,omitempty"`
 	NetReturnsTaken   []netReturnTaken `json:"net_returns_taken,omitempty"`
 	NetCreditReturned uint64           `json:"net_credit_returned,omitempty"`
 	// NetReturnsWait: NET_CREDIT_RETURNED bodies (hex) checked again each
@@ -873,11 +906,14 @@ type snapshot struct {
 	// by "<period> <txid>" (netInboxKey), not yet checked. NetFresh (the last sovereign step),
 	// NetStale, NetOverdue and NetLapse are its gate's net control input,
 	// set by the sovereign step.
-	NetInbox   map[string]string `json:"net_inbox,omitempty"`
-	NetFresh   string            `json:"net_fresh,omitempty"`
-	NetStale   bool              `json:"net_stale,omitempty"`
-	NetOverdue uint64            `json:"net_overdue,omitempty"`
-	NetLapse   bool              `json:"net_lapse,omitempty"`
+	NetInbox map[string]string `json:"net_inbox,omitempty"`
+	NetFresh string            `json:"net_fresh,omitempty"`
+	// NetStart: when a process first started on this file after NetFresh
+	// (restoreNetClockLocked).
+	NetStart   string `json:"net_start,omitempty"`
+	NetStale   bool   `json:"net_stale,omitempty"`
+	NetOverdue uint64 `json:"net_overdue,omitempty"`
+	NetLapse   bool   `json:"net_lapse,omitempty"`
 	// NetOwn: a net-settle payee half, its own meter of the peer's use,
 	// rated, at the close of each period not yet reconciled. NetMeter: the
 	// latest reconciled period's own meter against what the reconciled

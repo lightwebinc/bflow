@@ -75,7 +75,7 @@ func TestLiveNet(t *testing.T) {
 		t.Fatal(err)
 	}
 	walletOf := func(d keys.Deriver, ch *Chain) *Wallet {
-		w, err := OpenWallet(walletURL, d, liveNetBudget, ch, cfg.Note)
+		w, err := OpenWallet(walletURL, cfg.Regtest, d, liveNetBudget, ch, cfg.Note)
 		if err != nil {
 			t.Fatal(err)
 		}

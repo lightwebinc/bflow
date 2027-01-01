@@ -191,15 +191,76 @@ type WalletHold struct {
 type WalletRecord struct {
 	AskedSat uint64      `json:"asked_sat,omitempty"`
 	Hold     *WalletHold `json:"hold,omitempty"`
+	// Coins the wallet paid that no payment took: what asked for one went
+	// away, or asked for more, before the wallet answered. The next payment
+	// one covers takes it.
+	Coins []WalletCoin `json:"coins,omitempty"`
+}
+
+// WalletCoin is one coin a wallet paid: output Vout of Tx, at the payer's
+// own key KeyID (counterparty anyone), its change going to Change (hex).
+type WalletCoin struct {
+	KeyID  string `json:"key_id"`
+	Sat    uint64 `json:"sat"`
+	Tx     string `json:"tx"`
+	Vout   uint32 `json:"vout"`
+	Change string `json:"change"`
 }
 
 // RecordedWallet is a Wallet whose record lives in the station's state
 // file. The station gives it the record on file and keep, which puts a new
 // record in the station's state (and, with durable, saves the state before
-// it returns). keep is called from inside Inputs only.
+// it returns). keep is called from inside Inputs and LateWallet.Collect
+// only.
 type RecordedWallet interface {
 	Wallet
 	Record(rec WalletRecord, keep func(rec WalletRecord, durable bool) error)
+}
+
+// ErrNotAnswered is a wallet or a chain service that was asked and has not
+// answered yet: nothing was done or refused, as far as is known, and the
+// caller asks again. A period that waits for one is not given up (pay).
+var ErrNotAnswered = errors.New("station: no answer yet")
+
+// ErrNotReached is a wallet or a chain service that could not be asked at
+// all: as ErrNotAnswered, and nothing of the question is still out.
+var ErrNotReached = fmt.Errorf("station: not reached: %w", ErrNotAnswered)
+
+// ErrAskedAgain is a broadcaster that did not take a transaction, was asked
+// again and has not answered yet: an ErrNotAnswered that carries what it said
+// last. Only the net payments look at that (lastSaid): a payment of credit
+// is never judged by it.
+type ErrAskedAgain struct{ Last error }
+
+// Error does not quote Last: its text would pass for an answer.
+func (ErrAskedAgain) Error() string { return "station: asked again, no answer yet" }
+
+// Is makes it an ErrNotAnswered. Last is not part of its chain.
+func (ErrAskedAgain) Is(target error) bool { return target == ErrNotAnswered }
+
+// lastSaid is err, or what the broadcaster said last when err is an
+// ErrAskedAgain.
+func lastSaid(err error) error {
+	if e := (ErrAskedAgain{}); errors.As(err, &e) {
+		return e.Last
+	}
+	return err
+}
+
+// Passer is an optional part of a Chain: one that answers from what it was
+// asked in an earlier step (realchain.Paced). A Host tells it when each of
+// its steps begins.
+type Passer interface {
+	Pass()
+}
+
+// LateWallet is a RecordedWallet that does not wait for its user: a payment
+// it was asked for may be answered after Inputs has returned. Collect takes
+// that answer, waiting at most wait for it, and puts it on record; it
+// reports whether one is still out.
+type LateWallet interface {
+	RecordedWallet
+	Collect(wait time.Duration) (out bool)
 }
 
 // LabWallet mints one lab coin per request to a fresh key of the payer's own

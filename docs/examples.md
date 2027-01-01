@@ -297,24 +297,25 @@ BGW_SEAM_BIN=$PWD/state/bgw-bin BGW_SEAM_HOME=/path/to/bgw-home \
 
 ```text
 === RUN   TestBgatewayRouterSeam
-    bgateway_test.go:427: funded: payee owed 35 sat, best 300, reconciled 3; tap reads 23 records 2 refused 0
+    bgateway_test.go:427: funded: payee owed 84 sat, best 300, reconciled 3; tap reads 65 records 3 refused 0
     bgateway_test.go:462: throttled: gate lapsed, 32 refused unfunded_throttle so far
-    bgateway_test.go:497: dropped: delinquent, owed 306 over best 300 sat; re-admitted on residual credit 0 time(s) before the credit was spent
-    bgateway_test.go:523: resumed: full rate after 2s (0 samples not funded while the headroom estimate rebuilt)
-    bgateway_test.go:549: resumed: payee reconciled 16, best seq 3 cumulative 357 sat, 1 settlements, flagged [], disputes 0; agent reconciled 16 gate funded
---- PASS: TestBgatewayRouterSeam (31.83s)
+    bgateway_test.go:486: dropped: delinquent, owed 286 of 300 sat committed
+    bgateway_test.go:511: resumed: full rate after 2s (0 samples not funded while the headroom estimate rebuilt)
+    bgateway_test.go:537: resumed: payee reconciled 13, best seq 2 cumulative 387 sat, 1 settlements, flagged [], disputes 0; agent reconciled 13 gate funded
+--- PASS: TestBgatewayRouterSeam (27.40s)
 === RUN   TestBgatewayChannelSeam
-    bgateway_test.go:427: funded: payee owed 66 sat, best 300, reconciled 4; tap reads 39 records 2 refused 0
+    bgateway_test.go:427: funded: payee owed 62 sat, best 300, reconciled 3; tap reads 50 records 2 refused 0
     bgateway_test.go:462: throttled: gate lapsed, 33 refused unfunded_throttle so far
-    bgateway_test.go:497: dropped: delinquent, owed 302 over best 300 sat; re-admitted on residual credit 0 time(s) before the credit was spent
-    bgateway_test.go:523: resumed: full rate after 2s (0 samples not funded while the headroom estimate rebuilt)
-    bgateway_test.go:534: door decisions: funded 165, slow 32, stopped 24, stale 0
-    bgateway_test.go:549: resumed: payee reconciled 16, best seq 2 cumulative 401 sat, 1 settlements, flagged [], disputes 0; agent reconciled 16 gate funded
---- PASS: TestBgatewayChannelSeam (31.83s)
+    bgateway_test.go:486: dropped: delinquent, owed 298 of 300 sat committed
+    bgateway_test.go:511: resumed: full rate after 2s (0 samples not funded while the headroom estimate rebuilt)
+    bgateway_test.go:522: door decisions: funded 163, slow 32, stopped 24, stale 0
+    bgateway_test.go:537: resumed: payee reconciled 14, best seq 2 cumulative 396 sat, 1 settlements, flagged [], disputes 0; agent reconciled 14 gate funded
+--- PASS: TestBgatewayChannelSeam (28.01s)
 ```
 
 A publisher that withholds commitments is throttled (slowed) at the
-router, then dropped (stopped). It is forwarded again once it commits. In
+router, then dropped (stopped). It is forwarded again once it commits more
+than it had, even if some of its credit was left when it was dropped. In
 the channel test, the router's door decisions move from `funded` to `slow`
 to `stopped` and back to `funded`.
 
@@ -454,16 +455,18 @@ bin/bflow-agent -payee-key "$PAYEE_KEY" -channel "$CHANNEL" -header-source http:
 
 The payer asks the wallet for the leg's coin. Once the payee has
 counter-signed the refund, it sends the funding transaction and waits for a
-block. It signs one commitment of 750 satoshis of headroom and closes after
-100 seconds. It exits `0` once it has verified the mined close by SPV. The
-run takes the 100 seconds plus the wait for two blocks.
+block. It signs one commitment of 1,000 satoshis of headroom and closes after
+100 seconds. Nothing was metered, so the close pays the payee only the 21
+satoshis its transaction needs, and the rest goes back to the payer. It exits
+`0` once it has verified the mined close by SPV. The run takes the 100
+seconds plus the wait for two blocks.
 
 After three periods the payee asks to settle the leg, which needs a second
 funded leg. The budget covers only one. So the payer logs the refusal once,
 and the channel stays on its first leg until the close:
 
 ```text
-... payee 19a354bd settle_intent        leg 1: trigger elapsed fired (owed on leg 750 sat), asking for leg 2
+... payee 19a354bd settle_intent        leg 1: trigger elapsed fired (owed on leg 1000 sat), asking for leg 2
 ... payer 19a354bd error                wallet: realchain: wallet budget reached: 7100 sat asked, 7100 of 7100 already taken
 ```
 
@@ -477,7 +480,7 @@ grep -E "wallet paid| funding | funded | close | settlement_verified " state/rea
 bflow-payer: wallet paid 7100 sat in 25c11bec... output 0, key id "bflow wallet 8c8151a216f30fde" (change of the funding goes to "bflow wallet 8c8151a216f30fde change")
 ... payer 19a354bd funding              leg 1 funding broadcast, txid de59b2f0...
 ... payer 19a354bd funded               leg 1 funded to depth, SPV verified; CHANNEL_FUNDED sent
-... payer 19a354bd close                close commitment signed: cumulative 750 over period 16 (payer_close)
+... payer 19a354bd close                close commitment signed: nothing owed on leg 1, cumulative 21 pays the 21 sat close token over period 16 (payer_close)
 ... payer 19a354bd settlement_verified  leg 1 settled by seq 4294967295, txid 023430b9...: SPV verified to depth 1
 ... payer 19a354bd close                channel closed on-chain
 ```
@@ -495,6 +498,8 @@ Common errors:
 | `header source ...: tip header ...: headers: header fails its proof of work`, exit 2 | a test chain's header source that serves header fields, without `-regtest` |
 | `wallet: realchain: wallet budget reached` in the payer's log | the next leg would take more than `-wallet-budget`; restart with a larger one to let legs roll |
 | `wallet: wirewallet: the wallet URL must be loopback`, exit 2 | the wallet must be on this host |
+| `wallet: it is on the wrong network: it says ...`, exit 2 | use a wallet of the chain's network: `mainnet`, or `testnet` with `-regtest` |
+| `the wallet has not said which network it is on` in the log | the program runs and no payment is asked of the wallet; start the wallet, and unlock it if it is locked |
 | `the wallet may have paid and the payment is not held; not asking again` | the payer holds and asks the wallet for nothing; the line names the key id the coin is at. The hold outlives a restart: look for the payment in the wallet, then start once with `-wallet-clear-hold "<key id>"` |
 | `contract_dead` in the payer's log | no first leg was under way within 30 minutes of the acceptance; propose a new channel |
 | `broadcast ... failed, kept for retry` | the broadcaster or the network did not take a transaction; it is sent again every tick |
@@ -510,6 +515,7 @@ Each channel test takes about 7,100 satoshis from the wallet:
 | `TestLiveReanchor` | the funding, two settlements by cooperative re-anchor with the wallet asked once, the close; then the keyless audit of both state files from a chain that only reads, a leaf proven against a mined re-anchor, and a claim that finds nothing left to do |
 | `TestLiveClaim` | the same two re-anchors, then a payer that goes silent: the claim, from the payee's state file on a chain of its own, settles the last leg and waits for the block; the audit follows |
 | `TestLiveNet` | a sovereign link that net-settles: station A pays the net of period 1 and station B the reversal of period 2, each in one transaction from its own wallet payment (about 2,000 satoshis in all); the test waits until each is mined and the payee holds its Merkle proof and acknowledges it, both stations hold the same txid and height, a chain that only reads audits them, and both stations close once period 3, the one holding the close time, is reconciled; station B then collects period 1: it spends that transaction's commitment token to its own key, and the test waits for that spend to be mined |
+| `TestLiveNetHosts` | the same link as `bflow-station` runs it, over two hosts: a restart before the first net payment is mined, an outage of the lanes, and a close by one side (asks the wallet for 3,200 satoshis, plus the wallet's own fees) |
 
 ```sh
 BFLOW_LIVE=1 BFLOW_LIVE_REGTEST=1 \
@@ -521,8 +527,9 @@ BFLOW_LIVE_KEYS=$HOME/bflow-live-keys \
 go test -count=1 -run TestLiveChannel -v ./internal/realchain/
 ```
 
-Name `TestLiveRoll`, `TestLiveReanchor`, `TestLiveClaim` or `TestLiveNet`
-in `-run` for the others. The tests mine nothing. They wait for the chain's
+Name `TestLiveRoll`, `TestLiveReanchor`, `TestLiveClaim`, `TestLiveNet$` or
+`TestLiveNetHosts` in `-run` for the others. Add `-timeout 2h` for
+`TestLiveNetHosts`. The tests mine nothing. They wait for the chain's
 own blocks, up to `BFLOW_LIVE_WAIT` each (default `12m`).
 
 `BFLOW_LIVE_KEYS` keeps the run's two identity keys in that directory

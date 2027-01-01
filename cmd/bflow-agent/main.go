@@ -120,6 +120,9 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "bflow-agent:", err)
 			return 2
 		}
+		if w := hc.RegtestWarning(real.Regtest); w != "" {
+			fmt.Fprintln(os.Stderr, "bflow-agent:", w)
+		}
 		tracker = hc
 	} else if *chainAddr != "" {
 		cl, err := labchain.NewClient(*chainAddr)
