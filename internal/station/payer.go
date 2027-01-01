@@ -1273,6 +1273,9 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	if s.netSettleLocked() {
 		return s.netClosePayerLocked(reason)
 	}
+	if s.snap.Closing != "" && s.snap.CloseAccepted {
+		return nil // the payee has it: its LEG_SETTLED ends the channel
+	}
 	leg := s.payer.ActiveLeg()
 	li := s.snap.Legs[leg]
 	if li == nil || li.State != "funded" {
@@ -1532,7 +1535,7 @@ func (s *Station) tookBackLocked(ctx context.Context, m *channel.LegSettled, bod
 		return true
 	}
 	cum, ok := s.snap.Signed[m.Seq]
-	if !ok || next == nil || (next.State != "funded" && next.State != "refunded") {
+	if !ok || next == nil || next.State == "opened" || next.State == "acked" || next.State == "broadcast" {
 		return false
 	}
 	beef, _, err := s.refundProofLocked(ctx, li)
@@ -1677,6 +1680,12 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 			s.openLegLocked(ctx, "wallet coin on file")
 		case len(s.snap.Legs) == 0:
 			s.openLegLocked(ctx, "first leg")
+		case s.payer.ActiveLeg() == 0:
+			// The last leg ended with no successor, and the next could not be
+			// opened then (no connection, a wallet that said no).
+			if ls := s.sortedLegs(); ls[len(ls)-1].State == "settled" {
+				s.openLegLocked(ctx, "settled without a successor")
+			}
 		}
 	}
 	s.openAheadLocked(ctx, h)

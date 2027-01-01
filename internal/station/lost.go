@@ -189,7 +189,11 @@ func (s *Station) endLostLocked(ctx context.Context, leg, seq uint32, id, by str
 	s.journal(op{K: opRebase, Leg: leg, Cum: net})
 	drop()
 	li.SettledSeq, li.SettleTxid = 0, ""
-	s.logLocked("settlement_lost", "leg %d: the settlement of seq %d (%s) can never be mined: %s took the leg's deposit. The leg ends with nothing settled, at %d sat; what it would have paid is owed on the next leg", leg, seq, id, by, net)
+	then := "what it would have paid is owed on the next leg"
+	if seq == settle.SeqClose {
+		then = "the channel is closed, so what it would have paid is not paid"
+	}
+	s.logLocked("settlement_lost", "leg %d: the settlement of seq %d (%s) can never be mined: %s took the leg's deposit. The leg ends with nothing settled, at %d sat; %s", leg, seq, id, by, net, then)
 	s.finishOwnLocked(ctx, leg, o, "settlement_lost")
 	return true
 }
@@ -326,6 +330,13 @@ func (s *Station) WriteOffSettlement(ctx context.Context, leg uint32, why string
 		if li := s.snap.Legs[leg]; li != nil {
 			if h, err := s.cfg.Chain.CurrentHeight(ctx); err != nil || h < li.RefundLockTime {
 				return fmt.Errorf("%w: leg %d: the payer's refund cannot be mined before height %d (tip %d): the settlement may still be", ErrPolicy, leg, li.RefundLockTime, h)
+			}
+			if sv, ok := s.cfg.Chain.(SpendView); ok {
+				if f, err := chainhash.NewHashFromHex(li.FundingTxid); err == nil {
+					if by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *f, Index: li.FundingVout}); err == nil && by != nil && by.TxID().String() == id {
+						return fmt.Errorf("%w: leg %d: the chain view says the settlement %s spent the leg; it may still be mined", ErrPolicy, leg, id)
+					}
+				}
 			}
 		}
 		h, err := chainhash.NewHashFromHex(id)

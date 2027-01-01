@@ -774,11 +774,12 @@ same check. A close below its summary's floor is refused like any
 commitment, and below floor plus late returns as `close_not_final`. The
 close is exempt only from "at least the best".
 
-**Credit after a roll.** If the payer disappears right after a roll, the
-new leg owes nothing and no trigger fires. The payee still freezes it at
-the refund-safety height when its base is above the floor, and returns the
-excess from the roll's token (`LEG_SETTLED` seq 0, zero txid). The deposit
-returns by the leg's refund.
+**Credit after a roll.** If the payer disappears or uses nothing right
+after a roll, the new leg owes nothing and no trigger fires. The payee still
+freezes it at the refund-safety height, also when there is no credit on it
+(`LEG_SETTLED` seq 0, zero txid). It returns any excess over the floor from
+the roll's token. The deposit returns by the leg's refund, and the next leg
+opens on the base the leg ended at.
 
 **The sweep.** `bflow-sweep` holds a token, and the payee's credit change,
 while its credit is owed. It holds every token of the channel while a
@@ -917,6 +918,39 @@ counted above the payer, summed per key with no credit across keys, beyond
 the tolerance of the payee's delta. Padding one key cannot hide a shortfall
 on another. An excess that grows past tolerance each period is flagged each
 period.
+
+### A settlement that can never be mined
+
+The payer may broadcast its refund once the leg's lock time passes. If the
+payee was away, or the network dropped its settlement, the refund may be
+mined instead, and the settlement is lost.
+
+**Proof.** The payee gives a settlement up only when its chain view shows
+the leg's funding output spent by the payer's refund, SPV-verified to
+`confirmation_depth`. It knows the refund by its single input, its sequence
+and the leg's lock time. No status, text or timeout counts. Without proof,
+only the operator can decide (`bflow-claim -write-off-settlement`).
+
+| The settlement was | The payee | The payer |
+| --- | --- | --- |
+| not yet followed by an agreed next leg | ends the leg with `LEG_SETTLED` seq 0 at its base, and returns what that base holds above the floor. What the settlement would have paid is paid on the next leg, or is lost to the payee if this was the close. | takes seq 0 for a leg its own refund took |
+| followed by an agreed next leg | keeps the net, since commitments may rest on it. The amount counts as settled but was never paid, and the credit due back is that much less. | records the same amount, and expects that much less credit back |
+
+In the second case the settled amount itself stays unpaid: a next leg never
+pays for an earlier one. Both state files record it and the audit reports
+it. To avoid it, keep the payee running through the refund lock time.
+
+A new credit refund or owed return takes the place of an earlier one only
+if the earlier one was never sent, or spends the lost settlement's output
+and so can never be mined.
+
+**Quiet channels.** The payer signs on a new leg at exactly the leg's base
+when nothing new is owed, if the base is at most what it may sign. So a leg
+with no new use still has a commitment, and the payee can settle it. A leg
+the payer took back with nothing signed on it is ended, and the payer opens
+the next one.
+
+None of this changes a message or a rule for accepting one.
 
 ## Settlement engine
 
@@ -1746,6 +1780,7 @@ cumulative, output 0, period covered, summary hash) for such posting.
 | Settlement double spend | SPV to `confirmation_depth` on both sides; the test chain refuses double spends. |
 | Metering manipulation | Tolerance flags; signed summaries and Merkle proofs as evidence. |
 | Key compromise | Per-period BRC-42 keys; identity keys never on chain. |
+| Refund mined in place of a settlement | Given up only on proof; the leg ends at its base, or the loss is recorded on both sides ([A settlement that can never be mined](#a-settlement-that-can-never-be-mined)). |
 | Payee disappears | Counter-signed refund; the payer refunds a matured leg. |
 | Payer disappears | The refund-safety trigger settles before the refund matures; `bflow-claim` settles at once. Both pay the floor and return the credit. |
 | Re-anchor abandoned | The payee signs first and keeps its best commitment; the payer releases its signature only with the refund in hand and its copy on chain; either side times out to an ordinary settlement; no output gets two refunds. |

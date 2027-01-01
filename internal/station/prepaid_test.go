@@ -767,7 +767,7 @@ func TestPrepaidExpiryCloses(t *testing.T) {
 	l.start()
 	l.run(40, map[string]uint64{"link-x-p1": 1_000_000, "link-p1-x": 3_000_000})
 	l.clock.Set(l.clock.Now().Add(time.Minute))
-	for i := 0; i < 40 && !(l.closed(l.halves[0]) && l.closed(l.halves[1])); i++ {
+	for i := 0; i < 40 && (!l.closed(l.halves[0]) || !l.closed(l.halves[1])); i++ {
 		l.clock.Set(l.clock.Now().Add(time.Minute))
 		l.step()
 		l.mine(1)
