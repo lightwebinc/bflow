@@ -893,7 +893,8 @@ out on one side: then only the other station pays.
   setting, and propose again with a new `pays.state`.
 - **The budget must cover a leg.** Each leg takes the deposit, a funding fee
   of 100 and 1,000 satoshis. A budget below that stops the start (exit 2).
-  The start-up line says how many legs the budget covers.
+  The start-up line says how many legs the budget covers or, once some of it
+  is taken, how many more.
 - **Size the budget for the channel's whole life.** Every new leg takes a
   whole new deposit from the wallet, and the budget counts each one. What a
   leg did not spend comes back to keys derived from the station's key, not to
@@ -905,7 +906,14 @@ out on one side: then only the other station pays.
   deposit early) or is below twice `prepay_cap_sat`, or some blocks before
   its refund lock time. So traffic waits for a block only before the first
   leg. Make a deposit worth several blocks of traffic, and well above twice
-  `prepay_cap_sat`.
+  `prepay_cap_sat`. At or below that (plus the settlement fee of 300) a leg
+  would be replaced at every block: the start is refused (exit 2).
+- **Values no leg can open with stop the start** (exit 2): a deposit that
+  does not exceed the settlement fee or is above 2,100,000,000,000,000, or
+  `refund_blocks` above 490,000,000.
+- **Removing `pays`** leaves its state file with nothing to run it. The start
+  warns when such a file beside the config, in `state_dir` or beside another
+  `pays.state` has a deposit out or an open channel. Close the link first.
 - **`max_unsettled_periods` also replaces legs.** The payee asks for a
   settlement after that many periods, and each one takes a new leg. Set it
   high in a contract for a prepaid link: with 60 s periods, `1440` is once a
@@ -950,16 +958,26 @@ How the close of a link prepaid both ways runs:
 - Each half closes on its own, once its last period (the current one when it
   was asked) is reconciled or overdue. The payer signs the close, the payee
   settles what was used and returns unused credit.
-- A half whose neighbor is gone ends alone. The deposit is settled from the
-  best commitment or refunded first, which can take `refund_blocks` blocks.
-  36 blocks later the half closes.
+- A half whose neighbor is gone, or is there and sends nothing that ends the
+  channel, ends alone. The deposit is settled from the best commitment or
+  refunded first, which can take `refund_blocks` blocks. 36 blocks later the
+  half closes.
 - A close pays through the last period both stations reconciled. A half that
   closes with service unpaid logs `close_unpaid`: the satoshis reconciled and
   never paid, and those this station alone metered after that period.
-- `closed` in the answer is true once every half has closed and each of this
-  station's deposits is settled, or refunded and mined to
-  `confirmation_depth`. Keep the station running until then: a closed half
-  still sends its refund. The contract's expiry closes both halves the same
+- `closed` in the answer is true once every half has closed and nothing of
+  this station waits for the chain: each of its deposits is settled, or
+  refunded, to `confirmation_depth`; each settlement it sent for what the
+  neighbor owes is mined to that depth; and the unused credit it owes the
+  neighbor is sent back.
+- **Keep the station running until `closed` is true.** A closed half still
+  sends its settlement and its refund. A station stopped before its
+  settlement is mined loses it to the neighbor's refund at the lock time.
+  While the halves are closed and something is left, `waiting` in the answer,
+  and the log, say what. A repeated request then answers `200`.
+- A settlement that is lost all the same is logged (`settlement_lost`), and
+  `close_unpaid` is logged again with what it would have paid.
+- The contract's expiry closes both halves the same
   way, with no request.
 
 How the close of a net-settle link runs:
@@ -985,17 +1003,17 @@ How the close of a net-settle link runs:
   close notice.
 - One request waits at most 30 s for a step to end.
 
-The answer is JSON with `neighbor`, `channel` and `closed`. `closed` is
-false until the final period is recorded. For a closed link, `unpaid` says
+The answer is JSON with `neighbor`, `channel` and `closed`. On a net-settle
+link `closed` is false until the final period is recorded. For a closed link, `unpaid` says
 which side still owes what and which periods were metered and never
 recorded. It is absent when every period is recorded and paid. A link can
 close with a period unpaid, or without the neighbor at the contract's end ([protocol.md](protocol.md#closing-a-net-settle-link)).
 
 | Status | Meaning |
 | --- | --- |
-| `200` | accepted; `closed` says whether the final period is recorded |
+| `200` | accepted; `closed` says whether the link has ended |
 | `404` | unknown neighbor |
-| `409` | a customer that prepays and is not paid (its payer closes the channel), a link whose paying half the neighbor has not accepted yet, or a link already closed |
+| `409` | a customer that prepays and is not paid (its payer closes the channel), a net-settle link whose paying half the neighbor has not accepted yet, or a link already closed. A half of a link prepaid both ways that is not accepted yet takes the close (`200`) and ends with nothing signed |
 | `500` | any other error, including the 30 s running out |
 
 A `500` may come after the close was recorded. The close then carries on

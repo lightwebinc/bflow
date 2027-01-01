@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"time"
 
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/settle"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
@@ -87,11 +90,27 @@ func (s *Station) LegNeedSat() uint64 {
 	return s.cfg.Policy.LegNeedSat()
 }
 
+// WalletAskedSat is what a payer has asked of its wallet over the channel's
+// life: it counts against Config.WalletBudgetSat.
+func (s *Station) WalletAskedSat() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snap.Wallet.AskedSat
+}
+
+// tipAllowance is a tip no chain reaches: a refund lock time that is a height
+// above it is one above every tip.
+const tipAllowance = 10_000_000
+
 // checkPrepaidHalf refuses, at start, a paying half of a prepaid link whose
-// legs are too short to be replaced in time.
+// policy can never open a leg, or whose legs are too short, or too small, to
+// be replaced in time.
 func checkPrepaidHalf(pays *Station) error {
 	pays.mu.Lock()
 	defer pays.mu.Unlock()
+	if pays.snap.Closed {
+		return nil // opens no leg any more
+	}
 	p := pays.cfg.Policy
 	minRefund := p.MinRefundBlocks
 	if minRefund == 0 {
@@ -99,6 +118,16 @@ func checkPrepaidHalf(pays *Station) error {
 	}
 	if need := 2*uint64(minRefund) + reopenSlack; uint64(p.RefundBlocks) < need {
 		return fmt.Errorf("%w: refund blocks %d are too few for a prepaid link: a leg needs at least %d (twice the payee's minimum refund window of %d, plus %d)", ErrConfig, p.RefundBlocks, need, minRefund, reopenSlack)
+	}
+	o := channel.OpenParams{
+		DepositSat: p.DepositSat, SettleFeeSat: p.SettleFeeSat, RefundFeeSat: p.RefundFeeSat, FundingFeeSat: p.FundingFeeSat,
+		RefundLockTime: uint32(min(uint64(p.RefundBlocks)+tipAllowance, math.MaxUint32)), //nolint:gosec // bounded
+	}
+	if err := o.Check(); err != nil {
+		return fmt.Errorf("%w: a deposit of %d sat and %d refund blocks can never open a leg: %v", ErrConfig, p.DepositSat, p.RefundBlocks, err)
+	}
+	if least := satAdd(p.RollMarginSat, p.SettleFeeSat); p.DepositSat <= least {
+		return fmt.Errorf("%w: a deposit of %d sat is too small for a prepaid link: a leg is replaced once %d sat or less is left of it (twice the contract's prepay_cap_sat of %d), so each block would take a new one from the wallet; set more than %d", ErrConfig, p.DepositSat, p.RollMarginSat, pays.c.Settlement.PrepayCapSat, least)
 	}
 	return nil
 }
@@ -216,6 +245,12 @@ func (s *Station) closeAskedPayerLocked(ctx context.Context) {
 	}
 	if s.openLegsLocked() {
 		s.snap.CloseAskTip = 0
+		if seq, _ := s.payer.Best(); s.snap.Closing != "" && seq != settle.SeqClose {
+			// The leg the close was signed on ended without it: the close is
+			// signed again, on the leg there is now.
+			s.logLocked("close", "the leg the close was signed on ended without it: the close is signed again on the next leg")
+			s.snap.Closing, s.snap.CloseAccepted = "", false
+		}
 		if s.snap.Closing == "" && s.closeDueLocked() {
 			if err := s.closeLocked(ctx, s.snap.CloseAsk); err != nil {
 				s.logOnceLocked("close asked", "close_deferred", "close, tried again at every step: %v", err)
@@ -233,16 +268,22 @@ func (s *Station) closeAskedPayerLocked(ctx context.Context) {
 		s.logOnceLocked("close asked", "close_deferred", "close, tried again at every step: %v", err)
 		if errors.Is(err, errOwesLeg) {
 			s.openLegLocked(ctx, whyCloseOwes)
-		}
-		// A payee that has ended its side acknowledges no leg any more. One
-		// that answers is given all the time the wallet needs.
-		if l := s.snap.Legs[uint32(len(s.snap.Legs))]; l == nil || l.State != "opened" { //nolint:gosec // few legs
-			s.snap.CloseAskTip = 0
-			return
+			// The payee settled, and the next leg waits for this station's
+			// own wallet: it is given all the time it needs. A leg the payee
+			// does not acknowledge is the payee's silence again.
+			if l := s.snap.Legs[uint32(len(s.snap.Legs))]; l == nil || l.State != "opened" { //nolint:gosec // few legs
+				s.snap.CloseAskTip = 0
+				return
+			}
 		}
 	}
+	// A payee that is there and does not say how the last leg ended gets no
+	// more time than one that is gone: no deposit waits for its word.
 	if s.givenUpLocked(ctx) {
-		s.endLocked(fmt.Sprintf("no leg is open and the payee has answered nothing for %d blocks", giveUpBlocks))
+		s.endLocked(fmt.Sprintf("no leg is open and the payee has sent nothing that ends the channel for %d blocks", giveUpBlocks))
+		if s.connLiveLocked() && s.durableLocked() == nil {
+			s.sendIdleCloseLocked()
+		}
 	}
 }
 
@@ -313,14 +354,16 @@ func (s *Station) unpaidLocked() (reconciled, metered uint64) {
 	return reconciled, used - min(used, paid) - reconciled
 }
 
-// reportUnpaidLocked names, once, what a closed half leaves unpaid. A close
-// pays through the last period both sides reconciled.
+// reportUnpaidLocked names what a closed half leaves unpaid: once, and again
+// when a settlement found lost adds to it. A close pays through the last
+// period both sides reconciled.
 func (s *Station) reportUnpaidLocked() {
-	if s.unpaidSaid {
+	rec, own := s.unpaidLocked()
+	if s.unpaidSaid && rec <= s.unpaidRec {
 		return
 	}
-	s.unpaidSaid = true
-	if rec, own := s.unpaidLocked(); rec+own > 0 {
+	s.unpaidSaid, s.unpaidRec = true, rec
+	if rec+own > 0 {
 		s.logLocked("close_unpaid", "the channel closed with service unpaid: %d sat reconciled, and %d sat this station metered after the last reconciled period (%d)", rec, own, s.rec.Last())
 	}
 }
@@ -415,6 +458,9 @@ func (h *Host) stepPrepaid(ctx context.Context, n *hostNeighbor) error {
 			st.mu.Unlock()
 		}
 	}
+	if _, waits := h.prepaidOver(n); waits != "" {
+		trouble = joinWhy(trouble, waits)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	trouble = joinWhy(trouble, n.refused)
@@ -425,7 +471,9 @@ func (h *Host) stepPrepaid(ctx context.Context, n *hostNeighbor) error {
 	return n.err
 }
 
-// closePrepaid asks each open half of a prepaid link to close.
+// closePrepaid asks each open half of a prepaid link to close. One whose
+// halves have closed and which still waits for the chain (PrepaidWaits) is
+// closing: asked again, it is no error.
 func (h *Host) closePrepaid(n *hostNeighbor, reason string) error {
 	asked := 0
 	var errs []error
@@ -440,31 +488,96 @@ func (h *Host) closePrepaid(n *hostNeighbor, reason string) error {
 		st.mu.Unlock()
 	}
 	if asked == 0 {
+		if _, waits := h.prepaidOver(n); waits != "" {
+			return nil
+		}
 		return fmt.Errorf("%w: neighbor %s has no open channel", ErrNotYet, n.Name)
 	}
 	return errors.Join(errs...)
 }
 
-// PrepaidClosed reports whether name is a prepaid link of which every half
-// has closed and no deposit of this station is out: each funded leg is
-// settled, or refunded to depth. A closed half goes on stepping until then.
+// leftLocked is why this station must go on running a closed half, or "":
+// the half's money is not all on the chain to depth yet, and only a station
+// that steps gets it there.
+func (s *Station) leftLocked() string {
+	if s.role == contract.RolePayer {
+		if n := depositsOut(&s.snap); n > 0 {
+			return fmt.Sprintf("the deposits of %d legs are not settled or refunded to depth", n)
+		}
+		return ""
+	}
+	// The neighbor's refund takes the whole deposit of a leg whose
+	// settlement is not mined before its lock time.
+	if u := s.snap.Unbroadcast; len(u) > 0 {
+		return fmt.Sprintf("this station's settlement of leg %d, or the credit refund that goes with it, is not sent to the chain", u[0].Leg)
+	}
+	for _, g := range s.snap.Settlements {
+		if g.open() {
+			return fmt.Sprintf("this station's settlement of leg %d is not mined to depth", g.Leg)
+		}
+	}
+	for _, r := range s.snap.Credits {
+		if r.OwedSat > 0 || (r.Raw != "" && !r.Sent) {
+			return fmt.Sprintf("credit of leg %d is not returned to the neighbor", r.Leg)
+		}
+	}
+	for _, o := range s.snap.Owed {
+		if !o.Announced {
+			return fmt.Sprintf("credit of leg %d is not returned to the neighbor", o.Leg)
+		}
+	}
+	return ""
+}
+
+// prepaidOver reports whether a prepaid link has ended: every half has
+// closed and none has anything left to do. waits is what a link whose halves
+// have all closed still waits for.
+func (h *Host) prepaidOver(n *hostNeighbor) (over bool, waits string) {
+	sts := h.prepaidHalves(n)
+	for _, st := range sts {
+		st.mu.Lock()
+		closed, left := st.snap.Closed, ""
+		if closed {
+			left = st.leftLocked()
+		}
+		st.mu.Unlock()
+		if !closed {
+			return false, ""
+		}
+		if left != "" && !strings.Contains(waits, left) {
+			waits = joinWhy(waits, left)
+		}
+	}
+	if waits != "" {
+		return false, "the link has closed; keep this station running: " + waits
+	}
+	return len(sts) > 0, ""
+}
+
+// PrepaidClosed reports whether name is a prepaid link that has ended: every
+// half has closed, each deposit of this station is settled, or refunded, to
+// depth, each of its settlements is mined to depth and no credit it owes is
+// unsent. A closed half goes on stepping until then.
 func (h *Host) PrepaidClosed(name string) bool {
+	over, _ := h.prepaidNamed(name)
+	return over
+}
+
+// PrepaidWaits is what name, a prepaid link of which every half has closed,
+// still waits for, or "". A station stopped before then may lose it.
+func (h *Host) PrepaidWaits(name string) string {
+	_, waits := h.prepaidNamed(name)
+	return waits
+}
+
+func (h *Host) prepaidNamed(name string) (over bool, waits string) {
 	h.mu.Lock()
 	n := h.byName[name]
 	h.mu.Unlock()
 	if n == nil || !n.Prepay {
-		return false
+		return false, ""
 	}
-	sts := h.prepaidHalves(n)
-	for _, st := range sts {
-		st.mu.Lock()
-		over := st.snap.Closed && (st.role != contract.RolePayer || depositsOut(&st.snap) == 0)
-		st.mu.Unlock()
-		if !over {
-			return false
-		}
-	}
-	return len(sts) > 0
+	return h.prepaidOver(n)
 }
 
 // checkDisciplines refuses to start while a neighbor still has an open

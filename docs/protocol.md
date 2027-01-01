@@ -194,8 +194,12 @@ but the two stations. What a link adds (`internal/station/prepaid.go`):
   sends CLOSE until the payer's own close comes, waiting longer each time.
   While a close is on file and its period is over, a leg opens only to pay
   what is owed above the last one.
-- *Ending alone.* A half with no open leg and no peer for 36 blocks ends on
-  its own side. Nothing of it can be settled any more.
+- *Ending alone.* A half with a close on file, no open leg, and a peer that
+  is gone or sends nothing that ends the channel, ends on its own side after
+  36 blocks. Nothing of it can be settled any more.
+- *Over.* A closed half still has work: a payee's settlement must be mined
+  before the payer's refund can be, and a payer's refund must be sent. The
+  link is over once each is at depth and no credit return is unsent.
 
 Both stations set the discipline. A contract of the other one is rejected
 with `discipline_not_for_relation`.

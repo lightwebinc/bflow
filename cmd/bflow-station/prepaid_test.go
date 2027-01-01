@@ -5,6 +5,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -288,6 +290,98 @@ func TestStationPrepaidBudget(t *testing.T) {
 		var log syncBuf
 		if code := run(context.Background(), path, "", &log); code != tc.code || !strings.Contains(log.String(), tc.want) {
 			t.Errorf("exit %d, want %q: %s", code, tc.want, log.String())
+		}
+	}
+}
+
+// The start line counts what the wallet was asked for already.
+func TestStationPrepaidBudgetTaken(t *testing.T) {
+	r := realRig(t)
+	xc, _ := pairOf(t, r, contract.DisciplinePrepay, contract.DisciplinePrepay)
+	cfg := r.cfg
+	cfg.Neighbors = xc.Neighbors
+	pays := cfg.Neighbors[0].Pays
+	pays.Deposit, pays.WalletBudget = 50_000, 160_000
+	path := r.write("b.json", cfg)
+	d := start(t, path)
+	d.waitFor("covers 3 legs over")
+	d.waitFor("listening on ")
+	d.stop()
+	edit := func(asked uint64) {
+		b, err := os.ReadFile(pays.State)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sf map[string]json.RawMessage
+		var snap map[string]json.RawMessage
+		if err := errors.Join(json.Unmarshal(b, &sf), json.Unmarshal(sf["snap"], &snap)); err != nil {
+			t.Fatal(err)
+		}
+		snap["wallet"] = json.RawMessage(fmt.Sprintf(`{"asked_sat":%d}`, asked))
+		sf["snap"], _ = json.Marshal(snap)
+		b, _ = json.Marshal(sf)
+		if err := os.WriteFile(pays.State, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for asked, want := range map[uint64]string{
+		51_100:  "51100 sat is taken already, and the rest covers 2 more legs",
+		153_300: "153300 sat is taken already, and the rest covers 0 more legs",
+	} {
+		edit(asked)
+		d := start(t, path)
+		d.waitFor(want)
+		d.waitFor("listening on ")
+		d.stop()
+	}
+}
+
+// Values that can never open a leg, or would replace one at every block, stop
+// the start before anything is proposed to the neighbor.
+func TestStationPrepaidBadValues(t *testing.T) {
+	r := newRig(t)
+	for _, c := range []struct {
+		deposit uint64
+		blocks  uint32
+	}{{1, 0}, {250, 0}, {20_000, 0}, {3_000_000_000_000_000, 0}, {0, 14}, {0, 600_000_000}, {0, 4_294_967_295}} {
+		xc, _ := pairOf(t, r, contract.DisciplinePrepay, contract.DisciplinePrepay)
+		xc.Neighbors[0].Pays.Deposit, xc.Neighbors[0].Pays.RefundBlocks = c.deposit, c.blocks
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		var log syncBuf
+		if code := run(ctx, r.write("x.json", xc), "", &log); code != 2 || strings.Contains(log.String(), "listening on") {
+			t.Errorf("deposit %d, refund_blocks %d: exit %d: %s", c.deposit, c.blocks, code, log.String())
+		}
+		cancel()
+	}
+}
+
+// pays is taken out of the config while its state file has a deposit out:
+// the start says so, and goes on.
+func TestStationPrepaidPaysRemoved(t *testing.T) {
+	r := newRig(t)
+	xc, pc := pairOf(t, r, contract.DisciplinePrepay, contract.DisciplinePrepay)
+	x, p := start(t, r.write("x.json", xc)), start(t, r.write("p.json", pc))
+	x.waitFor("funded to depth, SPV verified; CHANNEL_FUNDED sent")
+	x.stop()
+	p.stop()
+	// Where the daemon looks: state_dir, and the config's own directory.
+	for i, dir := range []string{xc.StateDir, r.dir} {
+		left := filepath.Join(dir, "old.json")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(xc.Neighbors[0].Pays.State, left); err != nil {
+			t.Fatal(err)
+		}
+		cfg := xc
+		cfg.Neighbors = append([]Neighbor(nil), xc.Neighbors...)
+		cfg.Neighbors[0].Pays = nil
+		d := start(t, r.write(fmt.Sprintf("bare%d.json", i), cfg))
+		d.waitFor("old.json may still have a deposit out on 1 legs")
+		d.waitFor("listening on ")
+		d.stop()
+		if err := os.Rename(left, xc.Neighbors[0].Pays.State); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

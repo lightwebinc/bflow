@@ -3,6 +3,7 @@ package station
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -576,8 +577,12 @@ type Station struct {
 	// close yet (a half of a prepaid link then asks for its own, stepLink).
 	payerClosed string
 	// unpaidSaid: a closed half of a prepaid link has said what it leaves
-	// unpaid.
+	// unpaid, unpaidRec sat of it reconciled.
 	unpaidSaid bool
+	unpaidRec  uint64
+	// savedClosed is the hash of the state file last written for a closed
+	// half: the same state is not written again.
+	savedClosed [sha256.Size]byte
 	// askedConn, askedAt, askedN: a payee half of a prepaid link, the
 	// connection and time of its last CLOSE and how many it sent there.
 	askedConn uint64
@@ -955,9 +960,17 @@ func (s *Station) saveLocked() error {
 	if len(b) > MaxStateBytes {
 		return fmt.Errorf("%w: state grew to %d bytes (compaction is the operations seam)", ErrState, len(b))
 	}
+	var sum [sha256.Size]byte
+	if s.snap.Closed {
+		if sum = sha256.Sum256(b); sum == s.savedClosed {
+			return nil // on file already: a closed half steps on and rarely changes
+		}
+	}
+	s.savedClosed = [sha256.Size]byte{} // until the write is known to be whole
 	if err := enforce.AtomicWrite(s.cfg.StatePath, b, 0o600); err != nil {
 		return err
 	}
+	s.savedClosed = sum
 	if s.tee != nil {
 		s.tee.durable = s.snap.TeeCount
 	}

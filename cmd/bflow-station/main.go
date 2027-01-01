@@ -411,6 +411,7 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 	}()
 	for _, n := range cfg.Neighbors {
 		if n.Pays == nil {
+			warnLeft(cfg, path, n, say)
 			continue
 		}
 		pc := base
@@ -482,7 +483,11 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 		if n.prepays() {
 			need, line := st.LegNeedSat(), ""
 			if b := pc.WalletBudgetSat; b != 0 {
-				line = fmt.Sprintf("; the wallet budget of %d sat covers %d legs over the channel's life", b, b/need)
+				if asked := st.WalletAskedSat(); asked == 0 {
+					line = fmt.Sprintf("; the wallet budget of %d sat covers %d legs over the channel's life", b, b/need)
+				} else {
+					line = fmt.Sprintf("; of the wallet budget of %d sat, %d sat is taken already, and the rest covers %d more legs over the channel's life", b, asked, (b-min(asked, b))/need)
+				}
 			}
 			say("neighbor %s (%s, both ways): each leg takes %d sat from the wallet%s", n.Name, contract.DisciplinePrepay, need, line)
 		}
@@ -633,6 +638,47 @@ func prepaidLeft(n Neighbor, f string, ns station.NetState, say func(string, ...
 		say("neighbor %s: WARNING: %s has closed and the neighbor still owes it %d sat of credit, which comes back only while it runs", n.Name, f, ns.CreditDue)
 	}
 	return 0
+}
+
+// warnLeft names the payer files to n, a neighbor with no pays, that still
+// have a deposit out or an open channel: nothing here runs them. It looks
+// where such a file would be: in state_dir, beside the config and beside the
+// other neighbors' pays.state.
+func warnLeft(cfg *Config, path string, n Neighbor, say func(string, ...any)) {
+	k, err := keys.ParsePubKeyHex(n.Key)
+	if err != nil {
+		return // refused before
+	}
+	dirs := []string{cfg.StateDir, filepath.Dir(path)}
+	for _, o := range cfg.Neighbors {
+		if o.Pays != nil {
+			dirs = append(dirs, filepath.Dir(o.Pays.State))
+		}
+	}
+	seen := map[string]bool{}
+	for _, dir := range dirs {
+		files, err := filepath.Glob(filepath.Join(dir, "*.json"))
+		if err != nil || dir == "" {
+			continue
+		}
+		for _, f := range files {
+			r, err := resolve(f)
+			if err != nil || seen[r] {
+				continue
+			}
+			seen[r] = true
+			ns, err := station.StateNet(f)
+			if err != nil || ns.Role != contract.RolePayer || ns.Payee != keys.PubKeyHex(k) {
+				continue
+			}
+			switch {
+			case ns.DepositsOut > 0:
+				say("neighbor %s: WARNING: this config has no pays for it, and %s may still have a deposit out on %d legs, which comes back only while that file is run: put pays back until each is settled or refunded", n.Name, f, ns.DepositsOut)
+			case !ns.Closed && !ns.Unstarted:
+				say("neighbor %s: WARNING: this config has no pays for it, and the channel in %s is not closed: put pays back and close it", n.Name, f)
+			}
+		}
+	}
 }
 
 // resolve is path with its directory's symbolic links resolved (the file
@@ -819,7 +865,12 @@ type closeRequest struct {
 type closeReply struct {
 	Neighbor string `json:"neighbor"`
 	Channel  string `json:"channel,omitempty"` // this station's payer half
-	Closed   bool   `json:"closed"`            // the payer half has closed
+	// Closed: the payer half has closed; on a link prepaid both ways, both
+	// halves, and nothing of this station waits for the chain any more.
+	Closed bool `json:"closed"`
+	// Waiting is what such a link, its halves closed, still waits for: the
+	// station must go on running until it is empty and Closed is true.
+	Waiting string `json:"waiting,omitempty"`
 	// Unpaid is what a closed link holds that is not paid yet.
 	Unpaid string `json:"unpaid,omitempty"`
 	Error  string `json:"error,omitempty"`
@@ -829,9 +880,11 @@ type closeReply struct {
 // neighbor's link (station.Host.CloseNeighbor), which names the final
 // period and settles the net position through it; the link closes once
 // that period is recorded and paid, in the daemon's later steps. On a link
-// that prepays both ways each half closes on its own. 404 for an unknown
-// neighbor, 409 for one that cannot close (a customer that prepays, a payer
-// half the neighbor has not accepted yet, a link already closed).
+// that prepays both ways each half closes on its own, and one the neighbor
+// has not accepted yet ends with nothing signed. 404 for an unknown
+// neighbor, 409 for one that cannot close (a customer that prepays, a
+// net-settle payer half the neighbor has not accepted yet, a link already
+// closed).
 //
 // Only the operator may close: the request must carry the token in the
 // 0600 file next to the config (<config>.token) as a bearer, compared in
@@ -887,8 +940,8 @@ func closeHandler(h *station.Host, token string, say func(string, ...any)) http.
 			if in.Closed {
 				rep.Unpaid = in.Unpaid()
 			}
-		} else if h.PrepaidClosed(cr.Neighbor) {
-			rep.Closed = true
+		} else {
+			rep.Closed, rep.Waiting = h.PrepaidClosed(cr.Neighbor), h.PrepaidWaits(cr.Neighbor)
 		}
 		if rep.Error == "" {
 			say("neighbor %s: close requested (%s): the link closes once its final period is recorded and paid", cr.Neighbor, cr.Reason)
