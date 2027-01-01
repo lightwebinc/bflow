@@ -1119,8 +1119,10 @@ the final period ends, or after the close records its final period (at
 most two credit windows after the peer was told), whichever is later. A
 close naming the contract's last period needs no agreement and does not
 move this limit. Past the limit, one notice goes out on each new
-connection, since the lane may have been down until then. A peer whose
-notice then names another period is answered, at most twice a credit window
+connection, since the lane may have been down until then. A connected peer
+that has named no final period is also told again twice a credit window,
+since the notices may have been lost on a connection that stayed up. A peer
+whose notice then names another period is answered, at most twice a credit window
 and 16 times in all.
 
 #### The net payee
@@ -1259,7 +1261,9 @@ period's document only when it carries a change below the minimum.
 This gives both stations one final period as long as each hears the other
 within those times. Notices that stay lost for longer while other messages
 pass can leave the two with different final periods. Each then still pays
-every period it recorded.
+every period it recorded. A peer that recorded a period past this station's
+final one before it was told may also wait, still open, for a period this
+station no longer records.
 
 A peer that never names a final period does not hold the close open. A
 peer that does not send its last `METER_SUMMARY` does: the period cannot be
