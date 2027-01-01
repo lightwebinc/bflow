@@ -31,8 +31,11 @@ import (
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
+// TestMain keeps the stations' files in memory where it can (modelTmp): every
+// station syncs its state at each step, and the tests would wait for the disk.
 func TestMain(m *testing.M) {
 	sigbackend.InstallBest()
+	_ = os.Setenv("TMPDIR", modelTmp())
 	os.Exit(m.Run())
 }
 
