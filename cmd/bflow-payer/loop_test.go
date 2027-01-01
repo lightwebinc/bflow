@@ -209,6 +209,25 @@ func TestClosedChannelKeepsItsDeposit(t *testing.T) {
 	}
 }
 
+// TestClosedChannelLostRefund: a deposit another transaction took, proven on
+// chain, is not waited for: the daemon exits 0 on the closed file.
+func TestClosedChannelLostRefund(t *testing.T) {
+	r := newRig(t)
+	file, sn := r.snap()
+	sn["closed"], sn["status"] = true, station.StatusClosed
+	asMap(asMap(sn["legs"])["1"])["refund_lost"] = strings.Repeat("ab", 32)
+	b, err := json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(r.state, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := run(t.Context(), []string{"-lab-key", "payer", "-chain", r.addr, "-state", r.state, "-tick", "10ms", "-payee", "127.0.0.1:1"}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+}
+
 // TestExitCancelsDial: an exit does not wait for a dial to an address that
 // answers nothing: closing the uplink cancels it, though the daemon's own
 // context goes on (an exit on a closed channel).

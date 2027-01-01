@@ -445,6 +445,9 @@ func TestLoopbackAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := cl.AtomicBEEF(ctx, chainhash.Hash{9}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown transaction: %v", err)
+	}
 	// The client is itself a chain tracker.
 	verifySPV(t, beef, cl)
 	wrong := chainhash.Hash{9}

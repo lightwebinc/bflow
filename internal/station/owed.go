@@ -329,7 +329,7 @@ func (s *Station) owedTokensLocked(ctx context.Context, need uint64, skip map[st
 		if in >= need || len(out) >= settle.MaxWalletInputs/2 {
 			break
 		}
-		if e.Out0Sat == 0 || skip[e.Txid] || s.creditSpentLocked(e.Txid) || (e.Seq != settle.SeqClose && e.Cumulative <= floor) {
+		if e.Out0Sat == 0 || e.Lost != "" || skip[e.Txid] || s.creditSpentLocked(e.Txid) || (e.Seq != settle.SeqClose && e.Cumulative <= floor) {
 			continue
 		}
 		tx, read := s.readOutputLocked(ctx, e.Txid, 0)
@@ -720,6 +720,9 @@ func (s *Station) moveNetLocked(r *CreditRec, sat uint64) bool {
 			return false
 		}
 		s.journal(op{K: opRebase, Leg: r.Leg, Cum: net})
+		if next := s.snap.Legs[r.Leg+1]; next != nil && next.State != "settled" {
+			next.Base = net // as the core: nothing is signed on it
+		}
 	}
 	li.BaseAfter = net
 	return true

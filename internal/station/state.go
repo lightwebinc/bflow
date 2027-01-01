@@ -244,8 +244,11 @@ const (
 	opPReSign        = "p_re_sign"       // payee SignReanchor
 	opPReComplete    = "p_re_complete"   // payee CompleteReanchor
 	opPReAbandon     = "p_re_abandon"    // payee AbandonReanchor
+	opRebaseOver     = "rebase_over"     // payee RebaseOver: the same, over legs ended empty after it
 	opRebase         = "rebase"          // payee Rebase: a leg settled on chain by its re-anchor
 	opCreditReturned = "credit_returned" // payer CreditReturned: owed credit returned later
+	opTookBack       = "took_back"       // payer TookBack: a settlement named on a leg its own refund ended
+	opResolved       = "resolved"        // payer ResolveLeg: a leg ended with seq 0 that its own refund took
 )
 
 // Re-anchor states of a station's record (reanchorRec.State).
@@ -493,6 +496,9 @@ type legInfo struct {
 	// RefundDeep: payer, the refund is mined to depth; until then it is sent
 	// again at every step.
 	RefundDeep bool `json:"refund_deep,omitempty"`
+	// RefundLost: payer, the transaction that spent the leg's deposit in
+	// place of the refund, mined to depth: the refund is not sent again.
+	RefundLost string `json:"refund_lost,omitempty"`
 	// ShortSat: payer, what the payee kept of the settled leg above the
 	// payer's own settled floor where the credit is not carried to a next
 	// leg, less what later CREDIT_RETURNED gave back: evidence only
@@ -529,6 +535,11 @@ type Settlement struct {
 	// the payer's refund of the leg can be. State written before this field
 	// has none: such a settlement is only watched.
 	Raw string `json:"raw,omitempty"`
+	// Lost: payee, why the settlement can never be mined: the txid of the
+	// payer's refund, which took the leg's deposit and is mined to depth, or
+	// the operator's reason (WriteOffSettlement). It paid nothing and holds
+	// no credit.
+	Lost string `json:"lost,omitempty"`
 }
 
 // OwedReturn is a later return of credit owed back on Leg: what a
@@ -649,7 +660,9 @@ type CreditRec struct {
 	// (giveUpRefundLocked).
 	TriedHeight uint32      `json:"tried_height,omitempty"`
 	Open        *OpenRefund `json:"open_refund,omitempty"`
-	At          string      `json:"at"`
+	// LostSat: payee, Snap.LostSat when the refund was built.
+	LostSat uint64 `json:"lost_sat,omitempty"`
+	At      string `json:"at"`
 }
 
 // OpenRefund is a credit refund LEG_SETTLED does not name, that may still be
@@ -809,6 +822,8 @@ type snapshot struct {
 	ClosePeriod  uint64 `json:"close_period,omitempty"`
 	CloseAgain   int    `json:"close_again,omitempty"`
 	CloseLateSat uint64 `json:"close_late_sat,omitempty"`
+	// CloseAccepted: payer, the payee answered that it took the close signed.
+	CloseAccepted bool `json:"close_accepted,omitempty"`
 	// ClosedIdle: payer, the channel was closed with no funded leg, by a
 	// CLOSE alone.
 	ClosedIdle bool `json:"closed_idle,omitempty"`
@@ -836,9 +851,20 @@ type snapshot struct {
 	// plus LateSat: the credit due back is that much less and the close
 	// pays that much more, so the payer pays the floor in all and nothing
 	// is returned twice. While it is not 0 the payee signs no re-anchor.
-	LateSat     uint64 `json:"late_sat,omitempty"`
-	DescCounter uint64 `json:"desc_counter"`
-	KeysThrough uint32 `json:"keys_through"`
+	LateSat uint64 `json:"late_sat,omitempty"`
+	// LostSat: payee, what settlements that can never be mined
+	// (Settlement.Lost) would have paid, where the next leg had opened on
+	// them: the cumulative still counts it, the payee never had it, and the
+	// credit due back is that much less. TakenSat: payer, the same seen from
+	// its side, what its own refunds took back of settlements the payee
+	// named.
+	LostSat  uint64 `json:"lost_sat,omitempty"`
+	TakenSat uint64 `json:"taken_sat,omitempty"`
+	// SettledLog: payee, the LEG_SETTLED of the legs before the last one,
+	// oldest first (maxSettledLog): a payer that was away gets each.
+	SettledLog  []json.RawMessage `json:"settled_log,omitempty"`
+	DescCounter uint64            `json:"desc_counter"`
+	KeysThrough uint32            `json:"keys_through"`
 	// TeeCount: a payee, the records of its tee log this state covers;
 	// the log is cut back to it at restore.
 	TeeCount uint64  `json:"tee_count"`

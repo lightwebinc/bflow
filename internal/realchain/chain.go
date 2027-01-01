@@ -367,10 +367,10 @@ func (c *Chain) AtomicBEEF(ctx context.Context, txid chainhash.Hash) ([]byte, er
 	mp, height, err := c.Proofs.Of(ctx, txid.String())
 	switch {
 	case errors.Is(err, nodeapi.ErrNotMined):
-		return nil, fmt.Errorf("%w: %s", ErrNotMined, txid)
+		return nil, fmt.Errorf("%w: %s: %w", ErrNotMined, txid, station.ErrNotMined)
 	case errors.Is(err, producer.ErrRefused):
 		c.note("transaction %s will not mine: %v", txid, err)
-		return nil, fmt.Errorf("%w: %s: %w", ErrRefused, txid, err)
+		return nil, fmt.Errorf("%w: %s: %w: %w", ErrRefused, txid, station.ErrNotMined, err)
 	case err != nil:
 		return nil, fmt.Errorf("realchain: proof of %s: %w", txid, err)
 	case mp == nil || mp.BlockHeight != height:

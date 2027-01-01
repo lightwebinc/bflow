@@ -22,6 +22,7 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/settle"
+	"github.com/lightwebinc/bflow/internal/station"
 )
 
 // spendOf is a signed spend of a fresh lab coin of alice's, paying bob.
@@ -220,7 +221,7 @@ func TestAtomicBEEF(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No proof yet.
-	if _, err := c.AtomicBEEF(ctx, id); !errors.Is(err, ErrNotMined) {
+	if _, err := c.AtomicBEEF(ctx, id); !errors.Is(err, ErrNotMined) || !errors.Is(err, station.ErrNotMined) {
 		t.Fatalf("unmined: %v", err)
 	}
 	blk, err := n.c.Mine()
@@ -243,7 +244,7 @@ func TestAtomicBEEF(t *testing.T) {
 	// Mined, and the header source has not reached the block: no evidence
 	// is handed on, and the answer says why.
 	hs.setCap(blk.Height - 1)
-	if _, err := c.AtomicBEEF(ctx, id); !errors.Is(err, ErrNotMined) || !errors.Is(err, headers.ErrNotReached) {
+	if _, err := c.AtomicBEEF(ctx, id); !errors.Is(err, ErrNotMined) || !errors.Is(err, headers.ErrNotReached) || errors.Is(err, station.ErrNotMined) {
 		t.Fatalf("headers behind: %v", err)
 	}
 	// The header source cannot give its tip.

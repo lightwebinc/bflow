@@ -272,6 +272,9 @@ type Agent struct {
 	hold        string // the caller's hold reason (SetHold)
 	// returned: the owed credit returns (CREDIT_RETURNED txids) mirrored.
 	returned map[chainhash.Hash]bool
+	// told: the last LEG_SETTLED of each leg, which a later one of the same
+	// leg may replace.
+	told map[uint32]channel.LegSettled
 	// late: the late owed returns the payee named; its core admits
 	// commitments that much higher above the floor, and its gate counts
 	// them as owed, as the payee's does.
@@ -343,7 +346,7 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	}
 	return &Agent{cfg: cfg, desc: dv, keys: map[uint32]*ec.PublicKey{}, lastSeq: map[string]uint64{},
 		own: map[uint64]json.RawMessage{}, peer: map[uint64]json.RawMessage{}, results: map[uint64]*reconcile.Result{},
-		refused: map[string]uint64{}, returned: map[chainhash.Hash]bool{}, spend: enforce.NewSpend(enforce.DefaultSpendPeriods)}, nil
+		refused: map[string]uint64{}, returned: map[chainhash.Hash]bool{}, told: map[uint32]channel.LegSettled{}, spend: enforce.NewSpend(enforce.DefaultSpendPeriods)}, nil
 }
 
 func (a *Agent) logLocked(kind, format string, args ...any) {
@@ -942,8 +945,12 @@ func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
 		}
 		return
 	}
+	was, again := a.told[m.Leg]
+	a.told[m.Leg] = *m
 	if a.payee.ActiveLeg() != m.Leg {
-		a.refundToldLocked(m)
+		if !again || !a.settledAnewLocked(&was, m) {
+			a.refundToldLocked(m)
+		}
 		return
 	}
 	// A roll settles the best (Freeze, with the next leg funded); a
@@ -978,6 +985,34 @@ func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
 		}
 	}
 	a.logLocked("leg", "leg %d settled by seq %d (payee-signed LEG_SETTLED)", m.Leg, m.Seq)
+}
+
+// settledAnewLocked mirrors a LEG_SETTLED that takes back what the one
+// before (was) said of the leg: its settlement can never be mined and the leg
+// ended with nothing settled (seq 0), or the credit refund it named can never
+// be. The payee does neither once the payer signed on the next leg.
+func (a *Agent) settledAnewLocked(was, m *channel.LegSettled) bool {
+	net, ok := a.payee.Net(m.Leg)
+	switch {
+	case !ok:
+		return false
+	case m.Seq == 0 && was.Seq != 0:
+		base, _ := a.payee.Base(m.Leg)
+		net = base - min(m.RefundSat, base)
+	case m.Seq == was.Seq && m.RefundSat == 0 && was.RefundSat != 0:
+		net += was.RefundSat
+	default:
+		return false
+	}
+	if err := a.payee.RebaseOver(m.Leg, net); err != nil {
+		a.logLocked("error", "leg %d settled anew: %v", m.Leg, err)
+		return true
+	}
+	if m.RefundSat != 0 {
+		a.returned[m.RefundTxid] = true
+	}
+	a.logLocked("leg", "leg %d: its settlement or credit refund can never be mined; the leg ends at %d", m.Leg, net)
+	return true
 }
 
 // refundToldLocked mirrors a LEG_SETTLED sent again for a settled leg, now
