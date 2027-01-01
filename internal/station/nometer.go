@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/meter"
 )
@@ -65,6 +66,47 @@ const (
 // SilentCauses lists them.
 var SilentCauses = []string{SilentNoAnswer, SilentRefused}
 
+// SilentCause is the cause of err, a poll with no usable answer.
+func SilentCause(err error) string {
+	if errors.Is(err, meter.ErrTeePeriod) || errors.Is(err, meter.ErrTeeChannelTotals) {
+		return SilentRefused
+	}
+	return SilentNoAnswer
+}
+
+// minSilentHold is above what one poll may take before it fails (a usage
+// tee's two reads).
+const minSilentHold = 3 * meter.DefaultTapTimeout
+
+// SilentHold is how long c's meter may give no usable answer before it is
+// silent: the stale hold (Terms.StaleHold), and with short periods no less
+// than minSilentHold and two periods.
+func SilentHold(c *contract.Contract) time.Duration {
+	return max(enforce.TermsOf(c).StaleHold(), 2*c.Period(), minSilentHold)
+}
+
+// Silence is how long polls of a meter have gone with no usable answer. It
+// adds up the time from one failed poll to the next, at most a quarter of
+// the hold each, so time in which nobody asked (a suspended host, a clock
+// set forward) does not pass for silence. The zero value is ready.
+type Silence struct {
+	Since time.Time // the last usable answer, or the first poll
+	asked time.Time
+	quiet time.Duration
+}
+
+// Poll counts a poll at now, answered (err nil) or not, and reports whether
+// the meter has been silent for longer than hold.
+func (q *Silence) Poll(now time.Time, err error, hold time.Duration) bool {
+	gap := now.Sub(q.asked)
+	if err == nil || q.asked.IsZero() {
+		q.Since, q.quiet, gap = now, 0, 0
+	}
+	q.asked = now
+	q.quiet += min(max(gap, 0), hold/4)
+	return q.quiet > hold
+}
+
 // errNoAnswer: a poll of the meter is out and not answered.
 var errNoAnswer = errors.New("no answer yet")
 
@@ -101,33 +143,25 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 // none: no answer, or records of this channel that the adapter refuses, which
 // it says until it reads good ones. Such a meter is a stale control input:
 // what is owed stands still meanwhile, so use goes on that nobody counts. It
-// is held for stale_windows credit windows since the last answer
-// (Terms.StaleHold), then a payee's gate shows no better than throttled,
-// until the meter answers. It never drops: the predicate goes on underneath
-// on what was counted before. A process counts from its first poll, as it
-// did not ask before; a silence already past the hold goes on.
+// is held for SilentHold of failed polls (Silence), then a payee's gate shows
+// no better than throttled, until the meter answers. It never drops: the
+// predicate goes on underneath on what was counted before. A process counts
+// from its first poll, as it did not ask before; a silence already past the
+// hold goes on.
 func (s *Station) MeterAnswered(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
+	past := s.silence.Poll(s.now(), err, SilentHold(s.c))
 	if err == nil {
-		s.meterSeen = now
 		s.endSilentLocked("the configured meter answers again")
 		return
 	}
-	if s.meterSeen.IsZero() {
-		s.meterSeen = now
-	}
-	cause := SilentNoAnswer
-	if errors.Is(err, meter.ErrTeePeriod) || errors.Is(err, meter.ErrTeeChannelTotals) {
-		cause = SilentRefused
-	}
-	if s.snap.Closed || s.snap.MeterSilentCause == cause ||
-		(s.snap.MeterSilent == "" && now.Sub(s.meterSeen) <= enforce.TermsOf(s.c).StaleHold()) {
+	cause := SilentCause(err)
+	if s.snap.Closed || s.snap.MeterSilentCause == cause || (s.snap.MeterSilent == "" && !past) {
 		return
 	}
 	if s.snap.MeterSilent == "" {
-		s.snap.MeterSilent = fmtTime(s.meterSeen)
+		s.snap.MeterSilent = fmtTime(s.silence.Since)
 	}
 	s.snap.MeterSilentCause = cause
 	s.holdSilentLocked()
@@ -144,7 +178,7 @@ func (s *Station) MeterAnswered(err error) {
 func (s *Station) MeterNone() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.meterSeen = time.Time{}
+	s.silence = Silence{}
 	s.endSilentLocked("no meter is configured any more")
 }
 

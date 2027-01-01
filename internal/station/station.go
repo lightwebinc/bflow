@@ -569,9 +569,8 @@ type Station struct {
 	gateWait bool
 	// noMeter: why the configured meter cannot serve the channel (SetNoMeter).
 	noMeter string
-	// meterSeen: when the meter last answered, or this process first asked
-	// it (MeterAnswered).
-	meterSeen  time.Time
+	// silence: how long the polls of the meter go unanswered (MeterAnswered).
+	silence    Silence
 	closeHeard time.Time
 	// peerPages holds the peer's pages of periods not all in yet (in
 	// memory: the peer sends them again on a new link or a stall).

@@ -111,10 +111,15 @@ func TestMeterCannotServeAChannel(t *testing.T) {
 		}
 	}
 	st := sv.Stations()[0]
+	refused := func() {
+		for i := 0; i < 6; i++ {
+			st.MeterAnswered(errors.New("refused"))
+			skew.Add(int64(time.Hour))
+		}
+	}
 	st.MeterAnswered(errors.New("refused"))
 	silent(0)
-	skew.Store(int64(24 * time.Hour))
-	st.MeterAnswered(errors.New("refused"))
+	refused()
 	silent(1)
 	st.MeterAnswered(meter.ErrTeePeriod)
 	silent(1)
@@ -124,9 +129,7 @@ func TestMeterCannotServeAChannel(t *testing.T) {
 	st.MeterAnswered(nil)
 	silent(0)
 	// Silent again when the payee stops: started with no meter it is not.
-	st.MeterAnswered(errors.New("refused"))
-	skew.Add(int64(24 * time.Hour))
-	st.MeterAnswered(errors.New("refused"))
+	refused()
 	silent(1)
 	sv.Close()
 

@@ -32,7 +32,7 @@ func TestMeterSilentThrottles(t *testing.T) {
 	r.period(1, 2_000_000, 10_000)
 	g := &gauge{}
 	p := NewPoller(g)
-	hold := enforce.TermsOf(r.c).StaleHold()
+	hold := SilentHold(r.c)
 	feed := func() { _ = p.FeedStation(r.ctx, r.payee()) }
 	// run passes d, a tenth of the hold a step.
 	run := func(d time.Duration, want enforce.Action, why string) {
@@ -83,7 +83,7 @@ func TestMeterTakenOut(t *testing.T) {
 	r.start()
 	r.period(1, 2_000_000, 10_000)
 	p := NewPoller(&gauge{err: errors.New("connection refused")})
-	hold := enforce.TermsOf(r.c).StaleHold()
+	hold := SilentHold(r.c)
 	for i := 0; i < 12; i++ {
 		r.clock.Set(r.clock.Now().Add(hold / 10))
 		_ = p.FeedStation(r.ctx, r.payee())
@@ -112,6 +112,58 @@ func TestMeterTakenOut(t *testing.T) {
 	}
 }
 
+// TestMeterNotAsked: a host suspended for longer than the hold, or a clock
+// set forward or back, is no silence of the meter: the failed polls after it
+// have to add up to the hold.
+func TestMeterNotAsked(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	g := &gauge{}
+	p := NewPoller(g)
+	hold := SilentHold(r.c)
+	tick := func(d time.Duration, err error, want enforce.Action) {
+		t.Helper()
+		g.err = err
+		r.clock.Set(r.clock.Now().Add(d))
+		_ = p.FeedStation(r.ctx, r.payee())
+		r.step()
+		if a, why := r.feedAction(); a != want {
+			t.Fatalf("gate %s (%s), want %s", a, why, want)
+		}
+	}
+	down := errors.New("connection refused")
+	tick(0, nil, enforce.ActionFunded)
+	tick(3*hold, down, enforce.ActionFunded)
+	tick(time.Second, nil, enforce.ActionFunded)
+	tick(-hold, down, enforce.ActionFunded)
+	tick(3*hold, down, enforce.ActionFunded)
+	for i := 0; i < 6; i++ { // with the quarter before it, the hold
+		tick(hold/8, down, enforce.ActionFunded)
+	}
+	tick(time.Second, down, enforce.ActionThrottled)
+}
+
+// TestSilentHold: with short periods the hold is longer than a poll may
+// take, and than two periods; else it is the stale hold.
+func TestSilentHold(t *testing.T) {
+	t.Parallel()
+	c := *newRig(t, nil).c
+	c.Settlement.LookaheadPeriods = 1
+	c.Enforcement.StaleWindows = 1
+	for sec, want := range map[uint64]time.Duration{1: 3 * meter.DefaultTapTimeout, 60: 2 * time.Minute} {
+		c.Settlement.IntervalSec = sec
+		if got := SilentHold(&c); got != want {
+			t.Errorf("interval %d: hold %s, want %s", sec, got, want)
+		}
+	}
+	c.Settlement.LookaheadPeriods = 4
+	if got := SilentHold(&c); got != enforce.TermsOf(&c).StaleHold() || got != 4*time.Minute {
+		t.Errorf("hold %s", got)
+	}
+}
+
 // TestMeterSilentNet: the same on a net-settle link, whose gate follows the
 // chain: blocks go on and the payments are on time.
 func TestMeterSilentNet(t *testing.T) {
@@ -120,7 +172,7 @@ func TestMeterSilentNet(t *testing.T) {
 	l.next(900_000, 300_000)
 	g := &gauge{}
 	paid, pays := NewPoller(g), NewPoller(g)
-	hold := enforce.TermsOf(l.ab.c).StaleHold()
+	hold := SilentHold(l.ab.c)
 	run := func(d time.Duration, want enforce.Action) {
 		t.Helper()
 		for end := l.clock.Now().Add(d); l.clock.Now().Before(end); {
@@ -161,8 +213,8 @@ func TestMeterNeverAnswers(t *testing.T) {
 	ctx, cancel := context.WithCancel(r.ctx)
 	defer cancel()
 	p := NewPoller(&slowMeter{gate: make(chan struct{})})
-	hold := enforce.TermsOf(r.c).StaleHold()
-	for _, d := range []time.Duration{0, hold, time.Second} {
+	hold := SilentHold(r.c)
+	for _, d := range []time.Duration{0, hold / 4, hold / 4, hold / 4, hold / 4, time.Second} {
 		if a, _ := r.feedAction(); a != enforce.ActionFunded {
 			t.Fatalf("gate %s within the hold", a)
 		}
@@ -228,7 +280,7 @@ func TestMeterRefusedThrottles(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			hold, period := enforce.TermsOf(r.c).StaleHold(), r.c.Period()
+			hold, period := SilentHold(r.c), r.c.Period()
 			p := NewPoller(tee)
 			feed := func() { // until the answer of this read was taken
 				for p.read = false; !p.read; {
@@ -302,7 +354,7 @@ func TestMeterRefusedNet(t *testing.T) {
 	l.next(900_000, 300_000)
 	g := &heldGauge{}
 	paid, pays := NewPoller(g), NewPoller(g)
-	hold := enforce.TermsOf(l.ab.c).StaleHold()
+	hold := SilentHold(l.ab.c)
 	run := func(d time.Duration) enforce.Action {
 		t.Helper()
 		for end := l.clock.Now().Add(d); l.clock.Now().Before(end); {

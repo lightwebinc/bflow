@@ -280,7 +280,13 @@ this. A meter that was made and whose source does not answer is not this case:
 - Its errors are logged, and it is asked again every step.
 - After `stale_windows` credit windows with no usable answer the log says
   `meter_silent` with the cause and the feed lists the channel `throttled`, reason
-  `meter_silent`. It is never dropped for this alone.
+  `meter_silent`. It is never dropped for this alone. With short periods the
+  wait is at least two periods and at least 15 seconds.
+- Only time in which the meter was asked counts. A suspended host, or a clock
+  set forward, does not throttle a channel: each failed poll adds at most a
+  quarter of the wait.
+- Started with `-meter none`, or with no meter for the neighbor, a channel
+  that was throttled for this is throttled no more.
 - Cause `no_answer`: the meter cannot be read. Cause `records_refused`: the
   tee answers, but this channel's records have the wrong period length or no
   channel totals, so nothing is counted. That lasts until it reads good ones.
