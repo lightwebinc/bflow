@@ -70,14 +70,20 @@ type catchRig struct {
 	pq, pp             *Poller
 	n                  uint64 // periods metered
 	use                uint64
-	off                bool // the payee is down
+	lossBp             uint64 // of each period, missed by the payer's meter
+	off                bool   // the payee is down
 	payerOff           bool
 }
 
 func newCatchRig(t *testing.T, use uint64) *catchRig {
 	t.Helper()
+	return newCatchRigWith(t, use, 1)
+}
+
+func newCatchRigWith(t *testing.T, use, lookahead uint64) *catchRig {
+	t.Helper()
 	r := &catchRig{rig: newRig(t, func(c *contract.Contract) {
-		c.Settlement.LookaheadPeriods = 1
+		c.Settlement.LookaheadPeriods = lookahead
 		c.Enforcement.LapseAction = contract.LapseDrop
 	}), use: use, payeeSrc: &source{page: 1000}, payerSrc: &source{page: 1000}}
 	for src, url := range map[*source]*string{r.payeeSrc: &r.payeeURL, r.payerSrc: &r.payerURL} {
@@ -110,9 +116,9 @@ func (r *catchRig) tick(d time.Duration) {
 			break
 		}
 		r.n++
-		rec := shaped(r.payer.Contract(), r.n, r.use, r.n*r.use, 0, true, r.payer.Contract().ChannelID)
-		r.payeeSrc.add(rec)
-		r.payerSrc.add(rec)
+		c, counted := r.payer.Contract(), r.use-r.use*r.lossBp/10_000
+		r.payeeSrc.add(shaped(c, r.n, r.use, r.n*r.use, 0, true, c.ChannelID))
+		r.payerSrc.add(shaped(c, r.n, counted, r.n*counted, 0, true, c.ChannelID))
 	}
 	r.pass()
 }
@@ -370,6 +376,37 @@ func TestMeterOutage(t *testing.T) {
 			}
 			r.run(5*r.c.Period(), tickEvery, check)
 			r.exact()
+		})
+	}
+}
+
+// TestLongMeterOutage: after 8 periods with no meter, far past SilentHold, an
+// honest payer is served as soon as the meter is back, and through the
+// periods in which the backlog is settled, whether the two meters agree or
+// one misses a little of every period.
+func TestLongMeterOutage(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ lossBp, lookahead uint64 }{"no loss": {0, 1}, "50 bp": {50, 1}, "50 bp, lookahead 3": {50, 3}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newCatchRigWith(t, 2_000_000, tc.lookahead)
+			r.lossBp = tc.lossBp
+			funded := func() {
+				if a, why := r.feedAction(); a != enforce.ActionFunded {
+					t.Fatalf("%s: gate %s (%s): %+v", r.clock.Now().Format(time.TimeOnly), a, why, r.payee().Info().Gate.Inputs)
+				}
+			}
+			r.run(3*r.c.Period()+30*time.Second, tickEvery, funded)
+			r.payeeSrc.set(func() { r.payeeSrc.down = true })
+			r.run(8*r.c.Period(), tickEvery, func() {
+				if a, _ := r.feedAction(); a == enforce.ActionDropped {
+					t.Fatal("dropped in the outage")
+				}
+			})
+			r.payeeSrc.set(func() { r.payeeSrc.down = false })
+			r.pass()
+			funded()
+			r.run(8*r.c.Period(), tickEvery, funded)
 		})
 	}
 }

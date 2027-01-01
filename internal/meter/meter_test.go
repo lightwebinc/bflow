@@ -471,7 +471,9 @@ func TestReached(t *testing.T) {
 func TestTimely(t *testing.T) {
 	m := newMeter(t, usageContract())
 	cfg := UsageRecordConfig{Contract: usageContract()}
-	at := func(n int) string { return usageContract().Start().Add(time.Duration(n) * time.Minute).Format(time.RFC3339) }
+	at := func(n int) string {
+		return usageContract().Start().Add(time.Duration(n) * time.Minute).Format(time.RFC3339)
+	}
 	cum := uint64(0)
 	take := func(n int, bytes uint64) {
 		t.Helper()
