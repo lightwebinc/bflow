@@ -122,7 +122,6 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 		return nil
 	}
 	p.now = st.now
-	can := positioned(p.a)
 	read, held := false, error(nil)
 	// A station behind reads on, page after page, for about as long as it
 	// waits for one answer.
@@ -132,7 +131,7 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 				_, _ = st.Ingest(p.rest[0])
 				p.rest = p.rest[1:]
 			}
-			if can {
+			if p.can {
 				st.meterRead(true, p.answered, p.at())
 			}
 			if len(p.rest) > 0 {
@@ -154,14 +153,14 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 		if p.read {
 			read, held = true, p.held
 		}
-		if can {
+		if p.can {
 			st.meterRead(p.read && err == nil, p.answered, p.at())
 		}
 		if err != nil {
 			st.MeterAnswered(err)
 			return err
 		}
-		more = can && p.read && !p.pos.All && time.Now().Before(until)
+		more = p.can && p.read && !p.pos.All && time.Now().Before(until)
 	}
 	said := held // it answers, and this channel's records may be refused
 	if !read && len(p.rest) == 0 {

@@ -1,6 +1,7 @@
 package station
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -301,6 +302,84 @@ func TestPayeeComesBackToASlowMeter(t *testing.T) {
 	r.pass()
 	r.honest()
 	r.run(3*r.c.Period(), tickEvery, r.honest)
+	r.exact()
+}
+
+// heldMeter has read its source, and moved its position, before it hands the
+// readings over: that waits for hang. It notes when its position is asked for
+// meanwhile.
+type heldMeter struct {
+	meter.Adapter
+	hang chan struct{}
+	mu   sync.Mutex // the adapter's position
+	out  bool
+	read int // polls that have read and wait
+	both int // positions asked for meanwhile
+}
+
+func (h *heldMeter) Poll(ctx context.Context) ([]meter.Reading, error) {
+	h.mu.Lock()
+	rs, err := h.Adapter.Poll(ctx)
+	h.out = true
+	h.read++
+	h.mu.Unlock()
+	<-h.hang
+	h.mu.Lock()
+	h.out = false
+	h.mu.Unlock()
+	return rs, err
+}
+
+func (h *heldMeter) Position() (meter.Position, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.out {
+		h.both++
+	}
+	return h.Adapter.(meter.Positioned).Position()
+}
+
+func (h *heldMeter) counts() (read, both int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.read, h.both
+}
+
+// TestPositionComesWithTheReadings: no period closes on a position whose
+// readings the station does not have yet, and nobody asks a meter for it
+// while a poll is out.
+func TestPositionComesWithTheReadings(t *testing.T) {
+	t.Parallel()
+	r := newCatchRig(t, 2_400_000)
+	r.run(4*r.c.Period()+30*time.Second, tickEvery, r.honest)
+	r.kill()
+	r.run(4*r.c.Period(), r.c.Period()/4, nil)
+	r.back()
+	h := &heldMeter{Adapter: r.pq.a, hang: make(chan struct{})}
+	r.pq = NewPoller(h)
+	feeds := 0
+	for read := 0; read == 0 || feeds < 3; feeds++ {
+		if err := r.pq.FeedStation(r.ctx, r.payee()); err != nil {
+			t.Fatal(err)
+		}
+		read, _ = h.counts()
+		r.sv.Step(r.ctx)
+		r.settle()
+		q := r.payee()
+		q.mu.Lock()
+		at, closed := q.meterAt, q.m.Closed()
+		q.mu.Unlock()
+		if !at.all.IsZero() || !at.through.IsZero() || closed != 4 {
+			t.Fatalf("closed through %d, position %v %v, with no reading handed over", closed, at.all, at.through)
+		}
+	}
+	if _, both := h.counts(); both != 0 {
+		t.Fatalf("asked for its position %d times with a poll out", both)
+	}
+	close(h.hang)
+	r.pass()
+	r.honest()
+	r.run(2*r.c.Period(), tickEvery, r.honest)
 	r.exact()
 }
 

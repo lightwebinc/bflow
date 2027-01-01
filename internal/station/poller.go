@@ -18,6 +18,7 @@ const meterWait = 250 * time.Millisecond
 // the next poll starts only once the answer of the one before was taken.
 type Poller struct {
 	a    meter.Adapter
+	can  bool        // a knows its position; asked once, as a poll may be out
 	out  chan polled // the poll out; nil for none
 	slow bool
 	read bool // the last Feed took an answer
@@ -41,7 +42,7 @@ type polled struct {
 
 // NewPoller is a Poller over a (nil for no meter). One goroutine uses it,
 // and nothing else polls a.
-func NewPoller(a meter.Adapter) *Poller { return &Poller{a: a, now: time.Now} }
+func NewPoller(a meter.Adapter) *Poller { return &Poller{a: a, can: positioned(a), now: time.Now} }
 
 // Feed is the function Feed over the meter's answer, if it is there; no
 // answer yet is no error. ctx is the daemon's: it ends the poll.
