@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -36,6 +40,13 @@ func TestSweepLog(t *testing.T) {
 // internal/sweep's TestSweep.
 func TestSweepFlags(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "none.json")
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"hash":"%064x","height":900,"known":true}`, 7)
+	}))
+	defer hs.Close()
+	services := []string{"-settle", "arcade:http://127.0.0.1:1", "-chain-view", "asset:http://127.0.0.1:1", "-header-source"}
+	real := append(slices.Clone(services), hs.URL)
+	down := append(slices.Clone(services), "http://127.0.0.1:1")
 	for _, c := range []struct {
 		args []string
 		code int
@@ -52,6 +63,14 @@ func TestSweepFlags(t *testing.T) {
 		{[]string{"-lab-key", "x", "-state", missing, "-periods", "3-2"}, 2, "-periods"},
 		{[]string{"-lab-key", "x", "-state", missing, "-txid", "ab"}, 2, "-txid needs -periods"},
 		{[]string{"-lab-key", "x", "-state", missing}, 1, "none.json"},
+		// A real chain, with the rules of the other commands.
+		{[]string{"-key-file", "k", "-state", missing, "-settle", "arcade:http://127.0.0.1:1"}, 2, "-settle needs -header-source"},
+		{[]string{"-key-file", "k", "-state", missing, "-header-source", hs.URL}, 2, "-header-source needs -settle and -chain-view"},
+		{[]string{"-key-file", "k", "-state", missing, "-header-source", hs.URL, "-chain", "127.0.0.1:1"}, 2, "not both"},
+		{[]string{"-key-file", "k", "-state", missing, "-header-source", hs.URL, "-lab-mine"}, 2, "not mined on demand"},
+		{append([]string{"-lab-key", "x", "-state", missing}, real...), 2, "allowed only with -regtest"},
+		{append([]string{"-lab-key", "x", "-state", missing, "-regtest"}, real...), 1, "none.json"},
+		{append([]string{"-lab-key", "x", "-state", missing, "-regtest"}, down...), 2, "header source"},
 	} {
 		var out, log bytes.Buffer
 		if code := run(context.Background(), c.args, &out, &log); code != c.code || !strings.Contains(log.String(), c.want) {

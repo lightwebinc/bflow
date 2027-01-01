@@ -2,11 +2,18 @@
 // state files record as paid to it into its wallet: one transaction spends
 // every token still unspent (a payee's settlements and close, a net-settle
 // payer half's net periods the peer paid) to one P2PKH output of the
-// station's. Lab chain only.
+// station's.
 //
 //	bflow-sweep -lab-key payee -chain 127.0.0.1:18332 \
 //	    -state /var/lib/bflow/payee/<channel_id>.json [-state ...] \
 //	    [-to <33-byte hex key>] [-fee-per-kb 100] [-min-conf 1] [-dry-run] [-every 10m]
+//
+// On a real chain it takes the flags bflow-claim does; each token's proof is
+// then checked against the header source before it is spent:
+//
+//	bflow-sweep -key-file payee.key -state /var/lib/bflow/payee/<channel_id>.json \
+//	    -header-source http://127.0.0.1:8090 -settle arcade:http://192.0.2.10:8080 \
+//	    -chain-view asset:http://192.0.2.11:8090 -dry-run
 //
 // The output goes to -to's key, or by default to the station's own key
 // derived under key id "bflow sweep <txid>:<vout>" of the sweep's first
@@ -48,6 +55,7 @@ import (
 	"github.com/lightwebinc/bcommon/sigbackend"
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/labchain"
+	"github.com/lightwebinc/bflow/internal/realchain"
 	"github.com/lightwebinc/bflow/internal/settle"
 	"github.com/lightwebinc/bflow/internal/station"
 	"github.com/lightwebinc/bflow/internal/sweep"
@@ -65,7 +73,7 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 	fs.SetOutput(log)
 	keyFile := fs.String("key-file", "", "the station's identity private key, 32 bytes as hex")
 	labKey := fs.String("lab-key", "", "test chain only: a fixed test identity, by label")
-	chainAddr := fs.String("chain", "127.0.0.1:18332", "local test chain API (loopback)")
+	chainAddr := fs.String("chain", "127.0.0.1:18332", "local test chain API (loopback). Not with -header-source")
 	var states, txids station.Strings
 	fs.Var(&states, "state", "a state file of the station's (repeatable): a payee's channel or a net-settle payer half")
 	fs.Var(&txids, "txid", "with -periods: a transaction whose output 0 may be a net token of those periods (repeatable)")
@@ -77,7 +85,13 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 	dry := fs.Bool("dry-run", false, "build and sign, print, do not submit")
 	every := fs.Duration("every", 0, "sweep again at this interval until stopped (0: once)")
 	mine := fs.Bool("lab-mine", false, "test chain only: mine a block after the sweep")
+	var real realchain.Flags
+	real.Register(fs, true, false)
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if err := real.Check(fs, true, false, *labKey); err != nil {
+		say("%v", err)
 		return 2
 	}
 	switch {
@@ -128,11 +142,6 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 	if *logPath == "" {
 		*logPath = filepath.Join(filepath.Dir(states[0]), "bflow-sweep.log")
 	}
-	client, err := labchain.NewClient(*chainAddr)
-	if err != nil {
-		say("%v", err)
-		return 2
-	}
 	sigbackend.InstallBest()
 	if *periods != "" && len(txids) == 0 {
 		for n := pa; n <= pb; n++ {
@@ -152,6 +161,23 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 			}
 		}
 		return 0
+	}
+	var chain sweep.Chain
+	if real.Real() {
+		real.Note = say
+		rc, err := realchain.Open(ctx, real.Config)
+		if err != nil {
+			say("%v", err)
+			return 2
+		}
+		chain = &realchain.Sweepable{Chain: rc, Depth: uint32(*minConf)}
+	} else {
+		client, err := labchain.NewClient(*chainAddr)
+		if err != nil {
+			say("%v", err)
+			return 2
+		}
+		chain = client
 	}
 	once := func() int {
 		var refs []station.TokenRef
@@ -184,7 +210,7 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 			say("no token on file")
 			return 0
 		}
-		res, err := sweep.Run(ctx, client, sweep.Params{Deriver: d, Tokens: refs, To: toLock, FeePerKB: *feePerKB,
+		res, err := sweep.Run(ctx, chain, sweep.Params{Deriver: d, Tokens: refs, To: toLock, FeePerKB: *feePerKB,
 			MinConf: uint32(*minConf), DryRun: *dry, Log: func(r sweep.Result) error { return appendLog(*logPath, r) }})
 		b, _ := json.Marshal(res)
 		_, _ = fmt.Fprintf(out, "%s\n", b)
@@ -196,7 +222,7 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 			say("%v", err)
 			return 1
 		}
-		if res.Sent && *mine {
+		if client, ok := chain.(*labchain.Client); ok && res.Sent && *mine {
 			if _, err := client.Mine(ctx, 1); err != nil {
 				say("mine: %v", err)
 			}

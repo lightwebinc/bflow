@@ -55,16 +55,16 @@ import (
 	"github.com/lightwebinc/bflow/internal/station"
 )
 
-func main() { os.Exit(run(os.Args[1:])) }
+func main() { os.Exit(run(context.Background(), os.Args[1:])) }
 
-func run(args []string) int {
+func run(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("bflow-payee", flag.ExitOnError)
 	keyFile := fs.String("key-file", "", "identity private key, 32 bytes as hex")
 	labKey := fs.String("lab-key", "", "test chain only: a fixed test identity, by label")
 	chainAddr := fs.String("chain", "127.0.0.1:18332", "local test chain API (loopback). Not with -header-source")
 	listen := fs.String("listen", "127.0.0.1:9600", "payment lane (loopback)")
 	session := fs.String("session", lane.SessionBRC103, "payment lane session: brc103 (BRC-103 mutual authentication, the peer key must be the contract's counterparty) or plain")
-	httpAddr := fs.String("http", "127.0.0.1:9601", "funded-state feed and tee, GET /v1/funded and /v1/tee (loopback; empty disables)")
+	httpAddr := fs.String("http", "127.0.0.1:9601", "funded-state feed and tee, GET /v1/funded, /v1/tee and /metrics (loopback; empty disables)")
 	feedFile := fs.String("feed-file", "", "also write the funded-state feed atomically to this file every tick")
 	stateDir := fs.String("state-dir", "", "one state file per channel; resumed on restart (empty: memory only)")
 	termsDir := fs.String("terms-dir", "", "directory of the agreement documents this payee holds (any file names; each is named by the SHA-256 of its bytes). A version 5 proposal naming a document not held is rejected (terms_not_held)")
@@ -125,7 +125,7 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 		return 2
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var owners *station.Owners
 	if *ownersSrc != "" {
@@ -148,6 +148,7 @@ func run(args []string) int {
 	var chain station.Chain
 	var labWallet station.Wallet
 	var newWallet func() station.Wallet
+	pass := func() {} // a step begins
 	if real.Real() {
 		real.Note = func(format string, a ...any) { fmt.Fprintf(os.Stderr, "bflow-payee: "+format+"\n", a...) }
 		rc, err := realchain.Open(ctx, real.Config)
@@ -155,7 +156,10 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 			return 2
 		}
-		chain, *mine = rc, false
+		// Neither the chain nor a wallet makes a step wait: their calls are
+		// the daemon's own.
+		paced := realchain.Pace(ctx, rc)
+		chain, pass, *mine = paced, paced.Pass, false
 		if real.WalletURL != "" {
 			rw, err := realchain.OpenWallet(real.WalletURL, real.Regtest, d, real.WalletBudget, rc, real.Note)
 			if err == nil {
@@ -165,6 +169,7 @@ func run(args []string) int {
 				fmt.Fprintln(os.Stderr, "bflow-payee:", err)
 				return 2
 			}
+			rw.Life = ctx
 			newWallet = func() station.Wallet { return rw.ForChannel() }
 		}
 	} else {
@@ -199,6 +204,14 @@ func run(args []string) int {
 	pol := station.Policy{MineOnBroadcast: *mine, RefuseReanchor: *noReanchor, SettleDelay: *settleDelay, SettleDelayCapped: !settleDelaySet, MeterLagPeriods: lag}
 	if owners != nil {
 		pol.SubjectAllowed = owners.Allowed
+	}
+	pol.MeterServes = func(c *contract.Contract) error { return station.MeterServes(*meterSpec, c) }
+	pol.AcceptContract = func(c *contract.Contract) (string, *contract.Contract) {
+		if err := station.MeterServes(*meterSpec, c); err != nil {
+			fmt.Fprintf(os.Stderr, "bflow-payee: refused the proposal of channel %.8s: %v\n", c.ChannelID, err)
+			return station.RefuseNoMeter, nil
+		}
+		return "", nil
 	}
 	if err := retention(&pol); err != nil {
 		fmt.Fprintln(os.Stderr, "bflow-payee:", err)
@@ -243,31 +256,44 @@ func run(args []string) int {
 		mux := http.NewServeMux()
 		mux.Handle("/v1/funded", board.Handler())
 		mux.Handle("/v1/tee", sv.TeeHandler())
+		mux.Handle("GET /metrics", metrics(sv))
 		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		defer srv.Close()
 		go func() { _ = srv.Serve(ln) }()
 	}
 	fmt.Fprintf(os.Stderr, "bflow-payee: lane %s, identity %x, signature backend %s\n", sv.Addr(), d.IdentityKey().Compressed(), sigbackend.Name())
-	meters := map[string]meter.Adapter{}
+	meters := map[string]*station.Poller{}
 	t := time.NewTicker(*tick)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return 0
 		case <-t.C:
 		}
+		if ctx.Err() != nil { // the select may take a tick after the end
+			sv.CollectWallets(station.StopWait)
+			return 0
+		}
+		pass()
 		sv.Sweep(ctx)
 		for _, st := range sv.Stations() {
 			id := st.Channel().String()
 			a, ok := meters[id]
 			if !ok {
-				if a, err = station.MeterSpec(*meterSpec, st.Contract(), time.Now); err != nil {
-					fmt.Fprintf(os.Stderr, "bflow-payee: meter for %.8s: %v\n", id, err)
+				am, err := station.MeterSpec(*meterSpec, st.Contract(), time.Now)
+				if err != nil {
+					st.SetNoMeter(err.Error()) // its gate is closed; tried again next step
+				} else {
+					st.SetNoMeter("")
+					meters[id] = station.NewPoller(am)
 				}
-				meters[id] = a
+				a = meters[id]
 			}
-			if _, err := station.Feed(ctx, a, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
+			if a == nil {
+				st.Step(ctx)
+				continue
+			}
+			if _, err := a.Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
 				fmt.Fprintf(os.Stderr, "bflow-payee: meter %.8s: %v\n", id, err)
 			}
 			st.Step(ctx)

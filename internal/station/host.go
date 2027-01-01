@@ -428,8 +428,16 @@ func (h *Host) payerHalves() []*Station {
 // CollectWallets is Station.CollectWallet for every channel, all within
 // wait: the last thing a stopping daemon asks of its host.
 func (h *Host) CollectWallets(wait time.Duration) {
+	collectWallets(append(h.payerHalves(), h.sv.Stations()...), wait)
+}
+
+// CollectWallets is Station.CollectWallet for every channel of the server,
+// all within wait.
+func (sv *Server) CollectWallets(wait time.Duration) { collectWallets(sv.Stations(), wait) }
+
+func collectWallets(sts []*Station, wait time.Duration) {
 	end := time.Now().Add(wait)
-	for _, st := range append(h.payerHalves(), h.sv.Stations()...) {
+	for _, st := range sts {
 		st.CollectWallet(time.Until(end))
 	}
 }
@@ -561,7 +569,27 @@ func LedgerFinal(s *Station) bool { return ledgerFinal(s) }
 func ledgerFinal(s *Station) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.snap.Net) == 0
+	return netOpenIn(&s.snap) == 0
+}
+
+// netOpenIn is how many periods of a payer half's net ledger are not final,
+// those a closed link still waits to record with a peer that was away
+// (closeGone) included.
+func netOpenIn(sn *snapshot) int {
+	n := len(sn.Net)
+	if cl := sn.NetClose; cl != nil && cl.Gone {
+		last := uint64(0)
+		if sn.NetBase != nil {
+			last = sn.NetBase.Period
+		}
+		for p := range sn.Net {
+			last = max(last, p)
+		}
+		if cl.Period > last {
+			n += int(cl.Period - last) //nolint:gosec // periods of one contract
+		}
+	}
+	return n
 }
 
 // Step is one period step of the whole station: every channel's step, then
@@ -639,6 +667,15 @@ type NeighborView struct {
 	Pays       string   // channel id of this station's payer half ("" for none)
 	Paid       []string // ids of the open channels the neighbor pays this station on
 	LastErr    string
+	// Closed: this station's payer half has closed. NetOwed and NetOwing
+	// are what its ledger holds unpaid (Info), closed or not.
+	Closed   bool
+	NetOwed  NetUnpaid
+	NetOwing NetUnpaid
+	NetOpen  NetUnpaid
+	// NoMeter maps every open channel with the neighbor to why its
+	// configured meter cannot serve it ("" when it can).
+	NoMeter map[string]string
 }
 
 // Neighbors lists the neighbors by name.
@@ -648,13 +685,21 @@ func (h *Host) Neighbors() []NeighborView {
 	out := make([]NeighborView, 0, len(h.ns))
 	sts := h.sv.Stations()
 	for _, n := range h.ns {
-		v := NeighborView{Name: n.Name, Key: n.key, Relation: n.Relation, Discipline: n.Discipline()}
+		v := NeighborView{Name: n.Name, Key: n.key, Relation: n.Relation, Discipline: n.Discipline(), NoMeter: map[string]string{}}
 		if n.pays != nil {
-			v.Pays = n.pays.Channel().String()
+			in := n.pays.Info()
+			v.Pays, v.Closed, v.NetOwed, v.NetOwing, v.NetOpen = in.Channel, in.Closed, in.NetOwed, in.NetOwing, in.NetOpen
+			if !in.Closed {
+				v.NoMeter[in.Channel] = in.NoMeter
+			}
 		}
 		for _, st := range sts {
-			if st.Contract().Parties.Payer.IdentityKey == n.key && !st.Info().Closed {
-				v.Paid = append(v.Paid, st.Channel().String())
+			if st.Contract().Parties.Payer.IdentityKey != n.key {
+				continue
+			}
+			if in := st.Info(); !in.Closed {
+				v.Paid = append(v.Paid, in.Channel)
+				v.NoMeter[in.Channel] = in.NoMeter
 			}
 		}
 		if n.err != nil {
@@ -681,6 +726,9 @@ type NetState struct {
 	// CreditDue: a payer's closed channel whose payee has yet to return
 	// credit (Info.CreditDueSat).
 	CreditDue uint64
+	// DepositsOut is how many legs of a payer may still hold their deposit
+	// (Station.DepositsOut).
+	DepositsOut int
 }
 
 // ErrChannelClosed refuses a new contract with the state file of a
@@ -690,14 +738,14 @@ var ErrChannelClosed = errors.New("station: channel closed")
 // RefuseClosedState refuses a state file whose channel is closed, for a
 // payer given a contract to propose: resuming it would only see the
 // closed channel and exit, the new contract unused. One with credit still to
-// come back is not refused: it is resumed for that alone. Other read errors
+// come back, or a deposit, is not refused: it is resumed for that alone. Other read errors
 // are returned as they are (Restore reports them in full).
 func RefuseClosedState(path string) error {
 	ns, err := StateNet(path)
 	if err != nil {
 		return err
 	}
-	if ns.Closed && ns.CreditDue == 0 {
+	if ns.Closed && ns.CreditDue == 0 && ns.DepositsOut == 0 {
 		return fmt.Errorf("%w: state file %s holds channel %s, which is closed, and a closed channel takes no new contract; give a new -state path to open a channel on the contract, or drop -contract to resume the closed one", ErrChannelClosed, path, ns.Channel)
 	}
 	return nil
@@ -719,10 +767,10 @@ func StateNet(path string) (NetState, error) {
 	if err != nil {
 		return NetState{}, fmt.Errorf("%w: %v", ErrState, err)
 	}
-	due := uint64(0)
+	due, deposits := uint64(0), 0
 	if contract.Role(sf.Role) == contract.RolePayer {
-		due = creditDue(&sf.Snap)
+		due, deposits = creditDue(&sf.Snap), depositsOut(&sf.Snap)
 	}
-	return NetState{CreditDue: due, Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
-		Open: len(sf.Snap.Net), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
+	return NetState{CreditDue: due, DepositsOut: deposits, Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
+		Open: netOpenIn(&sf.Snap), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
 }

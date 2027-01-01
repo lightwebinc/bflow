@@ -31,7 +31,7 @@ signature backend. There is also a [container image](#container-image).
 | [`bflow-station`](#bflow-station) | a station with one channel per neighbor |
 | [`bflow-claim`](#bflow-claim) | settles a channel's open leg for the payee |
 | [`bflow-audit`](#bflow-audit) | checks a channel's settlements, with no key |
-| [`bflow-sweep`](#bflow-sweep) | collects a station's commitment tokens into its wallet (local test chain only) |
+| [`bflow-sweep`](#bflow-sweep) | collects a station's commitment tokens into its wallet |
 | [`bflow-sim`](#bflow-sim) | the end-to-end simulation, the local test chain and an example contract |
 | `bflow-rxmeter` | a consumer's own receive counter ([rxmeter/README.md](../rxmeter/README.md)) |
 
@@ -113,7 +113,7 @@ key, which also stands in for the claim and treasury keys.
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `-listen` | `127.0.0.1:9600` | the payment lane |
-| `-http` | `127.0.0.1:9601` | serves `GET /v1/funded` (the feed) and `GET /v1/tee` (for agents); empty disables both |
+| `-http` | `127.0.0.1:9601` | serves `GET /v1/funded` (the feed), `GET /v1/tee` (for agents) and `GET /metrics` ([Metrics](#metrics)); empty disables them |
 | `-feed-file` | none | also write the feed to this file every tick |
 | `-state-dir` | none (memory only) | one state file per channel, resumed on restart |
 | `-terms-dir` | none | the agreement documents this payee holds ([Version 5](#version-5-agreement-documents-and-party-limits)) |
@@ -225,6 +225,26 @@ rejected with `rate_schedule_not_held`. A version 5 proposal that names an
 agreement document not in `-terms-dir` is rejected with `terms_not_held`,
 and one whose party limits are looser than the payee's own with
 `party_limits_not_acceptable` ([Version 5](#version-5-agreement-documents-and-party-limits)).
+A proposal whose leaf schema the configured meter does not read is rejected
+with `contract_not_metered`.
+
+A channel already on file that the configured meter cannot serve carries
+nothing until it can. The same holds on a `bflow-station` neighbor with a
+`meter`.
+
+- Its gate is closed: the feed lists it `dropped`, reason `no_meter`.
+- The payee counter-signs no new leg and signs no re-anchor.
+- A commitment over a period that closed with no meter is left unanswered
+  (`commitment_deferred`). The payer sends it again.
+- What was signed before is still settled: the payee settles its best
+  commitment before the leg's refund can be mined at the latest, net payments
+  go out, and the payer can close.
+- The meter is tried again every step. The log says `no_meter` and then
+  `meter` when it serves the channel again, and [the metrics](#metrics) show it.
+
+`-meter none` is the operator's choice to count nothing, and changes none of
+this. A meter that was made and whose source does not answer is not this case:
+its errors are logged, and it is asked again every step.
 
 The admission limits (`station.Limits`) are fixed in code:
 
@@ -319,6 +339,14 @@ refunds, and closes.
   `-contract`, the payer stops with `channel closed` and names the file.
   Give a new `-state` path to open a channel on the new contract. Without
   `-contract`, the payer resumes, sees the channel closed and exits `0`.
+- A leg can still hold its deposit when the channel closes. The payer then
+  runs on, or starts on the closed file again (also with `-contract`, which
+  is not used), until the refund is mined to depth. The log names the leg,
+  its deposit and the block from which the refund can be mined. Only a
+  running payer sends the refund.
+- The payer also steps while the payee cannot be reached or the receive
+  counter does not answer, so a refund goes out at its lock time. Until the
+  counter has been read once, no period closes and nothing is committed.
 - The state file is written atomically after every step and message. If it
   exists, the payer resumes.
 - For `-deposit` and `-refund-blocks`, `0` means the default. Value shaping
@@ -697,9 +725,8 @@ forms and the rules of the flag of the same name.
 - The count starts at zero in a new `pays.state`. Each new channel to a
   neighbor may take the whole `wallet_budget` again.
 - What neighbors pay the station, and the change of its own payments, stays
-  at keys derived from the station's key. No program here moves it to a
-  wallet on a real chain: [`bflow-sweep`](#bflow-sweep) runs on the local
-  test chain only.
+  at keys derived from the station's key. [`bflow-sweep`](#bflow-sweep)
+  collects what neighbors paid. No program here moves the change.
 - Without `chain`, `header_source` is required. A config that names both is
   refused.
 - Use a longer `step` than on the local test chain, such as `10s`. Every
@@ -796,7 +823,10 @@ How the close runs:
 - One request waits at most 30 s for a step to end.
 
 The answer is JSON with `neighbor`, `channel` and `closed`. `closed` is
-false until the final period is recorded.
+false until the final period is recorded. For a closed link, `unpaid` says
+which side still owes what and which periods were metered and never
+recorded. It is absent when every period is recorded and paid. A link can
+close with a period unpaid, or without the neighbor at the contract's end ([protocol.md](protocol.md#closing-a-net-settle-link)).
 
 | Status | Meaning |
 | --- | --- |
@@ -817,7 +847,8 @@ Without a close, a link closes at its contract's `expires_at`.
 1. Close the link (above).
 2. Keep the daemon running on the old `pays.state` until every period on its
    ledger is final. A period sent and not yet mined, or awaiting the
-   neighbor's proof, still settles on the old link.
+   neighbor's proof, still settles on the old link. So does a period still
+   to be recorded with a neighbor that was away when the link closed.
 3. Stop the daemon.
 4. Point `pays.state` at a new path and `pays.contract` at the new
    contract.
@@ -828,7 +859,9 @@ Safeguards:
 - The daemon refuses to start (exit 2) while a payer state file to the same
   neighbor beside `pays.state` has a period not final. Only the directory
   of `pays.state` is scanned. Paths are compared with symbolic links
-  resolved.
+  resolved. Periods metered and not recorded count as not final. To give
+  them up because the neighbor never returns, move the old file to another
+  directory, and keep it.
 - An old payer state file to the neighbor that is not closed also refuses
   the start (exit 2), even with nothing pending.
 - The library refuses the same replacement (`Host.Attach`). Admission
@@ -850,7 +883,7 @@ changes. SIGINT or SIGTERM stops it (exit 0). A bad config exits 2.
 
 | Member | Default | Meaning |
 | --- | --- | --- |
-| `http` | none | a loopback IP literal and port: `GET /v1/funded`, `GET /v1/tee` and `POST /v1/close` |
+| `http` | none | a loopback IP literal and port: `GET /v1/funded`, `GET /v1/tee`, `GET /metrics` ([Metrics](#metrics)) and `POST /v1/close` |
 | `throttle` | zero | the feed's bucket for a throttled payer: `bytes_per_second` and `packets_per_second`; zero passes nothing while throttled |
 | `escalations` | none | a file the delinquency evidence is appended to, as with `bflow-payee -escalations` |
 | `neighbors[].meter` | none | the meter of every channel with that neighbor |
@@ -869,11 +902,16 @@ changes. SIGINT or SIGTERM stops it (exit 0). A bad config exits 2.
   bgateway transit station's or site's link meter, `bgw-tap:<url>` for a
   router's. There is one adapter per channel. A tap's reader keeps only the
   contract's subjects, so one tap may serve every neighbor.
+- A tap that does not answer holds up nothing else. A step waits at most
+  250 ms for each meter, asks it nothing more until it answers, and takes
+  the readings at a later step. A meter slower than that is still read at
+  every step, one reading behind. The payer and the payee read `-meter` the
+  same way.
 
 ## bflow-sweep
 
 Collects the settlement commitment tokens that a station's state files
-record as paid to it, into its wallet. Local test chain only. One
+record as paid to it, into its wallet. One
 transaction spends every unspent token to one P2PKH output: the total less
 the fee.
 
@@ -913,7 +951,8 @@ Some tokens are held while a channel is open, and reported as skips:
 | Flag | Default | Meaning |
 |---|---|---|
 | `-lab-key`, `-key-file` | none | the station's identity key |
-| `-chain` | `127.0.0.1:18332` | the local test chain |
+| `-chain` | `127.0.0.1:18332` | the local test chain; not with `-header-source` |
+| `-header-source`, `-settle`, `-chain-view`, `-regtest` | none | sweep on [a real chain](#a-real-chain) instead |
 | `-state` | none | a state file; repeatable |
 | `-to` | the default key | the output's key, 33-byte hex |
 | `-fee-per-kb` | `100` | fee in sat per 1000 bytes of the signed transaction; 1 to 100000 |
@@ -940,6 +979,12 @@ Some tokens are held while a channel is open, and reported as skips:
   (`<period> <key id> <key>`), so you can find the transactions. At most
   4096 periods.
 
+On a real chain, start with `-dry-run`: it reads the chain, prints the sweep
+and sends nothing. The start is refused on the same terms as the daemons'
+(wrong network, no header source, a broadcaster that gives no answer). A
+token's confirmations count only when its Merkle proof and the headers on
+top of it check against `-header-source`.
+
 A token is spent only when it has `-min-conf` confirmations, is unspent,
 and is locked to the station's key under the key id named. Any other is
 left out with its reason (`skips`). At most 64 tokens go in one sweep; the
@@ -951,7 +996,8 @@ It prints one JSON line per sweep (`txid`, `key_id`, `inputs`, `in_sat`,
 
 Exit status:
 
-- `0`: swept, or nothing to sweep;
+- `0`: swept, or nothing to sweep. A token the chain view or the header
+  source gave no answer on is a skip too, so read `skips`;
 - `1`: a state file not read, the log not written, or the chain refused the
   sweep;
 - `2`: bad flags.
@@ -966,10 +1012,10 @@ there too.
 
 | Flag | On | Meaning |
 | --- | --- | --- |
-| `-header-source` | payee, payer, station, agent, claim, audit | the SPV header source |
-| `-regtest` | payee, payer, station, agent, claim, audit | the chain is a test chain with no work floor |
-| `-settle` | payee, payer, station, claim | the broadcaster: `arcade:<url>` or `arc:<url>`; **required** |
-| `-chain-view` | payee, payer, station, claim, audit | where transactions and proofs are read by txid; **required** |
+| `-header-source` | payee, payer, station, agent, claim, audit, sweep | the SPV header source |
+| `-regtest` | payee, payer, station, agent, claim, audit, sweep | the chain is a test chain with no work floor |
+| `-settle` | payee, payer, station, claim, sweep | the broadcaster: `arcade:<url>` or `arc:<url>`; **required** |
+| `-chain-view` | payee, payer, station, claim, audit, sweep | where transactions and proofs are read by txid; **required** |
 | `-wallet` | payer; station; payee, optional | the BRC-100 wallet on this host; **required** on the payer, and on a station that pays a neighbor |
 | `-wallet-budget` | payer; station and payee with `-wallet` | the most satoshis a channel may take from the wallet; **required** |
 | `-wallet-clear-hold <key id>` | payer; station and payee with `-wallet` | drop a wallet hold, for one start |
@@ -1086,6 +1132,10 @@ that starts with `WARNING: regtest is set`. Check the chain yourself.
 - **Resends.** A transaction the broadcaster or the network does not take
   is logged and sent again every `-tick`. The broadcaster is asked first
   what became of it, so it is not sent twice.
+- **Services that do not answer.** No daemon waits for one longer than
+  250 ms in a step; the payer and the payee are as the
+  [station](#bflow-station) in this. The call goes on by itself, and a later
+  step takes its answer.
 - **When the wallet is asked.** Only once the chain tip is known and the
   leg's numbers pass their checks. From then on, the amount counts against
   `-wallet-budget`.
@@ -1106,7 +1156,9 @@ that starts with `WARNING: regtest is set`. Check the chain yourself.
   nothing more.
 - **Holds.** A hold is written to the state file before the wallet is
   asked. It is lifted only when the payment is in hand or plainly denied,
-  so it survives a stop or restart. A restart logs it (`wallet_held`). Look
+  so it survives a stop or restart. The answer is put on file when it comes,
+  not at the next step. A daemon that stops (SIGINT or SIGTERM) waits up to
+  2 seconds for it. A restart logs it (`wallet_held`). Look
   in the wallet for a payment of that amount to that key id. Then start
   once with `-wallet-clear-hold "<that key id>"`. A payee's wallet holds
   the same way for an owed credit return, and that channel's owed returns
@@ -1221,7 +1273,9 @@ must match the contract's `leaf_schema`.
 | `flow5:<link>:<seed>[:<scale_bp>]` | `flow5-v1` | synthetic readings, for tests |
 
 - **`usagerecord`**: `<edge_id>` stands in for records that carry none.
-  Records whose `consumer_id` is not a contract subject are skipped.
+  Records whose `consumer_id` is not a contract subject are skipped. The
+  file must exist, empty if need be, before a station with a new contract
+  starts: without it the contract is not accepted, or the gate stays closed.
 - **`usage-tee`**: the site aggregator's `GET /v1/usage/tee`, or a
   consumer's `bflow-rxmeter`. Only records stamped with the contract's
   `channel_id` are billed, from their channel-local cumulatives
@@ -1492,7 +1546,8 @@ tests.
   stale hold and one credit window. If the close names a period earlier
   than the contract's last, the count starts from the later of that end and
   two credit windows after the neighbor was first told. After that, one
-  notice goes out on each new connection.
+  notice goes out on each new connection. A neighbor that has named no final
+  period yet is also told twice a credit window while it is connected.
 
 ## Rate-schedule file
 
@@ -1529,6 +1584,23 @@ printf '%s' '{"prices":{"egress.bytes":{"per":1000,"sat":1}},"rounding":"ceil","
 sha256sum rates.json
 # 3887a916450773bc36de4460ae822a69bc5076b0bd9d15d875df7da5c7e77b6b  rates.json
 ```
+
+## Metrics
+
+`GET /metrics` on the daemon's loopback HTTP address is Prometheus text. All
+are gauges.
+
+| Metric | Daemon | Meaning |
+| --- | --- | --- |
+| `bflow_station_closed_unpaid_sat{neighbor,payer}` | `bflow-station` | satoshis a closed link recorded that are not paid. `payer` is who owes them: `neighbor`, or `station` for this one |
+| `bflow_station_closed_unpaid_periods{neighbor,payer}` | `bflow-station` | the periods they are in |
+| `bflow_station_closed_unrecorded_periods{neighbor}` | `bflow-station` | periods a closed link metered and has not recorded with the neighbor. What they are worth is not agreed, so they are in neither metric above |
+| `bflow_station_no_meter{neighbor,channel}` | `bflow-station` | 1 when the configured meter cannot serve an open channel ([Admission](#admission)), 0 when it can or there is none |
+| `bflow_payee_no_meter{channel}` | `bflow-payee` | the same for each of its open channels |
+
+Alert on `payer="neighbor"` above 0 for longer than the contract's
+`settle_blocks`, on `closed_unrecorded_periods` above 0 for as long, and on
+any `no_meter` of 1.
 
 ## Other files
 

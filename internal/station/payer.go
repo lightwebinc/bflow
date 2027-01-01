@@ -663,7 +663,10 @@ func (s *Station) fundLocked(ctx context.Context, leg uint32) {
 		}
 		// An attempt that failed, or got no verdict, is made again at each
 		// step: the chain is asked first what became of the transaction.
-		if err := s.broadcastLocked(ctx, ftx); err != nil {
+		if err := s.broadcastLocked(ctx, ftx); errors.Is(err, ErrNotAnswered) {
+			s.noVerdictLocked("funding", leg)
+			return // no verdict: asked again at the next step
+		} else if err != nil {
 			s.logOnceLocked(fmt.Sprintf("fund %d", leg), "error", "broadcast funding leg %d (tried again at each step; it may be on chain): %v", leg, err)
 			return
 		}
@@ -1128,6 +1131,9 @@ func (s *Station) commitLocked(ctx context.Context, why string) {
 	if s.netSettleLocked() {
 		return // net-settle: no commitments
 	}
+	if s.gateWait {
+		return // the payer's receive counter was never read: nothing is signed on it
+	}
 	if s.snap.Withhold || s.snap.Closed || s.snap.Status != StatusAccepted || len(s.snap.Pending) > 0 {
 		return
 	}
@@ -1418,14 +1424,19 @@ func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {
 			continue
 		}
 		if nothing {
-			if _, err := s.refundLocked(ctx, l.Index); err != nil {
+			if _, err := s.refundLocked(ctx, l.Index); errors.Is(err, ErrNotAnswered) {
+				s.noVerdictLocked("refund", l.Index)
+			} else if err != nil {
 				s.logOnceLocked(fmt.Sprintf("refund %d", l.Index), "refund_refused", "leg %d (settled with nothing on it): %v", l.Index, err)
 			}
 			l.State = "settled"
 			continue
 		}
 		was := l.State
-		if _, err := s.refundLocked(ctx, l.Index); err != nil {
+		if _, err := s.refundLocked(ctx, l.Index); errors.Is(err, ErrNotAnswered) || (err != nil && ctx.Err() != nil) {
+			s.noVerdictLocked("refund", l.Index)
+			continue // no verdict: asked again at the next step
+		} else if err != nil {
 			s.logOnceLocked(fmt.Sprintf("refund %d", l.Index), "refund_refused", "leg %d: %v", l.Index, err)
 			if was == "funded" {
 				l.State = "refund_failed"
@@ -1492,9 +1503,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 	}
 	if s.netSettleLocked() {
 		// Net-settle: no legs and no commitments; the sovereign step pays.
-		if !s.snap.Closed {
-			s.closePeriodsLocked(ctx)
-		}
+		s.closePeriodsLocked(ctx) // closed: only sends again what the peer lacks
 		return
 	}
 	h := s.heightLocked(ctx)
@@ -1580,7 +1589,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 // the step may commit: not behind, or behind for more than stepBehindHold
 // consecutive steps.
 func (s *Station) stepMayCommitLocked() bool {
-	return s.stepGate(s.behindLocked(), s.connectedLocked())
+	return !s.gateWait && s.stepGate(s.behindLocked(), s.connectedLocked())
 }
 
 // stepGate counts only connected steps: offline the payer is always behind
