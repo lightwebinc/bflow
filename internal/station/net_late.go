@@ -69,9 +69,9 @@ func (in Info) Unpaid() string { return unpaidText(in.NetOwed, in.NetOwing, in.N
 func unpaidText(owed, owing, open NetUnpaid) string {
 	var parts []string
 	if open.Periods == 1 {
-		parts = append(parts, fmt.Sprintf("period %d was metered and is not recorded: what it is worth is not settled with the peer", open.First))
+		parts = append(parts, fmt.Sprintf("period %d is not recorded: what it is worth is not settled with the peer", open.First))
 	} else if open.Periods > 1 {
-		parts = append(parts, fmt.Sprintf("%d periods, %d to %d, were metered and are not recorded: what they are worth is not settled with the peer", open.Periods, open.First, open.Last))
+		parts = append(parts, fmt.Sprintf("%d periods, %d to %d, are not recorded: what they are worth is not settled with the peer", open.Periods, open.First, open.Last))
 	}
 	if owed.Periods > 0 {
 		parts = append(parts, fmt.Sprintf("the peer has not paid %s", owed))
@@ -84,7 +84,18 @@ func unpaidText(owed, owing, open NetUnpaid) string {
 
 // sayUnpaid logs what a closed paying half holds unpaid each time it
 // changes, until nothing is.
-func (s *Station) sayUnpaid() {
+//
+// That nothing is waits while the peer names a later final period and this
+// station metered past its own: lateFinal may move it there, a few periods
+// at a time.
+func (sv Sovereign) sayUnpaid() {
+	notice := uint64(0)
+	sv.Paid.mu.Lock()
+	if n := sv.Paid.snap.NetCloseNotice; n != nil {
+		notice = n.Period
+	}
+	sv.Paid.mu.Unlock()
+	s := sv.Pays
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.snap.Closed {
@@ -92,6 +103,9 @@ func (s *Station) sayUnpaid() {
 	}
 	now := s.netUnpaidTextLocked()
 	if now == s.snap.NetUnpaidSaid {
+		return
+	}
+	if cl := s.snap.NetClose; now == "" && cl != nil && min(notice, s.m.Closed(), lastPeriod(s.c)) > cl.Period {
 		return
 	}
 	s.snap.NetUnpaidSaid = now
@@ -170,9 +184,11 @@ func (sv Sovereign) lateFinal() {
 // reconciled, recorded and paid as any other (record runs on for closed
 // halves). Until then those periods are said to be open (netOpenLocked).
 //
-// Both halves first meter what they have to through the final period, as
-// nothing is metered once they are closed; a meter that does not get there
-// holds the close closeGiveWindows credit windows more at most.
+// Both halves first close every ended period on their meters, as nothing is
+// metered once they are closed: many are due after the station was down, and
+// a step closes a bounded number. That ends by itself. A period that cannot
+// be closed (an error), or a half that takes no step, holds the close
+// closeGiveWindows credit windows more at most.
 func (sv Sovereign) closeGone() {
 	s := sv.Pays
 	s.mu.Lock()
@@ -184,7 +200,7 @@ func (sv Sovereign) closeGone() {
 	next, _, _ := s.netNextLocked()
 	final, give := cl.Period, closeGiveWindows*enforce.TermsOf(s.c).CreditWindow()
 	_, end, err := summary.PeriodBounds(s.c, final)
-	now, metered := s.now(), s.m.Closed()
+	now, metered, left := s.now(), s.m.Closed(), s.dueLeft
 	due := end.Add(give)
 	if e := s.c.End(); due.Before(e) {
 		due = e
@@ -198,9 +214,9 @@ func (sv Sovereign) closeGone() {
 		return
 	}
 	sv.Paid.mu.Lock()
-	metered = min(metered, sv.Paid.m.Closed())
+	metered, left = min(metered, sv.Paid.m.Closed()), max(left, sv.Paid.dueLeft)
 	sv.Paid.mu.Unlock()
-	if metered < final && now.Before(due.Add(give)) {
+	if left >= dueLater || (metered < final && now.Before(due.Add(give))) {
 		return
 	}
 	h := sv.halves()
@@ -216,8 +232,8 @@ func (sv Sovereign) closeGone() {
 	s.finishLocked()
 }
 
-// netOpenLocked is the periods this closed link metered and has not put on
-// its ledger: never reconciled with a peer that was away (closeGone), or
+// netOpenLocked is the ended periods this closed link has not put on its
+// ledger: never reconciled with a peer that was away (closeGone), or
 // reconciled past a final period that could not move any more (lateFinal).
 // Their worth is not agreed, so Sat is 0.
 func (s *Station) netOpenLocked() NetUnpaid {
@@ -226,7 +242,10 @@ func (s *Station) netOpenLocked() NetUnpaid {
 		return NetUnpaid{}
 	}
 	next, _, _ := s.netNextLocked()
-	last := min(max(cl.Period, cl.Missed), s.m.Closed())
+	last := max(cl.Period, cl.Missed)
+	if !cl.Gone { // closed through cl.Period: nothing else is open
+		last = min(last, s.m.Closed())
+	}
 	if last < next {
 		return NetUnpaid{}
 	}

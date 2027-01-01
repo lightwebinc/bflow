@@ -374,25 +374,30 @@ func (a *UsageRecordLines) Poll(ctx context.Context) ([]Reading, error) {
 			}
 			return out, io.EOF
 		}
-		line := a.sc.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		w, err := DecodeUsageWire(line)
-		if err != nil {
-			a.Refused++
-			continue
-		}
-		r, ok, err := a.cfg.Map(w, 0)
-		if err != nil {
-			a.Refused++
-			continue
-		}
-		if ok {
+		if r, ok := a.cfg.line(a.sc.Bytes(), &a.Refused); ok {
 			out = append(out, r)
 		}
 	}
 	return out, nil
+}
+
+// line maps one line of records; one that does not parse or map is counted
+// in refused.
+func (cfg UsageRecordConfig) line(b []byte, refused *uint64) (Reading, bool) {
+	if len(b) == 0 {
+		return Reading{}, false
+	}
+	w, err := DecodeUsageWire(b)
+	if err != nil {
+		*refused++
+		return Reading{}, false
+	}
+	r, ok, err := cfg.Map(w, 0)
+	if err != nil {
+		*refused++
+		return Reading{}, false
+	}
+	return r, ok
 }
 
 // UsageRecordPull is an Adapter over recorded aggregator pull responses,

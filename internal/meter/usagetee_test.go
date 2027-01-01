@@ -791,3 +791,74 @@ func TestUsageTeeNoChannelTotalsAlarms(t *testing.T) {
 		t.Fatalf("both: %v", err)
 	}
 }
+
+// TestUsageTeeAlarmEnds: the newest record of a source decides its alarm,
+// which also ends once a period has passed with no new refused record, two
+// after a second one; one refused record every period, or every other, or as long as the record's own period, keeps
+// it. A good source does not hide a bad one.
+func TestUsageTeeAlarmEnds(t *testing.T) {
+	ch := usageContract().ChannelID
+	base := time.Date(2026, 9, 28, 1, 0, 0, 0, time.UTC)
+	n := 0
+	rec := func(edge string, late, span time.Duration) map[string]any {
+		n++
+		at := base.Add(time.Duration(n) * time.Hour).Add(late)
+		m := teeRec(n, ch, 1, 10*n, at.Format(time.RFC3339), at.Add(span).Format(time.RFC3339))
+		m["edge_id"] = edge
+		return m
+	}
+	good := func(edge string) map[string]any { return rec(edge, 0, time.Minute) }
+	bad := func(edge string) map[string]any { return rec(edge, 15*time.Second, time.Minute) }
+	bare := func(edge string) map[string]any {
+		m := good(edge)
+		delete(m, "channel_bytes_total")
+		return m
+	}
+	for name, tc := range map[string]struct {
+		first []map[string]any // in one read
+		every []map[string]any // one each, gap apart, after it
+		gap   time.Duration
+		held  bool
+	}{
+		"old period, then good":     {first: []map[string]any{bad("a"), good("a"), good("a")}},
+		"old totals, then good":     {first: []map[string]any{bare("a"), good("a")}},
+		"good, then bad":            {first: []map[string]any{good("a"), bad("a")}, held: true},
+		"another edge good":         {first: []map[string]any{bad("a"), good("b")}, held: true},
+		"stray, then idle":          {first: []map[string]any{bad("a")}, every: []map[string]any{nil}, gap: 91 * time.Second},
+		"stray, a period idle":      {first: []map[string]any{bare("a")}, every: []map[string]any{nil}, gap: time.Minute, held: true},
+		"bad every period":          {first: []map[string]any{bad("a")}, every: []map[string]any{bad("a"), bad("a"), nil}, gap: time.Minute, held: true},
+		"bad with a longer period":  {first: []map[string]any{rec("a", 15*time.Second, 5*time.Minute)}, every: []map[string]any{nil}, gap: 5 * time.Minute, held: true},
+		"bad longer, two periods":   {first: []map[string]any{rec("a", 15*time.Second, 5*time.Minute)}, every: []map[string]any{nil, nil}, gap: 5 * time.Minute},
+		"bad every other period":    {first: []map[string]any{bad("a")}, every: []map[string]any{nil, bad("a"), nil, nil}, gap: time.Minute, held: true},
+		"bad twice, then idle":      {first: []map[string]any{bad("a")}, every: []map[string]any{bad("a"), nil, nil, nil}, gap: time.Minute},
+		"the clock set back a year": {first: []map[string]any{bad("a")}, every: []map[string]any{nil, nil}, gap: -365 * 24 * time.Hour, held: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ft := &fakeTee{token: "tk", recs: tc.first}
+			srv := httptest.NewServer(ft)
+			defer srv.Close()
+			now := base
+			tee, err := NewUsageTee(UsageTeeConfig{UsageRecordConfig: UsageRecordConfig{Contract: usageContract()}, URL: srv.URL + "/v1/usage/tee", Token: "tk",
+				Now: func() time.Time { return now }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = tee.Poll(t.Context())
+			for _, r := range tc.every {
+				now = now.Add(tc.gap)
+				if r != nil {
+					ft.mu.Lock()
+					ft.recs = append(ft.recs, r)
+					ft.mu.Unlock()
+				}
+				_, _ = tee.Poll(t.Context())
+			}
+			if held := tee.Held(); (held != nil) != tc.held {
+				t.Fatalf("held %v (first poll: %v)", held, err)
+			}
+			if tc.every == nil && (err != nil) != tc.held {
+				t.Fatalf("poll: %v", err)
+			}
+		})
+	}
+}

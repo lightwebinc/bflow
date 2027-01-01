@@ -20,11 +20,15 @@ type Poller struct {
 	a    meter.Adapter
 	out  chan polled // the poll out; nil for none
 	slow bool
+	read bool // the last Feed took an answer
+	// held: the alarm that stood after that answer (meter.UsageTee.Held).
+	held error
 }
 
 type polled struct {
 	rs   []meter.Reading
 	err  error
+	held error // after this poll
 	took time.Duration
 }
 
@@ -62,6 +66,7 @@ func (p *Poller) Feed(ctx context.Context, ingest func(meter.Reading) error) (in
 	if p.slow {
 		p.poll(ctx)
 	}
+	p.read, p.held = true, r.held
 	return Feed(ctx, answered(r), ingest)
 }
 
@@ -71,7 +76,12 @@ func (p *Poller) poll(ctx context.Context) {
 	go func(a meter.Adapter, out chan<- polled) {
 		from := time.Now()
 		rs, err := a.Poll(ctx)
-		out <- polled{rs, err, time.Since(from)}
+		took := time.Since(from)
+		var held error
+		if h, ok := a.(interface{ Held() error }); ok {
+			held = h.Held()
+		}
+		out <- polled{rs, err, held, took}
 	}(p.a, p.out)
 }
 

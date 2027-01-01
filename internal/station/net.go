@@ -1221,7 +1221,7 @@ func (sv Sovereign) Step(ctx context.Context) error {
 	sv.control(ctx)
 	sv.closeIfPaid(ctx)
 	sv.creditReturn(ctx)
-	sv.Pays.sayUnpaid()
+	sv.sayUnpaid()
 	sv.Pays.mu.Lock()
 	sv.Pays.noteNetDepthLocked(ctx)
 	sv.Pays.mu.Unlock()

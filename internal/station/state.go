@@ -931,6 +931,10 @@ type snapshot struct {
 	// NoMeterFrom: the first period that closed, or is to close, while the
 	// configured meter could not serve the channel (0: it can).
 	NoMeterFrom uint64 `json:"no_meter_from,omitempty"`
+	// MeterSilent: when the meter last answered, while it is silent for too
+	// long (MeterAnswered): a restart gives it no new hold.
+	MeterSilent      string `json:"meter_silent,omitempty"`
+	MeterSilentCause string `json:"meter_silent_cause,omitempty"`
 	// NetUnpaidSaid: what this closed paying half last said is not paid yet.
 	NetUnpaidSaid string `json:"net_unpaid_said,omitempty"`
 	// NetClose: the sovereign close under way (net.go).

@@ -9,9 +9,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 
+	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/settle"
@@ -138,12 +140,16 @@ func TestPrepaidPayeeSilentWhileConnected(t *testing.T) {
 	l.audit(hf, false)
 }
 
-// p1 settles leg 1 on its own, and x hears of it only after it has signed
-// its close on that leg, which p1 refused. The close is signed again on the
-// leg that pays the rest: it does not wait for that leg's refund lock time.
+// p1 settles leg 1 on its own, and x hears of it only after the contract has
+// expired and x has signed its close on that leg, which p1 refused. No later
+// period makes x close again: the close is signed again on the leg that pays
+// the rest, and does not wait for that leg's refund lock time.
 func TestPrepaidCloseSignedOnSettledLeg(t *testing.T) {
 	t.Parallel()
-	l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+	const last = 110 // after p1 settles, before the refund lock time
+	l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3, mutate: func(c *contract.Contract) {
+		c.ExpiresAt = canon.FormatTime(c.Start().Add(last * time.Minute))
+	}})
 	l.start()
 	hf := l.half("x", "p1")
 	use := map[string]uint64{"link-x-p1": 1_000_000}
@@ -156,12 +162,27 @@ func TestPrepaidCloseSignedOnSettledLeg(t *testing.T) {
 	was := q.sendDrop
 	q.sendDrop = func(typ string) bool { return was(typ) || (typ == channel.TypeLegSettled && !heard.Load()) }
 	q.mu.Unlock()
-	for i := 0; i < 200 && q.Info().Legs[0].SettleTxid == ""; i++ {
+	for l.period < last {
 		l.next(use)
 	}
-	l.run(2, use)
-	l.closeAll("x")
-	l.until("x's close is signed and refused", 20, func() bool {
+	if q.Info().Legs[0].SettleTxid == "" {
+		t.Fatal("p1 has not settled leg 1: the test proves nothing")
+	}
+	// wait steps past the expiry, a block every third time.
+	wait := func(what string, blocks int, cond func() bool) {
+		t.Helper()
+		for i := 0; !cond(); i++ {
+			if i == 3*blocks {
+				t.Fatalf("not within %d blocks: %s\n%s\n%s", blocks, what, ppDump(hf.payer), ppDump(q))
+			}
+			l.clock.Set(l.clock.Now().Add(time.Minute))
+			l.step()
+			if i%3 == 2 {
+				l.mine(1)
+			}
+		}
+	}
+	wait("x's close is signed and refused", 5, func() bool {
 		hf.payer.mu.Lock()
 		defer hf.payer.mu.Unlock()
 		seq, _ := hf.payer.payer.Best()
@@ -172,14 +193,48 @@ func TestPrepaidCloseSignedOnSettledLeg(t *testing.T) {
 	hf.conn.Close()
 	hf.conn = nil
 	l.connect()
-	l.until("leg 2 funded", 30, func() bool {
+	wait("leg 2 funded", 10, func() bool {
 		g := hf.payer.Info().Legs
 		return len(g) == 2 && (g[1].State == "funded" || g[1].State == "settled")
 	})
-	l.until("both halves closed", 30, func() bool { return l.closed(l.halves[0]) && l.closed(l.halves[1]) })
+	wait("the half closed", 5, func() bool { return l.closed(hf) })
 	l.mine(60)
 	for _, hf := range l.halves {
 		l.audit(hf, true)
+	}
+}
+
+// p1 is gone for good. What the chain has made final ends a half at once:
+// x's deposit back by its refund, and p1's half with nothing unpaid. With
+// service unpaid, x's half waits for p1 to come back and pay it.
+func TestPrepaidGoneEndsWhenFinal(t *testing.T) {
+	for _, unpaid := range []bool{false, true} {
+		t.Run(fmt.Sprint("unpaid ", unpaid), func(t *testing.T) {
+			t.Parallel()
+			l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+			l.start()
+			l.run(30, map[string]uint64{"link-x-p1": 1_000_000, "link-p1-x": 1_000_000})
+			x, in, out := l.nodes["x"], l.half("p1", "x"), l.half("x", "p1").payer
+			q := in.paid()
+			if unpaid {
+				in.cum += 90_000_000 // far above what p1 committed
+				if _, err := q.Ingest(linkReading(in.link, in.c, l.period+1, in.cum, 90_000_000)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			l.down(l.nodes["p1"])
+			l.closeAll("x")
+			l.until("the refund is at depth", 200, func() bool { return depositsOut(&out.snap) == 0 })
+			l.step()
+			if !out.Info().Closed {
+				t.Fatalf("the refunded half waits\n%s", ppDump(out))
+			}
+			if got := q.Info().Closed; got == unpaid {
+				t.Fatalf("x's paid half closed %v, want %v\n%s", got, !unpaid, ppDump(q))
+			}
+			l.until("the link is over", 3*(giveUpBlocks+5), func() bool { return x.h.PrepaidClosed("p1") })
+			l.audit(l.half("x", "p1"), false)
+		})
 	}
 }
 

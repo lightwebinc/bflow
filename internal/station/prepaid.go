@@ -258,13 +258,20 @@ func (s *Station) closeAskedPayerLocked(ctx context.Context) {
 		}
 		return
 	}
+	if s.lastRefundedLocked() {
+		// No leg follows a refund once a close is on file, and nothing can
+		// settle the one refunded: there is nothing to wait for.
+		s.endAloneLocked("the last leg's deposit came back by its refund")
+		return
+	}
 	// Every deposit is settled or refunded. While the payee is there, a
 	// CLOSE alone ends the channel, or the next leg pays what is owed first.
+	// With nothing owed that needs no payee: it is told when it is back.
+	err := s.closeIdlePayerLocked(s.snap.CloseAsk)
+	if err == nil {
+		return
+	}
 	if s.connLiveLocked() {
-		err := s.closeIdlePayerLocked(s.snap.CloseAsk)
-		if err == nil {
-			return
-		}
 		s.logOnceLocked("close asked", "close_deferred", "close, tried again at every step: %v", err)
 		if errors.Is(err, errOwesLeg) {
 			s.openLegLocked(ctx, whyCloseOwes)
@@ -280,11 +287,28 @@ func (s *Station) closeAskedPayerLocked(ctx context.Context) {
 	// A payee that is there and does not say how the last leg ended gets no
 	// more time than one that is gone: no deposit waits for its word.
 	if s.givenUpLocked(ctx) {
-		s.endLocked(fmt.Sprintf("no leg is open and the payee has sent nothing that ends the channel for %d blocks", giveUpBlocks))
-		if s.connLiveLocked() && s.durableLocked() == nil {
-			s.sendIdleCloseLocked()
+		s.endAloneLocked(fmt.Sprintf("no leg is open and the payee has sent nothing that ends the channel for %d blocks", giveUpBlocks))
+	}
+}
+
+// endAloneLocked is endLocked of a payer, telling a payee that is there.
+func (s *Station) endAloneLocked(why string) {
+	s.endLocked(why)
+	if s.connLiveLocked() && s.durableLocked() == nil {
+		s.sendIdleCloseLocked()
+	}
+}
+
+// lastRefundedLocked reports whether the last leg of a payer that was funded
+// ended by its refund, mined to depth.
+func (s *Station) lastRefundedLocked() bool {
+	deep := false
+	for _, l := range s.sortedLegs() {
+		if l.State != "opened" && (l.State != "acked" || l.FundingTried) {
+			deep = l.State == "refunded" && l.RefundDeep
 		}
 	}
+	return deep
 }
 
 // givenUpLocked counts blocks from the first tip seen with nothing left to
@@ -371,7 +395,9 @@ func (s *Station) reportUnpaidLocked() {
 // closeAskedPayeeLocked tells the payer to close its half, again with a
 // doubling wait and on every new connection, until the payer's own close has
 // come. A payer that does not close is settled from its best commitment by
-// the refund-safety trigger; then, giveUpBlocks later, the half ends alone.
+// the refund-safety trigger. Then the half ends alone: at once when nothing is
+// unpaid, else giveUpBlocks later, in which a payer that is back can pay the
+// rest with a next leg.
 func (s *Station) closeAskedPayeeLocked(ctx context.Context) {
 	now := s.now()
 	heard := s.snap.Closed && (!s.closeHeard.IsZero() || !s.snap.EndedAlone)
@@ -395,6 +421,11 @@ func (s *Station) closeAskedPayeeLocked(ctx context.Context) {
 	defer s.finishLocked()
 	if s.openLegsLocked() {
 		s.snap.CloseAskTip = 0
+		return
+	}
+	if rec, own := s.unpaidLocked(); rec+own == 0 && s.closeDueLocked() {
+		s.snap.EndedAlone = true
+		s.endLocked("the last leg has ended and nothing is unpaid")
 		return
 	}
 	if s.givenUpLocked(ctx) {

@@ -276,7 +276,32 @@ nothing until it can. The same holds on a `bflow-station` neighbor with a
 
 `-meter none` is the operator's choice to count nothing, and changes none of
 this. A meter that was made and whose source does not answer is not this case:
-its errors are logged, and it is asked again every step.
+
+- Its errors are logged, and it is asked again every step.
+- After `stale_windows` credit windows with no usable answer the log says
+  `meter_silent` with the cause and the feed lists the channel `throttled`, reason
+  `meter_silent`. It is never dropped for this alone. With short periods the
+  wait is at least two periods and at least 15 seconds.
+- Only time in which the meter was asked counts. A suspended host, or a clock
+  set forward, does not throttle a channel: each failed poll adds at most a
+  quarter of the wait.
+- Started with `-meter none`, or with no meter for the neighbor, a channel
+  that was throttled for this is throttled no more.
+- Cause `no_answer`: the meter cannot be read. Cause `records_refused`: the
+  tee answers, but this channel's records have the wrong period length or no
+  channel totals, so nothing is counted. The newest record of each edge
+  decides. This ends with the edge's next good record, or when a period passes
+  with no new refused one (two periods if it was not the only one), so one
+  stray record throttles nobody. The period is the record's own if that is
+  longer, and half of it more is given for a late record.
+- Of two edges on one channel, one that sends only bad records keeps the
+  channel throttled, whatever the other sends: part of the use is not counted.
+- An answer with no new record counts, so an idle customer is not throttled.
+  The same holds for an idle `usagerecord` pipe that a process holds open for
+  writing; one that nobody writes is `no_answer`.
+- The gate recovers at the first usable answer (`meter` in the log).
+- On a paying half, and in `bflow-payer`, which have no gate, it is only
+  said.
 
 The admission limits (`station.Limits`) are fixed in code:
 
@@ -960,8 +985,11 @@ How the close of a link prepaid both ways runs:
   settles what was used and returns unused credit.
 - A half whose neighbor is gone, or is there and sends nothing that ends the
   channel, ends alone. The deposit is settled from the best commitment or
-  refunded first, which can take `refund_blocks` blocks. 36 blocks later the
-  half closes.
+  refunded first, which can take `refund_blocks` blocks. The half then closes
+  at once when the refund is mined to depth, or when nothing is left unpaid.
+  Otherwise it waits 36 blocks more (about six hours on a ten-minute chain):
+  a payer that comes back in that time can still pay, with a next leg, what
+  was used and not settled.
 - A close pays through the last period both stations reconciled. A half that
   closes with service unpaid logs `close_unpaid`: the satoshis reconciled and
   never paid, and those this station alone metered after that period.
@@ -1005,8 +1033,7 @@ How the close of a net-settle link runs:
 
 The answer is JSON with `neighbor`, `channel` and `closed`. On a net-settle
 link `closed` is false until the final period is recorded. For a closed link, `unpaid` says
-which side still owes what and which periods were metered and never
-recorded. It is absent when every period is recorded and paid. A link can
+which side still owes what and which periods were never recorded. It is absent when every period is recorded and paid. A link can
 close with a period unpaid, or without the neighbor at the contract's end ([protocol.md](protocol.md#closing-a-net-settle-link)).
 
 | Status | Meaning |
@@ -1466,7 +1493,7 @@ must match the contract's `leaf_schema`.
 | Spec | Schema | Source |
 | --- | --- | --- |
 | `none` | any | no meter (a payer that only pays) |
-| `usagerecord:<file>[:<edge_id>]` | `usage-v1` | recorded 1BSV listener records, one JSON object per line |
+| `usagerecord:<file>[:<edge_id>]` | `usage-v1` | 1BSV listener records, one JSON object per line: a recorded file, or a live named pipe |
 | `usage-tee:<url>[:<edge_id>]` | `usage-v1` | a 1BSV usage tee: plain `http` on loopback, or `https` |
 | `bgw-tap:<url>` | `gateway-v1` | the bgateway router's tap, for example `bgw-tap:http://127.0.0.1:18790` |
 | `flow5-tap:<url>` | `flow5-v1` | a bgateway site gateway's link meter, for example `flow5-tap:http://127.0.0.1:9751` |
@@ -1476,6 +1503,10 @@ must match the contract's `leaf_schema`.
   Records whose `consumer_id` is not a contract subject are skipped. The
   file must exist, empty if need be, before a station with a new contract
   starts: without it the contract is not accepted, or the gate stays closed.
+  A file is read once, to its end. A named pipe is read at every step for
+  the records that are in it. Its writer must keep it open between records,
+  and each record goes to one reader only: use a pipe for one channel, and a
+  tee for more.
 - **`usage-tee`**: the site aggregator's `GET /v1/usage/tee`, or a
   consumer's `bflow-rxmeter`. Only records stamped with the contract's
   `channel_id` are billed, from their channel-local cumulatives
@@ -1794,15 +1825,17 @@ are gauges.
 | --- | --- | --- |
 | `bflow_station_closed_unpaid_sat{neighbor,payer}` | `bflow-station` | satoshis a closed link recorded that are not paid. `payer` is who owes them: `neighbor`, or `station` for this one |
 | `bflow_station_closed_unpaid_periods{neighbor,payer}` | `bflow-station` | the periods they are in |
-| `bflow_station_closed_unrecorded_periods{neighbor}` | `bflow-station` | periods a closed link metered and has not recorded with the neighbor. What they are worth is not agreed, so they are in neither metric above |
+| `bflow_station_closed_unrecorded_periods{neighbor}` | `bflow-station` | periods of a closed link not recorded with the neighbor. What they are worth is not agreed, so they are in neither metric above |
 | `bflow_station_no_meter{neighbor,channel}` | `bflow-station` | 1 when the configured meter cannot serve an open channel ([Admission](#admission)), 0 when it can or there is none |
 | `bflow_station_net_debt_sat{neighbor}` | `bflow-station` | what a net-settle neighbor owes this station now: its use less this station's use, by this station's own meters, that it has not proven paid; 0 when this station owes |
 | `bflow_station_net_worst_debt_sat{neighbor}` | `bflow-station` | the most it can owe before the gate stops it ([how it is computed](#what-a-net-settle-neighbor-can-owe)) |
 | `bflow_payee_no_meter{channel}` | `bflow-payee` | the same for each of its open channels |
+| `bflow_station_meter_silent{neighbor,channel,cause}` | `bflow-station` | 1 when the meter of an open channel has given no usable answer for longer than the stale hold, until it does. `cause` is `no_answer` or `records_refused` |
+| `bflow_payee_meter_silent{channel,cause}` | `bflow-payee` | the same for each of its open channels |
 
 Alert on `payer="neighbor"` above 0 for longer than the contract's
 `settle_blocks`, on `closed_unrecorded_periods` above 0 for as long, and on
-any `no_meter` of 1.
+any `no_meter` or `meter_silent` of 1.
 
 ## Other files
 

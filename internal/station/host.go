@@ -725,6 +725,8 @@ type NeighborView struct {
 	// NoMeter maps every open channel with the neighbor to why its
 	// configured meter cannot serve it ("" when it can).
 	NoMeter map[string]string
+	// MeterSilent maps the same channels to Info.MeterSilentCause.
+	MeterSilent map[string]string
 }
 
 // Neighbors lists the neighbors by name.
@@ -734,12 +736,12 @@ func (h *Host) Neighbors() []NeighborView {
 	out := make([]NeighborView, 0, len(h.ns))
 	sts := h.sv.Stations()
 	for _, n := range h.ns {
-		v := NeighborView{Name: n.Name, Key: n.key, Relation: n.Relation, Discipline: n.Discipline(), NoMeter: map[string]string{}}
+		v := NeighborView{Name: n.Name, Key: n.key, Relation: n.Relation, Discipline: n.Discipline(), NoMeter: map[string]string{}, MeterSilent: map[string]string{}}
 		if n.pays != nil {
 			in := n.pays.Info()
 			v.Pays, v.Closed, v.NetOwed, v.NetOwing, v.NetOpen = in.Channel, in.Closed, in.NetOwed, in.NetOwing, in.NetOpen
 			if !in.Closed {
-				v.NoMeter[in.Channel] = in.NoMeter
+				v.NoMeter[in.Channel], v.MeterSilent[in.Channel] = in.NoMeter, in.MeterSilentCause
 			}
 		}
 		for _, st := range sts {
@@ -748,7 +750,7 @@ func (h *Host) Neighbors() []NeighborView {
 			}
 			if in := st.Info(); !in.Closed {
 				v.Paid = append(v.Paid, in.Channel)
-				v.NoMeter[in.Channel] = in.NoMeter
+				v.NoMeter[in.Channel], v.MeterSilent[in.Channel] = in.NoMeter, in.MeterSilentCause
 			}
 		}
 		if n.err != nil {
