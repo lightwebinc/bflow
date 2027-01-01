@@ -43,7 +43,7 @@ func (c ppChain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error)
 	if c.n.dead.Load() {
 		return chainhash.Hash{}, errDead
 	}
-	if f := c.n.refuse.Load(); f != nil {
+	if f := c.n.refuse.Load(); f != nil && raw[len(raw)-4]|raw[len(raw)-3]|raw[len(raw)-2] != 0 {
 		c.n.refused.Add(1)
 		return chainhash.Hash{}, *f
 	}
@@ -123,7 +123,8 @@ type ppNode struct {
 	submits atomic.Int64
 	dieSent int64
 	dead    atomic.Bool
-	// Set: what the node's broadcaster answers to every transaction.
+	// Set: what the node's broadcaster answers to every refund (a
+	// transaction with a lock time).
 	refuse  atomic.Pointer[error]
 	refused atomic.Int64
 }
@@ -756,6 +757,48 @@ func TestPrepaidRefundNeighborGone(t *testing.T) {
 	}
 }
 
+// A leg's settlement is heard of long after its period's result was
+// dropped (maxResults): the floor it settled at is still on file. Without it
+// the whole leg would count as unused credit.
+func TestPrepaidSettlementHeardLate(t *testing.T) {
+	t.Parallel()
+	l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+	l.start()
+	hf := l.half("x", "p1")
+	l.run(6, map[string]uint64{"link-x-p1": 1_000_000})
+	hf.w.set(true)
+	l.run(30, map[string]uint64{"link-x-p1": 1_000_000})
+	var heard atomic.Bool
+	q := hf.paid()
+	q.mu.Lock()
+	was := q.sendDrop
+	q.sendDrop = func(typ string) bool { return was(typ) || (typ == channel.TypeLegSettled && !heard.Load()) }
+	q.mu.Unlock()
+	l.until("p1 settled the leg", 200, func() bool { return q.Info().Legs[0].SettleTxid != "" })
+	l.run(maxResults+5, nil)
+	if g := hf.payer.Info().Legs[0]; g.State == "settled" {
+		t.Fatal("the settlement was heard of: the test proves nothing")
+	}
+	heard.Store(true)
+	hf.conn.Close()
+	hf.conn = nil
+	l.connect()
+	l.until("x hears of it", 20, func() bool { return hf.payer.Info().Legs[0].State == "settled" })
+	hf.payer.mu.Lock()
+	g := *hf.payer.snap.Legs[1]
+	hf.payer.mu.Unlock()
+	if headroom := hf.c.Settlement.PrepayCapSat; g.FloorSat+headroom < g.BaseAfter || g.FloorSat > g.BaseAfter {
+		t.Fatalf("leg 1 settled at %d over a floor of %d: the floor is not the settlement's", g.BaseAfter, g.FloorSat)
+	}
+	hf.w.set(false)
+	l.closeAll("x")
+	l.until("both halves closed", 250, func() bool { return l.closed(l.halves[0]) && l.closed(l.halves[1]) })
+	l.mine(60)
+	for _, hf := range l.halves {
+		l.audit(hf, true)
+	}
+}
+
 // p1 comes back after its leg was settled without it: both halves go on,
 // and the service is paid to the satoshi.
 func TestPrepaidNeighborReturns(t *testing.T) {
@@ -1122,6 +1165,27 @@ func TestPrepaidCrashAtAcceptedClose(t *testing.T) {
 	})
 	if !hit.Load() {
 		t.Fatal("no close was accepted")
+	}
+}
+
+// A payer dies with its second leg's funding on chain and not on file: the
+// chain then answers that it holds the transaction, and the leg goes on. It
+// is never left to its refund.
+func TestPrepaidCrashAtFundingSent(t *testing.T) {
+	var hit atomic.Bool
+	var l *prepaidNet
+	ppCrashRunWhen(t, "x", 0, false, 0, func(n *prepaidNet) {
+		l = n
+		l.nodes["x"].dieWhen = func(st *Station) bool {
+			g := st.snap.Legs[2]
+			return st.role == contract.RolePayer && g != nil && g.State == "broadcast" && hit.CompareAndSwap(false, true)
+		}
+	}, func(*prepaidNet) {})
+	if !hit.Load() {
+		t.Fatal("no second leg was funded")
+	}
+	if g := l.half("x", "p1").payer.Info().Legs[1]; g.SettleTxid == "" || g.RefundTxid != "" {
+		t.Fatalf("leg 2 is %s: settled by %q, refunded by %q", g.State, g.SettleTxid, g.RefundTxid)
 	}
 }
 

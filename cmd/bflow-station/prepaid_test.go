@@ -38,33 +38,41 @@ func freeAddr(t *testing.T) string {
 func pairOf(t *testing.T, r *rig, dx, dp string) (x, p Config) {
 	t.Helper()
 	ax, ap := freeAddr(t), freeAddr(t)
-	one := func(name, peer, own, theirs, discipline string) Config {
-		self, other := keys.LabDeriver("bflow-station "+name), keys.LabDeriver("bflow-station "+peer)
-		c := summary.ExampleContractV4("bflow-station "+name+" "+t.Name(), contract.SchemaFlow5V1, []string{"link-" + name + "-" + peer}, []string{contract.DirEgress})
-		window(c, r.from)
-		c.Arrangement.Discipline = cmp.Or(discipline, contract.DisciplineNetSettle)
-		c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(self.IdentityKey()), Role: "station"}
-		c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(other.IdentityKey()), Role: "station"}
-		cb, err := c.Encode()
-		if err != nil {
-			t.Fatal(err)
-		}
-		dir := filepath.Join(r.dir, name)
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		cpath := filepath.Join(dir, "pays.contract.json")
-		if err := os.WriteFile(cpath, cb, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return Config{
-			LabKey: "bflow-station " + name, Chain: r.chain, Listen: own, HTTP: "127.0.0.1:0",
-			StateDir: filepath.Join(dir, "state"), Step: "5ms", LabMine: true,
-			Neighbors: []Neighbor{{Name: peer, Key: keys.PubKeyHex(other.IdentityKey()), Relation: station.RelationPeer, Discipline: discipline,
-				Pays: &Pays{Contract: cpath, State: filepath.Join(dir, "pays.json"), Addr: theirs}}},
-		}
+	return stationOf(t, r, "x", "p", ax, ap, dx, contract.SchemaFlow5V1), stationOf(t, r, "p", "x", ap, ax, dp, contract.SchemaFlow5V1)
+}
+
+// stationOf is the config of station name with the one neighbor peer, which
+// it pays on a contract of schema.
+func stationOf(t *testing.T, r *rig, name, peer, own, theirs, discipline, schema string) Config {
+	t.Helper()
+	self, other := keys.LabDeriver("bflow-station "+name), keys.LabDeriver("bflow-station "+peer)
+	subject := "link-" + name + "-" + peer
+	if schema == contract.SchemaBgwV1 {
+		subject = keys.PubKeyHex(self.IdentityKey())
 	}
-	return one("x", "p", ax, ap, dx), one("p", "x", ap, ax, dp)
+	c := summary.ExampleContractV4("bflow-station "+name+" "+peer+" "+t.Name(), schema, []string{subject}, []string{contract.DirEgress})
+	window(c, r.from)
+	c.Arrangement.Discipline = cmp.Or(discipline, contract.DisciplineNetSettle)
+	c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(self.IdentityKey()), Role: "station"}
+	c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(other.IdentityKey()), Role: "station"}
+	cb, err := c.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(r.dir, name)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cpath := filepath.Join(dir, "pays-"+peer+".contract.json")
+	if err := os.WriteFile(cpath, cb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return Config{
+		LabKey: "bflow-station " + name, Chain: r.chain, Listen: own, HTTP: "127.0.0.1:0",
+		StateDir: filepath.Join(dir, "state"), Step: "5ms", LabMine: true,
+		Neighbors: []Neighbor{{Name: peer, Key: keys.PubKeyHex(other.IdentityKey()), Relation: station.RelationPeer, Discipline: discipline,
+			Pays: &Pays{Contract: cpath, State: filepath.Join(dir, "pays-"+peer+".json"), Addr: theirs}}},
+	}
 }
 
 func (d *daemon) httpAddr() string {
@@ -159,6 +167,35 @@ func TestStationPrepaidRefundsAlone(t *testing.T) {
 	x = start(t, xpath)
 	x.waitFor("leg 1 refunded: ")
 	x.stop()
+}
+
+// A neighbor proposes a leaf schema this station's meter for it cannot
+// serve: it is refused, on both logs, and the link with the other neighbor
+// funds as ever, after a restart too.
+func TestStationPrepaidMeterMismatch(t *testing.T) {
+	r := newRig(t)
+	ax, ap, aq := freeAddr(t), freeAddr(t), freeAddr(t)
+	pre := contract.DisciplinePrepay
+	xc := stationOf(t, r, "x", "p", ax, ap, pre, contract.SchemaFlow5V1)
+	xq := stationOf(t, r, "x", "q", ax, aq, pre, contract.SchemaFlow5V1)
+	xc.Neighbors = append(xq.Neighbors, xc.Neighbors...) // the bad one first
+	xc.Neighbors[0].Pays = nil
+	xc.Neighbors[0].Meter = "flow5-tap:http://127.0.0.1:1"
+	xpath := r.write("x.json", xc)
+	x := start(t, xpath)
+	q := start(t, r.write("q.json", stationOf(t, r, "q", "x", aq, ax, pre, contract.SchemaBgwV1)))
+	q.waitFor("the neighbor refuses this station's contract: " + station.RefuseNoMeter)
+	x.waitFor("neighbor q: refused the proposal")
+	x.stop()
+	x = start(t, xpath)
+	p := start(t, r.write("p.json", stationOf(t, r, "p", "x", ap, ax, pre, contract.SchemaFlow5V1)))
+	for _, d := range []*daemon{x, p} {
+		d.waitFor("funded to depth, SPV verified; CHANNEL_FUNDED sent")
+		d.waitFor("leg 1 funded to depth 1, SPV verified")
+	}
+	for _, d := range []*daemon{x, p, q} {
+		d.stop()
+	}
 }
 
 // Stations set to different disciplines refuse each other, and each
