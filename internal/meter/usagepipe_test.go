@@ -33,7 +33,7 @@ func TestUsageRecordPipe(t *testing.T) {
 	}
 	open := func() *os.File {
 		t.Helper()
-		w, err := os.OpenFile(path, os.O_WRONLY, 0)
+		w, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,39 +108,29 @@ func TestUsageRecordPipe(t *testing.T) {
 	poll(1, nil)
 }
 
-// TestUsageRecordPipeEndlessLine: a writer that never ends its line does not
-// keep a poll running.
-func TestUsageRecordPipeEndlessLine(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "records")
-	if err := syscall.Mkfifo(path, 0o600); err != nil {
-		t.Fatal(err)
+// countedCtx ends after a number of looks at it.
+type countedCtx struct {
+	context.Context
+	left int
+}
+
+func (c *countedCtx) Err() error {
+	if c.left--; c.left < 0 {
+		return context.Canceled
 	}
-	a, err := OpenUsageRecordPipe(path, UsageRecordConfig{Contract: usageContract()})
+	return nil
+}
+
+// TestUsageRecordPipeEndlessLine: a line that never ends does not keep a poll
+// running.
+func TestUsageRecordPipeEndlessLine(t *testing.T) {
+	a, err := OpenUsageRecordPipe("/dev/zero", UsageRecordConfig{Contract: usageContract()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.f.Close() }()
-	w, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// It writes until the pipe is closed: a poll that did not end by itself
-	// would end only at the limit, with an error.
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		b := []byte(strings.Repeat("x", 4096))
-		for {
-			if _, err := w.Write(b); err != nil {
-				return
-			}
-		}
-	}()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
+	ctx := &countedCtx{t.Context(), 4096}
 	if got, err := a.Poll(ctx); len(got) != 0 || err != nil || len(a.buf) > MaxRecordBytes+64<<10 {
 		t.Fatalf("%d readings, %v, %d bytes held", len(got), err, len(a.buf))
 	}
-	_ = w.Close()
-	<-done
 }
