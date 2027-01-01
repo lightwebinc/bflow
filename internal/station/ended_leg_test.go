@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -95,6 +96,92 @@ func (r *rig) goesOn(first uint64, n int) {
 	q := r.payee().Info()
 	if p := r.payer.Info(); q.BestCum < q.Floor || p.ActiveLeg == 0 || p.ActiveLeg != q.ActiveLeg {
 		r.t.Fatalf("service is not paid for: best %d, floor %d, active legs %d and %d; payer events %v\npayee events %v", q.BestCum, q.Floor, p.ActiveLeg, q.ActiveLeg, r.payer.Events(), r.payee().Events())
+	}
+}
+
+// refundTries answers the first n submissions of a refund with a broadcaster's
+// definite error and counts every try.
+type refundTries struct {
+	Chain
+	n, tries atomic.Int64
+}
+
+func (c *refundTries) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error) {
+	if tx, err := transaction.NewTransactionFromBytes(raw); err == nil && len(tx.Inputs) == 1 && tx.Inputs[0].SequenceNumber == channel.RefundSequence && tx.LockTime > 0 {
+		if c.tries.Add(1); c.n.Add(-1) >= 0 {
+			return chainhash.Hash{}, errors.New("broadcaster: 503 service unavailable")
+		}
+	}
+	return c.Chain.Submit(ctx, raw)
+}
+
+func (c *refundTries) SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error) {
+	return c.Chain.(SpendView).SpentBy(ctx, op)
+}
+
+// A refund the broadcaster refuses is sent again at every step, also from a
+// state file that an earlier version marked refund_failed and left.
+func TestRefusedRefundRetried(t *testing.T) {
+	t.Parallel()
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprint(restart), func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, nil)
+			r.pcfg.Policy.RefundBlocks = 12
+			c := &refundTries{Chain: r.pcfg.Chain}
+			c.n.Store(1 << 40)
+			r.pcfg.Chain = c
+			r.start()
+			r.period(1, 2_000_000, 10_000)
+			r.link.Close()
+			for i := 0; i < 30 && c.tries.Load() < 5; i++ {
+				r.payer.Step(r.ctx)
+				r.mine()
+			}
+			if l := r.payer.snap.Legs[1]; l.State != "refund_failed" || l.RefundLost != "" || c.tries.Load() < 5 {
+				t.Fatalf("%d tries: %+v", c.tries.Load(), l)
+			}
+			c.n.Store(0)
+			if restart {
+				var err error
+				if r.payer, err = Restore(r.ctx, r.pcfg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.payerAlone(1)
+		})
+	}
+}
+
+// The refund of a leg whose settlement is mined is given up once that is at
+// depth, and not before.
+func TestRefundGivenUpOnProof(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	c := &refundTries{Chain: r.pcfg.Chain}
+	r.pcfg.Chain = c
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	r.link.Close()
+	if _, err := r.payee().Claim(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := r.payee().snap.Settlements[0].Txid
+	for i := 0; i < 30; i++ {
+		r.mine()
+		r.payer.Step(r.ctx)
+	}
+	l := r.payer.snap.Legs[1]
+	tries := c.tries.Load()
+	if l.RefundLost != want || l.RefundTxid != "" || tries == 0 {
+		t.Fatalf("after %d tries: %+v; the settlement is %s", tries, l, want)
+	}
+	for i := 0; i < 3; i++ {
+		r.payer.Step(r.ctx)
+	}
+	if c.tries.Load() != tries {
+		t.Fatal("a refund that can never be mined is still sent")
 	}
 }
 

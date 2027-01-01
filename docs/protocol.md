@@ -929,6 +929,11 @@ with no new use still has a commitment, and the payee can settle it. A leg
 the payer took back with nothing signed on it is ended, and the payer opens
 the next one.
 
+**Refused refunds.** A refund of the payer's that the broadcaster refuses is
+sent again at every step, also on a leg an earlier version left as
+`refund_failed`. The payer stops only once the chain shows the deposit spent
+by another transaction, mined to `confirmation_depth` (`refund_lost`).
+
 None of this changes a message or a rule for accepting one.
 
 ## Settlement engine

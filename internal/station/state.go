@@ -495,6 +495,9 @@ type legInfo struct {
 	// RefundDeep: payer, the refund is mined to depth; until then it is sent
 	// again at every step.
 	RefundDeep bool `json:"refund_deep,omitempty"`
+	// RefundLost: payer, the transaction that spent the leg's deposit in
+	// place of the refund, mined to depth: the refund is not sent again.
+	RefundLost string `json:"refund_lost,omitempty"`
 	// ShortSat: payer, what the payee kept of the settled leg above the
 	// payer's own settled floor where the credit is not carried to a next
 	// leg, less what later CREDIT_RETURNED gave back: evidence only

@@ -149,7 +149,7 @@ func (s *Station) refundLocked(ctx context.Context, leg uint32) (chainhash.Hash,
 	if err != nil {
 		return chainhash.Hash{}, err
 	}
-	if err := s.broadcastLocked(ctx, tx); err != nil {
+	if err := s.broadcastLocked(ctx, tx); err != nil && !s.refundHeldLocked(ctx, leg, tx, err) {
 		return chainhash.Hash{}, err
 	}
 	if li := s.snap.Legs[leg]; li != nil {
@@ -157,6 +157,34 @@ func (s *Station) refundLocked(ctx context.Context, leg uint32) (chainhash.Hash,
 	}
 	s.logLocked("refund", "leg %d refunded: %d sat back to the payer refund key, txid %s", leg, tx.Outputs[0].Satoshis, tx.TxID())
 	return *tx.TxID(), nil
+}
+
+// refundHeldLocked reports whether the chain has leg's refund tx though its
+// broadcast failed with err: an earlier try was taken and its answer lost.
+// No error ends the tries (a broadcaster refuses what it would take a minute
+// later). They end when the chain proves another transaction spent the leg's
+// funding output, mined to depth (legInfo.RefundLost).
+func (s *Station) refundHeldLocked(ctx context.Context, leg uint32, tx *transaction.Transaction, err error) bool {
+	if chainHolds(err) {
+		return true
+	}
+	li, in := s.snap.Legs[leg], tx.Inputs[0]
+	sv, ok := s.cfg.Chain.(SpendView)
+	if li == nil || !ok {
+		return false
+	}
+	by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *in.SourceTXID, Index: in.SourceTxOutIndex})
+	if err != nil || by == nil {
+		return false
+	}
+	if *by.TxID() == *tx.TxID() {
+		return true
+	}
+	if id := by.TxID().String(); s.atDepthLocked(ctx, id) {
+		li.RefundLost = id
+		s.logLocked("refund_lost", "leg %d: its refund can never be mined: %s spent the deposit, to depth; the refund is not sent again", leg, id)
+	}
+	return false
 }
 
 // counterRefusal decides a counter-proposal (the pricing seam, docs/seams.md)
@@ -1431,6 +1459,9 @@ func (s *Station) closeAgainLocked(ctx context.Context) {
 // back too, the leg staying "settled" with the refund's txid.
 func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {
 	for _, l := range s.sortedLegs() {
+		if l.RefundLost != "" {
+			continue
+		}
 		if l.RefundTxid != "" && !l.RefundDeep && (l.State == "refunded" || l.SettledSeq == 0) {
 			s.refundAgainLocked(ctx, l)
 			continue
