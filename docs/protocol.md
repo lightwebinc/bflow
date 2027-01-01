@@ -1291,11 +1291,13 @@ ledger, and a later payment is still taken.
 A close ends without the peer too. If a period through the final one is
 still not reconciled at the contract's end, the station closes then, and
 keeps its final period. It waits until four credit windows after the final
-period ended, or after a close that began past the contract's end. It waits
-up to four more for its own meter to reach the final period.
+period ended, or after a close that began past the contract's end. It
+waits longer while ended periods are still to close on its own meter, as
+after a long stop: a step closes a bounded number, and a closed half meters
+nothing more. A period that cannot be closed holds it four more windows at
+most.
 
-- The periods not recorded are open: the station metered them, and what they
-  are worth is not agreed. The close log, `Info` and the metrics count them.
+- The periods not recorded are open: what they are worth is not agreed. The close log, `Info` and the metrics count them.
 - When the peer comes back, also after a restart of either station, each
   sends the summaries the other lacks. Every period through the final one is
   then reconciled, recorded and paid. The gate stays closed.
@@ -1324,8 +1326,10 @@ owed, gate closed. A net-settle half closes only this way. A peer without
 close notices refuses the notice body (strict canonical decoding).
 
 A closed station meters nothing more. It sends the summaries it has again
-while the peer lacks them, at most 16 times on one connection, and when the
-peer sends one of its own, so a peer that was away can finish too.
+while the peer lacks them: 16 times on one connection, then once in four
+credit windows. It also answers with its own when the peer sends one, at
+most once in four credit windows. So a peer that was away can finish too,
+and so can a link that lost summaries for a while.
 
 #### After an outage
 
@@ -1592,9 +1596,12 @@ it escalated. The gate never turns a throttle into a drop by itself: the
 (`notify` keeps the lapse action; `suspend` and `close` drop).
 
 **Stale control.** An outage alone never drops or escalates. A silent meter
-freezes the owed amount. A stale control input (for the agent, the tee)
-holds the last state for `stale_windows` credit windows, then throttles a
-funded payer. Contract v4 `enforcement.stale_windows` is 1 to 4 and
+freezes the owed amount. So once a payee's own meter has not answered for
+`stale_windows` credit windows, prepaid or net-settle, its gate throttles
+(`meter_silent`) until the meter answers, with new records or none. A
+restart does not start that time again once it has run out. A stale control
+input (for the agent, the tee) holds the last state for `stale_windows`
+credit windows, then throttles a funded payer. Contract v4 `enforcement.stale_windows` is 1 to 4 and
 required; v3 holds one window. The payee's gate, the agent's gate and the
 feed's `channels` entries all carry it, so a router (bgateway applies the
 same rule) holds a stale feed that many windows before throttling; a reader

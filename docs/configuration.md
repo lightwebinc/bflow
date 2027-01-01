@@ -244,7 +244,17 @@ nothing until it can. The same holds on a `bflow-station` neighbor with a
 
 `-meter none` is the operator's choice to count nothing, and changes none of
 this. A meter that was made and whose source does not answer is not this case:
-its errors are logged, and it is asked again every step.
+
+- Its errors are logged, and it is asked again every step.
+- After `stale_windows` credit windows with no answer the log says
+  `meter_silent` and the feed lists the channel `throttled`, reason
+  `meter_silent`. It is never dropped for this alone.
+- An answer with no new record counts, so an idle customer is not throttled.
+  A `usagerecord` pipe answers only when a record comes: use a tee for live
+  traffic.
+- The gate recovers at the first answer (`meter` in the log).
+- On a paying half, and in `bflow-payer`, which have no gate, it is only
+  said.
 
 The admission limits (`station.Limits`) are fixed in code:
 
@@ -824,8 +834,7 @@ How the close runs:
 
 The answer is JSON with `neighbor`, `channel` and `closed`. `closed` is
 false until the final period is recorded. For a closed link, `unpaid` says
-which side still owes what and which periods were metered and never
-recorded. It is absent when every period is recorded and paid. A link can
+which side still owes what and which periods were never recorded. It is absent when every period is recorded and paid. A link can
 close with a period unpaid, or without the neighbor at the contract's end ([protocol.md](protocol.md#closing-a-net-settle-link)).
 
 | Status | Meaning |
@@ -1594,13 +1603,15 @@ are gauges.
 | --- | --- | --- |
 | `bflow_station_closed_unpaid_sat{neighbor,payer}` | `bflow-station` | satoshis a closed link recorded that are not paid. `payer` is who owes them: `neighbor`, or `station` for this one |
 | `bflow_station_closed_unpaid_periods{neighbor,payer}` | `bflow-station` | the periods they are in |
-| `bflow_station_closed_unrecorded_periods{neighbor}` | `bflow-station` | periods a closed link metered and has not recorded with the neighbor. What they are worth is not agreed, so they are in neither metric above |
+| `bflow_station_closed_unrecorded_periods{neighbor}` | `bflow-station` | periods of a closed link not recorded with the neighbor. What they are worth is not agreed, so they are in neither metric above |
 | `bflow_station_no_meter{neighbor,channel}` | `bflow-station` | 1 when the configured meter cannot serve an open channel ([Admission](#admission)), 0 when it can or there is none |
 | `bflow_payee_no_meter{channel}` | `bflow-payee` | the same for each of its open channels |
+| `bflow_station_meter_silent{neighbor,channel}` | `bflow-station` | 1 when the meter of an open channel has not answered for longer than the stale hold, until it does |
+| `bflow_payee_meter_silent{channel}` | `bflow-payee` | the same for each of its open channels |
 
 Alert on `payer="neighbor"` above 0 for longer than the contract's
 `settle_blocks`, on `closed_unrecorded_periods` above 0 for as long, and on
-any `no_meter` of 1.
+any `no_meter` or `meter_silent` of 1.
 
 ## Other files
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -85,7 +86,9 @@ func TestMeterCannotServeAChannel(t *testing.T) {
 	}
 
 	dir := filepath.Join(t.TempDir(), "payee")
-	sv, err := station.NewServer(t.Context(), station.Config{Role: contract.RolePayee, Deriver: payee, Schedules: sch, Chain: cl}, dir)
+	var skew atomic.Int64
+	clock := func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	sv, err := station.NewServer(t.Context(), station.Config{Role: contract.RolePayee, Deriver: payee, Schedules: sch, Chain: cl, Now: clock}, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,6 +100,23 @@ func TestMeterCannotServeAChannel(t *testing.T) {
 			t.Fatalf("%s: %s", schema, got)
 		}
 	}
+	// A meter silent past the hold shows on /metrics until it answers.
+	silent := func(n int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		metrics(sv).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if got := w.Body.String(); strings.Count(got, "bflow_payee_meter_silent{channel=") != 2 || strings.Count(got, "} 1\n") != n {
+			t.Fatalf("want %d silent meters: %s", n, got)
+		}
+	}
+	st := sv.Stations()[0]
+	st.MeterAnswered(errors.New("refused"))
+	silent(0)
+	skew.Store(int64(24 * time.Hour))
+	st.MeterAnswered(errors.New("refused"))
+	silent(1)
+	st.MeterAnswered(nil)
+	silent(0)
 	sv.Close()
 
 	free := func() string {

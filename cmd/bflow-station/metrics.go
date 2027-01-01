@@ -12,10 +12,11 @@ import (
 var metricLabel = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 
 // metrics serves GET /metrics: what each closed net-settle link holds
-// unpaid, and the channels whose configured meter cannot serve them.
+// unpaid, and the channels whose configured meter cannot serve them or is
+// silent.
 func metrics(h *station.Host) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		var periods, sat, open, meter strings.Builder
+		var periods, sat, open, meter, silent strings.Builder
 		for _, v := range h.Neighbors() {
 			name := metricLabel.Replace(v.Name)
 			for ch, why := range v.NoMeter {
@@ -24,6 +25,13 @@ func metrics(h *station.Host) http.Handler {
 					n = 1
 				}
 				_, _ = fmt.Fprintf(&meter, "bflow_station_no_meter{neighbor=\"%s\",channel=\"%.8s\"} %d\n", name, ch, n)
+			}
+			for ch, since := range v.MeterSilent {
+				n := 0
+				if since != "" {
+					n = 1
+				}
+				_, _ = fmt.Fprintf(&silent, "bflow_station_meter_silent{neighbor=\"%s\",channel=\"%.8s\"} %d\n", name, ch, n)
 			}
 			if !v.Closed {
 				continue
@@ -40,7 +48,8 @@ func metrics(h *station.Host) http.Handler {
 		}
 		gauge("bflow_station_closed_unpaid_periods", "Periods a closed link recorded that are not paid, by who owes them.", periods.String())
 		gauge("bflow_station_closed_unpaid_sat", "Satoshis of those periods.", sat.String())
-		gauge("bflow_station_closed_unrecorded_periods", "Periods a closed link metered and never recorded with the neighbor: their worth is not agreed.", open.String())
+		gauge("bflow_station_closed_unrecorded_periods", "Periods of a closed link never recorded with the neighbor: their worth is not agreed.", open.String())
 		gauge("bflow_station_no_meter", "1 when the configured meter cannot serve an open channel with the neighbor.", meter.String())
+		gauge("bflow_station_meter_silent", "1 when the meter of an open channel has not answered for longer than the stale hold.", silent.String())
 	})
 }

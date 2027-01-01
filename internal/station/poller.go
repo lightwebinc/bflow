@@ -20,6 +20,7 @@ type Poller struct {
 	a    meter.Adapter
 	out  chan polled // the poll out; nil for none
 	slow bool
+	read bool // the last Feed took an answer that was no error
 }
 
 type polled struct {
@@ -62,7 +63,9 @@ func (p *Poller) Feed(ctx context.Context, ingest func(meter.Reading) error) (in
 	if p.slow {
 		p.poll(ctx)
 	}
-	return Feed(ctx, answered(r), ingest)
+	n, err := Feed(ctx, answered(r), ingest)
+	p.read = err == nil
+	return n, err
 }
 
 // poll starts a poll.

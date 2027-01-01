@@ -292,7 +292,7 @@ func TestCloseEndsWithoutPeer(t *testing.T) {
 			t.Fatalf("recorded through %d, want %d", n, recorded)
 		}
 		open := NetUnpaid{Periods: 1, First: recorded + 1, Last: recorded + 1}
-		if in.NetOpen != open || !strings.Contains(lastClose(b), fmt.Sprintf("period %d was metered and is not recorded", recorded+1)) {
+		if in.NetOpen != open || !strings.Contains(lastClose(b), fmt.Sprintf("period %d is not recorded", recorded+1)) {
 			t.Fatalf("recorded %d: open %+v, said %q", recorded, in.NetOpen, lastClose(b))
 		}
 		if ns, err := StateNet(l.ba.pcfg.StatePath); err != nil || ns.Open != 1 || !ns.Closed || LedgerFinal(b) {

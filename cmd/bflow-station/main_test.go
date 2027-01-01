@@ -980,7 +980,7 @@ func TestMeterCannotServeAContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if b, _ := io.ReadAll(resp.Body); !strings.Contains(string(b), "bflow_station_no_meter{neighbor=\"") || !strings.Contains(string(b), "} 1\n") {
+	if b, _ := io.ReadAll(resp.Body); !strings.Contains(string(b), "bflow_station_no_meter{neighbor=\"") || !strings.Contains(string(b), "bflow_station_meter_silent{neighbor=\"") || strings.Count(string(b), "} 1\n") != 1 {
 		t.Fatalf("metrics: %s", b)
 	}
 	d.waitFor("connect:")
