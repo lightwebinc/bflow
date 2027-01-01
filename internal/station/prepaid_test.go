@@ -43,7 +43,12 @@ func (c ppChain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error)
 	if c.n.dead.Load() {
 		return chainhash.Hash{}, errDead
 	}
-	return c.Client.Submit(ctx, raw)
+	id, err := c.Client.Submit(ctx, raw)
+	if c.n.submits.Add(1) == c.n.dieSent {
+		c.n.dead.Store(true) // the chain has it, and nothing here says so
+		return chainhash.Hash{}, errDead
+	}
+	return id, err
 }
 
 // ppWallet is a node's wallet toward one neighbor; it lists every coin it
@@ -108,7 +113,10 @@ type ppNode struct {
 	saves    atomic.Int64
 	dieAt    int64
 	dieAfter bool
-	dead     atomic.Bool
+	// Or right after the chain took its dieSent-th transaction.
+	submits atomic.Int64
+	dieSent int64
+	dead    atomic.Bool
 }
 
 // saveFail counts the node's saves and is its crash.
@@ -195,6 +203,11 @@ func newPrepaidNet(t *testing.T, o prepaidOpts) *prepaidNet {
 		}
 		n.cfg.StateDir = filepath.Join(dir, name+"-payee")
 		n.cfg.Payee = Config{Deriver: n.d, Schedules: sch, Chain: ppChain{client, n}, Now: l.clock.Now, Board: n.board, Lane: testLane}
+		if os.Getenv("BFLOW_PREPAID_CRASH") != "" {
+			n.cfg.Payee.Log = func(role contract.Role, ch string, e Event) {
+				t.Logf("%s %s %.8s %s %s %s", name, role, ch, e.At, e.Kind, e.Detail)
+			}
+		}
 		l.nodes[name] = n
 	}
 	for _, p := range o.peers {
@@ -502,8 +515,8 @@ func ppDump(s *Station) string {
 	for _, g := range in.Legs {
 		_, _ = fmt.Fprintf(&b, "\n  leg %d %s base %d after %d lock %d", g.Index, g.State, g.Base, g.BaseAfter, g.RefundLockTime)
 	}
-	evs := s.Events()
-	for _, e := range evs[max(0, len(evs)-25):] {
+	evs := slices.DeleteFunc(s.Events(), func(e Event) bool { return e.Kind == "meter_summary" || e.Kind == "reconciled" })
+	for _, e := range evs[max(0, len(evs)-40):] {
 		_, _ = fmt.Fprintf(&b, "\n  %s %s %s", e.At, e.Kind, e.Detail)
 	}
 	return b.String()
@@ -970,10 +983,10 @@ func TestPrepaidStartRefusals(t *testing.T) {
 
 // ppCrashRun is a short life of a link: funded, two rolls by spending, a
 // quiet stretch, a close.
-func ppCrashRun(t *testing.T, node string, dieAt int64, after bool) int64 {
+func ppCrashRun(t *testing.T, node string, dieAt int64, after bool, dieSent int64) (saves, submits int64) {
 	l := newPrepaidNet(t, prepaidOpts{deposit: 40_000, refund: 60, blockEvery: 3, mutate: func(c *contract.Contract) { c.Settlement.PrepayCapSat, c.Settlement.MaxUnsettledPeriods = 6_000, 20 }})
 	n := l.nodes[node]
-	n.dieAt, n.dieAfter = dieAt, after
+	n.dieAt, n.dieAfter, n.dieSent = dieAt, after, dieSent
 	l.start()
 	use := map[string]uint64{"link-x-p1": 2_000_000, "link-p1-x": 1_500_000}
 	l.run(36, use)
@@ -983,14 +996,25 @@ func ppCrashRun(t *testing.T, node string, dieAt int64, after bool) int64 {
 	for _, hf := range l.halves {
 		l.audit(hf, true)
 	}
-	return n.saves.Load()
+	return n.saves.Load(), n.submits.Load()
 }
 
 // A station dies at each of its saves in turn, before the file is written
 // or after, and starts again from its files: no coin is spent twice, no leg
 // funded twice, and every satoshi of service is settled. Short runs take
-// some of the saves; BFLOW_PREPAID_CRASH_ALL=1 takes every one.
+// some of the saves; BFLOW_PREPAID_CRASH_ALL=1 takes every one, and
+// BFLOW_PREPAID_CRASH="x 124 false" one of them.
 func TestPrepaidCrashAtEverySave(t *testing.T) {
+	if v := os.Getenv("BFLOW_PREPAID_CRASH"); v != "" {
+		var node string
+		var at int64
+		var after bool
+		if _, err := fmt.Sscan(v, &node, &at, &after); err != nil {
+			t.Fatal(err)
+		}
+		ppCrashRun(t, node, at, after, 0)
+		return
+	}
 	stride := int64(23)
 	if testing.Short() || raceOn {
 		stride = 97
@@ -999,15 +1023,36 @@ func TestPrepaidCrashAtEverySave(t *testing.T) {
 		stride = 1
 	}
 	for _, node := range []string{"x", "p1"} {
-		total := ppCrashRun(t, node, 0, false)
+		total, _ := ppCrashRun(t, node, 0, false, 0)
 		t.Logf("%s saves %d times", node, total)
 		for at := 1 + rand.Int64N(stride); at <= total; at += stride { //nolint:gosec // a test's choice
 			for _, after := range []bool{false, true} {
 				t.Run(node+"/"+strconv.FormatInt(at, 10)+"/"+strconv.FormatBool(after), func(t *testing.T) {
 					t.Parallel()
-					ppCrashRun(t, node, at, after)
+					ppCrashRun(t, node, at, after, 0)
 				})
 			}
+		}
+	}
+}
+
+// A station dies right after the chain took each of its transactions in turn
+// (fundings, settlements, credit refunds, its own refunds), before anything
+// says so on file.
+func TestPrepaidCrashAfterEverySend(t *testing.T) {
+	for _, node := range []string{"x", "p1"} {
+		_, total := ppCrashRun(t, node, 0, false, 0)
+		if total < 6 {
+			t.Fatalf("%s sent %d transactions, want several rolls", node, total)
+		}
+		for at := int64(1); at <= total; at++ {
+			if (testing.Short() || raceOn) && at%4 != 2 {
+				continue
+			}
+			t.Run(node+"/"+strconv.FormatInt(at, 10), func(t *testing.T) {
+				t.Parallel()
+				ppCrashRun(t, node, 0, false, at)
+			})
 		}
 	}
 }

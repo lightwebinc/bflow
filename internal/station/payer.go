@@ -676,10 +676,11 @@ func (s *Station) fundLocked(ctx context.Context, leg uint32) {
 			}
 		}
 		// An attempt that failed, or got no verdict, is made again at each
-		// step: the chain is asked first what became of the transaction.
+		// step: the chain is asked first what became of the transaction. One
+		// it already holds is sent (a crash came before that was on file).
 		if err := s.broadcastLocked(ctx, ftx); errors.Is(err, ErrNotAnswered) {
 			return // no verdict: asked again at the next step
-		} else if err != nil {
+		} else if !chainHolds(err) {
 			s.logOnceLocked(fmt.Sprintf("fund %d", leg), "error", "broadcast funding leg %d (tried again at each step; it may be on chain): %v", leg, err)
 			return
 		}
