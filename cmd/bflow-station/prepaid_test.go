@@ -306,6 +306,12 @@ func TestStationPrepaidBudgetTaken(t *testing.T) {
 	d := start(t, path)
 	d.waitFor("covers 3 legs over")
 	d.waitFor("listening on ")
+	for { // the first step writes the state file
+		if _, err := os.Stat(pays.State); err == nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 	d.stop()
 	edit := func(asked uint64) {
 		b, err := os.ReadFile(pays.State)
