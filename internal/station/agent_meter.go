@@ -21,6 +21,36 @@ type agentMeter struct {
 	joined bool
 	lift   map[string]uint64
 	early  map[string]uint64 // of the meter's Early, taken into account
+	// silence is the meter's, silent the cause once it has passed the hold.
+	silence Silence
+	silent  string
+}
+
+// MeterAnswered tells the agent how the last poll of its meter went, as
+// Station.MeterAnswered: past SilentHold of failed polls its gate shows no
+// better than throttled until the meter answers, and never drops for it. An
+// agent keeps no state, so a restart starts a new hold.
+func (a *Agent) MeterAnswered(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.c == nil {
+		return
+	}
+	now := a.cfg.Now()
+	past := a.silence.Poll(now, err, SilentHold(a.c))
+	switch {
+	case err == nil && a.silent != "":
+		a.silent = ""
+		a.logLocked("meter", "the configured meter answers again")
+	case err != nil && (past || a.silent != ""):
+		cause := SilentCause(err)
+		if cause == a.silent {
+			return
+		}
+		a.silent = cause
+		a.logLocked("meter_silent", "the configured meter has given no usable answer since %s (%s): %v. The gate is throttled until it does", fmtTime(a.silence.Since), cause, err)
+	}
+	a.holdLocked(now)
 }
 
 // Ingest feeds a reading from the agent's own meter adapter. Before the

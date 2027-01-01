@@ -552,7 +552,9 @@ The verify-only edge agent. No flag loads a private key.
 - One feed lists every `-channel`.
 - `-meter none` must be given explicitly. It verifies nothing owed. A
   channel whose contract the adapter cannot meter is held throttled
-  (`no_meter`).
+  (`no_meter`). One whose meter gives no usable answer is throttled
+  (`meter_silent`) after the same wait as on the payee, and goes on when the
+  meter answers. A restart of the agent starts that wait again.
 - Channels are followed one after another. So N slow channels can delay a
   tick by up to N times `-follow-timeout`. The feed then ages: the listener
   holds, then throttles.

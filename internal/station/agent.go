@@ -318,9 +318,19 @@ func (a *Agent) SetHold(reason string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.hold = reason
-	if a.gate != nil && reason != a.held {
-		a.gate.SetHold(a.cfg.Now(), reason)
-		a.held = reason
+	a.holdLocked(a.cfg.Now())
+}
+
+// holdLocked puts the hold in force on the gate: the caller's, else that of a
+// silent meter (MeterAnswered).
+func (a *Agent) holdLocked(now time.Time) {
+	want := a.hold
+	if want == "" && a.silent != "" {
+		want = enforce.ReasonMeterSilent
+	}
+	if a.gate != nil && want != a.held {
+		a.gate.SetHold(now, want)
+		a.held = want
 	}
 }
 
@@ -447,10 +457,7 @@ func (a *Agent) Follow(ctx context.Context) error {
 	defer a.mu.Unlock()
 	now := a.cfg.Now()
 	if a.gate != nil {
-		if a.hold != a.held {
-			a.gate.SetHold(now, a.hold)
-			a.held = a.hold
-		}
+		a.holdLocked(now)
 		a.gate.SetHeaderStale(a.hdr.staleSince(a.headerStale, now))
 		closed := a.closePeriodsLocked()
 		if ended && closed && !a.gap && !a.keyGap {
@@ -739,10 +746,7 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 	})
 	a.gate.SetPrepayCap(c.Settlement.PrepayCapSat)
 	// A hold applies before the gate can reach the board (onDescLocked).
-	if a.hold != "" {
-		a.gate.SetHold(a.cfg.Now(), a.hold)
-		a.held = a.hold
-	}
+	a.holdLocked(a.cfg.Now())
 	// The gate goes on the board with the first funded leg (onDescLocked):
 	// an unfunded contract names no subject in the feed.
 	a.waiting.feed(a.m, a.c, a.cfg.Now(), false)
@@ -1096,14 +1100,16 @@ func (a *Agent) closeBoundLocked() int {
 // closePeriodsLocked closes every period whose end plus grace has passed,
 // at most closeBoundLocked of them in one call (the rest in later calls),
 // so a long backlog never holds the lock unbounded, and reports whether none
-// is left. Closing is local bookkeeping only: nothing is signed or paid here.
+// it can close is left. A period its meter was not asked for since it ended
+// waits for the answer: what is owed stands still until then. Closing is local
+// bookkeeping only: nothing is signed or paid here.
 func (a *Agent) closePeriodsLocked() bool {
 	now := a.cfg.Now()
 	limit := a.closeBoundLocked()
 	for closed := 0; ; closed++ {
 		n := a.m.Closed() + 1
 		_, end, err := summary.PeriodBounds(a.c, n)
-		if err != nil || now.Before(end.Add(a.cfg.Grace)) || !end.Before(a.c.End().Add(time.Second)) {
+		if err != nil || now.Before(end.Add(a.cfg.Grace)) || !end.Before(a.c.End().Add(time.Second)) || !a.silence.Covers(end.Add(a.cfg.Grace)) {
 			a.waiting.feed(a.m, a.c, now, true)
 			return true
 		}

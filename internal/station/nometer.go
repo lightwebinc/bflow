@@ -107,6 +107,12 @@ func (q *Silence) Poll(now time.Time, err error, hold time.Duration) bool {
 	return q.quiet > hold
 }
 
+// Covers reports whether the meter has answered at t or later, so that what
+// it metered before t is counted: a period is not closed on a meter that was
+// not asked since it ended, its use would count in a later one. True before
+// the first poll.
+func (q *Silence) Covers(t time.Time) bool { return q.asked.IsZero() || !q.Since.Before(t) }
+
 // errNoAnswer: a poll of the meter is out and not answered.
 var errNoAnswer = errors.New("no answer yet")
 
@@ -121,8 +127,24 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 		st.MeterNone()
 		return nil
 	}
-	p.read, p.held = false, nil
-	_, err := p.Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err })
+	return p.feedTo(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err }, st.MeterAnswered)
+}
+
+// FeedAgent is FeedStation for a verify-only agent.
+func (p *Poller) FeedAgent(ctx context.Context, a *Agent) error {
+	if p == nil || p.a == nil || ctx.Err() != nil {
+		return nil
+	}
+	return p.feedTo(ctx, a.Ingest, a.MeterAnswered)
+}
+
+// Held is the alarm that stood after the last answer Feed took.
+func (p *Poller) Held() error { return p.held }
+
+// feedTo is Feed, and tells answered how the poll went.
+func (p *Poller) feedTo(ctx context.Context, ingest func(meter.Reading) error, answered func(error)) error {
+	p.read = false
+	_, err := p.Feed(ctx, ingest)
 	if ctx.Err() != nil {
 		return err // stopping: it says nothing about the meter
 	}
@@ -134,7 +156,7 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 	default:
 		said = p.held // it answers, and this channel's records are refused
 	}
-	st.MeterAnswered(said)
+	answered(said)
 	return err
 }
 

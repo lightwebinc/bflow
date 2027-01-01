@@ -434,8 +434,10 @@ this it would add up until an honest payer's gate lapsed.
   not answer, or whose records for the channel are refused, as a stale
   control input: the gate serves on for `stale_windows` credit windows of
   failed polls (at least two periods and 15 seconds), then throttles
-  (`meter_silent`), until the meter answers or is taken out. An answer with no new record counts, so an idle
-  payer is not throttled. The predicate goes on underneath, and may still
+  (`meter_silent`), until the meter answers or is taken out. An answer with
+  no new record counts, so an idle payer is not throttled. The agent does the
+  same, and closes no period its meter was not asked for since it ended, so
+  use read late counts in its own period. The predicate goes on underneath, and may still
   lapse the channel on what was counted before.
 - A stale control input (the agent's tee, or a payee that cannot save)
   holds the last state for `stale_windows` credit windows, then throttles.

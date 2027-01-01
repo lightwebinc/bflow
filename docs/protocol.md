@@ -1701,7 +1701,9 @@ answer for `stale_windows` credit windows, and no less than two periods and 15
 seconds (none at all, or only records of the channel it must refuse), prepaid
 or net-settle, its gate throttles
 (`meter_silent`) until the meter answers, with new records or none. A
-restart does not start that time again once it has run out. A stale control
+restart does not start that time again once it has run out. The agent does
+the same with its own meter; it keeps no state, so its restart does start the
+time again. A stale control
 input (for the agent, the tee) holds the last state for `stale_windows`
 credit windows, then throttles a funded payer. Contract v4 `enforcement.stale_windows` is 1 to 4 and
 required; v3 holds one window. The payee's gate, the agent's gate and the

@@ -2,6 +2,7 @@ package station
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/enforce"
+	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
@@ -433,5 +435,86 @@ func TestPriceChangeStaysFunded(t *testing.T) {
 			r.follow(late, len(r.reads))
 			r.sameAs(late, "started late")
 		})
+	}
+}
+
+// reads is a meter that hands over a list of readings, or answers with err.
+type reads struct {
+	err error
+	rs  []meter.Reading
+}
+
+func (g *reads) Poll(context.Context) ([]meter.Reading, error) {
+	if g.err != nil {
+		return nil, g.err
+	}
+	rs := g.rs
+	g.rs = nil
+	return rs, nil
+}
+
+// An agent whose own meter gives no answer, or that was not running for a
+// while, throttles at most, and once it has read its meter it goes on where
+// the payee does: what it reads late is no use of one period.
+func TestAgentMeterSilent(t *testing.T) {
+	t.Parallel()
+	for _, asked := range []bool{true, false} {
+		r := lateRig(t, 20, false)
+		ag, g := newTestAgent(t, r, r.payee()), &reads{}
+		p, at := NewPoller(g), 0
+		step := func() {
+			t.Helper()
+			ag.SetTee(stationTee{st: r.payee()})
+			g.rs, at = append(g.rs, r.reads[at:]...), len(r.reads)
+			if err := ag.Follow(r.ctx); err != nil {
+				t.Fatal(err)
+			}
+			_ = p.FeedAgent(r.ctx, ag)
+		}
+		n := uint64(21)
+		tick := func(served bool) {
+			t.Helper()
+			r.period(n, lossBytes, lossWithin)
+			n++
+			if served {
+				step()
+			}
+		}
+		for range 3 {
+			step()
+		}
+		for range 5 {
+			tick(true)
+		}
+		step()
+		r.sameAs(ag, "before")
+		g.err = errors.New("connection refused")
+		throttled := false
+		for range 12 {
+			tick(asked)
+			a := ag.Info().Gate
+			if a.State != enforce.StateFunded || a.Action == enforce.ActionDropped {
+				t.Fatalf("silent at period %d: %+v", n, a)
+			}
+			throttled = throttled || a.Reason == enforce.ReasonMeterSilent
+		}
+		if throttled != asked {
+			t.Fatalf("asked %v, throttled %v: %+v", asked, throttled, ag.Info().Gate)
+		}
+		g.err = nil
+		for range 3 {
+			step()
+			if a := ag.Info().Gate; a.State != enforce.StateFunded {
+				t.Fatalf("asked %v, answering: %+v", asked, a)
+			}
+		}
+		for range 5 {
+			tick(true)
+			step()
+			r.sameAs(ag, "after")
+			if a, q := ag.Info().Gate.Inputs, r.payee().Info().Gate.Inputs; a.OwedSat != q.OwedSat {
+				t.Fatalf("period %d: agent %+v, payee %+v", n, a, q)
+			}
+		}
 	}
 }
