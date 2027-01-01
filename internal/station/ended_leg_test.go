@@ -4,12 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+
+	"github.com/lightwebinc/bflow/internal/channel"
 )
 
 // dropChain is a chain that loses the settlements of some legs, and all
@@ -36,7 +41,11 @@ func (c *dropChain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, err
 			return chainhash.Hash{}, errors.New("no route to the network")
 		}
 	}
-	return c.Chain.Submit(ctx, raw)
+	id, err := c.Chain.Submit(ctx, raw)
+	if err == nil {
+		delete(c.lost, tx.TxID().String()) // sent again, and not lost this time
+	}
+	return id, err
 }
 
 func (c *dropChain) SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error) {
@@ -380,4 +389,149 @@ func TestLostOnlyOnProof(t *testing.T) {
 	if q.refundTookLocked(r.ctx, 1, by) != "" || q.refundTookLocked(r.ctx, 2, id) != "" {
 		t.Fatal("given up with no other spender")
 	}
+}
+
+// TestEndedLegModel runs random channels: traffic, quiet blocks, either side
+// away past lock times, restarts, and settlements the network drops or the
+// payee cannot send. Whatever happened, the channel closes, both journals
+// replay, no commitment is refused for its signature, the payer pays no more
+// than was metered (and what it took back of settlements the payee had
+// named, the payee has on record), and every sat of credit returned is the
+// payer's once.
+func TestEndedLegModel(t *testing.T) {
+	t.Parallel()
+	seeds := uint64(12)
+	if raceOn {
+		seeds = 2
+	}
+	if v, err := strconv.ParseUint(os.Getenv("BFLOW_ENDED_SEEDS"), 10, 64); err == nil {
+		seeds = v
+	}
+	base := uint64(1)
+	if v, err := strconv.ParseUint(os.Getenv("BFLOW_ENDED_BASE"), 10, 64); err == nil {
+		base = v
+	}
+	for seed := base; seed < base+seeds; seed++ {
+		t.Run(strconv.FormatUint(seed, 10), func(t *testing.T) {
+			t.Parallel()
+			endedLegRun(t, seed)
+		})
+	}
+}
+
+func endedLegRun(t *testing.T, seed uint64) {
+	x := rand.New(rand.NewPCG(seed, 388))
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12 + uint32(x.IntN(16))
+	r.payeeWallet()
+	c := &dropChain{Chain: r.client, lost: map[string]bool{}, fund: map[string]bool{}}
+	r.qcfg.Chain = c
+	r.start()
+	n := uint64(1)
+	up := true
+	back := func() {
+		if !up {
+			r.restart()
+			up = true
+		}
+	}
+	var did []string
+	for i := 0; i < 14; i++ {
+		did = append(did, "")
+		say := &did[len(did)-1]
+		switch k := x.IntN(8); k {
+		case 0, 1, 2:
+			back()
+			for j := 1 + x.IntN(3); j > 0; j-- {
+				r.period(n, 2_000_000, 10_000)
+				n++
+			}
+			*say = "traffic"
+		case 3:
+			back()
+			m := x.IntN(20)
+			r.idle(m)
+			*say = fmt.Sprintf("idle %d", m)
+		case 4, 5: // one side away
+			r.link.Close()
+			up = false
+			m := 1 + x.IntN(24)
+			for j := 0; j < m; j++ {
+				if k == 4 {
+					r.payer.Step(r.ctx)
+				} else {
+					r.payee().Step(r.ctx)
+				}
+				r.mine()
+			}
+			*say = fmt.Sprintf("%d alone %d", k, m)
+		case 6:
+			r.restart()
+			up = true
+			*say = "restart"
+		case 7: // the settlements of the open leg, or of none, are lost from here
+			back()
+			clear(c.fund)
+			if li := r.payer.Info(); x.IntN(3) != 0 && li.ActiveLeg != 0 {
+				c.fund[li.Legs[li.ActiveLeg-1].FundingTxid] = true
+				c.say = x.IntN(2) == 0
+				*say = fmt.Sprintf("lose leg %d, %v", li.ActiveLeg, c.say)
+			}
+		}
+	}
+	r.pcfg.Policy.RefundBlocks = 90 // the close is not in a race with a lock time
+	r.restart()
+	log := func() string {
+		return fmt.Sprintf("did %q\npayer %+v\npayee %+v\npayer events %v\npayee events %v", did, r.payer.Info(), r.payee().Info(), r.payer.Events(), r.payee().Events())
+	}
+	r.period(n, 2_000_000, 10_000) // a payer heard from: the payee resends on its first message
+	r.idle(30)
+	for i := 0; i < 150 && (!r.payer.Info().Closed || !r.payee().Info().Closed); i++ {
+		_ = r.payer.Close(r.ctx, "test")
+		r.idle(1)
+	}
+	r.idle(40)
+	pi, qi := r.payer.Info(), r.payee().Info()
+	if !pi.Closed || !qi.Closed || pi.CreditDueSat != 0 {
+		t.Fatalf("closed %v %v, credit due %d; %s", pi.Closed, qi.Closed, pi.CreditDueSat, log())
+	}
+	if bad := channel.Reason(channel.ErrSignature); pi.Results[bad] != 0 || qi.Results[bad] != 0 {
+		t.Fatalf("commitments refused %v %v; %s", pi.Results, qi.Results, log())
+	}
+	lost, taken := r.payee().snap.LostSat, r.payer.snap.TakenSat
+	if lost != taken {
+		t.Fatalf("lost %d, taken back %d; %s", lost, taken, log())
+	}
+	rep := r.audit(r.payeeState())
+	most := qi.Floor + channel.CloseTokenSat
+	for _, cr := range qi.Credits {
+		most += cr.DustSat + cr.UnreturnedSat
+	}
+	if rep.PaidSat > most {
+		t.Fatalf("paid %d of %d metered, findings %v; %s", rep.PaidSat, qi.Floor, rep.Findings, log())
+	}
+	var got uint64
+	for _, cr := range pi.Credits {
+		if cr.Sent {
+			got += cr.RefundSat
+		}
+	}
+	if got != rep.ReturnedSat {
+		t.Fatalf("the payer has %d sat of credit back, the payee returned %d; %s", got, rep.ReturnedSat, log())
+	}
+	r.replayAgree()
+	ag := r.agentFollowing()
+	for i := 0; i < 100 && !ag.CaughtUp(); i++ { // a long tee comes in pages
+		if err := ag.Follow(r.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for k := range qi.Legs {
+		leg := uint32(k + 1)
+		want, ok := r.payee().payee.Net(leg)
+		if got, have := ag.payee.Net(leg); ok && leg < uint32(len(qi.Legs)) && (!have || got != want) {
+			t.Fatalf("leg %d ends at %d, the agent has %d (%v); agent %v; %s", leg, want, got, have, ag.events, log())
+		}
+	}
+	t.Logf("paid %d of %d, lost %d, findings %v", rep.PaidSat, qi.Floor, lost, rep.Findings)
 }
