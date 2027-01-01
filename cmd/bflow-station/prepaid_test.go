@@ -1,0 +1,265 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lightwebinc/bflow/core/contract"
+	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/station"
+	"github.com/lightwebinc/bflow/internal/summary"
+)
+
+// freeAddr is a loopback address nothing listens on.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	return ln.Addr().String()
+}
+
+// pairOf is the configs of two stations, x and p, that pay each other under
+// the discipline each is set to.
+func pairOf(t *testing.T, r *rig, dx, dp string) (x, p Config) {
+	t.Helper()
+	ax, ap := freeAddr(t), freeAddr(t)
+	one := func(name, peer, own, theirs, discipline string) Config {
+		self, other := keys.LabDeriver("bflow-station "+name), keys.LabDeriver("bflow-station "+peer)
+		c := summary.ExampleContractV4("bflow-station "+name+" "+t.Name(), contract.SchemaFlow5V1, []string{"link-" + name + "-" + peer}, []string{contract.DirEgress})
+		window(c, r.from)
+		c.Arrangement.Discipline = cmp.Or(discipline, contract.DisciplineNetSettle)
+		c.Parties.Payer = contract.Party{IdentityKey: keys.PubKeyHex(self.IdentityKey()), Role: "station"}
+		c.Parties.Payee = contract.Party{IdentityKey: keys.PubKeyHex(other.IdentityKey()), Role: "station"}
+		cb, err := c.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(r.dir, name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cpath := filepath.Join(dir, "pays.contract.json")
+		if err := os.WriteFile(cpath, cb, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Config{
+			LabKey: "bflow-station " + name, Chain: r.chain, Listen: own, HTTP: "127.0.0.1:0",
+			StateDir: filepath.Join(dir, "state"), Step: "5ms", LabMine: true,
+			Neighbors: []Neighbor{{Name: peer, Key: keys.PubKeyHex(other.IdentityKey()), Relation: station.RelationPeer, Discipline: discipline,
+				Pays: &Pays{Contract: cpath, State: filepath.Join(dir, "pays.json"), Addr: theirs}}},
+		}
+	}
+	return one("x", "p", ax, ap, dx), one("p", "x", ap, ax, dp)
+}
+
+func (d *daemon) httpAddr() string {
+	d.t.Helper()
+	d.waitFor("funded-state feed at http://")
+	return between(d.log.String(), "funded-state feed at http://", "/v1/funded")
+}
+
+// Two daemons set to prepay fund a leg each way and go on after a restart;
+// one operator's close ends both halves, and a station then refuses to start
+// a new channel only while the old one has a deposit out.
+func TestStationPrepaidPair(t *testing.T) {
+	r := newRig(t)
+	xc, pc := pairOf(t, r, contract.DisciplinePrepay, contract.DisciplinePrepay)
+	xc.Neighbors[0].Pays.Deposit, xc.Neighbors[0].Pays.RefundBlocks = 50_000, 400
+	xpath, ppath := r.write("x.json", xc), r.write("p.json", pc)
+	x, p := start(t, xpath), start(t, ppath)
+	for _, d := range []*daemon{x, p} {
+		d.waitFor("each leg takes ")
+		d.waitFor("funded to depth, SPV verified; CHANNEL_FUNDED sent") // it pays
+		d.waitFor("leg 1 funded to depth 1, SPV verified")              // it is paid
+	}
+	if !strings.Contains(x.log.String(), "each leg takes 51100 sat") || !strings.Contains(x.log.String(), "deposit 50000") {
+		t.Fatalf("pays.deposit is not used: %s", x.log.String())
+	}
+	x.stop()
+	// A new pays.state while the old one has its deposit out is refused.
+	again := xc
+	again.Neighbors = append([]Neighbor(nil), xc.Neighbors...)
+	pays := *xc.Neighbors[0].Pays
+	pays.State = filepath.Join(filepath.Dir(pays.State), "pays-2.json")
+	again.Neighbors[0].Pays = &pays
+	var log syncBuf
+	if code := run(context.Background(), r.write("x2.json", again), "", &log); code != 2 || !strings.Contains(log.String(), "may still have a deposit out on 1 legs") {
+		t.Fatalf("exit %d: %s", code, log.String())
+	}
+	// So is a changed discipline.
+	again.Neighbors[0].Discipline, pays.Deposit, pays.RefundBlocks = "", 0, 0
+	log = syncBuf{}
+	if code := run(context.Background(), r.write("x3.json", again), "", &log); code != 2 || !strings.Contains(log.String(), "its open channel") {
+		t.Fatalf("exit %d: %s", code, log.String())
+	}
+	x = start(t, xpath)
+	x.waitFor("resumed channel ")
+	x.waitFor("connected to ")
+	addr := x.httpAddr()
+	closeX := func() (int, closeReply, string) {
+		var out, errb bytes.Buffer
+		code := closeCmd(context.Background(), []string{"-http", addr, "-config", xpath, "-neighbor", "p"}, &out, &errb)
+		var rep closeReply
+		_ = json.Unmarshal(out.Bytes(), &rep)
+		return code, rep, out.String() + errb.String()
+	}
+	if code, rep, all := closeX(); code != 0 || rep.Closed || rep.Channel == "" {
+		t.Fatalf("close: exit %d %s", code, all)
+	}
+	// The close waits for the current period's end on the real clock: the
+	// daemon has it on file, and the neighbor was told.
+	p.waitFor("the payee asked: operator")
+	x.stop()
+	p.stop()
+	for _, c := range []Config{xc, pc} {
+		b, err := os.ReadFile(c.Neighbors[0].Pays.State)
+		if err != nil || !strings.Contains(string(b), `"close_ask":`) {
+			t.Fatalf("the close is not on file: %v", err)
+		}
+	}
+}
+
+// Stations set to different disciplines refuse each other, and each
+// operator reads why.
+func TestStationDisciplineMismatch(t *testing.T) {
+	r := newRig(t)
+	xc, pc := pairOf(t, r, contract.DisciplinePrepay, contract.DisciplineNetSettle)
+	x, p := start(t, r.write("x.json", xc)), start(t, r.write("p.json", pc))
+	x.waitFor("neighbor p: station: not in a state that allows this: the neighbor refuses this station's prepay contract")
+	x.waitFor("the neighbor proposes a net-settle contract and this station is set to prepay")
+	p.waitFor("the neighbor refuses this station's net-settle contract")
+	p.waitFor("the neighbor proposes a prepay contract and this station is set to net-settle")
+	x.stop()
+	p.stop()
+}
+
+// A contract of the other discipline than the link's is not proposed.
+func TestStationPaysContractMismatch(t *testing.T) {
+	r := newRig(t)
+	xc, pc := pairOf(t, r, contract.DisciplinePrepay, "")
+	xc.Neighbors[0].Discipline, pc.Neighbors[0].Discipline = "", contract.DisciplinePrepay
+	for i, c := range []Config{xc, pc} {
+		var log syncBuf
+		if code := run(context.Background(), r.write("m.json", c), "", &log); code != 2 || !strings.Contains(log.String(), "pays.contract") || strings.Contains(log.String(), "proposing") {
+			t.Errorf("case %d: exit %d: %s", i, code, log.String())
+		}
+	}
+}
+
+// What the discipline settings refuse at load; a file without them loads as
+// it always has.
+func TestStationDisciplineSettings(t *testing.T) {
+	r := newRig(t)
+	for _, tc := range []struct {
+		edit func(n *Neighbor, c *Config)
+		want string
+	}{
+		{func(n *Neighbor, _ *Config) { n.Discipline = "prepaid" }, `discipline "prepaid": want prepay or net-settle`},
+		{func(n *Neighbor, _ *Config) {
+			n.Relation, n.Standing, n.Discipline = station.RelationCustomer, true, "prepay"
+		}, "a customer with standing net-settles"},
+		{func(n *Neighbor, _ *Config) { n.Relation, n.Discipline = station.RelationCustomer, "net-settle" }, "only with standing"},
+		{func(n *Neighbor, _ *Config) { n.Pays.Deposit = 1 }, "need discipline prepay"},
+		{func(n *Neighbor, _ *Config) { n.Pays.RefundBlocks = 1 }, "need discipline prepay"},
+		{func(n *Neighbor, _ *Config) { n.Discipline, n.Pays.WalletBudget = "prepay", 1 }, "wallet_budget needs header_source"},
+		{func(n *Neighbor, _ *Config) { n.Discipline, n.MaxBytesPerSecond = "prepay", 1 }, "max_bytes_per_second"},
+		{func(*Neighbor, *Config) {}, ""},
+		{func(n *Neighbor, _ *Config) { n.Discipline = "net-settle" }, ""},
+		{func(n *Neighbor, _ *Config) { n.Standing = false }, ""},
+		{func(n *Neighbor, _ *Config) { n.Discipline, n.Pays.Deposit = "prepay", 1 }, ""},
+	} {
+		cfg := r.cfg
+		n := cfg.Neighbors[0]
+		pays := *n.Pays
+		n.Pays = &pays
+		tc.edit(&n, &cfg)
+		cfg.Neighbors = []Neighbor{n}
+		_, err := load(r.write("d.json", cfg))
+		if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("want %q: %v", tc.want, err)
+		}
+	}
+}
+
+// On a real chain a neighbor's own wallet budget replaces wallet_budget for
+// its channel, and one below a leg is refused at start.
+func TestStationPrepaidBudget(t *testing.T) {
+	r := realRig(t) // wallet_budget 100,000
+	xc, _ := pairOf(t, r, contract.DisciplinePrepay, contract.DisciplinePrepay)
+	cfg := r.cfg
+	cfg.Neighbors = xc.Neighbors
+	pays := cfg.Neighbors[0].Pays
+	for _, tc := range []struct {
+		deposit, budget uint64
+		want            string
+		code            int
+	}{
+		{0, 0, "wallet budget 100000 sat is below one leg's need of 101100 sat", 2},
+		{50_000, 51_099, "wallet budget 51099 sat is below one leg's need of 51100 sat", 2},
+		{50_000, 160_000, "the wallet budget of 160000 sat covers 3 legs", 0},
+	} {
+		pays.Deposit, pays.WalletBudget = tc.deposit, tc.budget
+		path := r.write("b.json", cfg)
+		if tc.code == 0 {
+			d := start(t, path)
+			d.waitFor(tc.want)
+			d.stop()
+			continue
+		}
+		var log syncBuf
+		if code := run(context.Background(), path, "", &log); code != tc.code || !strings.Contains(log.String(), tc.want) {
+			t.Errorf("exit %d, want %q: %s", code, tc.want, log.String())
+		}
+	}
+}
+
+// A net-settle neighbor's worst debt is logged once its half is in, and
+// both debts are on /metrics.
+func TestStationDebtMetrics(t *testing.T) {
+	r := newRig(t)
+	xc, pc := pairOf(t, r, "", "")
+	xc.Neighbors[0].MaxBytesPerSecond = 1_000_000
+	x, p := start(t, r.write("x.json", xc)), start(t, r.write("p.json", pc))
+	x.waitFor("neighbor p (net-settle): worst unpaid debt: known once the neighbor has proposed its half")
+	x.waitFor("neighbor p (net-settle): channel ")
+	p.waitFor("the neighbor's max_bytes_per_second is not set")
+	get := func(d *daemon) string {
+		resp, err := http.Get("http://" + d.httpAddr() + "/metrics")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(10 * time.Millisecond) {
+		mx, mp := get(x), get(p)
+		if strings.Contains(mx, `bflow_station_net_debt_sat{neighbor="p"} 0`) && strings.Contains(mp, `bflow_station_net_debt_sat{neighbor="x"} 0`) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("metrics: %s\n%s", mx, mp)
+		}
+	}
+	if m := get(x); !strings.Contains(m, `bflow_station_net_worst_debt_sat{neighbor="p"} `) {
+		t.Fatalf("no worst debt: %s\n%s", m, x.log.String())
+	}
+	if m := get(p); strings.Contains(m, `net_worst_debt_sat{`) {
+		t.Fatalf("a worst debt with no rate to compute it from: %s", m)
+	}
+	x.stop()
+	p.stop()
+}

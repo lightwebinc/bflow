@@ -85,6 +85,14 @@ func (s *Station) openAheadLocked(ctx context.Context, h uint32) {
 	}
 }
 
+// LegNeedSat is what each leg of a payer takes from the wallet
+// (Policy.LegNeedSat, defaults filled in).
+func (s *Station) LegNeedSat() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.Policy.LegNeedSat()
+}
+
 // checkPrepaidHalf refuses, at start, a paying half of a prepaid link whose
 // legs are too short to be replaced in time.
 func checkPrepaidHalf(pays *Station) error {

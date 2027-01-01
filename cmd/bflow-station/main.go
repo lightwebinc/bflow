@@ -454,6 +454,14 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 				say("neighbor %s: contract: %v", n.Name, err)
 				return 2
 			}
+			if pc.Contract.NetSettle() == n.prepays() {
+				want := contract.DisciplineNetSettle
+				if n.prepays() {
+					want = contract.DisciplinePrepay
+				}
+				say("neighbor %s: the link is set to %s and pays.contract is %s: both must have one discipline", n.Name, want, pc.Contract.Arrangement.Discipline)
+				return 2
+			}
 			if st, err = station.NewPayer(pc); err != nil {
 				say("neighbor %s: %v", n.Name, err)
 				return 2
@@ -463,6 +471,13 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 		if err := h.Attach(n.Name, st); err != nil {
 			say("%v", err)
 			return 2
+		}
+		if n.prepays() {
+			need, line := st.LegNeedSat(), ""
+			if b := pc.WalletBudgetSat; b != 0 {
+				line = fmt.Sprintf("; the wallet budget of %d sat covers %d legs over the channel's life", b, b/need)
+			}
+			say("neighbor %s (%s, both ways): each leg takes %d sat from the wallet%s", n.Name, contract.DisciplinePrepay, need, line)
 		}
 		halves = append(halves, &half{name: n.Name, addr: n.Pays.Addr, st: st})
 	}
