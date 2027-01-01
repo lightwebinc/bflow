@@ -955,6 +955,11 @@ sent again at every step, also on a leg an earlier version left as
 `refund_failed`. The payer stops only once the chain shows the deposit spent
 by another transaction, mined to `confirmation_depth` (`refund_lost`).
 
+**Not covered.** A payee that returns owed credit before it hears that the
+next leg was funded, with a payer that has already signed on that leg,
+leaves the two sides on different bases. The channel then needs replacing
+([configuration.md](configuration.md#lost-settlements)).
+
 None of this changes a message or a rule for accepting one.
 
 ## Settlement engine

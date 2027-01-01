@@ -235,6 +235,19 @@ and next leg behind it waits.
 - State files of v0.11.0 and earlier may hold a dropped settlement without
   its raw transaction, so it cannot be sent again. The same two rules apply.
 
+**When the channel stops for good.** One known sequence leaves the two sides
+on different bases: the payee returns owed credit while it has not heard that
+the next leg was funded, and the payer has already signed on that leg. The
+payer logs `credit_return_refused` (the leg after "holds commitments signed
+on the old base"), the payee refuses each later commitment
+(`bad_signature`), and no new service is paid for. Nothing is paid twice. To
+recover:
+
+1. Keep the payer running until its refunds of the open legs are mined.
+2. Stop both sides.
+3. Open a new channel, with a new state file on both sides. Keep the old
+   files as the record of the old channel.
+
 ### Admission
 
 The payee accepts any valid contract that names it and pins a schedule it
