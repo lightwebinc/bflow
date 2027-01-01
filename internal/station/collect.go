@@ -174,6 +174,7 @@ type ckptBody struct {
 	NetCreditReturned uint64   `json:"net_credit_returned,omitempty"`
 	FloorSat          uint64   `json:"floor_sat,omitempty"`
 	LateSat           uint64   `json:"late_sat,omitempty"`
+	ForgivenSat       uint64   `json:"forgiven_sat,omitempty"`
 }
 
 // ckptFile is the file: the signed head and the body.
@@ -680,6 +681,7 @@ func (s *Station) checkpointLocked(through uint64) error {
 	sn := &s.snap
 	body.NetBase, body.NetCreditOwn, body.NetCreditPeer, body.NetCreditTotal = sn.NetBase, sn.NetCreditOwn, sn.NetCreditPeer, sn.NetCreditTotal
 	body.NetReturnedSat, body.NetCreditReturned, body.FloorSat, body.LateSat = sn.NetReturnedSat, sn.NetCreditReturned, sn.FloorSat, sn.LateSat
+	body.ForgivenSat = sn.Forgiven.Sat
 	bb, err := json.Marshal(body)
 	if err != nil {
 		return err

@@ -1802,6 +1802,9 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 			if owed, err := s.owedLocked(); err == nil {
 				s.snap.Spend.Observe(owed)
 			}
+			if !s.netSettleLocked() {
+				s.snap.Forgiven.close(n, s.m.ClosedUnits())
+			}
 			if s.netSettleLocked() {
 				s.netOwnLocked(n)
 			}
@@ -2555,6 +2558,9 @@ func (s *Station) reconcileNextLocked() bool {
 		floor, _ := s.rateLocked(res.Summary)
 		if s.role == contract.RolePayee && s.netSettleLocked() {
 			s.netMeterLocked(n, floor)
+		} else if s.role == contract.RolePayee {
+			s.snap.Forgiven.reconciled(n, res.Summary)
+			s.snap.Forgiven.settle(n, s.c, s.sched)
 		}
 		if len(res.Flags) > 0 {
 			s.snap.Flagged++
@@ -2947,6 +2953,9 @@ type Info struct {
 	Reanchor string
 	Floor    uint64
 	Owed     uint64
+	// Forgiven is what the payee's gate takes off Owed: metering differences
+	// within the contract's tolerance.
+	Forgiven uint64 `json:"forgiven,omitempty"`
 	// LateSat: late owed returns, settled on top of the floor.
 	LateSat uint64
 	LastErr string
@@ -3047,6 +3056,7 @@ func (s *Station) infoLocked() Info {
 		in.ActiveLeg = s.payee.ActiveLeg()
 		in.Pending = len(s.snap.PendingFunded) > 0 || len(s.snap.Unbroadcast) > 0
 		in.Owed, _ = s.owedLocked()
+		in.Forgiven = s.snap.Forgiven.Sat
 		st := s.gate.Status()
 		in.Gate = &st
 	}
