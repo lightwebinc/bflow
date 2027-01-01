@@ -24,8 +24,12 @@ func TestDisputeWindowNeedsDepth(t *testing.T) {
 	// As the payee holds a settlement just broadcast: not at depth.
 	q.snap.Settlements[0].DepthAt, q.snap.Settlements[0].Verified = "", false
 	// And one broadcast that the chain never took, for a later period.
+	fake := "11"
+	if mined.Txid[:2] == fake {
+		fake = "22" // never the mined transaction itself
+	}
 	q.snap.Settlements = append(q.snap.Settlements, Settlement{
-		Leg: mined.Leg + 1, Seq: 1, Txid: "11" + mined.Txid[2:], Period: mined.Period + 2, At: fmtTime(r.clock.Now()),
+		Leg: mined.Leg + 1, Seq: 1, Txid: fake + mined.Txid[2:], Period: mined.Period + 2, At: fmtTime(r.clock.Now()),
 	})
 	now := r.clock.Now()
 	early := ""
