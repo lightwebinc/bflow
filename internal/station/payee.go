@@ -247,6 +247,9 @@ func heldGate(cfg Config, path string) (*enforce.Gate, bool) {
 	if sf.Snap.Gate != nil {
 		_ = g.Restore(*sf.Snap.Gate)
 	}
+	if cfg.Policy.MeterServes != nil && cfg.Policy.MeterServes(c) != nil {
+		g.SetStop(enforce.ReasonNoMeter)
+	}
 	funded := false
 	for _, l := range sf.Snap.Legs {
 		if l != nil && (l.State == "funded" || l.State == "settled") {
@@ -819,6 +822,11 @@ func (s *Station) onOpenLocked(ctx context.Context, e *lane.Envelope) {
 			return
 		}
 	}
+	if s.noMeter != "" {
+		// The payer sends CHANNEL_OPEN again.
+		s.logOnceLocked(fmt.Sprintf("open unmetered %d", o.Leg), "open_deferred", "leg %d: the configured meter cannot serve this channel; the refund is counter-signed once it can", o.Leg)
+		return
+	}
 	h, ok := s.heightOKLocked(ctx)
 	if !ok {
 		// Never counter-sign a refund against an unknown tip: its lock time
@@ -1088,15 +1096,23 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 		}
 		return
 	}
+	if cm.Seq != settle.SeqClose && s.unmeteredLocked(period) && sum.Hash == cm.SummaryHash {
+		// Unanswered: the payer sends it again, and it is taken once the
+		// meter is back.
+		s.logOnceLocked("commitment unmetered", "commitment_deferred", "seq %d over period %d, which closed with no meter: not taken until the configured meter serves this channel again", cm.Seq, period)
+		return
+	}
 	checked, envOK := false, false
 	envCheck := func() bool {
 		checked = true
-		envOK = s.verifyOnlyLocked(e)
+		envOK = s.envelopeLocked(e)
 		return envOK
 	}
 	ecdsa := s.payee.ECDSAVerifies()
 	attr, err := s.payee.Accept(cm, sum, envCheck)
 	if envOK {
+		// Not in envCheck: Accept holds the payee while it runs, and the
+		// resend on a new connection reads the payee.
 		s.authenticatedLocked()
 	}
 	if err == nil {

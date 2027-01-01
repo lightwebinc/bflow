@@ -2,11 +2,13 @@ package station
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
 
@@ -207,5 +209,89 @@ func TestCloseNoticeAfterLongOutage(t *testing.T) {
 	b, _ := l.stB.NetThrough()
 	if a != b || a != l.stA.Pays.snap.NetClose.Period {
 		t.Fatalf("closed through %d and %d, final period %d", a, b, l.stA.Pays.snap.NetClose.Period)
+	}
+}
+
+// TestCloseNoticeLostPastBound: on a lane that stays up, every close notice
+// A sends is lost until past its resend bound (B refused them as stale, say,
+// its clock being wrong). A goes on telling B twice a credit window, so B
+// hears of the close on the same connection once notices get through again,
+// and A then says no more than it owes an answer.
+func TestCloseNoticeLostPastBound(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	l.next(900_000, 300_000)
+	var drop atomic.Bool
+	drop.Store(true)
+	sent := 0
+	a := l.stA.Pays
+	a.mu.Lock()
+	a.sendDrop = func(typ string) bool {
+		if typ != channel.TypeClose {
+			return false
+		}
+		sent++
+		return drop.Load()
+	}
+	a.mu.Unlock()
+	read := func() (notices int, conns uint64, past bool) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		bound, ok := a.netResendBoundLocked()
+		return sent, a.attaches, ok && a.now().After(bound)
+	}
+	if err := l.stA.Close(l.ctx, "early"); err != nil {
+		t.Fatal(err)
+	}
+	cw := enforce.TermsOf(l.ab.c).CreditWindow()
+	pass := func(windows int) { // half a credit window a step
+		for i := 0; i < 2*windows; i++ {
+			l.clock.Set(l.clock.Now().Add(cw / 2))
+			l.step()
+		}
+	}
+	for i := 0; ; i++ {
+		if _, _, past := read(); past {
+			break
+		}
+		if i > 100 {
+			t.Fatal("the resend bound never passes")
+		}
+		pass(1)
+	}
+	before, conns, _ := read()
+	pass(4)
+	if n, _, _ := read(); n-before != 8 {
+		t.Fatalf("%d notices in 4 credit windows past the bound, want 8", n-before)
+	}
+	if noticeOf(l.stB.Paid) != nil {
+		t.Fatal("B was told: the test proves nothing")
+	}
+	drop.Store(false)
+	pass(1)
+	if n := noticeOf(l.stB.Paid); n == nil || n.Period != closePeriod(l.stA) || closePeriod(l.stB) == 0 {
+		t.Fatalf("B does not close: notice %+v, its final period %d", n, closePeriod(l.stB))
+	}
+	_, now, _ := read()
+	if now != conns {
+		t.Fatal("the lane was connected again")
+	}
+	pass(20)
+	before, _, _ = read() // A told B its later final period, up to that one's bound
+	pass(20)
+	if n, _, _ := read(); n-before > maxCloseAnswers {
+		t.Fatalf("%d notices to a peer that has answered", n-before)
+	}
+	// B recorded a period past A's final one while it was not told, and A
+	// had closed: both close through B's last one.
+	through, _ := l.stB.Pays.ledgerThrough()
+	if before := uint64(2); through <= before {
+		t.Fatalf("B recorded through %d: the test proves nothing", through)
+	}
+	l.allPaid(through)
+	for _, v := range append(l.stA.Ledger(), l.stB.Ledger()...) {
+		if v.State == netOwe {
+			t.Fatalf("closed with period %d owed: %+v", v.Period, v)
+		}
 	}
 }

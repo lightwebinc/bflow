@@ -346,6 +346,8 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 			hc.Payee.ClearWalletHold = clearHold
 		}
 	}
+	mt := newMeters(cfg.Neighbors, say)
+	hc.Payee.Policy.AcceptContract, hc.Payee.Policy.MeterServes = mt.accept, mt.serves
 	board := enforce.NewBoard(cfg.Throttle, time.Now)
 	// No feed until every channel is restored: a feed served before would
 	// read restored channels as unfunded.
@@ -383,6 +385,7 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 		}
 		pc := base
 		pc.Role, pc.NetSettle = contract.RolePayer, true
+		pc.Policy.MeterServes = func(c *contract.Contract) error { return station.MeterServes(n.Meter, c) }
 		pc.Wallet = wallet()
 		if n.holds(clearHold) {
 			pc.ClearWalletHold = clearHold
@@ -417,6 +420,10 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 				say("neighbor %s: contract: %v", n.Name, err)
 				return 2
 			}
+			if err := station.MeterServes(n.Meter, pc.Contract); err != nil {
+				say("neighbor %s: contract: %v", n.Name, err)
+				return 2
+			}
 			if st, err = station.NewPayer(pc); err != nil {
 				say("neighbor %s: %v", n.Name, err)
 				return 2
@@ -448,6 +455,7 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 			return 2
 		}
 		mux.Handle("/v1/close", closeHandler(h, token, say))
+		mux.Handle("GET /metrics", metrics(h))
 		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		defer func() { _ = srv.Close() }()
 		go func() { _ = srv.Serve(ln) }()
@@ -457,12 +465,11 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	lastErr := map[string]string{}
-	mt := newMeters(cfg.Neighbors, say)
 	for {
 		// Looked at before each pass: the select below may take a tick
 		// although the context has ended too.
 		if ctx.Err() != nil {
-			h.CollectWallets(stopWait)
+			h.CollectWallets(station.StopWait)
 			say("stopped")
 			return 0
 		}
@@ -489,11 +496,6 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 		}
 	}
 }
-
-// stopWait is how long a stopping daemon waits for what its wallets answer
-// to a payment they were asked for. The calls end with the daemon, so a
-// payment that was not answered is on file as held.
-const stopWait = 2 * time.Second
 
 // maxStep is the longest step interval on a real chain. A service that is
 // slow is read by the step after the one that asked it, and the gate, the
@@ -619,17 +621,18 @@ func load(path string) (*Config, error) {
 }
 
 // meters feeds each channel with a neighbor from that neighbor's meter: one
-// adapter per channel, made when the channel is first seen.
+// adapter per channel, made when the channel is first seen. One that cannot
+// be made is tried again every step; until it is made the channel has no
+// meter (station.SetNoMeter: its gate is closed).
 type meters struct {
-	spec  map[string]string // neighbor key: meter spec
-	name  map[string]string // neighbor key: name
-	by    map[string]meter.Adapter
-	tried map[string]bool
-	say   func(string, ...any)
+	spec map[string]string // neighbor key: meter spec
+	name map[string]string // neighbor key: name
+	by   map[string]*station.Poller
+	say  func(string, ...any)
 }
 
 func newMeters(ns []Neighbor, say func(string, ...any)) *meters {
-	m := &meters{spec: map[string]string{}, name: map[string]string{}, by: map[string]meter.Adapter{}, tried: map[string]bool{}, say: say}
+	m := &meters{spec: map[string]string{}, name: map[string]string{}, by: map[string]*station.Poller{}, say: say}
 	for _, n := range ns {
 		k, err := keys.ParsePubKeyHex(n.Key)
 		if err != nil || n.Meter == "" {
@@ -640,8 +643,25 @@ func newMeters(ns []Neighbor, say func(string, ...any)) *meters {
 	return m
 }
 
+// accept is the payee's contract policy: a contract the neighbor's meter
+// cannot serve is refused, as it would never be counted.
+func (m *meters) accept(c *contract.Contract) (string, *contract.Contract) {
+	payer := c.Parties.Payer.IdentityKey
+	if err := station.MeterServes(m.spec[payer], c); err != nil {
+		m.say("neighbor %s: refused the proposal of channel %.8s: %v", m.name[payer], c.ChannelID, err)
+		return station.RefuseNoMeter, nil
+	}
+	return "", nil
+}
+
+// serves reports why the meter of the neighbor that pays on c cannot serve c.
+func (m *meters) serves(c *contract.Contract) error {
+	return station.MeterServes(m.spec[c.Parties.Payer.IdentityKey], c)
+}
+
 // feed polls the meter of every channel a neighbor pays this station on
-// (keyed by its payer) and of every payer half (keyed by its payee).
+// (keyed by its payer) and of every payer half (keyed by its payee). A meter
+// that does not answer holds up nothing (station.Poller).
 func (m *meters) feed(ctx context.Context, paid []*station.Station, halves []*half) {
 	if len(m.spec) == 0 {
 		return
@@ -660,15 +680,16 @@ func (m *meters) one(ctx context.Context, st *station.Station, neighbor string) 
 		return
 	}
 	id := st.Channel().String()
-	if !m.tried[id] {
-		m.tried[id] = true
+	if m.by[id] == nil {
 		a, err := station.MeterSpec(spec, st.Contract(), time.Now)
 		if err != nil {
-			m.say("neighbor %s: meter for %.8s: %v", m.name[neighbor], id, err)
+			st.SetNoMeter(err.Error())
+			return
 		}
-		m.by[id] = a
+		m.by[id] = station.NewPoller(a)
+		st.SetNoMeter("")
 	}
-	if _, err := station.Feed(ctx, m.by[id], func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
+	if _, err := m.by[id].Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
 		m.say("neighbor %s: meter %.8s: %v", m.name[neighbor], id, err)
 	}
 }
@@ -684,7 +705,9 @@ type closeReply struct {
 	Neighbor string `json:"neighbor"`
 	Channel  string `json:"channel,omitempty"` // this station's payer half
 	Closed   bool   `json:"closed"`            // the payer half has closed
-	Error    string `json:"error,omitempty"`
+	// Unpaid is what a closed link holds that is not paid yet.
+	Unpaid string `json:"unpaid,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 // closeHandler serves POST /v1/close: the host closes the named
@@ -743,7 +766,11 @@ func closeHandler(h *station.Host, token string, say func(string, ...any)) http.
 			}
 		}
 		if sv, ok := h.Link(cr.Neighbor); ok {
-			rep.Channel, rep.Closed = sv.Pays.Channel().String(), sv.Pays.Info().Closed
+			in := sv.Pays.Info()
+			rep.Channel, rep.Closed = in.Channel, in.Closed
+			if in.Closed {
+				rep.Unpaid = in.Unpaid()
+			}
 		}
 		if rep.Error == "" {
 			say("neighbor %s: close requested (%s): the link closes once its final period is recorded and paid", cr.Neighbor, cr.Reason)

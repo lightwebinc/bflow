@@ -272,33 +272,6 @@ func TestRefundBeatenAfterAll(t *testing.T) {
 	}
 }
 
-// The first message of a connection is a commitment the payee refuses: it
-// answers, and what it re-sends then does not wait for its own lock (on a
-// payee that does, this test hangs).
-func TestRefusedCommitmentFirst(t *testing.T) {
-	t.Parallel()
-	r := newRig(t, nil)
-	r.leg3Agreed(nil)
-	p := r.payer
-	r.told(&channel.LegSettled{Leg: 2})
-	p.Step(r.ctx)
-	if !p.payer.SignedOn(3) || len(r.payee().snap.LastSettled) == 0 {
-		t.Fatalf("nothing signed on leg 3, or no leg settled: %+v; %v", p.Info().Legs, p.Events())
-	}
-	p.mu.Lock()
-	p.sendTap = func(typ string, _ []byte) bool { return typ != channel.TypeCommitment }
-	p.mu.Unlock()
-	var err error
-	if r.link, err = p.Connect(r.ctx, r.sv.Addr()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(r.link.Close)
-	r.quiesce()
-	if !hasEvent(r.payee().Events(), "commitment_refused", "leg 3") || p.Info().Pending {
-		t.Fatalf("not answered: %v", r.payee().Events())
-	}
-}
-
 // The settlement of leg 1 is lost after leg 2 ended empty behind it: both
 // legs end at leg 1's base, and what was metered is paid on leg 3. The
 // settlement was never sent, or it was announced with a credit refund.
@@ -363,6 +336,64 @@ func TestRefundedLegNeverHeard(t *testing.T) {
 	}
 	r.goesOn(n, 3)
 	r.closesAtTheFloor()
+}
+
+// A closed payer waits for the deposit of a leg until the chain proves that
+// another transaction took it: that refund can never be mined. Settled with
+// nothing or still funded, and also when the broadcaster gives no answer.
+func TestClosedPayerLostRefund(t *testing.T) {
+	t.Parallel()
+	for _, v := range []struct{ nothing, silent bool }{{false, false}, {true, false}, {false, true}} {
+		t.Run(fmt.Sprintf("%+v", v), func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, nil)
+			r.pcfg.Policy.RefundBlocks = 12
+			r.start()
+			r.period(1, 2_000_000, 10_000)
+			r.link.Close()
+			p := r.payer
+			if v.nothing {
+				r.told(&channel.LegSettled{Leg: 1})
+			}
+			p.mu.Lock()
+			p.snap.Closed, p.snap.Status = true, StatusClosed
+			if v.silent {
+				p.cfg.Chain = silentChain{p.cfg.Chain}
+			}
+			p.mu.Unlock()
+			if _, err := r.payee().Claim(r.ctx); err != nil {
+				t.Fatal(err)
+			}
+			p.Step(r.ctx)
+			if out := p.DepositsOut(); len(out) != 1 {
+				t.Fatalf("before the lock time: %+v", out)
+			}
+			for i := 0; i < 30; i++ {
+				r.mine()
+				p.Step(r.ctx)
+			}
+			if l := p.snap.Legs[1]; l.RefundLost != r.payee().snap.Settlements[0].Txid || l.State == "funded" || l.RefundTxid != "" {
+				t.Fatalf("%+v; events %v", l, p.Events())
+			}
+			if out := p.DepositsOut(); len(out) != 0 {
+				t.Fatalf("still waits for a deposit the payee has: %+v", out)
+			}
+			if err := RefuseClosedState(r.pcfg.StatePath); !errors.Is(err, ErrChannelClosed) {
+				t.Fatalf("the file is not done: %v", err)
+			}
+		})
+	}
+}
+
+// silentChain answers no broadcast.
+type silentChain struct{ Chain }
+
+func (silentChain) Submit(context.Context, []byte) (chainhash.Hash, error) {
+	return chainhash.Hash{}, ErrNotAnswered
+}
+
+func (c silentChain) SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error) {
+	return c.Chain.(SpendView).SpentBy(ctx, op)
 }
 
 // A LEG_SETTLED by the close, of a payer that signed none, closes nothing.

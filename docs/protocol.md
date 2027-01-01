@@ -219,7 +219,9 @@ tells the cases apart by whether the core ran ECDSA on that call.
 subject another payer's open channel holds (`subject_held`), when a
 gateway-v1 subject is not the payer's own key (`subject_not_payer`), when
 an operator's owners record does not list the subject for its payer
-(`subject_not_owned`, [configuration.md](configuration.md#subject-owners)), or past
+(`subject_not_owned`, [configuration.md](configuration.md#subject-owners)),
+when the payee's meter does not read the contract's leaf schema
+(`contract_not_metered`), or past
 the server's limits on stations and unfunded contracts per server, payer
 and connection (`station.Limits`). A contract whose first leg is not funded
 within `UnfundedTTL` expires with its state file. The pre-contract replay
@@ -1117,9 +1119,9 @@ whose payment would use the credit. So the statement, the return, the
 write-off below dust and the deadline all wait until the station's own
 close has completed. That wait ends: once every period is final, a close
 waits at most four credit windows after its final period last changed.
-A close whose final period can never be recorded (the peer withholds its
-last `METER_SUMMARY`) does not complete, and the credit waits with it. The
-peer then holds up only its own credit.
+A final period that is not recorded (the peer withholds its last
+`METER_SUMMARY`, or is away) keeps the credit waiting, also after the close
+has ended without the peer. The peer then holds up only its own credit.
 
 | Step | Detail |
 | --- | --- |
@@ -1177,8 +1179,10 @@ the final period ends, or after the close records its final period (at
 most two credit windows after the peer was told), whichever is later. A
 close naming the contract's last period needs no agreement and does not
 move this limit. Past the limit, one notice goes out on each new
-connection, since the lane may have been down until then. A peer whose
-notice then names another period is answered, at most twice a credit window
+connection, since the lane may have been down until then. A connected peer
+that has named no final period is also told again twice a credit window,
+since the notices may have been lost on a connection that stayed up. A peer
+whose notice then names another period is answered, at most twice a credit window
 and 16 times in all.
 
 #### The net payee
@@ -1315,14 +1319,51 @@ period's document only when it carries a change below the minimum.
 - A station's final period changes at most 8 times.
 
 This gives both stations one final period as long as each hears the other
-within those times. Notices that stay lost for longer while other messages
-pass can leave the two with different final periods. Each then still pays
-every period it recorded.
+within those times. Notices can stay lost for longer while other messages
+pass. Then one station may record periods past the other's final one:
+
+- The station told too late asks for a later period. Once the peer has named
+  its own again, more than a credit window after it was told, and two credit
+  windows have passed, the station closes through the last period it
+  recorded. Silence alone is not taken for an answer.
+- A peer that has closed already moves its final period up to the last one
+  both stations reconciled. It records those periods, and the station that
+  owes them pays. Both metered them before the close, so no new message is
+  needed. Its halves stay closed.
+- The peer cannot do that once it has returned credit, since a later payment
+  may use that credit again, or once its final period has changed 8 times.
+  Those periods then stay unpaid by the peer, for good. The credit it
+  returned may already have been used: the station owed the credit may have
+  spent it in a payment of one of those periods, so what is still due cannot
+  be told from the periods alone. To settle them too, the protocol would
+  need a message that names a debt outside the ledger, with the credit
+  already returned taken off. There is none.
+- Credit below 20 sat that the peer wrote off still counts for such a
+  payment.
+
+A station that closes with a period not paid says so: `close` logs which side
+owes what and for which periods, `net_unpaid` logs each change, and
+[the metrics](configuration.md#metrics) show it. The periods stay on the
+ledger, and a later payment is still taken.
+
+A close ends without the peer too. If a period through the final one is
+still not reconciled at the contract's end, the station closes then, and
+keeps its final period. It waits until four credit windows after the final
+period ended, or after a close that began past the contract's end. It waits
+up to four more for its own meter to reach the final period.
+
+- The periods not recorded are open: the station metered them, and what they
+  are worth is not agreed. The close log, `Info` and the metrics count them.
+- When the peer comes back, also after a restart of either station, each
+  sends the summaries the other lacks. Every period through the final one is
+  then reconciled, recorded and paid. The gate stays closed.
+- If the peer never comes back, they stay open.
 
 A peer that never names a final period does not hold the close open. A
-peer that does not send its last `METER_SUMMARY` does: the period cannot be
-reconciled, so there is nothing to record or pay. The gate is closed for
-good once the final period ends, so the peer gets no service meanwhile.
+peer that does not send its last `METER_SUMMARY` does, until the contract's
+end: the period cannot be reconciled, so there is nothing to record or pay.
+The gate is closed for good once the final period ends, so the peer gets no
+service meanwhile.
 
 - A notice past the contract's last period is refused.
 - A close before period 1 ends names period 1, and the notice goes out at
@@ -1332,17 +1373,17 @@ good once the final period ends, so the peer gets no service meanwhile.
   net or to close through. It is refused.
 
 The close completes, closing both halves, once every period through the
-final one is reconciled on both halves, recorded, and paid for by its own
-transactions (a change still below the minimum at the final period is
+final one is reconciled on both halves, recorded, and this station's own
+payments are built (a change still below the minimum at the final period is
 written off). Until then each step
 carries it on (`Sovereign.Closing`). Afterwards a paying half still sends
 proofs until acked, and a payee half still takes proofs for what it is
 owed, gate closed. A net-settle half closes only this way. A peer without
 close notices refuses the notice body (strict canonical decoding).
 
-A closed station sends no summary past its final period. It sends its
-summaries up to that period again when the peer sends one of its own, so a
-peer that was away can finish too.
+A closed station meters nothing more. It sends the summaries it has again
+while the peer lacks them, at most 16 times on one connection, and when the
+peer sends one of its own, so a peer that was away can finish too.
 
 #### After an outage
 

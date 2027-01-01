@@ -318,15 +318,10 @@ party's identity key:
 | settlement change | `<channel_id> change <leg>` |
 | refund | `<channel_id> refund <leg>` |
 | returned prepaid credit | `<channel_id> credit-refund <leg>` |
-| payee income | its settlement and close keys |
+| payee income | its settlement and close keys (`bflow-sweep` collects it) |
 
 Not built on this path:
 
-- **Waiting outside the lock, on the payer and the payee daemons.** There a
-  station holds its lock while it calls the wallet, broadcaster, chain view
-  or header source. While a user takes up to two minutes to approve a
-  payment, that channel answers nothing else. `bflow-station` does not wait
-  (`realchain.Paced`, `realchain.Wallet.Life`).
 - **Broadcaster auth.** `-settle` carries no bearer token.
 - **Sweeping stranded coin.** A coin marked `wallet_coin_stranded`, a coin
   that cannot build a leg, and the coin behind a hold stay at derived keys.
@@ -412,7 +407,7 @@ Other known limits:
 - **The payer's leftover coin is not swept.** The payee's tokens are swept
   by `bflow-sweep`.
 
-**Collecting commitment tokens (test chain only).** `bflow-sweep` spends the
+**Collecting commitment tokens.** `bflow-sweep` spends the
 tokens a station's state files record as paid to it into one P2PKH output
 of the station's. These are a payee's settlements and close, and the
 periods a neighbor paid a net-settle payer half. It checks that each token
@@ -428,7 +423,9 @@ is mined, unspent and locked to its key first.
   logged once (`net_token_dropped`). A state file from before v0.5.0 has no
   `net_tokens`. Sweep such periods, and dropped tokens, by naming them with
   `bflow-sweep -periods`.
-- Not built: the sweep on a real chain, handing the output to a BRC-100
+- On a real chain (`realchain.Sweepable`), confirmations come from the
+  token's Merkle proof and the headers on top of it.
+- Not built: handing the output to a BRC-100
   wallet (internalizeAction), and pruning swept tokens from a payer half.
 
 ### The local test chain

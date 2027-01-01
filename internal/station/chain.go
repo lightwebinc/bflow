@@ -263,6 +263,14 @@ type LateWallet interface {
 	Collect(wait time.Duration) (out bool)
 }
 
+// AnsweringWallet is an optional part of a LateWallet: one that calls
+// answered, on a goroutine of its own, as soon as a payment that Inputs did
+// not wait for is answered, so that the answer is put on file then.
+type AnsweringWallet interface {
+	LateWallet
+	OnAnswer(answered func())
+}
+
 // LabWallet mints one lab coin per request to a fresh key of the payer's own
 // derivation (key id "bflow lab wallet <random>", counterparty anyone), and
 // sends funding change to another. Its coins come from a Funder.

@@ -895,3 +895,94 @@ func TestStationRealChainRefusals(t *testing.T) {
 		}
 	}
 }
+
+// TestHungMeterDoesNotHoldTheLoop: a neighbor's meter tap that takes calls
+// and never answers costs the daemon's loop one short wait, not the tap's
+// timeout at every pass.
+func TestHungMeterDoesNotHoldTheLoop(t *testing.T) {
+	r := newRig(t)
+	stop := make(chan struct{})
+	tap := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, q *http.Request) {
+		select {
+		case <-stop:
+		case <-q.Context().Done():
+		}
+	}))
+	defer tap.Close()
+	defer close(stop)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, err := station.LoadContract(r.cpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := labchain.NewClient(r.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex := summary.ExampleSchedule()
+	ref, _ := ex.Ref()
+	st, err := station.NewPayer(station.Config{Role: contract.RolePayer, NetSettle: true, Deriver: keys.LabDeriver("bflow-station x"), Chain: chain,
+		Contract: c, Schedules: map[string]*summary.Schedule{ref: ex}, Wallet: &station.LabWallet{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newMeters([]Neighbor{{Name: "p", Key: c.Parties.Payee.IdentityKey, Meter: "flow5-tap:" + tap.URL}},
+		func(format string, a ...any) { t.Logf(format, a...) })
+	from := time.Now()
+	for i := 0; i < 5; i++ {
+		m.feed(ctx, nil, []*half{{name: "p", st: st}})
+	}
+	if took := time.Since(from); took > 3*time.Second {
+		t.Fatalf("5 passes took %s", took)
+	}
+	if m.by[st.Channel().String()] == nil {
+		t.Fatal("no meter: the test proves nothing")
+	}
+}
+
+// TestMeterCannotServeAContract: a contract the neighbor's meter does not
+// read is not proposed (exit 2) and, from the neighbor, not accepted; a
+// channel on file that has one is stepped with no meter.
+func TestMeterCannotServeAContract(t *testing.T) {
+	r := newRig(t)
+	cfg := r.cfg
+	cfg.Neighbors = append([]Neighbor{}, cfg.Neighbors...)
+	cfg.Neighbors[0].Meter = "bgw-tap:http://127.0.0.1:1/tap" // the contract is flow5-v1
+	var log syncBuf
+	if code := run(context.Background(), r.write("bad.json", cfg), "", &log); code != 2 || !strings.Contains(log.String(), "needs a gateway-v1 contract") {
+		t.Fatalf("exit %d: %s", code, log.String())
+	}
+	c, err := station.LoadContract(r.cpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Parties.Payer, c.Parties.Payee = c.Parties.Payee, c.Parties.Payer
+	m := newMeters(cfg.Neighbors, func(string, ...any) {})
+	if why, _ := m.accept(c); why != station.RefuseNoMeter {
+		t.Fatalf("accepted: %q", why)
+	}
+	m.spec[c.Parties.Payer.IdentityKey] = "flow5-tap:http://127.0.0.1:1/tap"
+	if why, _ := m.accept(c); why != "" {
+		t.Fatalf("refused: %q", why)
+	}
+	// A half on file, proposed before the meter was changed.
+	d := start(t, r.write("good.json", r.cfg))
+	d.waitFor("proposing channel ")
+	d.waitFor("connect:")
+	d.stop()
+	cfg.HTTP = "127.0.0.1:0"
+	d = start(t, r.write("changed.json", cfg))
+	d.waitFor("the configured meter cannot serve this channel")
+	d.waitFor("funded-state feed at http://")
+	resp, err := http.Get(strings.Replace(between(d.log.String(), "funded-state feed at ", "\n"), "/v1/funded", "/metrics", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if b, _ := io.ReadAll(resp.Body); !strings.Contains(string(b), "bflow_station_no_meter{neighbor=\"") || !strings.Contains(string(b), "} 1\n") {
+		t.Fatalf("metrics: %s", b)
+	}
+	d.waitFor("connect:")
+	d.stop()
+}

@@ -48,8 +48,9 @@ const (
 	ReasonDelinquent   = "delinquent"
 	ReasonControlStale = "control_stale"
 	ReasonClosed       = "closed"
-	// ReasonNoMeter: the agent has no meter for the channel (its meter
-	// adapter could not be built), so nothing owed can be verified.
+	// ReasonNoMeter: the agent or the payee has no meter for the channel
+	// (its meter adapter could not be built), so nothing owed can be
+	// verified. An agent throttles, a payee drops.
 	ReasonNoMeter = "no_meter"
 )
 
@@ -138,6 +139,9 @@ type Gate struct {
 	// hold, when set, is a reason the gate may never show funded: a funded
 	// action is throttled instead (SetHold).
 	hold string
+	// stop, when set, is a reason the gate is shown dropped whatever it
+	// decides (SetStop). The decision itself goes on underneath.
+	stop string
 	// headerStale, when set, is when the party's header source went stale
 	// (SetHeaderStale): from then every control input is stale.
 	headerStale time.Time
@@ -248,6 +252,22 @@ func (g *Gate) SetHold(now time.Time, reason string) Status {
 	st, cb := g.statusLocked(), g.onChange
 	g.mu.Unlock()
 	if prev != st.Action && cb != nil {
+		cb(st)
+	}
+	return st
+}
+
+// SetStop closes the gate with reason until SetStop("") lifts it: the status
+// is dropped whatever the gate decides meanwhile, and the decision of that
+// moment shows once it is lifted. Not persisted: the caller sets it again
+// before a restored gate is served.
+func (g *Gate) SetStop(reason string) Status {
+	g.mu.Lock()
+	prev := g.statusLocked()
+	g.stop = reason
+	st, cb := g.statusLocked(), g.onChange
+	g.mu.Unlock()
+	if (prev.Action != st.Action || prev.Reason != st.Reason) && cb != nil {
 		cb(st)
 	}
 	return st
@@ -390,6 +410,9 @@ func (g *Gate) statusLocked() Status {
 		Channel: g.cfg.Channel, Payer: g.cfg.Payer, Schema: g.cfg.Schema, Subjects: append([]string(nil), g.cfg.Subjects...),
 		State: g.state, Action: g.action, Reason: g.reason, Since: canon.FormatTime(g.since),
 		Stale: g.stale, Escalated: g.escalated, Inputs: g.in,
+	}
+	if g.stop != "" && g.state != StateClosed {
+		st.Action, st.Reason = ActionDropped, g.stop
 	}
 	if !g.lapseSince.IsZero() {
 		st.LapseSince = canon.FormatTime(g.lapseSince)
