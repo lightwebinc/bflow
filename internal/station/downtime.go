@@ -40,13 +40,10 @@ func positioned(a meter.Adapter) bool {
 	return ok
 }
 
-// meterRead tells the station how the last poll of a meter that knows its
-// position went: answered or not, asked at the time asked, and how far it has
-// read.
-func (s *Station) meterRead(answered bool, asked time.Time, pos meter.Position) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	m := &s.meterAt
+// took notes an answer whose readings were taken: pos came with it, and it
+// was asked for at the time asked. Not answered, it notes only that. now is
+// the time, and hold how long a meter that gets no further is waited for.
+func (m *meterAt) took(answered bool, asked time.Time, pos meter.Position, now time.Time, hold time.Duration) {
 	m.can = true
 	further := answered && (pos.All || (!pos.Through.IsZero() && !pos.Through.Equal(m.through)))
 	if answered {
@@ -61,28 +58,42 @@ func (s *Station) meterRead(answered bool, asked time.Time, pos meter.Position) 
 	if !further {
 		err = errNoAnswer
 	}
-	if m.stuck = m.behind.Poll(s.now(), err, SilentHold(s.c)); !m.stuck {
+	m.stuck = m.behind.Poll(now, err, hold)
+}
+
+// past reports whether the meter has read what it will get of a period that
+// ended at end and closes at due; reached is whether it holds a record
+// through the end. A meter that cannot say where it is has. One that got no
+// further for the hold has too, and gaveUp says that this is why.
+func (m *meterAt) past(end, due time.Time, reached bool) (ok, gaveUp bool) {
+	switch {
+	case !m.can, !m.all.Before(due), reached && !m.all.Before(end):
+		return true, false
+	case m.through.After(end) && !m.through.Before(due):
+		return true, false // it has read records of a later period already
+	}
+	return m.stuck, m.stuck
+}
+
+// meterRead tells the station how the last poll of a meter that knows its
+// position went: answered or not, asked at the time asked, and how far it has
+// read.
+func (s *Station) meterRead(answered bool, asked time.Time, pos meter.Position) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.meterAt.took(answered, asked, pos, s.now(), SilentHold(s.c)); !s.meterAt.stuck {
 		s.forgetLocked("meter behind")
 	}
 }
 
 // meterPastLocked reports whether the meter holds what it will get of period
-// n, which ended at end and closes delay after it. A meter that cannot say
-// where it is, or that got no further for SilentHold, does not hold a period
-// open.
+// n, which ended at end and closes delay after it (meterAt.past).
 func (s *Station) meterPastLocked(n uint64, end time.Time, delay time.Duration) bool {
-	m := &s.meterAt
-	due := end.Add(delay)
-	switch {
-	case !m.can, !m.all.Before(due), s.m.Reached(n) && !m.all.Before(end):
-		return true
-	case m.through.After(end) && !m.through.Before(due):
-		return true // it has read records of a later period already
-	case m.stuck:
+	ok, gaveUp := s.meterAt.past(end, end.Add(delay), s.m.Reached(n))
+	if gaveUp {
 		s.logOnceLocked("meter behind", "meter_behind", "period %d closes with what the meter has read: it got no further for %s", n, SilentHold(s.c))
-		return true
 	}
-	return false
+	return ok
 }
 
 // takes reports whether the meter takes r now. A record of a period that has
@@ -178,10 +189,19 @@ func (s *Station) spendLocked(n uint64) (observe func()) {
 		if err != nil || err2 != nil || err3 != nil {
 			return
 		}
-		if over > 0 && owed > timely {
-			own, late := timely-min(before, timely), owed-timely
-			s.snap.SpendLate = satAdd(s.snap.SpendLate, own+late-max(own, (late+over-1)/over))
-		}
+		s.snap.SpendLate = satAdd(s.snap.SpendLate, lateSpend(before, timely, owed, over))
 		s.snap.Spend.Observe(owed - min(s.snap.SpendLate, owed))
 	}
+}
+
+// lateSpend is what the expected spend leaves out of a period that closed
+// with owed, from before: owed would be timely without the use of over
+// earlier periods that was counted in it. That use adds its average of those
+// periods, if it is more than the period's own use.
+func lateSpend(before, timely, owed, over uint64) uint64 {
+	if over == 0 || owed <= timely {
+		return 0
+	}
+	own, late := timely-min(before, timely), owed-timely
+	return own + late - max(own, (late+over-1)/over)
 }
