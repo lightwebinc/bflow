@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -158,7 +161,7 @@ func TestSilentHold(t *testing.T) {
 			t.Errorf("interval %d: hold %s, want %s", sec, got, want)
 		}
 	}
-	c.Settlement.LookaheadPeriods = 4
+	c.Settlement.IntervalSec, c.Settlement.LookaheadPeriods = 60, 4
 	if got := SilentHold(&c); got != enforce.TermsOf(&c).StaleHold() || got != 4*time.Minute {
 		t.Errorf("hold %s", got)
 	}
@@ -384,4 +387,79 @@ func TestMeterRefusedNet(t *testing.T) {
 	if a := run(hold); a != enforce.ActionFunded {
 		t.Fatalf("with good records: gate %s", a)
 	}
+}
+
+// TestMeterPipe: a live pipe of records is counted as the records come. Its
+// payer is not throttled, idle or not, until nobody writes the pipe.
+func TestMeterPipe(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.start()
+	path := filepath.Join(t.TempDir(), "records")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := os.OpenFile(path, os.O_RDWR, 0) // does not wait for a reader
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := MeterSpec("usagerecord:"+path+":lab-edge-1", r.c, r.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewPoller(a)
+	hold := SilentHold(r.c)
+	n := uint64(0)
+	// run passes periods, with a record in each or none.
+	run := func(periods int, records bool) {
+		t.Helper()
+		for i := 0; i < periods; i++ {
+			n++
+			if records {
+				if err := json.NewEncoder(w).Encode(shaped(r.c, n, 1000, n*1000, 0, false, "")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, end, _ := summary.PeriodBounds(r.c, n)
+			r.clock.Set(end.Add(time.Second))
+			p.read = false
+			for try := 0; try < 200 && !p.read; try++ { // a loaded host may take longer than meterWait
+				_ = p.FeedStation(r.ctx, r.payee())
+				if !p.read {
+					time.Sleep(time.Millisecond)
+				}
+			}
+			r.step()
+		}
+	}
+	funded := func(what string) {
+		t.Helper()
+		if a, why := r.feedAction(); a != enforce.ActionFunded {
+			t.Fatalf("%s: gate %s (%s); %+v", what, a, why, r.payee().Events())
+		}
+	}
+	for i := 0; i < 12; i++ {
+		run(1, true)
+		funded("with records")
+	}
+	r.payee().mu.Lock()
+	counted := r.payee().m.Units()
+	r.payee().mu.Unlock()
+	if counted["egress.bytes"] != 12_000 {
+		t.Fatalf("counted %v", counted)
+	}
+	idle := int(3*hold/r.c.Period()) + 1
+	run(idle, false)
+	funded("idle")
+	_ = w.Close()
+	run(idle, false)
+	if a, why := r.feedAction(); a != enforce.ActionThrottled || why != enforce.ReasonMeterSilent {
+		t.Fatalf("no writer: gate %s (%s)", a, why)
+	}
+	if w, err = os.OpenFile(path, os.O_RDWR, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	run(1, true)
+	funded("written again")
 }

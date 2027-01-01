@@ -291,8 +291,8 @@ this. A meter that was made and whose source does not answer is not this case:
   tee answers, but this channel's records have the wrong period length or no
   channel totals, so nothing is counted. That lasts until it reads good ones.
 - An answer with no new record counts, so an idle customer is not throttled.
-  A `usagerecord` pipe answers only when a record comes: use a tee for live
-  traffic.
+  The same holds for an idle `usagerecord` pipe that a process holds open for
+  writing; one that nobody writes is `no_answer`.
 - The gate recovers at the first usable answer (`meter` in the log).
 - On a paying half, and in `bflow-payer`, which have no gate, it is only
   said.
@@ -1347,7 +1347,7 @@ must match the contract's `leaf_schema`.
 | Spec | Schema | Source |
 | --- | --- | --- |
 | `none` | any | no meter (a payer that only pays) |
-| `usagerecord:<file>[:<edge_id>]` | `usage-v1` | recorded 1BSV listener records, one JSON object per line |
+| `usagerecord:<file>[:<edge_id>]` | `usage-v1` | 1BSV listener records, one JSON object per line: a recorded file, or a live named pipe |
 | `usage-tee:<url>[:<edge_id>]` | `usage-v1` | a 1BSV usage tee: plain `http` on loopback, or `https` |
 | `bgw-tap:<url>` | `gateway-v1` | the bgateway router's tap, for example `bgw-tap:http://127.0.0.1:18790` |
 | `flow5-tap:<url>` | `flow5-v1` | a bgateway site gateway's link meter, for example `flow5-tap:http://127.0.0.1:9751` |
@@ -1357,6 +1357,10 @@ must match the contract's `leaf_schema`.
   Records whose `consumer_id` is not a contract subject are skipped. The
   file must exist, empty if need be, before a station with a new contract
   starts: without it the contract is not accepted, or the gate stays closed.
+  A file is read once, to its end. A named pipe is read at every step for
+  the records that are in it. Its writer must keep it open between records,
+  and each record goes to one reader only: use a pipe for one channel, and a
+  tee for more.
 - **`usage-tee`**: the site aggregator's `GET /v1/usage/tee`, or a
   consumer's `bflow-rxmeter`. Only records stamped with the contract's
   `channel_id` are billed, from their channel-local cumulatives

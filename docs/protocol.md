@@ -781,7 +781,7 @@ specs):
 
 | Adapter | Leaf schema | Source |
 | --- | --- | --- |
-| `meter.UsageRecordConfig` (`usagerecord:<file>`) | `usage-v1` | recorded 1BSV listener records |
+| `meter.UsageRecordConfig` (`usagerecord:<file>`) | `usage-v1` | 1BSV listener records, a file or a live named pipe |
 | `meter.UsageTee` (`usage-tee:<url>`) | `usage-v1` | a live usage tee: the 1BSV site aggregator's, or the consumer's own receive counter, [`rxmeter`](../rxmeter/README.md) |
 | `meter.BgwTap` (`bgw-tap:<url>`) | `gateway-v1` | the bgateway router's usage tap over loopback |
 | `meter.BgwTap` (`flow5-tap:<url>`) | `flow5-v1` | a bgateway site gateway's link meter; the record gives the period |
