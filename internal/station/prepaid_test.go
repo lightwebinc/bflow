@@ -43,6 +43,10 @@ func (c ppChain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error)
 	if c.n.dead.Load() {
 		return chainhash.Hash{}, errDead
 	}
+	if f := c.n.refuse.Load(); f != nil {
+		c.n.refused.Add(1)
+		return chainhash.Hash{}, *f
+	}
 	id, err := c.Client.Submit(ctx, raw)
 	if c.n.submits.Add(1) == c.n.dieSent {
 		c.n.dead.Store(true) // the chain has it, and nothing here says so
@@ -119,6 +123,9 @@ type ppNode struct {
 	submits atomic.Int64
 	dieSent int64
 	dead    atomic.Bool
+	// Set: what the node's broadcaster answers to every transaction.
+	refuse  atomic.Pointer[error]
+	refused atomic.Int64
 }
 
 // saveFail counts the node's saves and is its crash.
@@ -700,6 +707,52 @@ func TestPrepaidNeighborKilled(t *testing.T) {
 		if by, ok := l.chain.SpentBy(transaction.Outpoint{Txid: *id, Index: g.FundingVout}); !ok || by.String() != g.SettleTxid {
 			t.Fatalf("leg %d: spent by %s, want x's settlement %s", g.Index, by, g.SettleTxid)
 		}
+	}
+}
+
+// p1 is gone for good and x's broadcaster takes nothing when x's deposit
+// matures: no answer yet, or a refusal, for many blocks past the lock time
+// and over a restart of x. Neither ends the tries: the link is not done until
+// the refund is mined to depth, and x sends it with no neighbor there.
+func TestPrepaidRefundNeighborGone(t *testing.T) {
+	for name, answer := range map[string]error{"no answer": ErrNotAnswered, "refused": errors.New("missing inputs")} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+			l.start()
+			l.run(12, map[string]uint64{"link-x-p1": 1_000_000})
+			x, out := l.nodes["x"], l.half("x", "p1")
+			l.down(l.nodes["p1"])
+			l.closeAll("x")
+			x.refuse.Store(&answer)
+			for i := 0; i < 4; i++ {
+				if i == 2 {
+					l.down(x)
+					l.up(x)
+				}
+				for range 30 {
+					l.mine(1)
+				}
+				if x.h.PrepaidClosed("p1") {
+					t.Fatalf("done after %d blocks with the deposit out\n%s", 30*(i+1), ppDump(out.payer))
+				}
+			}
+			if x.refused.Load() < 4 {
+				t.Fatalf("the refund was tried %d times", x.refused.Load())
+			}
+			x.refuse.Store(nil)
+			l.mine(1)
+			if liveLegs(&out.payer.snap) == 0 {
+				t.Fatal("the refund counts before it is mined")
+			}
+			for i := 0; i < 50 && !x.h.PrepaidClosed("p1"); i++ {
+				l.mine(1)
+			}
+			if !x.h.PrepaidClosed("p1") {
+				t.Fatalf("the link is not done\n%s\n%s", ppDump(out.payer), ppDump(l.half("p1", "x").paid()))
+			}
+			l.audit(out, false)
+		})
 	}
 }
 

@@ -900,8 +900,11 @@ How the close of a link prepaid both ways runs:
   best commitment or refunded first, which can take `refund_blocks` blocks.
   36 blocks later the half closes. Reconciled service that was never paid is
   logged as `close_unpaid`.
-- `closed` in the answer is true once every half has closed. The contract's
-  expiry closes both halves the same way, with no request.
+- `closed` in the answer is true once every half has closed and each of this
+  station's deposits is settled, or refunded and mined to
+  `confirmation_depth`. Keep the station running until then: a closed half
+  still sends its refund. The contract's expiry closes both halves the same
+  way, with no request.
 
 How the close of a net-settle link runs:
 

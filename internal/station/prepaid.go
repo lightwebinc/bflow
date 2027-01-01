@@ -109,6 +109,9 @@ func checkPrepaidHalf(pays *Station) error {
 // until the refund.
 func liveLegs(sn *snapshot) (n int) {
 	for _, l := range sn.Legs {
+		if l.RefundLost != "" {
+			continue // the chain proved the deposit spent, to depth
+		}
 		switch l.State {
 		case "opened":
 		case "acked":
@@ -141,6 +144,9 @@ var errOwesLeg = fmt.Errorf("%w: no funded active leg, and more is owed", ErrNot
 func (s *Station) openLegsLocked() bool {
 	if s.role == contract.RolePayer {
 		for _, l := range s.snap.Legs {
+			if l.RefundLost != "" {
+				continue
+			}
 			switch l.State {
 			case "broadcast", "funded", "reanchored":
 				return true
@@ -443,7 +449,8 @@ func (h *Host) closePrepaid(n *hostNeighbor, reason string) error {
 }
 
 // PrepaidClosed reports whether name is a prepaid link of which every half
-// has closed.
+// has closed and no deposit of this station is out: each funded leg is
+// settled, or refunded to depth. A closed half goes on stepping until then.
 func (h *Host) PrepaidClosed(name string) bool {
 	h.mu.Lock()
 	n := h.byName[name]
@@ -453,7 +460,10 @@ func (h *Host) PrepaidClosed(name string) bool {
 	}
 	sts := h.prepaidHalves(n)
 	for _, st := range sts {
-		if !st.Info().Closed {
+		st.mu.Lock()
+		over := st.snap.Closed && (st.role != contract.RolePayer || liveLegs(&st.snap) == 0)
+		st.mu.Unlock()
+		if !over {
 			return false
 		}
 	}

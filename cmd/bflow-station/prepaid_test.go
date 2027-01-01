@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
+	"github.com/lightwebinc/bflow/internal/labchain"
 	"github.com/lightwebinc/bflow/internal/station"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -130,6 +132,33 @@ func TestStationPrepaidPair(t *testing.T) {
 			t.Fatalf("the close is not on file: %v", err)
 		}
 	}
+}
+
+// The neighbor is gone and its meter takes calls and never answers: a
+// restarted station still takes its deposit back at the lock time.
+func TestStationPrepaidRefundsAlone(t *testing.T) {
+	r := newRig(t)
+	tap := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, q *http.Request) { <-q.Context().Done() }))
+	defer tap.Close()
+	defer tap.CloseClientConnections()
+	xc, pc := pairOf(t, r, contract.DisciplinePrepay, contract.DisciplinePrepay)
+	xc.Neighbors[0].Pays.RefundBlocks = 20
+	xc.Neighbors[0].Meter = "flow5-tap:" + tap.URL
+	xpath := r.write("x.json", xc)
+	x, p := start(t, xpath), start(t, r.write("p.json", pc))
+	x.waitFor("funded to depth, SPV verified; CHANNEL_FUNDED sent")
+	p.stop()
+	x.stop()
+	chain, err := labchain.NewClient(r.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chain.Mine(context.Background(), 30); err != nil {
+		t.Fatal(err)
+	}
+	x = start(t, xpath)
+	x.waitFor("leg 1 refunded: ")
+	x.stop()
 }
 
 // Stations set to different disciplines refuse each other, and each
