@@ -34,6 +34,10 @@ import (
 // TestMain keeps the stations' files in memory where it can (modelTmp): every
 // station syncs its state at each step, and the tests would wait for the disk.
 func TestMain(m *testing.M) {
+	if split {
+		fmt.Println("station: nothing run here (built with the stationsplit tag)")
+		os.Exit(0)
+	}
 	sigbackend.InstallBest()
 	_ = os.Setenv("TMPDIR", modelTmp())
 	os.Exit(m.Run())
