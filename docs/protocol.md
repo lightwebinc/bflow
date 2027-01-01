@@ -1643,7 +1643,40 @@ payment on it would show as a gap between the chain and the cumulative.
 `internal/enforce`. **The funded predicate** is
 `best_commitment.cumulative_sat >= owed(own meter, the period in progress
 included) + lookahead_periods * expected_period_spend`, where expected
-spend is the largest owed delta over the last 3 periods.
+spend is the largest delta of the own meter, rated, over the last 3 periods.
+
+**What the gate forgives.** The lower meter settles, and the gate reads the
+payee's own. On a path with ordinary loss the two differ a little every
+period, so a prepay gate (the payee's and the agent's) takes `forgiven` off
+owed. It changes when period n reconciles:
+
+```text
+gap(n)      = max(0, rate(own cumulative at the close of n) - settled floor(n))
+forgiven(n) = min(forgiven(n-1) + own delta sat(n) * reconciliation_tolerance_bp / 10000, gap(n))
+```
+
+- Nothing is forgiven ahead of a reconciled period. A payer that stops
+  reporting lapses as soon as one on a path with no loss.
+- A run with no difference banks nothing: a payer that then counts low gets
+  one period's allowance per period.
+- Loss above the tolerance still adds up, and the gate lapses.
+- Only the gate changes: not what settles, what is flagged, or a message. A
+  steady loss is still flagged once the cumulative gap passes the tolerance
+  ([a meter that reads low](#metering)).
+- The payee keeps `forgiven` in its state file. One from an earlier version
+  starts at 0. The agent works it out on its own meter.
+
+The most use a payer can have unpaid while its gate is funded is
+
+```text
+prepay_cap_sat - lookahead_periods * expected_period_spend
+    + reconciliation_tolerance_bp / 10000 * rate(own cumulative at the last reconciled period)
+```
+
+The first line is the exposure a prepay gate always had. The second is the
+tolerance of all the use on the channel, which the lower meter never bills
+(`TestMostFreeCarriage`). What flows before a lapsed gate is enforced comes
+on top, as before. Set the tolerance to the loss you accept giving away.
 
 | Gate state | Meaning |
 | --- | --- |

@@ -245,6 +245,7 @@ type Agent struct {
 	rec       *reconcile.Reconciler
 	gate      *enforce.Gate
 	spend     *enforce.Spend
+	forgiven  forgiveness
 	sched     map[string]*summary.Schedule
 	verifier  lane.Verifier
 	lastSeq   map[string]uint64
@@ -346,7 +347,7 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	}
 	return &Agent{cfg: cfg, desc: dv, keys: map[uint32]*ec.PublicKey{}, lastSeq: map[string]uint64{},
 		own: map[uint64]json.RawMessage{}, peer: map[uint64]json.RawMessage{}, results: map[uint64]*reconcile.Result{},
-		refused: map[string]uint64{}, returned: map[chainhash.Hash]bool{}, told: map[uint32]channel.LegSettled{}, spend: enforce.NewSpend(enforce.DefaultSpendPeriods)}, nil
+		refused: map[string]uint64{}, returned: map[chainhash.Hash]bool{}, forgiven: forgiveness{Prev: map[string]uint64{}}, told: map[uint32]channel.LegSettled{}, spend: enforce.NewSpend(enforce.DefaultSpendPeriods)}, nil
 }
 
 func (a *Agent) logLocked(kind, format string, args ...any) {
@@ -838,6 +839,8 @@ func (a *Agent) reconcileLocked() {
 		a.ownPages.forget(n)
 		a.peerPages.forget(n)
 		a.results[n] = res
+		a.forgiven.reconciled(n, res.Summary)
+		a.forgiven.settle(a.m.Closed(), a.c, a.sched)
 		delete(a.results, n-4)
 	}
 }
@@ -1072,6 +1075,8 @@ func (a *Agent) closePeriodsLocked() {
 		if owed, err := a.owedLocked(); err == nil {
 			a.spend.Observe(owed)
 		}
+		a.forgiven.close(n, a.m.ClosedUnits())
+		a.forgiven.settle(n, a.c, a.sched)
 	}
 }
 
@@ -1097,8 +1102,9 @@ func (a *Agent) evaluateLocked(now time.Time) {
 	if err != nil {
 		return
 	}
-	// Late owed returns are owed on top, as at the payee's own gate.
-	in := enforce.Inputs{OwedSat: satAdd(owed, a.late), LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected()), BestSat: a.payee.Enforceable()}
+	// Late owed returns are owed on top, and metering differences within the
+	// contract's tolerance are forgiven, as at the payee's own gate.
+	in := enforce.Inputs{OwedSat: satAdd(owed-min(a.forgiven.Sat, owed), a.late), LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected()), BestSat: a.payee.Enforceable()}
 	if a.payee.ActiveLeg() == 0 {
 		in.BestSat = min(in.BestSat, a.settledAt)
 	}

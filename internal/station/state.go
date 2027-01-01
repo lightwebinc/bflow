@@ -978,6 +978,9 @@ type snapshot struct {
 	// payer half records it and before any period is netted, and kept: the
 	// paid half pairs with that payer half only, forever.
 	NetPays string `json:"net_pays,omitempty"`
+	// Forgiven: the payee's gate (prepay), what it does not hold against the
+	// payer of the difference between the two meters.
+	Forgiven forgiveness `json:"forgiven,omitzero"`
 }
 
 func newSnapshot() snapshot {

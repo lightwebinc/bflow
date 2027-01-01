@@ -262,27 +262,37 @@ func (r *rig) payee() *Station {
 	return sts[0]
 }
 
+// reading is name's meter reading of period n: bytes of traffic, the
+// cumulative r.cum has.
+func (r *rig) reading(name string, n, bytes uint64) meter.Reading {
+	r.t.Helper()
+	c := r.payer.Contract()
+	ps, pe, _ := summary.PeriodBounds(c, n)
+	w := &meter.UsageWire{
+		ConsumerID: subject, EdgeID: "lab-edge-1", Bytes: bytes, BytesTotal: r.cum[name], Epoch: 1,
+		RecordID: fmt.Sprintf("%s-%d", name, n), PeriodStart: canon.FormatTime(ps), PeriodEnd: canon.FormatTime(pe),
+		Classes: map[string]meter.ClassVolume{"tx": {Bytes: bytes}},
+	}
+	rd, ok, err := meter.UsageRecordConfig{Contract: c, EdgeID: "lab-edge-1"}.Map(w, 0)
+	if err != nil || !ok {
+		r.t.Fatalf("map: %v", err)
+	}
+	return rd
+}
+
 // period meters one period of traffic on both sides (payer bytes scaled by
 // bp) and closes it.
 func (r *rig) period(n uint64, bytes, bp uint64) {
 	r.t.Helper()
 	c := r.payer.Contract()
-	ps, pe, _ := summary.PeriodBounds(c, n)
+	_, pe, _ := summary.PeriodBounds(c, n)
 	for _, side := range []struct {
 		name string
 		st   *Station
 		b    uint64
 	}{{"payee", r.payee(), bytes}, {"payer", r.payer, bytes * bp / 10_000}} {
 		r.cum[side.name] += side.b
-		w := &meter.UsageWire{
-			ConsumerID: subject, EdgeID: "lab-edge-1", Bytes: side.b, BytesTotal: r.cum[side.name], Epoch: 1,
-			RecordID: fmt.Sprintf("%s-%d", side.name, n), PeriodStart: canon.FormatTime(ps), PeriodEnd: canon.FormatTime(pe),
-			Classes: map[string]meter.ClassVolume{"tx": {Bytes: side.b}},
-		}
-		rd, ok, err := meter.UsageRecordConfig{Contract: c, EdgeID: "lab-edge-1"}.Map(w, 0)
-		if err != nil || !ok {
-			r.t.Fatalf("map: %v", err)
-		}
+		rd := r.reading(side.name, n, side.b)
 		if _, err := side.st.Ingest(rd); err != nil {
 			r.t.Fatal(err)
 		}
