@@ -13,7 +13,9 @@
 // an existing state file the payer resumes (the -contract flag is then
 // ignored). A state file whose channel is closed is refused with
 // -contract: a new contract needs a new state file. Without -contract it
-// resumes, sees the channel closed and exits. By default the chain is the local test chain and the wallet
+// resumes, sees the channel closed and exits. While the payee has yet to
+// return credit it runs on after the close, and starts on the closed file
+// again, until the credit is back or it is stopped. By default the chain is the local test chain and the wallet
 // is its faucet, which mints each deposit in a lab faucet transaction.
 // Faucet: only on the local test chain (development and tests).
 //
@@ -253,7 +255,7 @@ func run(args []string) int {
 		}
 	}()
 	started := time.Now()
-	closed, closeWaiting := false, false
+	closing, creditSaid := closer{}, false
 	// The meter is checked before the payee is reached, so before any
 	// commitment: a receive counter that does not count what the contract
 	// prices stops the payer here.
@@ -266,7 +268,7 @@ func run(args []string) int {
 			return 0
 		case <-t.C:
 		}
-		if !gated {
+		if !gated && !st.Info().Closed {
 			err := st.GateMeter(ctx, am)
 			switch {
 			case errors.Is(err, station.ErrMeterCounts) || errors.Is(err, station.ErrPolicy):
@@ -291,32 +293,55 @@ func run(args []string) int {
 				continue
 			}
 		}
-		if _, err := station.Feed(ctx, am, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
-			fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)
-		}
-		st.Step(ctx)
-		if *closeAfter > 0 && !closed && time.Since(started) > *closeAfter {
-			err := st.Close(ctx, "payer_close")
-			switch {
-			case err == nil:
-				closed = true
-			case errors.Is(err, station.ErrNotYet):
-				// Not yet closable (a leg that has just rolled owes nothing
-				// yet): try again at the next step, logging only once.
-				if !closeWaiting {
-					fmt.Fprintln(os.Stderr, "bflow-payer: close deferred:", err)
-					closeWaiting = true
-				}
-			default:
-				fmt.Fprintln(os.Stderr, "bflow-payer: close:", err)
-				closed = true
+		if !st.Info().Closed {
+			if _, err := station.Feed(ctx, am, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
+				fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)
 			}
 		}
-		if st.Info().Closed {
-			fmt.Fprintln(os.Stderr, "bflow-payer: channel closed")
-			return 0
+		st.Step(ctx)
+		if *closeAfter > 0 && time.Since(started) > *closeAfter {
+			closing.ask(ctx, st)
+		}
+		if in := st.Info(); in.Closed {
+			if in.CreditDueSat == 0 {
+				fmt.Fprintln(os.Stderr, "bflow-payer: channel closed")
+				return 0
+			}
+			if !creditSaid {
+				creditSaid = true
+				fmt.Fprintf(os.Stderr, "bflow-payer: channel closed; the payee has yet to return %d sat of unused credit. Running until it has (credit_returned names the txid and the key id), or until stopped; start again with the same -state to go on waiting\n", in.CreditDueSat)
+			}
 		}
 	}
+}
+
+// payerChannel is the part of a payer station a close needs.
+type payerChannel interface {
+	Close(ctx context.Context, reason string) error
+	Info() station.Info
+}
+
+// closer closes the channel for -close-after.
+type closer struct{ said string }
+
+// ask closes the channel unless it is closed or a close is under way. It is
+// called at every step: a close can be too early (a leg that has just
+// rolled), and one signed on a leg the payee had settled itself is dropped
+// and must be made again on the next leg. Each reason is logged once.
+func (c *closer) ask(ctx context.Context, st payerChannel) {
+	if in := st.Info(); in.Closed || in.Closing {
+		return
+	}
+	err := st.Close(ctx, "payer_close")
+	if err == nil || err.Error() == c.said {
+		return
+	}
+	c.said = err.Error()
+	if errors.Is(err, station.ErrNotYet) {
+		fmt.Fprintln(os.Stderr, "bflow-payer: close deferred:", err)
+		return
+	}
+	fmt.Fprintln(os.Stderr, "bflow-payer: close, tried again at the next step:", err)
 }
 
 func isDone(l *station.Link) bool {
