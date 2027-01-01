@@ -663,6 +663,11 @@ func TestPrepaidNeighborKilled(t *testing.T) {
 	if got := ppPaid(q.Info()); got < floor || hasEvent(q.Events(), "close_unpaid", "") {
 		t.Fatalf("x was paid %d of the %d reconciled\n%s", got, floor, ppDump(q))
 	}
+	// p1 lost its chance at x's commitments: x has its deposit back, and
+	// says what it never paid.
+	if !hasEvent(out.payer.Events(), "close_unpaid", "40000 sat") {
+		t.Fatalf("x does not report the service it has not paid\n%s", ppDump(out.payer))
+	}
 	if !l.nodes["x"].h.PrepaidClosed("p1") {
 		t.Fatal("the link is not closed on x")
 	}
@@ -704,6 +709,37 @@ func TestPrepaidNeighborReturns(t *testing.T) {
 	l.mine(60)
 	for _, hf := range l.halves {
 		l.audit(hf, true)
+	}
+}
+
+// p1 comes back after x has ended both halves alone: p1's side ends too,
+// with every deposit settled or refunded. Its wallet may pay one coin before
+// p1 hears of the end; that coin stays at p1's key.
+func TestPrepaidReturnsToEndedLink(t *testing.T) {
+	t.Parallel()
+	l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+	l.start()
+	l.run(40, map[string]uint64{"link-x-p1": 1_000_000, "link-p1-x": 1_000_000})
+	l.down(l.nodes["p1"])
+	l.closeAll("x")
+	l.until("x ended alone", 400, func() bool { return l.nodes["x"].h.PrepaidClosed("p1") })
+	p1 := l.nodes["p1"]
+	coins := len(l.half("p1", "x").w.paid)
+	l.up(p1)
+	l.connect()
+	l.until("p1's side ended", 200, func() bool { return p1.h.PrepaidClosed("x") })
+	late := l.half("p1", "x").w.paid[coins:]
+	if len(late) > 1 {
+		t.Fatalf("p1's wallet paid %d coins after the end", len(late))
+	}
+	for _, c := range late {
+		if by, ok := l.chain.SpentBy(c); ok {
+			t.Fatalf("a coin paid after the end is spent by %s", by)
+		}
+	}
+	l.mine(60)
+	for _, hf := range l.halves {
+		l.audit(hf, false)
 	}
 }
 

@@ -890,6 +890,15 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		if floor, err := s.rateLocked(res.Summary); err == nil {
 			li.FloorSat = floor
 		}
+	} else if m.Seq != 0 {
+		// The period's result is no longer kept (this side was away for
+		// long): the floor is the one the commitment was signed over.
+		for i := len(s.ops) - 1; i >= 0; i-- {
+			if o := s.ops[i]; (o.K == opCommit || o.K == opCloseCommit) && o.Cum == gross && o.S != nil {
+				li.FloorSat = max(li.FloorSat, o.S.Floor)
+				break
+			}
+		}
 	}
 	if m.Seq == settle.SeqClose || (m.Seq == 0 && s.snap.CloseAccepted) {
 		// Seq 0 after the payee took the close: the close can never be

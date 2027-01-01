@@ -556,6 +556,9 @@ type Station struct {
 	noticedAt    time.Time
 	closeAnswers int
 	closeHeard   time.Time
+	// payerClosed: payee, the payer's CLOSE came while this half could not
+	// close yet (a half of a prepaid link then asks for its own, stepLink).
+	payerClosed string
 	// askedConn, askedAt, askedN: a payee half of a prepaid link, the
 	// connection and time of its last CLOSE and how many it sent there.
 	askedConn uint64

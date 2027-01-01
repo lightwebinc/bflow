@@ -189,7 +189,11 @@ func (s *Station) stepLink(ctx context.Context) {
 		return
 	}
 	if s.snap.CloseAsk == "" {
-		if s.snap.Closed || s.now().Before(s.c.End()) || s.askCloseLocked("contract expired") != nil {
+		why := s.payerClosed
+		if why == "" && !s.now().Before(s.c.End()) {
+			why = "contract expired"
+		}
+		if s.snap.Closed || why == "" || s.askCloseLocked(why) != nil {
 			return
 		}
 	}
@@ -243,17 +247,23 @@ func (s *Station) closeAskedPayerLocked(ctx context.Context) {
 	// Every deposit is settled or refunded. While the payee is there, a
 	// CLOSE alone ends the channel, or the next leg pays what is owed first.
 	if s.connLiveLocked() {
-		s.snap.CloseAskTip = 0
-		if err := s.closeIdlePayerLocked(s.snap.CloseAsk); err != nil {
-			s.logOnceLocked("close asked", "close_deferred", "close, tried again at every step: %v", err)
-			if errors.Is(err, errOwesLeg) {
-				s.openLegLocked(ctx, whyCloseOwes)
-			}
+		err := s.closeIdlePayerLocked(s.snap.CloseAsk)
+		if err == nil {
+			return
 		}
-		return
+		s.logOnceLocked("close asked", "close_deferred", "close, tried again at every step: %v", err)
+		if errors.Is(err, errOwesLeg) {
+			s.openLegLocked(ctx, whyCloseOwes)
+		}
+		// A payee that has ended its side acknowledges no leg any more. One
+		// that answers is given all the time the wallet needs.
+		if l := s.snap.Legs[uint32(len(s.snap.Legs))]; l == nil || l.State != "opened" { //nolint:gosec // few legs
+			s.snap.CloseAskTip = 0
+			return
+		}
 	}
 	if s.givenUpLocked(ctx) {
-		s.endLocked(fmt.Sprintf("the payee has been out of reach for %d blocks with no leg open", giveUpBlocks))
+		s.endLocked(fmt.Sprintf("no leg is open and the payee has answered nothing for %d blocks", giveUpBlocks))
 	}
 }
 
@@ -279,6 +289,15 @@ func (s *Station) endLocked(why string) {
 	if s.payee != nil {
 		unpaid = s.settledFloorLocked()
 		unpaid -= min(unpaid, s.payee.Enforceable())
+	} else if lat, _ := s.latestLocked(); lat != nil {
+		unpaid, _ = s.rateLocked(lat)
+		paid := uint64(0)
+		for _, l := range s.sortedLegs() {
+			if l.State == "settled" {
+				paid = l.BaseAfter
+			}
+		}
+		unpaid -= min(unpaid, paid)
 	}
 	s.snap.Closing, s.snap.Closed, s.snap.Status = s.snap.CloseAsk, true, StatusClosed
 	s.snap.Pending = nil

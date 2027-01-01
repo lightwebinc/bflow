@@ -787,6 +787,9 @@ func (s *Station) handlePayeeLocked(ctx context.Context, e *lane.Envelope, raw [
 			}
 			s.logLocked("close_requested", "payer requested close: %s", cl.Reason)
 			s.closeIdleLocked(cl.Reason)
+			if !s.snap.Closed {
+				s.payerClosed = "the payer closed: " + cl.Reason
+			}
 		}
 	case channel.TypeNetSettlement:
 		s.onNetSettlementLocked(e.Body)
