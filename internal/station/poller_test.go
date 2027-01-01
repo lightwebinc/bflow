@@ -53,6 +53,9 @@ func TestPollerSlowMeter(t *testing.T) {
 	if took := time.Since(from); took > 10*meterWait || m.polls.Load() != 1 || len(got) != 0 {
 		t.Fatalf("50 calls took %s, %d polls, read %v", took, m.polls.Load(), got)
 	}
+	// The poll is out (counted above), and takes longer than the wait by its
+	// own clock, however late it was started.
+	time.Sleep(2 * meterWait)
 	close(m.gate)
 	for end := time.Now().Add(20 * time.Second); len(got) == 0 && time.Now().Before(end); time.Sleep(time.Millisecond) {
 		feed()

@@ -153,7 +153,7 @@ func (s *Strings) Set(v string) error { *s = append(*s, v); return nil }
 // MeterSpec builds a meter adapter for contract c from a flag value:
 //
 //	none                                  no meter (a payer that only pays)
-//	usagerecord:<file>[:<edge_id>]        recorded 1BSV listener records, one JSON per line
+//	usagerecord:<file>[:<edge_id>]        recorded 1BSV listener records, one JSON per line, or a live named pipe of them
 //	usage-tee:<url>[:<edge_id>]           the site aggregator's live read-only usage tee (GET /v1/usage/tee);
 //	                                      bearer token from BFLOW_TEE_TOKEN; https takes a client certificate
 //	                                      from BFLOW_TEE_CERT, BFLOW_TEE_KEY and BFLOW_TEE_CA (the mTLS seam)
@@ -161,7 +161,7 @@ func (s *Strings) Set(v string) error { *s = append(*s, v); return nil }
 //	flow5-tap:<url>                       a bgateway site gateway's link meter over loopback (flow5-v1)
 //	flow5:<link>:<seed>[:<scale_bp>]      synthetic flow5-v1 readings, one period per contract period
 //
-// now is the daemon's clock, for the synthetic source. With an error the
+// now is the daemon's clock, for the synthetic source and a tee's alarm. With an error the
 // adapter is nil.
 func MeterSpec(spec string, c *contract.Contract, now func() time.Time) (meter.Adapter, error) {
 	if err := meterSchema(spec, c); err != nil {
@@ -221,11 +221,19 @@ func meterSpec(spec string, c *contract.Contract, now func() time.Time) (meter.A
 		return nil, nil
 	case "usagerecord":
 		path, edge, _ := strings.Cut(rest, ":")
+		cfg := meter.UsageRecordConfig{Contract: c, EdgeID: edge}
+		fi, err := os.Stat(path)
+		if err != nil {
+			return nil, err
+		}
+		if fi.Mode()&os.ModeNamedPipe != 0 {
+			return meter.OpenUsageRecordPipe(path, cfg)
+		}
 		f, err := os.Open(path)
 		if err != nil {
 			return nil, err
 		}
-		return meter.NewUsageRecordLines(f, meter.UsageRecordConfig{Contract: c, EdgeID: edge}), nil
+		return meter.NewUsageRecordLines(f, cfg), nil
 	case "usage-tee":
 		rawURL, edge, err := meter.ParseUsageTeeSpec(rest)
 		if err != nil {
@@ -237,7 +245,7 @@ func meterSpec(spec string, c *contract.Contract, now func() time.Time) (meter.A
 		}
 		return meter.NewUsageTee(meter.UsageTeeConfig{
 			UsageRecordConfig: meter.UsageRecordConfig{Contract: c, EdgeID: edge},
-			URL:               rawURL, Token: os.Getenv("BFLOW_TEE_TOKEN"), Client: cl,
+			URL:               rawURL, Token: os.Getenv("BFLOW_TEE_TOKEN"), Client: cl, Now: now,
 		})
 	case "bgw-tap", "flow5-tap":
 		return meter.NewBgwTapHTTP(meter.BgwTapConfig{Contract: c, URL: rest})

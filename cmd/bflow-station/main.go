@@ -46,7 +46,6 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
-	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/realchain"
 	"github.com/lightwebinc/bflow/internal/station"
 )
@@ -663,9 +662,6 @@ func (m *meters) serves(c *contract.Contract) error {
 // (keyed by its payer) and of every payer half (keyed by its payee). A meter
 // that does not answer holds up nothing (station.Poller).
 func (m *meters) feed(ctx context.Context, paid []*station.Station, halves []*half) {
-	if len(m.spec) == 0 {
-		return
-	}
 	for _, st := range paid {
 		m.one(ctx, st, st.Contract().Parties.Payer.IdentityKey)
 	}
@@ -677,6 +673,7 @@ func (m *meters) feed(ctx context.Context, paid []*station.Station, halves []*ha
 func (m *meters) one(ctx context.Context, st *station.Station, neighbor string) {
 	spec, ok := m.spec[neighbor]
 	if !ok {
+		st.MeterNone()
 		return
 	}
 	id := st.Channel().String()
@@ -689,7 +686,7 @@ func (m *meters) one(ctx context.Context, st *station.Station, neighbor string) 
 		m.by[id] = station.NewPoller(a)
 		st.SetNoMeter("")
 	}
-	if _, err := m.by[id].Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
+	if err := m.by[id].FeedStation(ctx, st); err != nil {
 		m.say("neighbor %s: meter %.8s: %v", m.name[neighbor], id, err)
 	}
 }
