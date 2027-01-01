@@ -527,13 +527,14 @@ type coinWatch struct {
 	r    *rig
 	out0 map[uint32]map[uint32]uint64 // by leg and seq: what the commitment pays
 	most uint64                       // the largest cumulative signed
+	risk map[uint32]uint64            // by leg: what channel.Payer.Provisional said of it
 }
 
 // watch makes the rig's payer and records all that it signs. The payer of a
 // later connection is recorded through reconnect.
 func (r *rig) watch() *coinWatch {
 	r.t.Helper()
-	w := &coinWatch{r: r, out0: map[uint32]map[uint32]uint64{}}
+	w := &coinWatch{r: r, out0: map[uint32]map[uint32]uint64{}, risk: map[uint32]uint64{}}
 	r.payer = nil
 	var err error
 	if r.payer, err = NewPayer(r.pcfg); err != nil {
@@ -617,15 +618,17 @@ func (w *coinWatch) coins() (paid, open, back uint64) {
 
 // check fails when the payee has been paid, or can take, more than the
 // largest cumulative the payer signed. A leg the payee ended with nothing
-// (seq 0) though commitments were signed on it is at the payer's risk until
-// the chain shows what spent it (channel.Payer.Provisional).
+// (seq 0) though commitments were signed on it is at the payer's risk
+// (channel.Payer.Provisional): what it signs on the next leg before the chain
+// shows a commitment of that one rests on the lower base.
 func (w *coinWatch) check(did string) {
 	w.r.t.Helper()
 	paid, open, back := w.coins()
 	risk := uint64(0)
 	for i := range w.r.payer.snap.Legs {
 		sat, _ := w.r.payer.payer.Provisional(i)
-		risk += sat
+		w.risk[i] = max(w.risk[i], sat)
+		risk += w.risk[i]
 	}
 	if paid+open > w.most+back+risk {
 		w.r.t.Fatalf("paid %d, %d more can be taken, %d came back: above the %d signed (at risk %d); %s\nlegs %+v\nevents %v", paid, open, back, w.most, risk, did, w.r.payer.Info().Legs, w.r.payer.Events())
