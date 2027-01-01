@@ -289,7 +289,13 @@ this. A meter that was made and whose source does not answer is not this case:
   that was throttled for this is throttled no more.
 - Cause `no_answer`: the meter cannot be read. Cause `records_refused`: the
   tee answers, but this channel's records have the wrong period length or no
-  channel totals, so nothing is counted. That lasts until it reads good ones.
+  channel totals, so nothing is counted. The newest record of each edge
+  decides. This ends with the edge's next good record, or when a period passes
+  with no new refused one (two periods if it was not the only one), so one
+  stray record throttles nobody. The period is the record's own if that is
+  longer, and half of it more is given for a late record.
+- Of two edges on one channel, one that sends only bad records keeps the
+  channel throttled, whatever the other sends: part of the use is not counted.
 - An answer with no new record counts, so an idle customer is not throttled.
   The same holds for an idle `usagerecord` pipe that a process holds open for
   writing; one that nobody writes is `no_answer`.

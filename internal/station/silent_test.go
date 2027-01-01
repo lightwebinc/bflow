@@ -279,7 +279,7 @@ func TestMeterRefusedThrottles(t *testing.T) {
 			srv := httptest.NewServer(f)
 			t.Cleanup(srv.Close)
 			q := r.payee()
-			tee, err := meter.NewUsageTee(meter.UsageTeeConfig{UsageRecordConfig: meter.UsageRecordConfig{Contract: q.Contract()}, URL: srv.URL + "/v1/usage/tee"})
+			tee, err := meter.NewUsageTee(meter.UsageTeeConfig{UsageRecordConfig: meter.UsageRecordConfig{Contract: q.Contract()}, URL: srv.URL + "/v1/usage/tee", Now: r.clock.Now})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -338,6 +338,69 @@ func TestMeterRefusedThrottles(t *testing.T) {
 			}
 			if a, why := r.feedAction(); why == enforce.ReasonMeterSilent {
 				t.Fatalf("after a good record: gate %s (%s)", a, why)
+			}
+		})
+	}
+}
+
+// TestMeterStrayRecord: one refused record does not throttle a payer, active
+// or idle after it, nor does an old one in a journal that a payee reads after
+// its start with good ones behind it. One every period, or every other, does.
+func TestMeterStrayRecord(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		first  string // the records of periods 2 on, in one read: b(ad), g(ood)
+		after  string // of the periods after it, in turn, one read each; . is none
+		silent bool
+	}{
+		"idle after it":   {"b", ".", false},
+		"active after it": {"b", "g", false},
+		"old in journal":  {"bggg", ".", false},
+		"every period":    {"b", "b", true},
+		"every other":     {"b", ".b", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, nil)
+			r.start()
+			r.period(1, 2_000_000, 10_000)
+			f := &shapedTee{}
+			srv := httptest.NewServer(f)
+			t.Cleanup(srv.Close)
+			tee, err := meter.NewUsageTee(meter.UsageTeeConfig{UsageRecordConfig: meter.UsageRecordConfig{Contract: r.c}, URL: srv.URL + "/v1/usage/tee", Now: r.clock.Now})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := uint64(1)
+			put := func(kind byte) {
+				switch n++; kind {
+				case 'b':
+					f.next = append(f.next, shaped(r.c, n, 1000, n*1000, 15, true, r.c.ChannelID))
+				case 'g':
+					f.next = append(f.next, shaped(r.c, n, 1000, n*1000, 0, true, r.c.ChannelID))
+				}
+			}
+			for i := range tc.first {
+				put(tc.first[i])
+			}
+			_, end, _ := summary.PeriodBounds(r.c, n)
+			r.clock.Set(end)
+			p := NewPoller(tee)
+			silent := false
+			for i := 0; i < 8*int(SilentHold(r.c)/r.c.Period()); i++ {
+				for q := 0; q < 4; q++ {
+					for p.read = false; !p.read; {
+						_ = p.FeedStation(r.ctx, r.payee())
+					}
+					r.step()
+					_, why := r.feedAction()
+					silent = silent || why == enforce.ReasonMeterSilent
+					r.clock.Set(r.clock.Now().Add(r.c.Period() / 4))
+				}
+				put(tc.after[i%len(tc.after)])
+			}
+			if _, why := r.feedAction(); silent != tc.silent || (why == enforce.ReasonMeterSilent) != tc.silent {
+				t.Fatalf("throttled %v, at the end %s; %+v", silent, why, r.payee().Events())
 			}
 		})
 	}

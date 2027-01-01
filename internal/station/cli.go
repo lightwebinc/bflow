@@ -161,7 +161,7 @@ func (s *Strings) Set(v string) error { *s = append(*s, v); return nil }
 //	flow5-tap:<url>                       a bgateway site gateway's link meter over loopback (flow5-v1)
 //	flow5:<link>:<seed>[:<scale_bp>]      synthetic flow5-v1 readings, one period per contract period
 //
-// now is the daemon's clock, for the synthetic source. With an error the
+// now is the daemon's clock, for the synthetic source and a tee's alarm. With an error the
 // adapter is nil.
 func MeterSpec(spec string, c *contract.Contract, now func() time.Time) (meter.Adapter, error) {
 	if err := meterSchema(spec, c); err != nil {
@@ -245,7 +245,7 @@ func meterSpec(spec string, c *contract.Contract, now func() time.Time) (meter.A
 		}
 		return meter.NewUsageTee(meter.UsageTeeConfig{
 			UsageRecordConfig: meter.UsageRecordConfig{Contract: c, EdgeID: edge},
-			URL:               rawURL, Token: os.Getenv("BFLOW_TEE_TOKEN"), Client: cl,
+			URL:               rawURL, Token: os.Getenv("BFLOW_TEE_TOKEN"), Client: cl, Now: now,
 		})
 	case "bgw-tap", "flow5-tap":
 		return meter.NewBgwTapHTTP(meter.BgwTapConfig{Contract: c, URL: rest})
