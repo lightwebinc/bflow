@@ -912,8 +912,17 @@ only the operator can decide (`bflow-claim -write-off-settlement`).
 
 | The settlement was | The payee | The payer |
 | --- | --- | --- |
-| not yet followed by an agreed next leg | ends the leg with `LEG_SETTLED` seq 0 at its base, and returns what that base holds above the floor. What the settlement would have paid is paid on the next leg, or is lost to the payee if this was the close. | takes seq 0 for a leg its own refund took |
-| followed by an agreed next leg | keeps the net, since commitments may rest on it. The amount counts as settled but was never paid, and the credit due back is that much less. | records the same amount, and expects that much less credit back |
+| not yet followed by an agreed next leg, or announced with a credit refund that spends it | ends the leg with `LEG_SETTLED` seq 0 at its base, and returns what that base holds above the floor. What the settlement would have paid is paid on the next leg, or is lost to the payee if this was the close. | takes seq 0 for a leg its own refund took |
+| announced with no credit refund, and followed by an agreed next leg | keeps the net, since commitments may rest on it. The amount counts as settled but was never paid, and the credit due back is that much less. | records the same amount, and expects that much less credit back |
+
+The two sides agree because the payer moves to a next leg before the
+settlement is mined only when the `LEG_SETTLED` names no credit refund. The
+payer never counts a credit refund on the payee's word: it lowers what was
+paid only once the chain shows it, SPV-verified. Until then the leg waits
+for the payee's next `LEG_SETTLED`, which replaces the earlier one.
+
+Legs that already ended with nothing settled behind a lost settlement end
+at the new base too.
 
 In the second case the settled amount itself stays unpaid: a next leg never
 pays for an earlier one. Both state files record it and the audit reports
@@ -923,11 +932,21 @@ A new credit refund or owed return takes the place of an earlier one only
 if the earlier one was never sent, or spends the lost settlement's output
 and so can never be mined.
 
-**Quiet channels.** The payer signs on a new leg at exactly the leg's base
-when nothing new is owed, if the base is at most what it may sign. So a leg
-with no new use still has a commitment, and the payee can settle it. A leg
-the payer took back with nothing signed on it is ended, and the payer opens
-the next one.
+**Quiet channels.** With no new use, the payer signs its earlier best
+cumulative again on a new leg, if that is above the leg's base (it is when
+the last leg returned credit). The payee can then settle that leg in time.
+With nothing above the base, nothing is signed: the payee freezes the empty
+leg before its refund lock time, the payer takes the deposit back, and opens
+the next leg.
+
+A payee that never heard that a leg was funded refuses the next
+`CHANNEL_OPEN`. So the payer sends `CHANNEL_FUNDED` of a leg it took back
+again while its next open is not answered.
+
+**A commitment mined after `LEG_SETTLED` seq 0.** The payer watches what
+spent each deposit. If it was a commitment after all, the next leg's base
+rises by what it paid, so it is not paid twice, and `settlement_refused` is
+logged.
 
 **Refused refunds.** A refund of the payer's that the broadcaster refuses is
 sent again at every step, also on a leg an earlier version left as

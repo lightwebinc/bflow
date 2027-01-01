@@ -244,6 +244,7 @@ const (
 	opPReSign        = "p_re_sign"       // payee SignReanchor
 	opPReComplete    = "p_re_complete"   // payee CompleteReanchor
 	opPReAbandon     = "p_re_abandon"    // payee AbandonReanchor
+	opRebaseOver     = "rebase_over"     // payee RebaseOver: the same, over legs ended empty after it
 	opRebase         = "rebase"          // payee Rebase: a leg settled on chain by its re-anchor
 	opCreditReturned = "credit_returned" // payer CreditReturned: owed credit returned later
 	opTookBack       = "took_back"       // payer TookBack: a settlement named on a leg its own refund ended

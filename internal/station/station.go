@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
@@ -479,6 +480,9 @@ type Station struct {
 	// sendTap, when set, takes each message instead of the lane (tests: a
 	// model lane); true means it was taken.
 	sendTap func(typ string, body []byte) bool
+	// settledUnsent: a LEG_SETTLED was not sent because the state could not
+	// be saved; the next step that saves it sends it.
+	settledUnsent bool
 	// tipRead: this process has read a header tip.
 	tipRead bool
 	// netBackoff (net-settle payer half): each period's NET_SETTLEMENT
@@ -1064,6 +1068,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 		if s.snap.AcceptedAt == "" && s.snap.Status == StatusAccepted {
 			s.snap.AcceptedAt = fmtTime(s.now())
 		}
+		s.upgradeCloseLocked()
 		if c := s.snap.WalletCoin; c != nil {
 			// Said at every start: a coin that cannot build a leg (the
 			// policy changed under it, say) needs the operator.
@@ -1236,18 +1241,25 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 			return err
 		}
 		if o.K == opResolved {
-			tx, err := s.payer.Refund(o.Leg)
+			id, err := chainhash.NewHashFromHex(o.Y)
 			if err != nil {
 				return err
 			}
-			_, err = s.payer.ResolveLeg(ctx, o.Leg, *tx.TxID(), beef, tr)
+			_, err = s.payer.ResolveLeg(ctx, o.Leg, *id, beef, tr)
+			if _, open := s.payer.Provisional(o.Leg); !open {
+				return nil // an overpayment it reports was logged live
+			}
 			return err
 		}
 		m, err := channel.DecodeLegSettled(o.A)
 		if err != nil {
 			return err
 		}
-		return s.payer.TookBack(ctx, m, o.Cum, beef, tr)
+		refundBEEF, err := hex.DecodeString(o.Y)
+		if err != nil {
+			return err
+		}
+		return s.payer.TookBack(ctx, m, o.Cum, beef, refundBEEF, tr)
 	case opLegSettled:
 		m, err := channel.DecodeLegSettled(o.A)
 		if err != nil {
@@ -1347,6 +1359,8 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 		return nil
 	case opRebase:
 		return s.payee.Rebase(o.Leg, o.Cum)
+	case opRebaseOver:
+		return s.payee.RebaseOver(o.Leg, o.Cum)
 	case opCreditReturned:
 		m, err := channel.DecodeCreditReturned(o.A)
 		if err != nil {
@@ -1466,6 +1480,17 @@ func (s *Station) admitLocked(e *lane.Envelope, lazy bool) bool {
 // window. Only then does the connection it arrived on become the one this
 // station sends on (authenticatedLocked).
 func (s *Station) verifyLocked(e *lane.Envelope) bool {
+	if !s.verifyOnlyLocked(e) {
+		return false
+	}
+	s.authenticatedLocked()
+	return true
+}
+
+// verifyOnlyLocked is verifyLocked without attaching the connection, which
+// sends: for a caller inside the payee core (channel.EnvelopeCheck), whose
+// lock what is sent needs (teeLocked).
+func (s *Station) verifyOnlyLocked(e *lane.Envelope) bool {
 	pub, err := s.verifier.Verify(e)
 	if err != nil || !pub.IsEqual(s.peer) {
 		_ = s.faultLocked("envelope signature")
@@ -1475,7 +1500,6 @@ func (s *Station) verifyLocked(e *lane.Envelope) bool {
 		_ = s.faultLocked(err.Error())
 		return false
 	}
-	s.authenticatedLocked()
 	return true
 }
 

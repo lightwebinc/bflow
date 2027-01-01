@@ -819,7 +819,11 @@ func (s *Station) rebaseCreditLocked(p *pendingTx, refund uint64) {
 		return
 	}
 	net := p.Cum - min(refund, p.Cum)
-	if err := s.payee.Rebase(p.Leg, net); err != nil {
+	if s.payee.RebaseOver(p.Leg, net) == nil {
+		s.journal(op{K: opRebaseOver, Leg: p.Leg, Cum: net})
+		return
+	}
+	if err := s.payee.Rebase(p.Leg, net); err != nil { // a later leg rests on its own commitments
 		s.logLocked("error", "leg %d: the credit refund changed to %d sat, the net not moved to %d: %v", p.Leg, refund, net, err)
 		return
 	}

@@ -1004,7 +1004,7 @@ func (a *Agent) settledAnewLocked(was, m *channel.LegSettled) bool {
 	default:
 		return false
 	}
-	if err := a.payee.Rebase(m.Leg, net); err != nil {
+	if err := a.payee.RebaseOver(m.Leg, net); err != nil {
 		a.logLocked("error", "leg %d settled anew: %v", m.Leg, err)
 		return true
 	}

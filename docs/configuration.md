@@ -228,10 +228,10 @@ and next leg behind it waits.
   Nothing else counts as proof: no status, no error and no waiting time
   ([protocol.md](protocol.md#a-settlement-that-can-never-be-mined)).
 - The proof needs a chain view that says which transaction spent an output.
-  Without one, or when the log says the channel needs the operator, check
-  the leg's funding output in a block explorer. If the payer's refund has
-  it, stop `bflow-payee` and run
-  `bflow-claim -write-off-settlement <leg> -why ...`.
+  Without one, or when the log says the channel needs the operator, look up
+  the leg's funding output in a block explorer. If the payer's refund spent
+  it, stop `bflow-payee` and run `bflow-claim -write-off-settlement <leg>
+  -refund-txid <txid> -why ...`.
 - State files of v0.11.0 and earlier may hold a dropped settlement without
   its raw transaction, so it cannot be sent again. The same two rules apply.
 
@@ -602,6 +602,8 @@ directory. Running the claim again is safe.
 | `-lab-mine` | `false` | mine `confirmation_depth` blocks after the broadcast (local test chain) |
 | `-write-off-owed <leg>` | none | claim nothing; write off the credit still owed back on that leg |
 | `-write-off-settlement <leg>` | none | claim nothing; record that this leg's settlement can never be mined |
+| `-refund-txid <txid>` | none | with `-write-off-settlement`: the payer's mined refund of the leg, checked on the chain |
+| `-force` | off | with `-write-off-settlement`: write it off without proof. If the settlement is mined after all, the payer pays the same use twice |
 | `-why` | none | with either write-off, **required**: the reason, kept in the state file |
 
 `-write-off-owed` records the owed credit as not returned
@@ -623,12 +625,15 @@ leg and the close behind it then go on without it, and what it would have
 paid is paid by the next leg, if there is one. It is refused:
 
 - before the leg's refund lock time;
-- while the chain view still has the settlement, or has not answered;
-- when no settlement of the leg waits for the chain.
+- while the chain view has the settlement mined;
+- when no settlement of the leg waits for the chain;
+- without proof that the payer's refund took the leg, mined to
+  `confirmation_depth`. The chain view shows it as the spender, or you name
+  it with `-refund-txid`. A leg shown as unspent, or a view that does not
+  answer, is a refusal: the settlement can still be mined.
 
-Be sure first that the payer's refund is mined. If the settlement is mined
-after all, the payer has paid it and may pay the same amount again on the
-next leg.
+`-force` skips only the last check. If the settlement is mined after all,
+the payer has paid it and may pay the same amount again on the next leg.
 
 Exit status:
 

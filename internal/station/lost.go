@@ -2,7 +2,6 @@ package station
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -29,10 +28,12 @@ import (
 //
 // What follows depends on whether the payer may already count on it:
 //
-//   - not announced, or no next leg agreed: the payer cannot have moved on,
-//     so the leg ends with nothing settled (LEG_SETTLED seq 0). Its base is
-//     the next leg's, and what the settlement would have paid is paid there;
-//   - announced, with a next leg: commitments may be signed on the base it
+//   - not announced, no next leg agreed, or announced with a credit refund
+//     that is lost with it: the payer cannot have moved on (it moves early
+//     only on a settlement that names no refund, channel.Payer.LeaveLeg), so
+//     the leg ends with nothing settled (LEG_SETTLED seq 0). Its base is the
+//     next leg's, and what the settlement would have paid is paid there;
+//   - announced with no refund, with a next leg: commitments may be signed on the base it
 //     made, so that base stands. The cumulative counts what was never paid
 //     (Snap.LostSat), and the credit due back is that much less.
 
@@ -103,16 +104,25 @@ func (s *Station) refundTookLocked(ctx context.Context, leg uint32, txid string)
 		return ""
 	}
 	by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *id, Index: li.FundingVout})
-	if err != nil || by == nil || len(by.Inputs) != 1 {
+	if err != nil || by == nil {
 		return ""
 	}
-	in := by.Inputs[0]
 	got := by.TxID().String()
-	if got == txid || in.SourceTXID == nil || *in.SourceTXID != *id || in.SourceTxOutIndex != li.FundingVout ||
-		in.SequenceNumber != channel.RefundSequence || by.LockTime != li.RefundLockTime || !s.atDepthLocked(ctx, got) {
+	if got == txid || !isRefundOf(li, by) || !s.atDepthLocked(ctx, got) {
 		return ""
 	}
 	return got
+}
+
+// isRefundOf reports whether tx is the payer's refund of li: the one
+// transaction the payee signed with the leg's refund lock time.
+func isRefundOf(li *legInfo, tx *transaction.Transaction) bool {
+	if len(tx.Inputs) != 1 || tx.Inputs[0].SourceTXID == nil {
+		return false
+	}
+	in := tx.Inputs[0]
+	return in.SourceTXID.String() == li.FundingTxid && in.SourceTxOutIndex == li.FundingVout &&
+		in.SequenceNumber == channel.RefundSequence && tx.LockTime == li.RefundLockTime
 }
 
 // lostUnannouncedLocked gives up p, a settlement LEG_SETTLED never named.
@@ -130,7 +140,12 @@ func (s *Station) lostUnannouncedLocked(ctx context.Context, p pendingTx, by str
 func (s *Station) lostAnnouncedLocked(ctx context.Context, i int, by string) {
 	st := &s.snap.Settlements[i]
 	id := st.Txid
-	if s.snap.Legs[st.Leg] != nil && s.snap.Legs[st.Leg+1] == nil && st.Reason != "reanchor" && st.Reason != "reanchor_by_payer" &&
+	// A refund that spends the lost settlement was named with it: a refund
+	// is sent, and named, before LEG_SETTLED goes out, or given up (Open).
+	named := slices.ContainsFunc(s.snap.Credits, func(r CreditRec) bool {
+		return r.Leg == st.Leg && r.Sent && r.Txid != "" && r.Open == nil && slices.Contains(r.Inputs, id)
+	})
+	if s.snap.Legs[st.Leg] != nil && (named || s.snap.Legs[st.Leg+1] == nil) && st.Reason != "reanchor" && st.Reason != "reanchor_by_payer" &&
 		s.endLostLocked(ctx, st.Leg, st.Seq, id, by, func() { st.Lost, st.Raw = by, "" }) {
 		return
 	}
@@ -146,16 +161,26 @@ func (s *Station) lostAnnouncedLocked(ctx context.Context, i int, by string) {
 // with nothing changed, when that cannot be done, true when it is done or
 // waits for a token to be read.
 func (s *Station) endLostLocked(ctx context.Context, leg, seq uint32, id, by string, drop func()) bool {
-	li, next := s.snap.Legs[leg], s.snap.Legs[leg+1]
-	if li == nil || (next != nil && next.State == "settled") ||
-		slices.ContainsFunc(s.snap.Owed, func(o OwedReturn) bool { return o.Leg == leg }) {
-		return false
+	li := s.snap.Legs[leg]
+	// Legs after it that ended with nothing settled go with it.
+	last := leg
+	for n := s.snap.Legs[leg+1]; n != nil && n.State == "settled"; n = s.snap.Legs[last+1] {
+		if n.SettledSeq != 0 || n.SettleTxid != "" || n.ReanchorOf != 0 || slices.ContainsFunc(s.snap.Unbroadcast, func(p pendingTx) bool { return p.Leg == n.Index }) {
+			return false
+		}
+		last = n.Index
+	}
+	if li == nil ||
+		slices.ContainsFunc(s.snap.Owed, func(o OwedReturn) bool {
+			return o.Leg >= leg && o.Leg <= last && (o.Announced || !slices.Contains(o.Inputs, id))
+		}) {
+		return false // an owed return that does not spend it may be mined
 	}
 	credits, pending := append([]CreditRec(nil), s.snap.Credits...), append([]pendingTx(nil), s.snap.Unbroadcast...)
 	undo := func() { s.snap.Credits, s.snap.Unbroadcast = credits, pending }
 	kept := s.snap.Credits[:0:0]
 	for _, r := range credits {
-		if r.Leg == leg {
+		if r.Leg >= leg && r.Leg <= last {
 			if (r.Txid != "" && !slices.Contains(r.Inputs, id)) || (r.Open != nil && !slices.Contains(r.Open.Inputs, id)) {
 				return false // a refund of the leg that does not depend on it: it may be mined
 			}
@@ -181,13 +206,20 @@ func (s *Station) endLostLocked(ctx context.Context, leg, seq uint32, id, by str
 		return false
 	}
 	net := li.Base - min(o.refund(), li.Base)
-	if err := s.payee.Rebase(leg, net); err != nil {
+	if err := s.payee.RebaseOver(leg, net); err != nil {
 		undo()
 		s.logOnceLocked("lost rebase "+id, "error", "leg %d: the settlement %s can never be mined, and the leg's net cannot go back to %d: %v", leg, id, net, err)
 		return false
 	}
-	s.journal(op{K: opRebase, Leg: leg, Cum: net})
+	s.journal(op{K: opRebaseOver, Leg: leg, Cum: net})
 	drop()
+	s.snap.Owed = slices.DeleteFunc(s.snap.Owed, func(o OwedReturn) bool { return o.Leg >= leg && o.Leg <= last })
+	for i := range s.snap.Credits {
+		if r := &s.snap.Credits[i]; r.Leg >= leg && r.Leg <= last && r.OwedCoin != nil {
+			s.strandedLocked(r.OwedCoin, fmt.Sprintf("leg %d: no credit is owed on it", r.Leg))
+			r.OwedCoin = nil
+		}
+	}
 	li.SettledSeq, li.SettleTxid = 0, ""
 	then := "what it would have paid is owed on the next leg"
 	if seq == settle.SeqClose {
@@ -309,55 +341,43 @@ func (s *Station) lowerCreditLocked(ctx context.Context, p *pendingTx) bool {
 	return false
 }
 
+// WriteOff is what an operator gives for a settlement the payee cannot prove
+// lost by itself (WriteOffSettlement).
+type WriteOff struct {
+	Why string // kept in the state file
+	// RefundTxid is the payer's refund of the leg, checked on the chain: for
+	// a chain view that does not say what spent an output.
+	RefundTxid string
+	// Force writes the settlement off without proof. If it is mined after
+	// all, the payer pays the same use twice.
+	Force bool
+}
+
 // WriteOffSettlement is the operator's word that the settlement of leg can
 // never be mined (bflow-claim -write-off-settlement), for one the chain view
-// cannot prove so: a view that does not say what spent an output, or a state
-// file of an earlier version whose record of the leg is short. It goes on as
-// with proof. It is refused while the chain may still have the settlement,
-// or can still take it: at depth, seen by the chain view, or before the
-// leg's refund lock time. It returns what the settlement would have paid.
-func (s *Station) WriteOffSettlement(ctx context.Context, leg uint32, why string) (uint64, error) {
+// does not prove so. It goes on as with proof. It needs the payer's refund,
+// at depth: seen as the spender of the leg, or named by the operator and read
+// from the chain. Anything less is refused, an unspent leg and a view that
+// does not answer included, unless the operator forces it. Before the leg's
+// refund lock time, and while the chain view shows the settlement, it is
+// refused in any case. It returns what the settlement would have paid.
+func (s *Station) WriteOffSettlement(ctx context.Context, leg uint32, w WriteOff) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.finishLocked()
 	if s.role != contract.RolePayee {
 		return 0, fmt.Errorf("%w: only a payee writes a settlement off", ErrPolicy)
 	}
-	if why == "" {
+	if w.Why == "" {
 		return 0, fmt.Errorf("%w: a write-off needs a reason", ErrPolicy)
 	}
-	check := func(id string) error {
-		if li := s.snap.Legs[leg]; li != nil {
-			if h, err := s.cfg.Chain.CurrentHeight(ctx); err != nil || h < li.RefundLockTime {
-				return fmt.Errorf("%w: leg %d: the payer's refund cannot be mined before height %d (tip %d): the settlement may still be", ErrPolicy, leg, li.RefundLockTime, h)
-			}
-			if sv, ok := s.cfg.Chain.(SpendView); ok {
-				if f, err := chainhash.NewHashFromHex(li.FundingTxid); err == nil {
-					if by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *f, Index: li.FundingVout}); err == nil && by != nil && by.TxID().String() == id {
-						return fmt.Errorf("%w: leg %d: the chain view says the settlement %s spent the leg; it may still be mined", ErrPolicy, leg, id)
-					}
-				}
-			}
-		}
-		h, err := chainhash.NewHashFromHex(id)
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrState, err)
-		}
-		switch _, err := s.cfg.Chain.AtomicBEEF(ctx, *h); {
-		case err == nil:
-			return fmt.Errorf("%w: leg %d: the chain view has the settlement %s; it may still be mined", ErrPolicy, leg, id)
-		case errors.Is(err, ErrNotAnswered):
-			return fmt.Errorf("%w: leg %d: the chain view has not answered for %s", ErrRetry, leg, id)
-		}
-		return nil
-	}
-	by := "written off by the operator: " + why
+	by := "written off by the operator: " + w.Why
 	for _, p := range append([]pendingTx(nil), s.snap.Unbroadcast...) {
 		id, ok := p.txid()
 		if !ok || p.Leg != leg {
 			continue
 		}
-		if err := check(id); err != nil {
+		if err := s.writeOffCheckLocked(ctx, leg, id, w); err != nil {
 			return 0, err
 		}
 		if !s.lostUnannouncedLocked(ctx, p, by) {
@@ -370,11 +390,84 @@ func (s *Station) WriteOffSettlement(ctx context.Context, leg uint32, why string
 		if st.Leg != leg || !st.open() {
 			continue
 		}
-		if err := check(st.Txid); err != nil {
+		if err := s.writeOffCheckLocked(ctx, leg, st.Txid, w); err != nil {
 			return 0, err
 		}
 		s.lostAnnouncedLocked(ctx, i, by)
 		return st.Out0Sat, s.durableLocked()
 	}
 	return 0, fmt.Errorf("%w: no settlement of leg %d waits for the chain", ErrPolicy, leg)
+}
+
+// writeOffCheckLocked is why the settlement id of leg may not be written off
+// on w, or nil.
+func (s *Station) writeOffCheckLocked(ctx context.Context, leg uint32, id string, w WriteOff) error {
+	li := s.snap.Legs[leg]
+	if li == nil {
+		return fmt.Errorf("%w: leg %d is not on file", ErrPolicy, leg)
+	}
+	if h, err := s.cfg.Chain.CurrentHeight(ctx); err != nil || h < li.RefundLockTime {
+		return fmt.Errorf("%w: leg %d: the payer's refund cannot be mined before height %d (tip %d): the settlement may still be", ErrPolicy, leg, li.RefundLockTime, h)
+	}
+	txid, err := chainhash.NewHashFromHex(id)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrState, err)
+	}
+	if _, err := s.cfg.Chain.AtomicBEEF(ctx, *txid); err == nil {
+		return fmt.Errorf("%w: leg %d: the chain view has the settlement %s", ErrPolicy, leg, id)
+	}
+	fund, err := chainhash.NewHashFromHex(li.FundingTxid)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrState, err)
+	}
+	doubt := "the chain view does not say what spent the leg"
+	if sv, ok := s.cfg.Chain.(SpendView); ok {
+		by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *fund, Index: li.FundingVout})
+		switch {
+		case err != nil:
+			doubt = fmt.Sprintf("the chain view did not say what spent the leg: %v", err)
+		case by == nil:
+			doubt = "the chain view shows the leg unspent, so the settlement can still be mined"
+		case by.TxID().String() == id:
+			return fmt.Errorf("%w: leg %d: the chain view says the settlement %s spent the leg", ErrPolicy, leg, id)
+		case !isRefundOf(li, by):
+			doubt = fmt.Sprintf("%s spent the leg, and it is not the payer's refund", by.TxID())
+		case !s.atDepthLocked(ctx, by.TxID().String()):
+			doubt = fmt.Sprintf("the payer's refund %s is not at depth yet", by.TxID())
+		default:
+			return nil
+		}
+	}
+	if w.RefundTxid != "" {
+		err := s.refundNamedLocked(ctx, li, w.RefundTxid)
+		if err == nil {
+			return nil
+		}
+		doubt = err.Error()
+	}
+	if w.Force {
+		s.logLocked("settlement_lost", "leg %d: the settlement %s is written off without proof, on the operator's word (%s): %s", leg, id, w.Why, doubt)
+		return nil
+	}
+	return fmt.Errorf("%w: leg %d: %s; written off and mined after all, the settlement is paid twice. Name the payer's mined refund, or force it", ErrPolicy, leg, doubt)
+}
+
+// refundNamedLocked checks that txid is the payer's refund of li, at depth.
+func (s *Station) refundNamedLocked(ctx context.Context, li *legInfo, txid string) error {
+	id, err := chainhash.NewHashFromHex(txid)
+	if err != nil || len(txid) != 2*chainhash.HashSize {
+		return fmt.Errorf("the refund %q is not a transaction id", txid)
+	}
+	beef, err := s.cfg.Chain.AtomicBEEF(ctx, *id)
+	if err != nil {
+		return fmt.Errorf("the chain view does not show the refund %s: %v", id, err)
+	}
+	proof, err := settle.VerifyAtomicBEEF(ctx, beef, id, s.cfg.Chain, uint32(s.c.Settlement.ConfirmationDepth))
+	if err != nil {
+		return fmt.Errorf("the refund %s is not proven to depth: %v", id, err)
+	}
+	if !isRefundOf(li, proof.Tx) {
+		return fmt.Errorf("%s is not the payer's refund of leg %d", id, li.Index)
+	}
+	return nil
 }

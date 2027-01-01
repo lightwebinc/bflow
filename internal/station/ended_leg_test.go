@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bflow/internal/channel"
+	"github.com/lightwebinc/bflow/internal/settle"
 )
 
 // dropChain is a chain that loses the settlements of some legs, and all
@@ -457,7 +459,7 @@ func TestWriteOffSettlement(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, nil)
 	n := r.rollLost(60)
-	if _, err := r.payee().WriteOffSettlement(r.ctx, 1, "test"); !errors.Is(err, ErrPolicy) {
+	if _, err := r.payee().WriteOffSettlement(r.ctx, 1, WriteOff{Why: "test", Force: true}); !errors.Is(err, ErrPolicy) {
 		t.Fatalf("written off before the lock time: %v", err)
 	}
 	r.payerAlone(1)
@@ -471,13 +473,19 @@ func TestWriteOffSettlement(t *testing.T) {
 	if q.snap.LostSat != 0 || !hasEvent(q.Events(), "settlement_unmined", "bflow-claim -write-off-settlement 1") {
 		t.Fatalf("lost %d; events %v", q.snap.LostSat, q.Events())
 	}
-	if _, err := q.WriteOffSettlement(r.ctx, 1, ""); !errors.Is(err, ErrPolicy) {
+	if _, err := q.WriteOffSettlement(r.ctx, 1, WriteOff{Force: true}); !errors.Is(err, ErrPolicy) {
 		t.Fatalf("no reason: %v", err)
 	}
-	if _, err := q.WriteOffSettlement(r.ctx, 2, "test"); !errors.Is(err, ErrPolicy) {
+	if _, err := q.WriteOffSettlement(r.ctx, 2, WriteOff{Why: "test", Force: true}); !errors.Is(err, ErrPolicy) {
 		t.Fatalf("leg 2: %v", err)
 	}
-	sat, err := q.WriteOffSettlement(r.ctx, 1, "refund seen in an explorer")
+	refund := r.payer.snap.Legs[1].RefundTxid
+	for _, w := range []WriteOff{{Why: "test"}, {Why: "test", RefundTxid: refund[:10]}, {Why: "test", RefundTxid: q.snap.Legs[2].FundingTxid}} {
+		if _, err := q.WriteOffSettlement(r.ctx, 1, w); !errors.Is(err, ErrPolicy) || q.snap.LostSat != 0 {
+			t.Fatalf("written off on %+v: %v", w, err)
+		}
+	}
+	sat, err := q.WriteOffSettlement(r.ctx, 1, WriteOff{Why: "refund seen in an explorer", RefundTxid: refund})
 	if err != nil || sat == 0 || q.snap.LostSat != sat {
 		t.Fatalf("%d, lost %d: %v", sat, q.snap.LostSat, err)
 	}
@@ -490,6 +498,56 @@ func TestWriteOffSettlement(t *testing.T) {
 		t.Fatalf("payer %+v; events %v\n%v", pi, r.payer.Events(), q.Events())
 	}
 	r.replayAgree()
+}
+
+// A settlement that can still be mined is not written off: not when the
+// chain view says that the leg is unspent, and not when it does not answer.
+// Forced, the state file says so.
+func TestWriteOffWhileLive(t *testing.T) {
+	t.Parallel()
+	for name, view := range map[string]func(Chain) Chain{
+		"unspent":   func(c Chain) Chain { return blindChain{notMinedChain{c}, nil} },
+		"no answer": func(c Chain) Chain { return blindChain{notMinedChain{c}, errors.New("spend index: 502 bad gateway")} },
+		"no view":   func(c Chain) Chain { return notMinedChain{c} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, nil)
+			r.rollLost(60)
+			r.link.Close()
+			q := r.payee()
+			for h := uint32(0); h < q.snap.Legs[1].RefundLockTime; {
+				r.mine()
+				h, _ = r.client.CurrentHeight(r.ctx)
+			}
+			tx, err := transaction.NewTransactionFromHex(q.snap.Settlements[0].Raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.chain.Submit(tx); err != nil { // taken by the network, not mined
+				t.Fatal(err)
+			}
+			q.mu.Lock()
+			q.cfg.Chain = view(r.client)
+			q.mu.Unlock()
+			if sat, err := q.WriteOffSettlement(r.ctx, 1, WriteOff{Why: "test"}); !errors.Is(err, ErrPolicy) || sat != 0 || q.snap.LostSat != 0 || q.snap.Settlements[0].Lost != "" {
+				t.Fatalf("written off %d while it can be mined: %v", sat, err)
+			}
+			if name == "no view" {
+				if sat, err := q.WriteOffSettlement(r.ctx, 1, WriteOff{Why: "test", Force: true}); err != nil || sat == 0 || !hasEvent(q.Events(), "settlement_lost", "without proof") {
+					t.Fatalf("forced: %d, %v; events %v", sat, err, q.Events())
+				}
+				return
+			}
+			r.mine()
+			q.mu.Lock()
+			q.cfg.Chain = r.client
+			q.mu.Unlock()
+			if _, err := q.WriteOffSettlement(r.ctx, 1, WriteOff{Why: "test", Force: true}); !errors.Is(err, ErrPolicy) {
+				t.Fatalf("a mined settlement is written off: %v", err)
+			}
+		})
+	}
 }
 
 // A spender that is not the payer's refund, or a refund not at depth yet,
@@ -536,7 +594,9 @@ func TestLostOnlyOnProof(t *testing.T) {
 // replay, no commitment is refused for its signature, the payer pays no more
 // than was metered (and what it took back of settlements the payee had
 // named, the payee has on record), and every sat of credit returned is the
-// payer's once.
+// payer's once. All of it is checked on the coin (coinWatch), not only on
+// what the two sides say. Some payees also lie in LEG_SETTLED: the payer then
+// still never has more at stake than it signed for.
 func TestEndedLegModel(t *testing.T) {
 	t.Parallel()
 	seeds := uint64(12)
@@ -558,6 +618,34 @@ func TestEndedLegModel(t *testing.T) {
 	}
 }
 
+// lie tells the payer a random LEG_SETTLED: of any leg, by any seq, with a
+// settlement and a credit refund that are made up, or that are some other
+// transaction.
+func (r *rig) lie(x *rand.Rand) string {
+	r.t.Helper()
+	p := r.payer
+	leg := uint32(1 + x.IntN(len(p.snap.Legs)))
+	id := func() chainhash.Hash {
+		var h chainhash.Hash
+		if l := p.Info().Legs[x.IntN(len(p.snap.Legs))]; x.IntN(2) == 0 {
+			if g, err := chainhash.NewHashFromHex([]string{l.FundingTxid, l.SettleTxid, l.RefundTxid}[x.IntN(3)]); err == nil {
+				return *g
+			}
+		}
+		h[0], h[1] = 1, byte(x.IntN(256))
+		return h
+	}
+	m := &channel.LegSettled{Leg: leg}
+	if x.IntN(6) != 0 {
+		m.Seq, m.Txid = 1+uint32(x.IntN(len(p.snap.Signed)+1)), id()
+	}
+	if x.IntN(3) != 0 {
+		m.RefundTxid, m.RefundSat = id(), 1+uint64(x.IntN(20_000))
+	}
+	r.told(m)
+	return fmt.Sprintf("lie: leg %d seq %d refund %d", m.Leg, m.Seq, m.RefundSat)
+}
+
 func endedLegRun(t *testing.T, seed uint64) {
 	x := rand.New(rand.NewPCG(seed, 388))
 	r := newRig(t, nil)
@@ -565,20 +653,22 @@ func endedLegRun(t *testing.T, seed uint64) {
 	r.payeeWallet()
 	c := &dropChain{Chain: r.client, lost: map[string]bool{}, fund: map[string]bool{}}
 	r.qcfg.Chain = c
+	w := r.watch()
 	r.start()
 	n := uint64(1)
 	up := true
 	back := func() {
 		if !up {
-			r.restart()
+			r.reconnect(w)
 			up = true
 		}
 	}
+	liar := x.IntN(4) == 0 // the payee says what is not so
 	var did []string
 	for i := 0; i < 14; i++ {
 		did = append(did, "")
 		say := &did[len(did)-1]
-		switch k := x.IntN(8); k {
+		switch k := x.IntN(11); k {
 		case 0, 1, 2:
 			back()
 			for j := 1 + x.IntN(3); j > 0; j-- {
@@ -605,9 +695,12 @@ func endedLegRun(t *testing.T, seed uint64) {
 			}
 			*say = fmt.Sprintf("%d alone %d", k, m)
 		case 6:
-			r.restart()
+			m := 1 + x.IntN(3)
+			for j := 0; j < m; j++ {
+				r.reconnect(w)
+			}
 			up = true
-			*say = "restart"
+			*say = fmt.Sprintf("restart %d", m)
 		case 7: // the settlements of the open leg, or of none, are lost from here
 			back()
 			clear(c.fund)
@@ -616,15 +709,43 @@ func endedLegRun(t *testing.T, seed uint64) {
 				c.say = x.IntN(2) == 0
 				*say = fmt.Sprintf("lose leg %d, %v", li.ActiveLeg, c.say)
 			}
+		case 8, 9: // the next leg is agreed early, and not yet funded for the payee
+			back()
+			r.openNext(false)
+			*say = "next leg"
+			if k == 9 { // and the payee settles this one itself, for nothing
+				if li := r.payer.Info(); li.ActiveLeg != 0 {
+					c.fund[li.Legs[li.ActiveLeg-1].FundingTxid], c.say = true, true
+				}
+				_, err := r.payee().Claim(r.ctx)
+				*say = fmt.Sprintf("next leg, claim lost (%v)", err)
+			}
+			r.link.Close()
+			up = false
+			for j := x.IntN(24); j > 0; j-- {
+				r.payer.Step(r.ctx)
+				r.mine()
+			}
+		case 10:
+			if liar {
+				back()
+				*say = r.lie(x)
+			}
 		}
+		w.check(fmt.Sprintf("did %q", did))
 	}
 	r.pcfg.Policy.RefundBlocks = 90 // the close is not in a race with a lock time
-	r.restart()
+	r.reconnect(w)
 	log := func() string {
 		return fmt.Sprintf("did %q\npayer %+v\npayee %+v\npayer events %v\npayee events %v", did, r.payer.Info(), r.payee().Info(), r.payer.Events(), r.payee().Events())
 	}
 	r.period(n, 2_000_000, 10_000) // a payer heard from: the payee resends on its first message
 	r.idle(30)
+	w.check(fmt.Sprintf("did %q", did))
+	if liar {
+		t.Logf("lied to, signed for %d: %q", w.most, did)
+		return // what such a payee is paid in the end is its own loss
+	}
 	for i := 0; i < 150 && (!r.payer.Info().Closed || !r.payee().Info().Closed); i++ {
 		_ = r.payer.Close(r.ctx, "test")
 		r.idle(1)
@@ -641,6 +762,7 @@ func endedLegRun(t *testing.T, seed uint64) {
 	if lost != taken {
 		t.Fatalf("lost %d, taken back %d; %s", lost, taken, log())
 	}
+	w.check(log())
 	rep := r.audit(r.payeeState())
 	most := qi.Floor + channel.CloseTokenSat
 	for _, cr := range qi.Credits {
@@ -657,6 +779,12 @@ func endedLegRun(t *testing.T, seed uint64) {
 	}
 	if got != rep.ReturnedSat {
 		t.Fatalf("the payer has %d sat of credit back, the payee returned %d; %s", got, rep.ReturnedSat, log())
+	}
+	// The coin, not what either side says of it. What was metered is paid,
+	// less what the payee lost (and its close, when that was lost too).
+	paid, _, came := w.coins()
+	if net := paid - came; net > most || (net+lost < qi.Floor && !slices.ContainsFunc(qi.Settlements, func(s Settlement) bool { return s.Lost != "" && s.Seq == settle.SeqClose }) && !hasEvent(r.payee().Events(), "settlement_lost", "channel is closed")) {
+		t.Fatalf("on chain %d paid, %d back, for %d metered, lost %d; %s", paid, came, qi.Floor, lost, log())
 	}
 	r.replayAgree()
 	ag := r.agentFollowing()

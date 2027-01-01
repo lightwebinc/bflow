@@ -720,6 +720,9 @@ func (s *Station) moveNetLocked(r *CreditRec, sat uint64) bool {
 			return false
 		}
 		s.journal(op{K: opRebase, Leg: r.Leg, Cum: net})
+		if next := s.snap.Legs[r.Leg+1]; next != nil && next.State != "settled" {
+			next.Base = net // as the core: nothing is signed on it
+		}
 	}
 	li.BaseAfter = net
 	return true
