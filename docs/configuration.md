@@ -203,7 +203,8 @@ channel's tokens and its credit change, then from the wallet.
   ([protocol.md](protocol.md#prepaid-credit)).
 - The payer's next leg waits until the return is mined to depth, or can
   never be mined (`open_deferred`). Until then no new service is paid for.
-  To stop waiting, close the channel and open another. The payer can replace
+  A payer that used no service after the last settlement can stop waiting:
+  it closes the channel and opens another ([Closing](#closing)). The payer can replace
   an open that goes stale while it waits only with `-refund-blocks` of at
   least twice the payee's minimum refund window plus 3.
 - After 144 blocks the return lapses (`credit_return_lapsed`): the operator
@@ -369,8 +370,19 @@ hold up what a re-anchor carries on
 - A close that is not yet possible is retried every tick. For example, a
   leg that has just rolled owes nothing yet.
 - With every leg settled and none funded, the channel closes without a
-  transaction. It waits only while service is owed above what was settled.
-- The payer exits `0` once the channel is closed on chain.
+  transaction.
+- If service was used after the last settlement, that close is refused: only
+  a next leg can pay for it, and the next leg waits for a return of credit
+  that is not mined. Leave both sides running: once the return is mined, or
+  can never be, the next leg opens, pays and closes. Or stop the payer: it
+  has no deposit in the channel then. The channel stays open on file, the
+  payee is not paid for that service, and its daemon still sends the return.
+- A close of a leg the payee had settled by itself is dropped. The payer
+  asks again until the channel is closed.
+- The payer exits `0` once the channel is closed. If the payee has yet to
+  return credit, the payer says how much and runs on until it has verified
+  the return, or until it is stopped. It can be started again with the same
+  `-state` to go on waiting, also with `-contract`, which is then ignored.
 - Opt a 1BSV channel-mode consumer out first. Close only after the boundary
   the broker returns for the opt-out has passed. Otherwise the edge agent
   serves the channel as `dropped`/`closed`, and delivery to the consumer is

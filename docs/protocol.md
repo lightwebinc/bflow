@@ -688,6 +688,9 @@ found dead.
   ever and lowers the net too. While the refund may be mined and is not
   announced, the payee signs no next leg. A refund is not given up while a
   next leg signed on its net can still be funded.
+- **Paid for first.** A refund or an owed return is sent only once every
+  settlement up to its leg is at `confirmation_depth`, unless it spends that
+  settlement's output and so can only be mined with it.
 - **Refund dropped.** A refund `LEG_SETTLED` named is sent again at every
   step until it is mined to depth.
 
@@ -711,7 +714,7 @@ closed channel:
 | Announcing | Mined to depth: the payee lowers the leg's net (journaled) and the owed amount, and sends `CREDIT_RETURNED` on each connection. |
 | Next leg | Until the return is announced, or dead, the payee holds back the next leg's `CHANNEL_OPEN` (`open_deferred`) and keeps funding evidence of one signed before. There is no time limit: on the old base, the next leg or the close would pay back credit the return may still pay. The payer replaces an open that goes stale meanwhile. |
 | Lapsed | Unmined 144 blocks after it was sent, or after it was built when the chain never took it: the operator may write the credit off. The return is still sent, and the next leg is still held. One that is mined, or whose state cannot be read, does not lapse. |
-| Gate | Credit on its way back is not counted as paid. |
+| Gate | Credit on its way back is not counted as paid. The verify-only agent, with no leg active, counts no more than the floor the last leg settled at. |
 | Late | Mined after the payee signed the next leg on the old base (`late: true`). Only a state file of an earlier version holds such a leg. No net moves. Both add it to the late total (`late_sat`): later settlements except rolls pay floor plus that total, and the payee signs no re-anchor while it is not 0. A payer that closes below the floor plus the late total, before it has verified the return, is refused (`close_not_final`) and closes again once it has. A covered write-off is reversed. |
 | Refused | Kept on file and sent again. Only a dead one (see above) is dropped and rebuilt, without the inputs found spent; a wallet coin among them is given up. In a state file of an earlier version, one the chain never took is not sent again once a later leg carries the credit. |
 | Limits | One build per step; at most 4 wallet coins per credit. With no inputs and no wallet, the credit stays owed and is an audit finding. |
@@ -1404,7 +1407,11 @@ which mines on demand (`-lab-mine`) and mints the BUMPs, and
 reads proofs from it and a chain view, and checks them against a header
 source ([architecture.md](architecture.md#a-real-chain)). There are no
 mined-status callbacks; a station asks each step. A settlement whose
-broadcast fails is kept and retried every step (tested).
+broadcast fails is kept and retried every step (tested). One the chain took
+is sent again every step until it is at `confirmation_depth`, also on a
+closed channel and after a restart, since the network may drop it. So are
+the payer's funding and its refund of a leg. A settlement in a state file
+that does not hold its transaction (v0.11.0 and before) is only watched.
 
 ### Close
 
@@ -1425,9 +1432,14 @@ output ([Contract](#contract)).
 
 **No leg funded.** When every leg is settled and the next one is not funded,
 there is nothing to sign: the payer sends `CLOSE` alone and both sides close.
-This is the way out while a return of credit is not mined. The payer refuses
-such a close while service is owed above what the last leg settled; the next
-leg pays that. Credit still owed back is returned on the closed channel, and
+It works while a return of credit is not mined, if no service was used since
+the last settlement. Both sides refuse such a close while service is owed
+above the floor the last leg settled at; the next leg pays that. Credit on
+its way back pays for nothing. So with service used since and a return not
+mined, the channel can neither close nor open a leg until the return is
+mined or can never be. Neither side has a deposit at risk then: the payee may
+lose the service its gate let through, and the payer is still sent its
+credit. Credit still owed back is returned on the closed channel, and
 the payee names it to the payer again on each new connection. A close signed
 on a leg the payee had settled by itself ends the same way.
 
