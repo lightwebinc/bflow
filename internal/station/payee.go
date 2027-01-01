@@ -1394,6 +1394,20 @@ func (s *Station) closeSettleLocked(ctx context.Context) {
 	s.publishDurableLocked(ctx, p)
 }
 
+// closeUnsettledLocked reports an accepted close commitment whose leg still
+// waits for its settlement (closeSettleLocked).
+func (s *Station) closeUnsettledLocked() bool {
+	if s.snap.Closed || !s.payee.Closed() {
+		return false
+	}
+	best := s.payee.Best()
+	if best == nil || best.Commitment.Seq != settle.SeqClose {
+		return false
+	}
+	l := s.snap.Legs[best.Commitment.Leg]
+	return l != nil && l.State == "funded"
+}
+
 // closeRefundLocked builds the close p's credit refund (closeCreditLocked)
 // from its transaction tx, or marks it to wait (CreditWait) while a token
 // that may hold the credit cannot be read.
@@ -1686,6 +1700,13 @@ func (s *Station) stepPayeeLocked(ctx context.Context) {
 		return
 	}
 	s.payee.SetHeight(h)
+	if s.closeUnsettledLocked() {
+		// Accepted and on file, and the station stopped before its
+		// settlement was: nobody sends the close again.
+		s.logLocked("close", "the accepted close commitment is not settled yet: settling it now")
+		s.closeSettleLocked(ctx)
+		return
+	}
 	before := s.m.Closed()
 	s.closePeriodsLocked(ctx)
 	if s.m.Closed() != before {

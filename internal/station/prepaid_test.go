@@ -113,6 +113,8 @@ type ppNode struct {
 	saves    atomic.Int64
 	dieAt    int64
 	dieAfter bool
+	// Or at a save of a station this says yes to, under its lock.
+	dieWhen func(st *Station) bool
 	// Or right after the chain took its dieSent-th transaction.
 	submits atomic.Int64
 	dieSent int64
@@ -120,11 +122,15 @@ type ppNode struct {
 }
 
 // saveFail counts the node's saves and is its crash.
-func (n *ppNode) saveFail() bool {
+func (n *ppNode) saveFail(st *Station) bool {
 	if n.dead.Load() {
 		return true
 	}
-	if n.saves.Add(1) != n.dieAt {
+	at := n.saves.Add(1) == n.dieAt
+	if n.dieWhen != nil && n.dieWhen(st) {
+		at = true
+	}
+	if !at {
 		return false
 	}
 	n.dead.Store(true)
@@ -254,7 +260,7 @@ func (l *prepaidNet) hook(n *ppNode) {
 	for _, st := range append(sts, n.h.Server().Stations()...) {
 		st.mu.Lock()
 		if st.saveFail == nil {
-			st.saveFail = n.saveFail
+			st.saveFail = func() bool { return n.saveFail(st) }
 			was := st.sendDrop
 			st.sendDrop = func(typ string) bool { return n.dead.Load() || (was != nil && was(typ)) }
 		}
@@ -984,10 +990,16 @@ func TestPrepaidStartRefusals(t *testing.T) {
 // ppCrashRun is a short life of a link: funded, two rolls by spending, a
 // quiet stretch, a close.
 func ppCrashRun(t *testing.T, node string, dieAt int64, after bool, dieSent int64) (saves, submits int64) {
+	return ppCrashRunWhen(t, node, dieAt, after, dieSent, func(*prepaidNet) {}, func(*prepaidNet) {})
+}
+
+func ppCrashRunWhen(t *testing.T, node string, dieAt int64, after bool, dieSent int64, before, running func(*prepaidNet)) (saves, submits int64) {
 	l := newPrepaidNet(t, prepaidOpts{deposit: 40_000, refund: 60, blockEvery: 3, mutate: func(c *contract.Contract) { c.Settlement.PrepayCapSat, c.Settlement.MaxUnsettledPeriods = 6_000, 20 }})
 	n := l.nodes[node]
 	n.dieAt, n.dieAfter, n.dieSent = dieAt, after, dieSent
+	before(l)
 	l.start()
+	running(l)
 	use := map[string]uint64{"link-x-p1": 2_000_000, "link-p1-x": 1_500_000}
 	l.run(36, use)
 	l.closeAll("x")
@@ -1033,6 +1045,30 @@ func TestPrepaidCrashAtEverySave(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// A payee dies at the save that holds the payer's close commitment, before
+// it settles on it, and no resend of it gets through (one that comes after
+// another period reconciled is refused as not final anyway): the payee has
+// to settle the close it holds by itself.
+func TestPrepaidCrashAtAcceptedClose(t *testing.T) {
+	var hit atomic.Bool
+	ppCrashRunWhen(t, "p1", 0, true, 0, func(l *prepaidNet) {
+		l.nodes["p1"].dieWhen = func(st *Station) bool {
+			return st.role == contract.RolePayee && st.closeUnsettledLocked() && hit.CompareAndSwap(false, true)
+		}
+	}, func(l *prepaidNet) {
+		st := l.half("x", "p1").payer
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		was := st.sendDrop
+		st.sendDrop = func(typ string) bool {
+			return was(typ) || (typ == channel.TypeCommitment && hit.Load())
+		}
+	})
+	if !hit.Load() {
+		t.Fatal("no close was accepted")
 	}
 }
 
