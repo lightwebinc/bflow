@@ -13,7 +13,9 @@
 // an existing state file the payer resumes (the -contract flag is then
 // ignored). A state file whose channel is closed is refused with
 // -contract: a new contract needs a new state file. Without -contract it
-// resumes, sees the channel closed and exits. While the payee has yet to
+// resumes, sees the channel closed and exits. While a leg may still hold
+// its deposit it runs on after the close, or starts on the closed file
+// again, until the refund is mined to depth. While the payee has yet to
 // return credit it runs on after the close, and starts on the closed file
 // again, until the credit is back or it is stopped. By default the chain is the local test chain and the wallet
 // is its faucet, which mints each deposit in a lab faucet transaction.
@@ -54,9 +56,9 @@ import (
 	"github.com/lightwebinc/bflow/internal/station"
 )
 
-func main() { os.Exit(run(os.Args[1:])) }
+func main() { os.Exit(run(context.Background(), os.Args[1:])) }
 
-func run(args []string) int {
+func run(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("bflow-payer", flag.ExitOnError)
 	keyFile := fs.String("key-file", "", "identity private key, 32 bytes as hex")
 	labKey := fs.String("lab-key", "", "test chain only: a fixed test identity, by label")
@@ -129,7 +131,7 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "bflow-payer:", err)
 		return 2
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var chain station.Chain
 	var wallet station.Wallet
@@ -254,17 +256,16 @@ func run(args []string) int {
 		return 2
 	}
 	fmt.Fprintf(os.Stderr, "bflow-payer: channel %s, payee lane %s, signature backend %s\n", st.Channel(), *payeeAddr, sigbackend.Name())
-	var link *station.Link
-	defer func() {
-		if link != nil {
-			link.Close()
-		}
-	}()
+	up := &uplink{st: st, addr: *payeeAddr}
+	defer up.close()
 	started, poller := time.Now(), station.NewPoller(am)
 	closing, creditSaid := closer{}, false
+	out := deposits{}
 	// The meter is checked before the payee is reached, so before any
 	// commitment: a receive counter that does not count what the contract
-	// prices stops the payer here.
+	// prices stops the payer here. Until it is checked nothing is metered and
+	// the payee is not reached; the station steps all the same, as it does
+	// while the payee is away: a refund goes out at its lock time.
 	gated, gateWaiting := false, false
 	t := time.NewTicker(*tick)
 	defer t.Stop()
@@ -276,7 +277,8 @@ func run(args []string) int {
 		if ctx.Err() != nil { // the select may take a tick after the end
 			return 0
 		}
-		if !gated && !st.Info().Closed {
+		closed := st.Info().Closed
+		if !gated && !closed {
 			err := st.GateMeter(ctx, am)
 			switch {
 			case errors.Is(err, station.ErrMeterCounts) || errors.Is(err, station.ErrPolicy):
@@ -287,31 +289,24 @@ func run(args []string) int {
 					fmt.Fprintln(os.Stderr, "bflow-payer: meter: waiting for the receive counter:", err)
 					gateWaiting = true
 				}
-				continue
-			}
-			gated = true
-		}
-		if link == nil || isDone(link) {
-			if link != nil {
-				link.Close()
-			}
-			if link, err = st.Connect(ctx, *payeeAddr); err != nil {
-				fmt.Fprintln(os.Stderr, "bflow-payer: connect:", err)
-				link = nil
-				continue
+			default:
+				gated = true
 			}
 		}
-		if !st.Info().Closed {
+		if gated || closed {
+			up.keep(ctx)
+		}
+		if gated && !closed {
 			if _, err := poller.Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err }); err != nil {
 				fmt.Fprintln(os.Stderr, "bflow-payer: meter:", err)
 			}
 		}
 		pass()
 		st.Step(ctx)
-		if *closeAfter > 0 && time.Since(started) > *closeAfter {
+		if up.link != nil && *closeAfter > 0 && time.Since(started) > *closeAfter {
 			closing.ask(ctx, st)
 		}
-		if in := st.Info(); in.Closed {
+		if in := st.Info(); in.Closed && !out.wait(st.DepositsOut()) {
 			if in.CreditDueSat == 0 {
 				fmt.Fprintln(os.Stderr, "bflow-payer: channel closed")
 				return 0
@@ -353,13 +348,87 @@ func (c *closer) ask(ctx context.Context, st payerChannel) {
 	fmt.Fprintln(os.Stderr, "bflow-payer: close, tried again at the next step:", err)
 }
 
-func isDone(l *station.Link) bool {
-	select {
-	case <-l.Done():
-		return true
-	default:
-		return false
+// uplink keeps the lane to the payee up without making a step wait for it:
+// a dial runs on its own, one at a time, and a later step takes its result.
+type uplink struct {
+	st   *station.Station
+	addr string
+	link *station.Link // nil while there is none
+	dial chan dialed   // the dial out; nil for none
+}
+
+type dialed struct {
+	link *station.Link
+	err  error
+}
+
+// dialWait is how long a step waits for a dial it started: one to a payee
+// that is there is done within it.
+const dialWait = 250 * time.Millisecond
+
+func (u *uplink) keep(ctx context.Context) {
+	if u.link != nil {
+		select {
+		case <-u.link.Done():
+			u.link.Close()
+			u.link = nil
+		default:
+			return
+		}
 	}
+	wait := time.Duration(0)
+	if u.dial == nil {
+		u.dial, wait = make(chan dialed, 1), dialWait
+		go func(out chan<- dialed) {
+			l, err := u.st.Connect(ctx, u.addr)
+			out <- dialed{l, err}
+		}(u.dial)
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case d := <-u.dial:
+		u.dial = nil
+		if d.err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payer: connect:", d.err)
+			return
+		}
+		u.link = d.link
+	case <-t.C:
+	}
+}
+
+// close ends the lane, and a dial still out (its context has ended, or the
+// dial's own limit ends it).
+func (u *uplink) close() {
+	if u.dial != nil {
+		if d := <-u.dial; d.err == nil {
+			d.link.Close()
+		}
+	}
+	if u.link != nil {
+		u.link.Close()
+	}
+}
+
+// deposits says which deposits a closed channel still waits for.
+type deposits struct{ said map[uint32]bool }
+
+// wait reports whether the payer of a closed channel has to run on: a leg
+// may still hold its deposit, and the refund goes out, and again until it is
+// mined to depth, only while the payer steps. Each leg is named once.
+func (w *deposits) wait(legs []station.DepositOut) bool {
+	for _, l := range legs {
+		if w.said[l.Leg] {
+			continue
+		}
+		if w.said == nil {
+			w.said = map[uint32]bool{}
+		}
+		w.said[l.Leg] = true
+		fmt.Fprintf(os.Stderr, "bflow-payer: channel closed; leg %d (%s) may still hold its deposit of %d sat, and the refund can be mined from block %d on. Running until it is back; if stopped, start again with the same -state\n", l.Leg, l.State, l.DepositSat, l.RefundLockTime)
+	}
+	return len(legs) > 0
 }
 
 func install(name string) error {

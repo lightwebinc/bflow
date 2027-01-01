@@ -346,6 +346,8 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 			hc.Payee.ClearWalletHold = clearHold
 		}
 	}
+	mt := newMeters(cfg.Neighbors, say)
+	hc.Payee.Policy.AcceptContract = mt.accept
 	board := enforce.NewBoard(cfg.Throttle, time.Now)
 	// No feed until every channel is restored: a feed served before would
 	// read restored channels as unfunded.
@@ -417,6 +419,10 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 				say("neighbor %s: contract: %v", n.Name, err)
 				return 2
 			}
+			if err := station.MeterServes(n.Meter, pc.Contract); err != nil {
+				say("neighbor %s: contract: %v", n.Name, err)
+				return 2
+			}
 			if st, err = station.NewPayer(pc); err != nil {
 				say("neighbor %s: %v", n.Name, err)
 				return 2
@@ -457,7 +463,6 @@ func run(ctx context.Context, path, clearHold string, log io.Writer) int {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	lastErr := map[string]string{}
-	mt := newMeters(cfg.Neighbors, say)
 	for {
 		// Looked at before each pass: the select below may take a tick
 		// although the context has ended too.
@@ -635,6 +640,17 @@ func newMeters(ns []Neighbor, say func(string, ...any)) *meters {
 	return m
 }
 
+// accept is the payee's contract policy: a contract the neighbor's meter
+// cannot serve is refused, as it would never be counted.
+func (m *meters) accept(c *contract.Contract) (string, *contract.Contract) {
+	payer := c.Parties.Payer.IdentityKey
+	if err := station.MeterServes(m.spec[payer], c); err != nil {
+		m.say("neighbor %s: refused the proposal of channel %.8s: %v", m.name[payer], c.ChannelID, err)
+		return station.RefuseNoMeter, nil
+	}
+	return "", nil
+}
+
 // feed polls the meter of every channel a neighbor pays this station on
 // (keyed by its payer) and of every payer half (keyed by its payee). A meter
 // that does not answer holds up nothing (station.Poller).
@@ -660,7 +676,7 @@ func (m *meters) one(ctx context.Context, st *station.Station, neighbor string) 
 		m.tried[id] = true
 		a, err := station.MeterSpec(spec, st.Contract(), time.Now)
 		if err != nil {
-			m.say("neighbor %s: meter for %.8s: %v", m.name[neighbor], id, err)
+			m.say("neighbor %s: meter for %.8s: %v: the channel runs with no meter, nothing it carries is counted", m.name[neighbor], id, err)
 		}
 		m.by[id] = station.NewPoller(a)
 	}

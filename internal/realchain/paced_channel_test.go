@@ -89,6 +89,9 @@ func TestPacedRefundNotGivenUp(t *testing.T) {
 	if got := legState(r.payer.Info(), 1); got != "funded" {
 		t.Fatalf("leg 1 is %q while the broadcaster has said nothing", got)
 	}
+	if got := eventsOf(r.payer, "refund_unanswered"); got != 1 {
+		t.Fatalf("%d lines on a refund the chain has not answered to, want 1", got)
+	}
 	n.set(func() { n.hangSubmit = nil })
 	close(hang)
 	for end := time.Now().Add(time.Minute); legState(r.payer.Info(), 1) != "refunded"; {
@@ -97,6 +100,106 @@ func TestPacedRefundNotGivenUp(t *testing.T) {
 		}
 		pass()
 		r.payer.Step(ctx)
+	}
+}
+
+func eventsOf(st *station.Station, kind string) (n int) {
+	for _, e := range st.Events() {
+		if e.Kind == kind {
+			n++
+		}
+	}
+	return n
+}
+
+// TestPacedFundingWaitsSaid: a funding the broadcaster has not answered to is
+// named once, and sent when it answers.
+func TestPacedFundingWaitsSaid(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	n := newNetwork(t, 86)
+	payerD, payeeD := keys.LabDeriver("payer"), keys.LabDeriver("payee")
+	hs := &lagging{t: n.c.Tracker()}
+	a, b := Pace(ctx, chainOver(n, hs)), Pace(ctx, chainOver(n, hs))
+	w := &Wallet{D: payerD, W: &fakeWallet{c: n.c}, Budget: testNeed, Keep: a.Remember, Life: ctx}
+	hang := make(chan struct{})
+	n.set(func() { n.hangSubmit = hang })
+	r := newRig(t, ctx, payerD, payeeD, a, b, w)
+	pass := passing(r, a, b)
+	r.until("the funding waits", time.Minute, func() bool { return eventsOf(r.payer, "funding_unanswered") > 0 }, pass)
+	for i := 0; i < 5; i++ {
+		pass()
+		r.step()
+	}
+	if got := eventsOf(r.payer, "funding_unanswered"); got != 1 {
+		t.Fatalf("%d lines on a funding the chain has not answered to, want 1", got)
+	}
+	n.set(func() { n.hangSubmit = nil })
+	close(hang)
+	r.until("leg 1 funded", time.Minute, func() bool { return legState(r.payer.Info(), 1) == "funded" }, pass)
+}
+
+// TestPacedClosedKeepsDeposit: a payer started again on a channel that closed
+// while leg 2's funding was out has that deposit still out after its first
+// step (the broadcaster has not answered), so bflow-payer runs on, until the
+// refund is at depth.
+func TestPacedClosedKeepsDeposit(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	n := newNetwork(t, 87)
+	payerD, payeeD := keys.LabDeriver("payer"), keys.LabDeriver("payee")
+	hs := &lagging{t: n.c.Tracker()}
+	a, b := chainOver(n, hs), chainOver(n, hs)
+	w := &Wallet{D: payerD, W: &fakeWallet{c: n.c}, Budget: 3 * testNeed, Keep: a.Remember}
+	r := newRig(t, ctx, payerD, payeeD, a, b, w, rolling)
+	mine := func() { _, _ = n.c.Mine() }
+	r.until("leg 1 funded", time.Minute, func() bool {
+		return legState(r.payer.Info(), 1) == "funded" && len(r.sv.Stations()) == 1 && legState(r.payee().Info(), 1) == "funded"
+	}, mine)
+	for k := uint64(1); legState(r.payer.Info(), 2) != "broadcast"; k++ {
+		if k > 8 {
+			t.Fatalf("no leg 2 out: %+v", r.payer.Info().Legs)
+		}
+		r.period(k, 400_000)
+	}
+	if err := r.payer.Close(ctx, "payer_close"); err != nil {
+		t.Fatal(err)
+	}
+	r.until("closed", time.Minute, func() bool { return r.payer.Info().Closed }, mine)
+	r.link.Close()
+	if err := n.c.MineEmpty(300); err != nil {
+		t.Fatal(err)
+	}
+	hang := make(chan struct{})
+	n.set(func() { n.hangSubmit = hang })
+	p := Pace(ctx, chainOver(n, hs))
+	cfg := r.pcfg
+	cfg.Contract, cfg.Chain = nil, p
+	cfg.Wallet = &Wallet{D: payerD, W: &fakeWallet{c: n.c}, Budget: 3 * testNeed, Life: ctx}
+	st, err := station.Restore(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Pass()
+	st.Step(ctx)
+	out := st.DepositsOut()
+	if in := st.Info(); !in.Closed || len(out) != 1 || out[0].Leg != 2 || out[0].DepositSat != testDeposit || out[0].RefundLockTime == 0 {
+		t.Fatalf("after the first step: closed %v, deposits out %+v", in.Closed, out)
+	}
+	n.set(func() { n.hangSubmit = nil })
+	close(hang)
+	for end := time.Now().Add(time.Minute); len(st.DepositsOut()) > 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("still out: %+v", st.DepositsOut())
+		}
+		mine()
+		p.Pass()
+		st.Step(ctx)
+	}
+	if got := legState(st.Info(), 2); got != "refunded" {
+		t.Fatalf("leg 2 is %q", got)
 	}
 }
 

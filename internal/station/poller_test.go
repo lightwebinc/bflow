@@ -57,6 +57,13 @@ func TestPollerSlowMeter(t *testing.T) {
 	for end := time.Now().Add(20 * time.Second); len(got) == 0 && time.Now().Before(end); time.Sleep(time.Millisecond) {
 		feed()
 	}
+	// The next poll is out as soon as a late answer was taken, not a call
+	// later: a meter slower than the wait is read at every call.
+	for end := time.Now().Add(20 * time.Second); m.polls.Load() != 2; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%d polls after a late answer was taken, want 2", m.polls.Load())
+		}
+	}
 	for len(got) < 3 && time.Since(from) < time.Minute {
 		feed()
 	}

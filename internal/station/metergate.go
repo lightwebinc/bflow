@@ -71,7 +71,9 @@ func checkCounts(priced, counts []string, declared bool) error {
 // counts and refuses (ErrMeterCounts) a counter that does not count every
 // priced dimension, and installs the same check on every later read, so a
 // counter replaced by a lesser one stalls the meter (its reads are refused). Other adapters, and
-// other roles, pass. Any other error is the read's (retry it).
+// other roles, pass. Any other error is the read's (retry it): until the
+// counter was read the station closes no period and signs no commitment, as
+// it would on periods nobody counted.
 func (s *Station) GateMeter(ctx context.Context, am meter.Adapter) error {
 	tee, ok := am.(*meter.UsageTee)
 	if !ok || s.role != contract.RolePayer {
@@ -84,6 +86,9 @@ func (s *Station) GateMeter(ctx context.Context, am meter.Adapter) error {
 	check := func(counts []string, declared bool) error { return checkCounts(priced, counts, declared) }
 	tee.SetRequire(check)
 	counts, declared, err := tee.ReadCounts(ctx)
+	s.mu.Lock()
+	s.gateWait = err != nil
+	s.mu.Unlock()
 	if err != nil {
 		return err
 	}

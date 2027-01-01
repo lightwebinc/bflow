@@ -664,6 +664,7 @@ func (s *Station) fundLocked(ctx context.Context, leg uint32) {
 		// An attempt that failed, or got no verdict, is made again at each
 		// step: the chain is asked first what became of the transaction.
 		if err := s.broadcastLocked(ctx, ftx); errors.Is(err, ErrNotAnswered) {
+			s.noVerdictLocked("funding", leg)
 			return // no verdict: asked again at the next step
 		} else if err != nil {
 			s.logOnceLocked(fmt.Sprintf("fund %d", leg), "error", "broadcast funding leg %d (tried again at each step; it may be on chain): %v", leg, err)
@@ -1420,7 +1421,9 @@ func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {
 			continue
 		}
 		if nothing {
-			if _, err := s.refundLocked(ctx, l.Index); err != nil && !errors.Is(err, ErrNotAnswered) {
+			if _, err := s.refundLocked(ctx, l.Index); errors.Is(err, ErrNotAnswered) {
+				s.noVerdictLocked("refund", l.Index)
+			} else if err != nil {
 				s.logOnceLocked(fmt.Sprintf("refund %d", l.Index), "refund_refused", "leg %d (settled with nothing on it): %v", l.Index, err)
 			}
 			l.State = "settled"
@@ -1428,6 +1431,7 @@ func (s *Station) refundMaturedLocked(ctx context.Context, h uint32) {
 		}
 		was := l.State
 		if _, err := s.refundLocked(ctx, l.Index); errors.Is(err, ErrNotAnswered) || (err != nil && ctx.Err() != nil) {
+			s.noVerdictLocked("refund", l.Index)
 			continue // no verdict: asked again at the next step
 		} else if err != nil {
 			s.logOnceLocked(fmt.Sprintf("refund %d", l.Index), "refund_refused", "leg %d: %v", l.Index, err)
@@ -1584,7 +1588,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 // the step may commit: not behind, or behind for more than stepBehindHold
 // consecutive steps.
 func (s *Station) stepMayCommitLocked() bool {
-	return s.stepGate(s.behindLocked(), s.connectedLocked())
+	return !s.gateWait && s.stepGate(s.behindLocked(), s.connectedLocked())
 }
 
 // stepGate counts only connected steps: offline the payer is always behind

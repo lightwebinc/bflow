@@ -550,7 +550,9 @@ type Station struct {
 	noticed      uint64
 	noticedAt    time.Time
 	closeAnswers int
-	closeHeard   time.Time
+	// gateWait: the payer's receive counter was never read (GateMeter).
+	gateWait   bool
+	closeHeard time.Time
 	// peerPages holds the peer's pages of periods not all in yet (in
 	// memory: the peer sends them again on a new link or a stall).
 	peerPages pageCollector
@@ -1650,6 +1652,9 @@ func (s *Station) closeDelayLocked(n uint64) time.Duration {
 func (s *Station) closePeriodsLocked(ctx context.Context) {
 	if s.snap.Closed && s.netSettleLocked() {
 		return // nothing past the final period is reconciled any more
+	}
+	if s.gateWait {
+		return // the meter was never read: the period would close with nothing
 	}
 	now := s.now()
 	limit := s.closeBoundLocked()

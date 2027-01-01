@@ -689,6 +689,9 @@ type NetState struct {
 	// CreditDue: a payer's closed channel whose payee has yet to return
 	// credit (Info.CreditDueSat).
 	CreditDue uint64
+	// DepositsOut is how many legs of a payer may still hold their deposit
+	// (Station.DepositsOut).
+	DepositsOut int
 }
 
 // ErrChannelClosed refuses a new contract with the state file of a
@@ -698,14 +701,14 @@ var ErrChannelClosed = errors.New("station: channel closed")
 // RefuseClosedState refuses a state file whose channel is closed, for a
 // payer given a contract to propose: resuming it would only see the
 // closed channel and exit, the new contract unused. One with credit still to
-// come back is not refused: it is resumed for that alone. Other read errors
+// come back, or a deposit, is not refused: it is resumed for that alone. Other read errors
 // are returned as they are (Restore reports them in full).
 func RefuseClosedState(path string) error {
 	ns, err := StateNet(path)
 	if err != nil {
 		return err
 	}
-	if ns.Closed && ns.CreditDue == 0 {
+	if ns.Closed && ns.CreditDue == 0 && ns.DepositsOut == 0 {
 		return fmt.Errorf("%w: state file %s holds channel %s, which is closed, and a closed channel takes no new contract; give a new -state path to open a channel on the contract, or drop -contract to resume the closed one", ErrChannelClosed, path, ns.Channel)
 	}
 	return nil
@@ -727,10 +730,10 @@ func StateNet(path string) (NetState, error) {
 	if err != nil {
 		return NetState{}, fmt.Errorf("%w: %v", ErrState, err)
 	}
-	due := uint64(0)
+	due, deposits := uint64(0), 0
 	if contract.Role(sf.Role) == contract.RolePayer {
-		due = creditDue(&sf.Snap)
+		due, deposits = creditDue(&sf.Snap), depositsOut(&sf.Snap)
 	}
-	return NetState{CreditDue: due, Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
+	return NetState{CreditDue: due, DepositsOut: deposits, Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
 		Open: len(sf.Snap.Net), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
 }

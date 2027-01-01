@@ -225,6 +225,9 @@ rejected with `rate_schedule_not_held`. A version 5 proposal that names an
 agreement document not in `-terms-dir` is rejected with `terms_not_held`,
 and one whose party limits are looser than the payee's own with
 `party_limits_not_acceptable` ([Version 5](#version-5-agreement-documents-and-party-limits)).
+A proposal whose leaf schema the configured meter does not read is rejected
+with `contract_not_metered`. A channel already on file that the meter cannot
+serve runs on unmetered, and the log says so: start with the right `-meter`.
 
 The admission limits (`station.Limits`) are fixed in code:
 
@@ -319,6 +322,14 @@ refunds, and closes.
   `-contract`, the payer stops with `channel closed` and names the file.
   Give a new `-state` path to open a channel on the new contract. Without
   `-contract`, the payer resumes, sees the channel closed and exits `0`.
+- A leg can still hold its deposit when the channel closes. The payer then
+  runs on, or starts on the closed file again (also with `-contract`, which
+  is not used), until the refund is mined to depth. The log names the leg,
+  its deposit and the block from which the refund can be mined. Only a
+  running payer sends the refund.
+- The payer also steps while the payee cannot be reached or the receive
+  counter does not answer, so a refund goes out at its lock time. Until the
+  counter has been read once, no period closes and nothing is committed.
 - The state file is written atomically after every step and message. If it
   exists, the payer resumes.
 - For `-deposit` and `-refund-blocks`, `0` means the default. Value shaping
@@ -870,7 +881,8 @@ changes. SIGINT or SIGTERM stops it (exit 0). A bad config exits 2.
   contract's subjects, so one tap may serve every neighbor.
 - A tap that does not answer holds up nothing else. A step waits at most
   250 ms for each meter, asks it nothing more until it answers, and takes
-  the readings at a later step. The payer and the payee read `-meter` the
+  the readings at a later step. A meter slower than that is still read at
+  every step, one reading behind. The payer and the payee read `-meter` the
   same way.
 
 ## bflow-sweep
