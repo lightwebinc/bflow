@@ -28,8 +28,20 @@
 //
 //	bflow-claim -lab-key payee -state <file> -write-off-owed 2 -why "payer asked"
 //
+// With -write-off-settlement it records that a settlement of that leg can
+// never be mined, so that the credit refunds, the next leg and the close
+// behind it go on without it. The payee finds this out by itself when the
+// chain proves that the payer's refund took the leg. The flag is for a chain
+// view that cannot say what spent an output, and for state files of v0.11.0
+// and earlier, which kept no copy of a settlement to send again. It is
+// refused before the leg's refund lock time and while the chain view still
+// has the settlement: written off and mined after all, it would be paid
+// twice.
+//
+//	bflow-claim -lab-key payee -state <file> -write-off-settlement 2 -why "refund mined in block 812345"
+//
 // Exit status: 0 claimed and proven to depth (or nothing was owed, or the
-// credit written off), 3 claimed but not proven within -wait (run it
+// credit or settlement written off), 3 claimed but not proven within -wait (run it
 // again), 1 or 2 on an error.
 package main
 
@@ -63,7 +75,8 @@ func run(args []string) int {
 	poll := fs.Duration("poll", 5*time.Second, "how often to ask the chain while waiting")
 	mine := fs.Bool("lab-mine", false, "test chain only: mine confirmation_depth blocks after the broadcast")
 	writeOff := fs.Uint("write-off-owed", 0, "write off the credit owed back on this leg (not returned; an audit finding) instead of claiming")
-	why := fs.String("why", "", "with -write-off-owed: the reason, kept in the state file (required)")
+	writeOffSettlement := fs.Uint("write-off-settlement", 0, "record that the settlement of this leg can never be mined (the payer's refund took the leg, and the chain view cannot prove it) instead of claiming")
+	why := fs.String("why", "", "with -write-off-owed or -write-off-settlement: the reason, kept in the state file (required)")
 	var real realchain.Flags
 	real.Register(fs, true, false)
 	_ = fs.Parse(args)
@@ -131,6 +144,17 @@ func run(args []string) int {
 			return fail(1, err)
 		}
 		fmt.Printf("leg %d: %d sat of credit owed back written off (%s)\n", *writeOff, sat, *why)
+		return 0
+	}
+	if *writeOffSettlement != 0 {
+		if *writeOffSettlement > 1<<32-1 {
+			return fail(2, fmt.Errorf("-write-off-settlement %d is not a leg", *writeOffSettlement))
+		}
+		sat, err := st.WriteOffSettlement(ctx, uint32(*writeOffSettlement), *why)
+		if err != nil {
+			return fail(1, err)
+		}
+		fmt.Printf("leg %d: its settlement of %d sat written off as never mined (%s)\n", *writeOffSettlement, sat, *why)
 		return 0
 	}
 	deadline := time.Now().Add(*wait)

@@ -334,6 +334,17 @@ func (r *rig) closesSettled() {
 	r.replayAgree()
 }
 
+// stockRunning is stockPayer for the running payer: the faucet mines a block
+// with each coin, and would mine the return hold keeps back.
+func (r *rig) stockRunning(hold func()) {
+	r.t.Helper()
+	hold()
+	r.stockPayer()
+	r.payer.mu.Lock()
+	r.payer.cfg.Wallet = r.pcfg.Wallet
+	r.payer.mu.Unlock()
+}
+
 // lateAfterLeg3 runs leg 3, opened on the old base with the owed return o
 // of leg 2 not mined, until it holds commitments; then lets the return be
 // mined. It is late: neither side moves its net, a write-off is taken
@@ -348,6 +359,7 @@ func (r *rig) lateAfterLeg3(n, before uint64, o OwedReturn, hold func()) {
 		hold()
 		r.mine()
 	}
+	r.stockRunning(hold)
 	for k := n + 1; k < n+4; k++ {
 		r.period(k, 2_000_000, 10_000)
 	}
@@ -747,7 +759,8 @@ func TestCloseBeforeLateVerified(t *testing.T) {
 		hold()
 		r.mine()
 	}
-	for k := n + 1; k < n+4; k++ {
+	r.stockRunning(hold)
+	for k := n + 1; k < n+3; k++ { // before leg 3 rolls
 		r.period(k, 2_000_000, 10_000)
 	}
 	for i := 0; i < 2; i++ { // mined at last: late

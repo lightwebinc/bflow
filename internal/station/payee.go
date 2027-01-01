@@ -1161,8 +1161,8 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 	s.snap.Results[reason]++
 	s.logLocked("commitment_refused", "seq %d leg %d: %v", cm.Seq, cm.Leg, err)
 	s.replyResultLocked(cm.Seq, err)
-	if errors.Is(err, channel.ErrLegFrozen) && len(s.snap.LastSettled) > 0 {
-		_ = s.sendLocked(channel.TypeLegSettled, s.snap.LastSettled)
+	if errors.Is(err, channel.ErrLegFrozen) {
+		s.resendSettledLocked()
 	}
 }
 
@@ -1251,17 +1251,17 @@ func (s *Station) triggerEvalLocked(ctx context.Context, h uint32) {
 	}
 	d := t.Evaluate(prog)
 	if !d.Fire && prog.OwedSinceSettleSat == 0 && s.payee.BestOnLeg(leg) == nil {
-		// Nothing owed on the leg, so no trigger fires; but a base above the
-		// settled floor is credit an earlier roll carried, owed back to the
-		// payer. At the refund-safety height the leg is frozen with
-		// nothing settled and that credit returned (a payer gone right
-		// after a roll).
-		if li := s.snap.Legs[leg]; li != nil && li.Base > s.settledFloorLocked() {
-			idle := prog
-			idle.OwedSinceSettleSat = 1
-			if dd := t.Evaluate(idle); dd.Fire && dd.Reason == settle.ReasonRefundSafety {
-				d = dd
-			}
+		// Nothing on the leg, so no trigger fires. At the refund-safety
+		// height it is frozen all the same: no commitment is taken on it from
+		// there, and the payer's refund takes its deposit. The payer hears of
+		// it (LEG_SETTLED seq 0) and opens the next leg, and a base above the
+		// settled floor, credit an earlier roll carried, goes back. Not
+		// before the settlements the leg's base counts on are at depth: one
+		// that can never be mined moves that base (stepLostLocked).
+		idle := prog
+		idle.OwedSinceSettleSat = 1
+		if dd := t.Evaluate(idle); dd.Fire && dd.Reason == settle.ReasonRefundSafety && s.settledDeepLocked(ctx, leg-1, nil) {
+			d = dd
 		}
 	}
 	if !d.Fire {
@@ -1539,19 +1539,16 @@ func (s *Station) settledNothingLocked(p pendingTx) {
 			m.RefundTxid, m.RefundSat = *id, r.RefundSat
 		}
 		net -= min(r.RefundSat, net)
-		if next := s.snap.Legs[p.Leg+1]; next != nil {
-			next.Base = net
-		}
 		s.logLocked("credit_returned", "leg %d: %d sat of prepaid credit an earlier roll carried, above the settled floor (%d due), returned to the payer's %q key, txid %s", p.Leg, r.RefundSat, r.DueSat, keys.CreditRefundKeyID(s.ch, p.Leg), r.Txid)
+	}
+	if next := s.snap.Legs[p.Leg+1]; next != nil {
+		next.Base = net
 	}
 	if li != nil {
 		li.State, li.BaseAfter = "settled", net
 	}
 	s.reckonOwedLocked(p.Leg)
-	if b, err := m.Encode(); err == nil {
-		s.snap.LastSettled = b
-		_ = s.sendLocked(channel.TypeLegSettled, b)
-	}
+	s.announceSettledLocked(m)
 }
 
 // settledLocked records the settlement of p's leg by the transaction txid
@@ -1597,9 +1594,41 @@ func (s *Station) settledLocked(p pendingTx, id chainhash.Hash) {
 		s.snap.UnitsAtSettle = units
 		s.logLocked("settlement", "leg %d settled by seq %d (%s): %d sat to the payee key, txid %s", p.Leg, p.Seq, p.Reason, p.Out0, txid)
 	}
-	if b, err := m.Encode(); err == nil {
-		s.snap.LastSettled = b
+	s.announceSettledLocked(m)
+}
+
+// maxSettledLog bounds Snap.SettledLog.
+const maxSettledLog = 8
+
+// announceSettledLocked records m as the last word on its leg and sends it,
+// once it is on file: a payee that forgot it said so could say something else
+// of the leg after a crash. Unsaved, it goes out on the next connection.
+func (s *Station) announceSettledLocked(m *channel.LegSettled) {
+	b, err := m.Encode()
+	if err != nil {
+		return
+	}
+	if last, err := channel.DecodeLegSettled(s.snap.LastSettled); err == nil && last.Leg != m.Leg {
+		s.snap.SettledLog = append(s.snap.SettledLog, s.snap.LastSettled)
+		if over := len(s.snap.SettledLog) - maxSettledLog; over > 0 {
+			s.snap.SettledLog = s.snap.SettledLog[over:]
+		}
+	}
+	s.snap.LastSettled = b
+	if s.durableLocked() == nil {
 		_ = s.sendLocked(channel.TypeLegSettled, b)
+	}
+}
+
+// resendSettledLocked sends the LEG_SETTLED of the last legs again, oldest
+// first: a payer that was away while more than one leg ended needs each, and
+// answers none it has.
+func (s *Station) resendSettledLocked() {
+	for _, b := range s.snap.SettledLog {
+		_ = s.sendLocked(channel.TypeLegSettled, b)
+	}
+	if len(s.snap.LastSettled) > 0 {
+		_ = s.sendLocked(channel.TypeLegSettled, s.snap.LastSettled)
 	}
 }
 
@@ -1629,9 +1658,7 @@ func (s *Station) resendLocked() {
 		}
 	}
 	if s.role == contract.RolePayee {
-		if len(s.snap.LastSettled) > 0 {
-			_ = s.sendLocked(channel.TypeLegSettled, s.snap.LastSettled)
-		}
+		s.resendSettledLocked()
 		for _, o := range s.snap.Owed {
 			if o.Announced {
 				s.sendReturnedLocked(o)
@@ -1646,6 +1673,7 @@ func (s *Station) resendLocked() {
 // stepPayeeLocked is the payee's periodic work.
 func (s *Station) stepPayeeLocked(ctx context.Context) {
 	s.republishLocked(ctx)
+	s.stepLostLocked(ctx)
 	s.stepSettledDepthLocked(ctx)
 	s.stepOwedLocked(ctx)
 	h := s.heightLocked(ctx)

@@ -329,7 +329,7 @@ func (s *Station) owedTokensLocked(ctx context.Context, need uint64, skip map[st
 		if in >= need || len(out) >= settle.MaxWalletInputs/2 {
 			break
 		}
-		if e.Out0Sat == 0 || skip[e.Txid] || s.creditSpentLocked(e.Txid) || (e.Seq != settle.SeqClose && e.Cumulative <= floor) {
+		if e.Out0Sat == 0 || e.Lost != "" || skip[e.Txid] || s.creditSpentLocked(e.Txid) || (e.Seq != settle.SeqClose && e.Cumulative <= floor) {
 			continue
 		}
 		tx, read := s.readOutputLocked(ctx, e.Txid, 0)

@@ -720,6 +720,54 @@ func (p *Payer) LeaveLeg(m *LegSettled) error {
 	return nil
 }
 
+// TookBack ends leg on the payer's own refund of it, proven on chain to
+// depth (beef): the settlement m (LEG_SETTLED) names can then never be mined.
+// The payee counted it, and the successor's commitments may have been signed
+// on it already (LeaveLeg), so the payee's word stands: the leg ends at cum,
+// the cumulative signed at m.Seq, less the refund m names, and the payer
+// pays none of it again. That costs the payer nothing: its refund returned
+// the leg's whole deposit. The successor must be funded.
+func (p *Payer) TookBack(ctx context.Context, m *LegSettled, cum uint64, beef []byte, tracker chaintracker.ChainTracker) error {
+	if m == nil {
+		return fmt.Errorf("%w: nil message", ErrSettlement)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l, next := p.legs[m.Leg], p.legs[m.Leg+1]
+	switch {
+	case l == nil || l.settled || (!l.left && m.Leg != p.active):
+		return fmt.Errorf("%w: leg %d is not the active leg", ErrState, m.Leg)
+	case l.re != nil:
+		return fmt.Errorf("%w: leg %d is being re-anchored", ErrState, m.Leg)
+	case next == nil || !next.funded:
+		return fmt.Errorf("%w: leg %d is not funded", ErrState, m.Leg+1)
+	case m.Seq == 0 || m.Seq > settle.MaxSeq || m.Seq > l.lastSeq:
+		return fmt.Errorf("%w: leg %d: seq %d was not signed on it", ErrSettlement, m.Leg, m.Seq)
+	case cum <= l.SettledBase || cum-l.SettledBase > l.maxSignedOut0 || m.RefundSat > cum || (m.Seq == l.lastSeq && cum != l.lastCum):
+		return fmt.Errorf("%w: leg %d: cumulative %d at seq %d, the last signed is %d", ErrCumulative, m.Leg, cum, m.Seq, l.lastCum)
+	case l.left && (m.Seq != l.lastSeq || m.RefundSat != 0):
+		return fmt.Errorf("%w: leg %d was announced settled by seq %d with nothing returned, not %d", ErrSettlement, m.Leg, l.lastSeq, m.Seq)
+	}
+	refund, err := p.refundLocked(l)
+	if err != nil {
+		return err
+	}
+	if _, err := settle.VerifyAtomicBEEF(ctx, beef, refund.TxID(), tracker, p.t.Depth); err != nil {
+		return fmt.Errorf("%w: %w", ErrSettlement, err)
+	}
+	l.settled, l.refundNamed, l.baseAfter = true, true, cum-m.RefundSat
+	if l.left {
+		l.left = false
+		return nil
+	}
+	if p.bestSeq == settle.SeqClose {
+		// As in LegSettled: a close signed on the leg can never be taken.
+		p.closed, p.bestSeq, p.bestCum = false, p.openSeq, p.openCum
+	}
+	next.SettledBase, p.active = l.baseAfter, m.Leg+1
+	return nil
+}
+
 // provisionalBeforeLocked reports whether a leg before leg is settled only
 // provisionally (LegSettled seq 0, not yet ended by ResolveLeg).
 func (p *Payer) provisionalBeforeLocked(leg uint32) bool {

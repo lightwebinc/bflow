@@ -1,0 +1,383 @@
+package station
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+)
+
+// dropChain is a chain that loses the settlements of some legs, and all
+// that spends them: with say it answers that it took them (the network
+// dropped them later), else it refuses them.
+type dropChain struct {
+	Chain
+	fund map[string]bool // funding txids whose spends are lost
+	lost map[string]bool
+	say  bool
+}
+
+func (c *dropChain) Submit(ctx context.Context, raw []byte) (chainhash.Hash, error) {
+	tx, err := transaction.NewTransactionFromBytes(raw)
+	if err != nil {
+		return chainhash.Hash{}, err
+	}
+	for _, in := range tx.Inputs {
+		if id := in.SourceTXID.String(); c.fund[id] || c.lost[id] {
+			c.lost[tx.TxID().String()] = true
+			if c.say {
+				return *tx.TxID(), nil
+			}
+			return chainhash.Hash{}, errors.New("no route to the network")
+		}
+	}
+	return c.Chain.Submit(ctx, raw)
+}
+
+func (c *dropChain) SpentBy(ctx context.Context, op transaction.Outpoint) (*transaction.Transaction, error) {
+	return c.Chain.(SpendView).SpentBy(ctx, op)
+}
+
+// loses makes the payee's chain lose the settlements of leg, from the next
+// restart of the rig on.
+func (r *rig) loses(leg int, say bool) *dropChain {
+	c := &dropChain{Chain: r.client, say: say, lost: map[string]bool{}, fund: map[string]bool{r.payer.Info().Legs[leg-1].FundingTxid: true}}
+	r.qcfg.Chain = c
+	return c
+}
+
+// idle runs blocks blocks with both sides up and nothing to meter.
+func (r *rig) idle(blocks int) {
+	r.t.Helper()
+	for i := 0; i < blocks; i++ {
+		r.step()
+		r.mine()
+	}
+}
+
+// payerAlone runs the payer with the payee away until leg is refunded, to
+// depth.
+func (r *rig) payerAlone(leg int) {
+	r.t.Helper()
+	r.link.Close()
+	for i := 0; i < 200; i++ {
+		if r.payer.snap.Legs[uint32(leg)].RefundDeep {
+			return
+		}
+		r.payer.Step(r.ctx)
+		r.mine()
+	}
+	r.t.Fatalf("leg %d not refunded: %+v; events %v", leg, r.payer.Info().Legs, r.payer.Events())
+}
+
+// goesOn meters n more periods from first and fails when service is not paid
+// for.
+func (r *rig) goesOn(first uint64, n int) {
+	r.t.Helper()
+	for i := 0; i < n; i++ {
+		r.period(first+uint64(i), 2_000_000, 10_000)
+		r.mine()
+	}
+	q := r.payee().Info()
+	if p := r.payer.Info(); q.BestCum < q.Floor || p.ActiveLeg == 0 || p.ActiveLeg != q.ActiveLeg {
+		r.t.Fatalf("service is not paid for: best %d, floor %d, active legs %d and %d; payer events %v\npayee events %v", q.BestCum, q.Floor, p.ActiveLeg, q.ActiveLeg, r.payer.Events(), r.payee().Events())
+	}
+}
+
+// A channel with no traffic passes one leg's refund lock time after another
+// with both sides up: it goes on paying when traffic comes back, and closes.
+func TestQuietChannelGoesOn(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	r.payeeWallet()
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	r.idle(60)
+	r.goesOn(2, 3)
+	r.closesAtTheFloor()
+}
+
+// A leg nobody signed on is refunded at its lock time with the payee away.
+func TestEmptyLegRefunded(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	r.payeeWallet()
+	r.start()
+	r.rolled(true)
+	r.payerAlone(2)
+	r.pcfg.Policy.RefundBlocks = 60
+	r.restart()
+	r.payer.SetWithhold(r.ctx, false)
+	r.idle(20)
+	r.closesAtTheFloor()
+}
+
+// The payee is away while a leg that carries an earlier roll's credit, with
+// commitments on it, passes its refund lock time: the payer's refund takes
+// the leg. The payee ends it with nothing settled and returns the credit;
+// what the leg would have paid is paid on the next one.
+func TestLegRefundedWithCarriedCredit(t *testing.T) {
+	t.Parallel()
+	for _, closeNow := range []bool{true, false} {
+		r := newRig(t, nil)
+		r.pcfg.Policy.RefundBlocks = 12
+		r.payeeWallet()
+		r.start()
+		n := r.rolled(false)
+		r.payerAlone(2)
+		r.pcfg.Policy.RefundBlocks = 60
+		r.restart()
+		r.idle(8)
+		if !hasEvent(r.payee().Events(), "settlement_lost", "ends with nothing settled") {
+			t.Fatalf("payee events %v", r.payee().Events())
+		}
+		if !closeNow {
+			r.goesOn(n, 3)
+		}
+		r.closesAtTheFloor()
+	}
+}
+
+// The payee has the signed close, and its broadcast never reaches the
+// network before the payer's refund: both sides close, and the payer does
+// not fund a leg on a closed channel.
+func TestCloseNeverMined(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	r.payeeWallet()
+	r.start()
+	r.rolled(false)
+	r.loses(2, false)
+	r.restart()
+	if err := r.payer.Close(r.ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	r.idle(30)
+	pi, qi := r.payer.Info(), r.payee().Info()
+	if !pi.Closed || !qi.Closed || len(pi.Legs) != 2 || pi.CreditDueSat != 0 {
+		t.Fatalf("payer %+v\npayee %+v\nevents %v\n%v", pi, qi, r.payer.Events(), r.payee().Events())
+	}
+	r.replayAgree()
+}
+
+// editPayee changes the payee's state file while it is down.
+func (r *rig) editPayee(edit func(sn map[string]any)) {
+	r.t.Helper()
+	path := r.payeeState()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var f map[string]any
+	d := json.NewDecoder(strings.NewReader(string(b)))
+	d.UseNumber()
+	if err := d.Decode(&f); err != nil {
+		r.t.Fatal(err)
+	}
+	for _, v := range f {
+		if sn, ok := v.(map[string]any); ok && sn["settlements"] != nil {
+			edit(sn)
+		}
+	}
+	if b, err = json.Marshal(f); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// oldRecord strips what state files of v0.11.0 and earlier do not have: the
+// transaction of a settlement not at depth.
+func oldRecord(sn map[string]any) {
+	for _, st := range sn["settlements"].([]any) {
+		delete(st.(map[string]any), "raw")
+	}
+}
+
+// The payee settled a leg on its own and said so; the network dropped the
+// settlement, and its credit refund with it, and mined the payer's refund.
+// No next leg is agreed, so the leg ends with nothing settled.
+func TestAnnouncedSettlementLost(t *testing.T) {
+	t.Parallel()
+	for _, old := range []bool{false, true} {
+		r := newRig(t, nil)
+		r.pcfg.Policy.RefundBlocks = 12
+		r.payeeWallet()
+		r.start()
+		r.period(1, 2_000_000, 10_000)
+		r.loses(1, true)
+		r.restart()
+		for i := 0; len(r.payee().Info().Settlements) == 0; i++ {
+			if i > 20 {
+				t.Fatalf("no settlement: %v", r.payee().Events())
+			}
+			r.idle(1)
+		}
+		r.payerAlone(1)
+		r.pcfg.Policy.RefundBlocks = 60
+		if old {
+			r.link.Close()
+			r.sv.Close()
+			r.editPayee(oldRecord)
+		}
+		r.restart()
+		r.idle(8)
+		r.goesOn(2, 3)
+		r.closesAtTheFloor()
+	}
+}
+
+// rollLost rolls leg 1 on a settlement the network drops, the payer going
+// on with leg 2 at once, and has the payer's refund take leg 1.
+func (r *rig) rollLost(leg2 uint32) (n uint64) {
+	r.t.Helper()
+	r.pcfg.Policy.RefundBlocks = 14
+	r.payeeWallet()
+	r.start()
+	r.loses(1, true)
+	r.pcfg.Policy.RefundBlocks = leg2
+	r.restart()
+	n = r.rolled(false)
+	if !r.payer.snap.Legs[1].Left {
+		r.t.Fatalf("the payer did not leave leg 1: %+v", r.payer.Info().Legs)
+	}
+	return n
+}
+
+// The same with the next leg agreed and signed on: its base stands, both
+// sides count what was never paid, no credit is claimed for it, and the
+// close goes through. The audits of both sides say what was not paid.
+func TestRolledSettlementLost(t *testing.T) {
+	t.Parallel()
+	for i, leg2 := range []uint32{60, 60, 14} {
+		old := i == 1
+		r := newRig(t, nil)
+		n := r.rollLost(leg2) // 14: the refund takes leg 2 as well
+		r.payerAlone(1)
+		if old {
+			r.sv.Close()
+			r.editPayee(oldRecord)
+		}
+		r.pcfg.Policy.RefundBlocks = 60
+		r.restart()
+		r.idle(4)
+		r.period(n, 2_000_000, 10_000)
+		r.closesLost()
+	}
+}
+
+// closesLost closes a channel with a lost settlement the next leg rests on.
+func (r *rig) closesLost() {
+	t := r.t
+	t.Helper()
+	for i := 0; i < 60 && (!r.payer.Info().Closed || !r.payee().Info().Closed); i++ {
+		_ = r.payer.Close(r.ctx, "test")
+		r.idle(1)
+	}
+	r.idle(8)
+	pi, qi := r.payer.Info(), r.payee().Info()
+	q, p := r.payee(), r.payer
+	if !pi.Closed || !qi.Closed || pi.Results["credit_short"] != 0 || q.snap.LostSat == 0 || q.snap.LostSat != p.snap.TakenSat {
+		t.Fatalf("closed %v %v, lost %d, taken %d; payer %+v\npayee %+v\nevents %v\n%v", pi.Closed, qi.Closed, q.snap.LostSat, p.snap.TakenSat, pi, qi, p.Events(), q.Events())
+	}
+	for _, path := range []string{r.payeeState(), r.pcfg.StatePath} {
+		rep := r.audit(path)
+		if len(rep.Findings) != 1 || !strings.Contains(rep.Findings[0], "was never paid") {
+			t.Fatalf("%s: paid %d, floor %d, findings %v", path, rep.PaidSat, rep.FloorSat, rep.Findings)
+		}
+		if rep.PaidSat+q.snap.LostSat < rep.FloorSat {
+			t.Fatalf("paid %d and lost %d of %d metered", rep.PaidSat, q.snap.LostSat, rep.FloorSat)
+		}
+	}
+	r.replayAgree()
+}
+
+// A chain view that says nothing of spent outputs proves nothing: the payee
+// waits, tells its operator what to do, and goes on once the operator
+// writes the settlement off. Before the lock time, and while the chain has
+// the settlement, that is refused.
+func TestWriteOffSettlement(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	n := r.rollLost(60)
+	if _, err := r.payee().WriteOffSettlement(r.ctx, 1, "test"); !errors.Is(err, ErrPolicy) {
+		t.Fatalf("written off before the lock time: %v", err)
+	}
+	r.payerAlone(1)
+	r.sv.Close()
+	r.editPayee(oldRecord)
+	r.qcfg.Chain = struct{ Chain }{r.qcfg.Chain} // no SpendView
+	r.pcfg.Policy.RefundBlocks = 60
+	r.restart()
+	r.idle(20)
+	q := r.payee()
+	if q.snap.LostSat != 0 || !hasEvent(q.Events(), "settlement_unmined", "bflow-claim -write-off-settlement 1") {
+		t.Fatalf("lost %d; events %v", q.snap.LostSat, q.Events())
+	}
+	if _, err := q.WriteOffSettlement(r.ctx, 1, ""); !errors.Is(err, ErrPolicy) {
+		t.Fatalf("no reason: %v", err)
+	}
+	if _, err := q.WriteOffSettlement(r.ctx, 2, "test"); !errors.Is(err, ErrPolicy) {
+		t.Fatalf("leg 2: %v", err)
+	}
+	sat, err := q.WriteOffSettlement(r.ctx, 1, "refund seen in an explorer")
+	if err != nil || sat == 0 || q.snap.LostSat != sat {
+		t.Fatalf("%d, lost %d: %v", sat, q.snap.LostSat, err)
+	}
+	r.period(n, 2_000_000, 10_000)
+	for i := 0; i < 60 && (!r.payer.Info().Closed || !q.Info().Closed); i++ {
+		_ = r.payer.Close(r.ctx, "test")
+		r.idle(1)
+	}
+	if pi := r.payer.Info(); !pi.Closed || pi.Results["credit_short"] != 0 || q.snap.LostSat != r.payer.snap.TakenSat {
+		t.Fatalf("payer %+v; events %v\n%v", pi, r.payer.Events(), q.Events())
+	}
+	r.replayAgree()
+}
+
+// A spender that is not the payer's refund, or a refund not at depth yet,
+// proves nothing.
+func TestLostOnlyOnProof(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.rollLost(60)
+	r.link.Close()
+	q := r.payee()
+	id := q.Info().Settlements[0].Txid
+	for i := 0; !r.payer.snap.Legs[1].RefundDeep; i++ {
+		if by := q.refundTookLocked(r.ctx, 1, id); by != "" {
+			if rf := r.payer.Info().Legs[0]; by != rf.RefundTxid || !q.atDepthLocked(r.ctx, by) {
+				t.Fatalf("given up on %s: %+v", by, rf)
+			}
+		}
+		if i > 60 {
+			t.Fatal("no refund")
+		}
+		r.payer.cfg.Policy.MineOnBroadcast = false
+		r.payer.Step(r.ctx)
+		if h, _ := r.client.CurrentHeight(r.ctx); r.payer.Info().Legs[0].RefundTxid != "" && h < r.payer.Info().Legs[0].RefundLockTime {
+			t.Fatal("refund before its lock time")
+		}
+		if r.payer.Info().Legs[0].RefundTxid != "" && !r.payer.snap.Legs[1].RefundDeep && q.refundTookLocked(r.ctx, 1, id) != "" &&
+			!q.atDepthLocked(r.ctx, r.payer.Info().Legs[0].RefundTxid) {
+			t.Fatal("given up on a refund not at depth")
+		}
+		r.mine()
+	}
+	by := q.refundTookLocked(r.ctx, 1, id)
+	if by != r.payer.Info().Legs[0].RefundTxid {
+		t.Fatalf("not given up: %q", by)
+	}
+	if q.refundTookLocked(r.ctx, 1, by) != "" || q.refundTookLocked(r.ctx, 2, id) != "" {
+		t.Fatal("given up with no other spender")
+	}
+}
