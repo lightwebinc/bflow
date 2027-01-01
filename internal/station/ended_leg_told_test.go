@@ -315,6 +315,64 @@ func TestLostBehindEmptyLeg(t *testing.T) {
 	}
 }
 
+// The payee ends an empty leg while the settlement of the leg before it, a
+// roll, has not reached the chain: the state file's base of the empty leg is
+// behind the core's. That settlement is then taken and never mined, the
+// payer's refund takes its leg, and the credit refund planned on the empty
+// leg is built again. Both sides have one base for the leg after it.
+func TestEmptyLegBehindUnannounced(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 14
+	w := r.watch()
+	r.payeeWallet()
+	r.start()
+	n := r.rolled(false)
+	c := r.loses(2, false)
+	r.pcfg.Policy.RefundBlocks = 90
+	r.reconnect(w)
+	r.openNext(true)
+	r.idle(1)
+	q := r.payee()
+	if q.Info().ActiveLeg != 3 || len(q.snap.Unbroadcast) != 1 || q.payee.BestOnLeg(3) != nil {
+		t.Fatalf("leg 2 not rolled, its settlement held: %+v; %v", q.Info().Legs, q.Events())
+	}
+	if _, err := q.Claim(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	held := q.snap.Unbroadcast
+	if len(held) != 2 || held[1].Leg != 3 || held[1].Seq != 0 || held[1].Refund == nil {
+		t.Fatalf("no credit refund planned on leg 3: %+v; %v", held, q.Events())
+	}
+	if base, _ := q.payee.Base(3); base <= q.snap.Legs[3].Base {
+		t.Fatalf("the file's base %d is not behind the core's %d", q.snap.Legs[3].Base, base)
+	}
+	c.say = true // taken from here on, and never mined
+	r.idle(40)
+	q = r.payee()
+	if q.snap.LostSat == 0 || len(q.snap.Unbroadcast) != 0 {
+		t.Fatalf("leg 2's settlement not lost: %+v; %v", q.Info().Legs, q.Events())
+	}
+	r.goesOn(n, 3)
+	leg := r.payer.Info().ActiveLeg
+	core, _ := q.payee.Base(leg)
+	if p, f := r.payer.snap.Legs[leg].Base, q.snap.Legs[leg].Base; p != core || f != core {
+		t.Fatalf("leg %d rests on %d for the payer, %d for the payee, %d on its file", leg, p, core, f)
+	}
+	if bad := q.Info().Results["bad_signature"]; bad != 0 {
+		t.Fatalf("%d commitments refused", bad)
+	}
+	for i := 0; i < 60 && (!r.payer.Info().Closed || !q.Info().Closed); i++ {
+		_ = r.payer.Close(r.ctx, "test")
+		r.idle(1)
+	}
+	if pi := r.payer.Info(); !pi.Closed || !q.Info().Closed || pi.Results["credit_short"] != 0 || q.snap.LostSat != r.payer.snap.TakenSat {
+		t.Fatalf("payer %+v; events %v\npayee events %v", pi, r.payer.Events(), q.Events())
+	}
+	w.check("")
+	r.replayAgree()
+}
+
 // A leg the payee counter-signed, never heard was funded, and the payer's
 // refund has taken since holds the channel up no longer: the payer tells it
 // again once it opens the next leg.

@@ -205,7 +205,8 @@ func (s *Station) endLostLocked(ctx context.Context, leg, seq uint32, id, by str
 		undo()
 		return false
 	}
-	net := li.Base - min(o.refund(), li.Base)
+	net := s.baseOfLocked(leg)
+	net -= min(o.refund(), net)
 	if err := s.payee.RebaseOver(leg, net); err != nil {
 		undo()
 		s.logOnceLocked("lost rebase "+id, "error", "leg %d: the settlement %s can never be mined, and the leg's net cannot go back to %d: %v", leg, id, net, err)

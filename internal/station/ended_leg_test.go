@@ -610,7 +610,14 @@ func TestEndedLegModel(t *testing.T) {
 	if v, err := strconv.ParseUint(os.Getenv("BFLOW_ENDED_BASE"), 10, 64); err == nil {
 		base = v
 	}
+	var run []uint64
+	if os.Getenv("BFLOW_ENDED_BASE") == "" {
+		run = append(run, 30377) // TestEmptyLegBehindUnannounced
+	}
 	for seed := base; seed < base+seeds; seed++ {
+		run = append(run, seed)
+	}
+	for _, seed := range run {
 		t.Run(strconv.FormatUint(seed, 10), func(t *testing.T) {
 			t.Parallel()
 			endedLegRun(t, seed)

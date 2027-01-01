@@ -1015,7 +1015,7 @@ func (s *Station) prederiveKeysLocked() {
 }
 
 // payeeLegLocked rebuilds a funded leg's public description from the
-// station's records (the keys are derived, the base is what activation set).
+// station's records (the keys are derived, the base is the payee core's).
 func (s *Station) payeeLegLocked(leg uint32) *channel.Leg {
 	li := s.snap.Legs[leg]
 	if li == nil {
@@ -1029,7 +1029,7 @@ func (s *Station) payeeLegLocked(leg uint32) *channel.Leg {
 	if err != nil {
 		return nil
 	}
-	l := &channel.Leg{Index: leg, Keys: lk, DepositSat: li.DepositSat, SettleFeeSat: li.SettleFeeSat, RefundLockTime: li.RefundLockTime, SettledBase: li.Base}
+	l := &channel.Leg{Index: leg, Keys: lk, DepositSat: li.DepositSat, SettleFeeSat: li.SettleFeeSat, RefundLockTime: li.RefundLockTime, SettledBase: s.baseOfLocked(leg)}
 	l.Outpoint.Txid, l.Outpoint.Index = *txid, li.FundingVout
 	return l
 }
@@ -1551,9 +1551,9 @@ func (s *Station) publishNothingLocked(ctx context.Context, p pendingTx) {
 func (s *Station) settledNothingLocked(p pendingTx) {
 	m := &channel.LegSettled{Leg: p.Leg, LateSat: p.LateSat}
 	li := s.snap.Legs[p.Leg]
-	net := uint64(0)
+	net := s.baseOfLocked(p.Leg)
 	if li != nil {
-		net = li.Base
+		li.Base = net // it may still wait for the settlement of the leg before
 	}
 	if r := p.Refund; r != nil && r.Sent {
 		s.addCreditLocked(*r) // its Raw too, until it is mined (stepSentRefundsLocked)
