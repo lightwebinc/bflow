@@ -198,6 +198,18 @@ func (g *Gate) Evaluate(now time.Time, in Inputs) Status {
 	return st
 }
 
+// EvaluateBehind is Evaluate for a party that has not caught up: inputs that
+// fund the payer count, any other decide nothing and the last state holds.
+// The caller does not call ControlSeen meanwhile, so the hold is the one of a
+// stale control input: staleAfter and then Terms.StaleHold since the last
+// time it did, or since the gate was made, then throttled, never dropped.
+func (g *Gate) EvaluateBehind(now time.Time, in Inputs) Status {
+	if Funded(in) {
+		return g.Evaluate(now, in)
+	}
+	return g.Tick(now)
+}
+
 // SetHeaderStale marks every control input stale from since: the party's
 // newest block header is older than the contract's header_stale_sec, and
 // the stale_windows hold counts from since. A zero since lifts it (the

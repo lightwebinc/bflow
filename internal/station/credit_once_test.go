@@ -678,7 +678,7 @@ func TestAgentCountsNoReturn(t *testing.T) {
 		t.Fatal(err)
 	}
 	ag.mu.Lock()
-	ag.evaluateLocked(r.clock.Now())
+	ag.evaluateLocked(r.clock.Now(), true)
 	ag.mu.Unlock()
 	if ag.payee.ActiveLeg() != 0 {
 		t.Fatal("a leg is active")

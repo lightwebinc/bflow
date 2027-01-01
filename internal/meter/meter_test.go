@@ -464,3 +464,54 @@ func TestReached(t *testing.T) {
 		t.Fatalf("span: %v %v %v %v", m.Reached(1), m.Reached(2), m.Reached(3), m.Reached(4))
 	}
 }
+
+// Through counts a late reading in the closed periods, and Early only what
+// comes, after Join, from before the joined period's end.
+func TestMeterThroughAndEarly(t *testing.T) {
+	c := usageContract()
+	m := newMeter(t, c)
+	iv := int(c.Settlement.IntervalSec)
+	in := func(n int, units uint64) {
+		t.Helper()
+		r := epochReading(c.Start(), (n-1)*iv, n*iv, 1, units, units, fmt.Sprintf("%d-%d", n, units))
+		r.Leaves[0].Cumulative = false // deltas: none is stale to another
+		if ok, err := m.Ingest(r); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	dim := ""
+	sum := func(u map[string]uint64) uint64 {
+		if dim == "" {
+			for d, v := range u {
+				if v > 0 {
+					dim = d
+				}
+			}
+		}
+		return u[dim]
+	}
+	in(1, 100)
+	in(2, 20)
+	sum(m.Units())
+	if _, err := m.Close(1); err != nil {
+		t.Fatal(err)
+	}
+	in(1, 3) // late
+	if a, b, e := sum(m.Through(1)), sum(m.Units()), m.Early(); a != 103 || b != 123 || len(e) != 0 || sum(m.ClosedUnits()) != 100 {
+		t.Fatalf("through 1: %d, in all %d, early %v", a, b, e)
+	}
+	if err := m.Join(1); err != nil {
+		t.Fatal(err)
+	}
+	in(1, 7)
+	in(3, 1)
+	if e := sum(m.Early()); e != 7 || sum(m.Through(1)) != 110 || sum(m.Through(2)) != 130 || sum(m.Units()) != 131 {
+		t.Fatalf("early %d, through 1 %d, 2 %d", e, sum(m.Through(1)), sum(m.Through(2)))
+	}
+	if _, err := m.Close(2); err != nil {
+		t.Fatal(err)
+	}
+	if a := sum(m.Through(2)); a != 130 || sum(m.Early()) != 7 {
+		t.Fatalf("through 2 after its close: %d", a)
+	}
+}

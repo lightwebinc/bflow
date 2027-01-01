@@ -542,7 +542,10 @@ and holds no coin.
 
 The agent builds its meter once the tee has shown it the contract. It keeps
 no state file. It rebuilds from the tee, which keeps every record of the
-channel, so a restart reads each channel again from its first record. The
+channel, so a restart reads each channel again from its first record. Until
+it has caught up it holds a payer's state for one period and
+`stale_windows` credit windows, then throttles, and never drops
+([protocol.md](protocol.md#enforcement)). The
 feed answers 503 until every channel has done one of these:
 
 - read the tee to its end;
@@ -1456,7 +1459,7 @@ canonical form, with test keys.
 | `settlement.lookahead_periods` | 0 to 10,000 |
 | `settlement.max_unsettled_periods` | 1 to 10,000 |
 | `settlement.confirmation_depth` | 1 to 1,000 |
-| `settlement.reconciliation_tolerance_bp` | 0 to 10,000 |
+| `settlement.reconciliation_tolerance_bp` | 0 to 10,000. Also a free allowance: a prepay gate forgives up to this share of each period's use when the payer's meter reads lower ([protocol.md](protocol.md#enforcement)); 10,000 lets all use go unpaid |
 | `settlement.prepay_cap_sat` | 1 to the money supply |
 | `settlement.amount_threshold_sat`, `settlement.units_threshold` | trigger thresholds; `0` disables |
 | `settlement.safety_blocks` | version 5 only, required: 1 to 144 |

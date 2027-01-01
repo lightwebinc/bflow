@@ -170,6 +170,9 @@ type payeeLeg struct {
 	// (SettleLeg), or the leg's own base when it had none. A re-anchor
 	// signed on the leg fixes it at the re-anchor's cumulative.
 	baseAfter uint64
+	// seen is the cumulative of a settlement this side could not verify
+	// (SettleUnseen), 0 otherwise.
+	seen uint64
 	// re is the re-anchor of this leg the payee has signed and not yet
 	// completed or given up.
 	re *payeeReanchor
@@ -854,6 +857,30 @@ func (p *Payee) SettleLeg(leg, seq uint32, refundSat uint64) (*Accepted, error) 
 	return a, nil
 }
 
+// SettleUnseen ends the active leg of a verify-only payee at a commitment it
+// could not verify: the key holder no longer has the summary the commitment
+// is over, and names it settled in a signed LEG_SETTLED. cumulativeSat is
+// what the payer signed, net what the key holder keeps of it, the base the
+// leg after starts from: a wrong one fails that leg's first commitment. The
+// key holder took the commitment, so seq and cumulativeSat are the best seen.
+func (p *Payee) SettleUnseen(leg, seq uint32, cumulativeSat, net uint64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.legs[leg]
+	switch {
+	case p.signer != nil:
+		return fmt.Errorf("%w: a payee with its key verifies what it settles", ErrState)
+	case l == nil || leg != p.active || l.frozen || p.closed:
+		return fmt.Errorf("%w: leg %d is not the active open leg", ErrState, leg)
+	case cumulativeSat <= l.SettledBase || cumulativeSat-l.SettledBase > l.maxOut0() || net > cumulativeSat:
+		return fmt.Errorf("%w: leg %d settled at %d, net %d, from base %d", ErrState, leg, cumulativeSat, net, l.SettledBase)
+	}
+	l.frozen, l.seen, l.baseAfter = true, cumulativeSat, net
+	p.bestSeq, p.bestCum = max(p.bestSeq, seq), max(p.bestCum, cumulativeSat)
+	p.leaveFrozenLocked(l)
+	return nil
+}
+
 // settleAtLocked checks a settlement of l at seq returning refundSat.
 func (l *payeeLeg) settleAtLocked(seq uint32, refundSat uint64) (*Accepted, error) {
 	if seq == 0 {
@@ -943,7 +970,7 @@ func (p *Payee) rebaseLocked(leg uint32, cumulativeSat uint64) error {
 	if l == nil || !l.frozen {
 		return fmt.Errorf("%w: leg %d is not settled", ErrState, leg)
 	}
-	top := l.SettledBase
+	top := max(l.SettledBase, l.seen)
 	if l.best != nil {
 		top = max(top, l.best.Commitment.CumulativeSat)
 	}

@@ -1639,7 +1639,10 @@ payment on it would show as a gap between the chain and the cumulative.
 `internal/enforce`. **The funded predicate** is
 `best_commitment.cumulative_sat >= owed(own meter, the period in progress
 included) + lookahead_periods * expected_period_spend`, where expected
-spend is the largest delta of the own meter, rated, over the last 3 periods.
+spend is the largest delta of the payee's meter, rated, over the last 3
+periods. The agent reads it from the payee's signed summaries. Each period's
+use is rated at the price in force in that period, so a price change moves
+neither what is owed for earlier use nor the expected spend.
 
 **What the gate forgives.** The lower meter settles, and the gate reads the
 payee's own. On a path with ordinary loss the two differ a little every
@@ -1647,7 +1650,7 @@ period, so a prepay gate (the payee's and the agent's) takes `forgiven` off
 owed. It changes when period n reconciles:
 
 ```text
-gap(n)      = max(0, rate(own cumulative at the close of n) - settled floor(n))
+gap(n)      = max(0, own sat at the close of n - settled floor(n))
 forgiven(n) = min(forgiven(n-1) + own delta sat(n) * reconciliation_tolerance_bp / 10000, gap(n))
 ```
 
@@ -1666,12 +1669,13 @@ The most use a payer can have unpaid while its gate is funded is
 
 ```text
 prepay_cap_sat - lookahead_periods * expected_period_spend
-    + reconciliation_tolerance_bp / 10000 * rate(own cumulative at the last reconciled period)
+    + the sum, over the reconciled periods, of each period's allowance:
+      own delta sat(n) * reconciliation_tolerance_bp / 10000
 ```
 
 The first line is the exposure a prepay gate always had. The second is the
-tolerance of all the use on the channel, which the lower meter never bills
-(`TestMostFreeCarriage`). What flows before a lapsed gate is enforced comes
+tolerance of all the use on the channel, each period's at its own price,
+which the lower meter never bills (`TestMostFreeCarriage`). What flows before a lapsed gate is enforced comes
 on top, as before. Set the tolerance to the loss you accept giving away.
 
 | Gate state | Meaning |
@@ -1700,6 +1704,27 @@ input: an agent without the payee key for a commitment's seq evaluates
 nothing until keys arrive, because judging its growing meter against an old
 commitment could drop a payer who paid. It holds, then throttles, never
 drops (`TestExhaustedKeyWindowHoldsThenThrottles`).
+
+**An agent that starts late.** The agent keeps no state, so every start is a
+late one. It decides nothing against a payer on incomplete information:
+
+- Until it has read the tee to its end and closed every period due on its
+  own meter, it holds the gate's state.
+- After that it goes on holding while the payer's last commitment is over a
+  summary the payee has collected, which the agent cannot verify, or while
+  it cannot read the tee to its end. What it does know may still fund the
+  payer.
+- The hold is bounded as for any stale input: one period, then
+  `stale_windows` credit windows, counted from the agent's start or from the
+  last time it was up to date. Then the payer is throttled. It is never
+  dropped for the agent's backlog (`TestLateAgentHoldIsBounded`).
+- Legs settled over collected summaries are taken from the payer's signed
+  envelopes and the payee's signed `LEG_SETTLED` and leg descriptors.
+- Use its own meter lacks is no free carriage. On joining, the agent counts
+  as owed at least what both parties reconciled and what the payee reported
+  since, and adds what it meters itself from there. History its meter
+  source delivers later replaces that, and is not taken as the use of one
+  period.
 
 **The funded-state feed** serves `GET /v1/funded`,
 `GET /v1/funded?payer=<key>` (strict key gate) and

@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/summary"
@@ -230,7 +231,7 @@ func TestForgivenWithLateReturns(t *testing.T) {
 		q.mu.Unlock()
 		ag.mu.Lock()
 		ag.late = c.late
-		ag.evaluateLocked(r.clock.Now())
+		ag.evaluateLocked(r.clock.Now(), true)
 		ag.mu.Unlock()
 		if p, a := q.Gate().Status().State, ag.Info().Gate.State; p != c.want || a != c.want {
 			t.Fatalf("%d sat late, room for %d: payee %s, agent %s", c.late, room, p, a)
@@ -355,12 +356,12 @@ func TestForgivenCollected(t *testing.T) {
 	}
 }
 
-// The rule on its own: parts of a satoshi add up, a new price earns nothing,
+// The rule on its own: parts of a satoshi add up, a new price moves nothing,
 // and the agent's order (reconciled before its own close) gives the same.
 func TestForgivenRule(t *testing.T) {
 	t.Parallel()
+	const bp = 100
 	c := summary.ExampleContract("forgiven", contract.SchemaUsageV1, []string{subject}, []string{contract.DirEgress})
-	c.Settlement.ReconciliationToleranceBp = 100
 	sch := func(sat uint64) (string, *summary.Schedule) {
 		s := summary.ExampleSchedule()
 		s.Prices["egress.bytes"] = summary.Price{Per: 1_000, Sat: sat}
@@ -373,48 +374,54 @@ func TestForgivenRule(t *testing.T) {
 	cheap, s1 := sch(1)
 	dear, s2 := sch(100)
 	sched := map[string]*summary.Schedule{cheap: s1, dear: s2}
-	sum := func(ref string, base summary.SegmentBase, cum uint64) *summary.Summary {
-		sm := summary.Empty(c, 1)
-		sm.RateScheduleRef, sm.SegmentBase = ref, base
-		d := sm.Directions[contract.DirEgress]
-		d.Dims = map[string]uint64{"egress.bytes": cum}
-		sm.Directions[contract.DirEgress] = d
-		return sm
-	}
-	own := func(cum uint64) map[string]uint64 { return map[string]uint64{"egress.bytes": cum} }
-	none := summary.SegmentBase{Units: map[string]uint64{}}
+	_, e, _ := summary.PeriodBounds(c, 100)
+	c.Pricing.RateScheduleRef = cheap
+	c.Segments = []contract.Segment{{EffectiveFrom: canon.FormatTime(e), RateScheduleRef: dear}}
 
 	// 30 sat a period: 0.3 sat of allowance each. Rounding never costs more
 	// than 1 sat in all.
 	var f, g forgiveness
+	own := func(n, cum uint64) {
+		t.Helper()
+		sat, err := f.Rate.close(n, map[string]uint64{"egress.bytes": cum}, c, sched)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.close(n, sat)
+		g.close(n, sat)
+	}
 	for n := uint64(1); n <= 100; n++ {
-		sm := sum(cheap, none, n*29_700)
-		f.close(n, own(n*30_000))
-		f.reconciled(n, sm)
-		f.settle(n, c, sched)
-		g.reconciled(n, sm)
-		g.settle(n-1, c, sched)
-		g.close(n, own(n*30_000))
-		g.settle(n, c, sched)
-		gap := n*30 - (n*297+9)/10 // the floor is rated up
+		floor := (n*297 + 9) / 10 // rated up
+		own(n, n*30_000)
+		f.reconciled(n, floor)
+		f.settle(n, bp)
+		g.reconciled(n, floor)
+		g.settle(n-1, bp)
+		g.settle(n, bp)
+		gap := n*30 - floor
 		if f.Sat > gap || f.Sat+1 < gap || g.Sat != f.Sat || g.Rem != f.Rem || len(f.Own) != 0 || len(g.sums) != 0 {
 			t.Fatalf("period %d: %+v, in the agent's order %+v", n, f, g)
 		}
 	}
-	// A dear segment from a settled base, with no new use: the gap is worth
-	// 100 times more, and nothing was earned for it.
-	base := summary.SegmentBase{Sat: 2_970, Units: own(2_970_000)}
+	// A dear segment with no new use: the gap is worth what it was.
 	was := f.Sat
-	f.close(101, own(3_000_000))
-	f.reconciled(101, sum(dear, base, 2_970_000))
-	f.settle(101, c, sched)
-	if f.Sat != was {
-		t.Fatalf("%d sat forgiven by a new price", f.Sat)
+	own(101, 3_000_000)
+	f.reconciled(101, 2_970)
+	f.settle(101, bp)
+	if f.Sat != was || *f.Prev != 3_000 || f.Rate.Seg != 1 {
+		t.Fatalf("%+v at a new price, %d sat before", f, was)
+	}
+	// Use in it has the new price, and so has its allowance: 1% of 10,000.
+	own(102, 3_100_000)
+	f.reconciled(102, 2_970+9_900)
+	f.settle(102, bp)
+	if f.Sat != was+100 || *f.Prev != 13_000 {
+		t.Fatalf("%+v after dear use", f)
 	}
 	// The gap closes: nothing is left to forgive.
-	f.close(102, own(3_000_000))
-	f.reconciled(102, sum(dear, base, 3_000_000))
-	f.settle(102, c, sched)
+	own(103, 3_100_000)
+	f.reconciled(103, 13_000)
+	f.settle(103, bp)
 	if f.Sat != 0 || f.Rem != 0 {
 		t.Fatalf("%+v with no gap", f)
 	}

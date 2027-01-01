@@ -1775,14 +1775,13 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		if s.role == contract.RolePayee {
 			// expected_period_spend: owed at each period's end, from this
 			// side's own meter.
-			if owed, err := s.owedLocked(); err == nil {
-				s.snap.Spend.Observe(owed)
-			}
-			if !s.netSettleLocked() {
-				s.snap.Forgiven.close(n, s.m.ClosedUnits())
+			if use, err := periodUse(s.c, n, leaves, s.sched); err == nil {
+				s.snap.Spend.Add(use)
 			}
 			if s.netSettleLocked() {
 				s.netOwnLocked(n)
+			} else if own, err := s.ownRateLocked().close(n, s.m.ClosedUnits(), s.c, s.sched); err == nil {
+				s.snap.Forgiven.close(n, own)
 			}
 		}
 		ms, err := summary.BuildMeterSummary(s.c, n, leaves)
@@ -2535,8 +2534,8 @@ func (s *Station) reconcileNextLocked() bool {
 		if s.role == contract.RolePayee && s.netSettleLocked() {
 			s.netMeterLocked(n, floor)
 		} else if s.role == contract.RolePayee {
-			s.snap.Forgiven.reconciled(n, res.Summary)
-			s.snap.Forgiven.settle(n, s.c, s.sched)
+			s.snap.Forgiven.reconciled(n, floor)
+			s.snap.Forgiven.settle(n, s.c.Settlement.ReconciliationToleranceBp)
 		}
 		if len(res.Flags) > 0 {
 			s.snap.Flagged++
@@ -2635,11 +2634,37 @@ func (s *Station) latestLocked() (*summary.Summary, uint64) {
 }
 
 // owedLocked is owed(c): the payee's rating of its own meter, the period in
-// progress included. Across a segment boundary bflow takes the base from
-// the latest reconciled summary.
-func (s *Station) owedLocked() (uint64, error) { return s.owedOfLocked(s.m.Units()) }
+// progress included, each period's use at its own price.
+func (s *Station) owedLocked() (uint64, error) {
+	if s.netSettleLocked() {
+		return s.owedOfLocked(s.m.Units())
+	}
+	return s.ownRateLocked().sat(s.m.Units(), s.c, s.sched)
+}
 
-// owedOfLocked rates cumulative units of the payee's own meter.
+// ownRateLocked is the prepay payee's rating of its own meter. A state file
+// from before it was kept starts it at the latest reconciled period.
+func (s *Station) ownRateLocked() *ownRate {
+	o := &s.snap.Forgiven.Rate
+	if o.Base == nil {
+		o.from(s.c, s.rec.Last(), s.rec.Latest())
+	}
+	return o
+}
+
+// periodUse rates the use of period n in the leaves of its METER_SUMMARY, at
+// the price in force in n.
+func periodUse(c *contract.Contract, n uint64, leaves []leaf.Leaf, sched map[string]*summary.Schedule) (uint64, error) {
+	sc, err := segmentSchedule(c, segmentOf(c, n), sched)
+	if err != nil {
+		return 0, err
+	}
+	return summary.RateUnits(meter.Deltas(leaves), summary.SegmentBase{}, sc)
+}
+
+// owedOfLocked rates cumulative units of the payee's own meter in a
+// net-settle channel. Across a segment boundary bflow takes the base from the
+// latest reconciled summary.
 func (s *Station) owedOfLocked(units map[string]uint64) (uint64, error) {
 	ref, _, _ := s.c.ActiveSegment(s.now())
 	sc, ok := s.sched[ref]

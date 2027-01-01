@@ -403,7 +403,8 @@ best_commitment.cumulative_sat >= owed + lookahead_periods * expected_period_spe
 
 Owed is the station's own meter, including the period in progress, less the
 metering difference forgiven so far. Expected spend is the largest delta of
-the own meter, rated, over the last 3 periods.
+the payee's meter, rated, over the last 3 periods; the agent reads it from
+the payee's signed summaries. Use is rated at the price of its own period.
 
 The two meters of a path with ordinary loss differ a little every period.
 The prepay gates of the payee and the agent forgive that difference, up to
@@ -437,6 +438,9 @@ this it would add up until an honest payer's gate lapsed.
   `stale_windows` is 1 to 4 in a v4 contract and 1 in a v3 contract.
 - An agent whose payee key window is exhausted treats it as a stale input
   and evaluates nothing meanwhile.
+- An agent that has not caught up with the tee or its own meter never
+  decides against a payer: it holds one period and `stale_windows` credit
+  windows, then throttles, never drops.
 
 **Funded-state feed.** Each payee and agent publishes its gate on a `Board`:
 `GET /v1/funded`, `?payer=<key>`, `?subject=<id>`, and a file

@@ -1,6 +1,7 @@
 package enforce
 
 import (
+	"math"
 	"math/bits"
 	"time"
 
@@ -126,6 +127,15 @@ func (s *Spend) Observe(cum uint64) {
 	if len(s.Cum) > n+1 {
 		s.Cum = s.Cum[len(s.Cum)-n-1:]
 	}
+}
+
+// Add records a period's use, in sat.
+func (s *Spend) Add(use uint64) {
+	var last uint64
+	if n := len(s.Cum); n > 0 {
+		last = s.Cum[n-1]
+	}
+	s.Observe(last + min(use, math.MaxUint64-last))
 }
 
 // Expected is the largest delta between consecutive observations (the first
