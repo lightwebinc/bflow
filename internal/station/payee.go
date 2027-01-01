@@ -1139,6 +1139,7 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 		if fresh {
 			s.journal(op{K: opAccept, H: h, A: e.Body, S: refOf(sum)})
 			s.snap.SeqPeriod[cm.Seq] = period
+			s.snap.Paid = &paidMark{period, sum.FloorSat}
 			for k := range s.snap.SeqPeriod {
 				if len(s.snap.SeqPeriod) <= maxSigned {
 					break
@@ -1219,7 +1220,9 @@ func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 	// settlement returned, or a re-anchor did not take, no longer counts.
 	// Late owed returns are owed on top: the payer has them back. Metering
 	// differences within the contract's tolerance are not held against it.
-	in := enforce.Inputs{OwedSat: satAdd(owed-min(s.snap.Forgiven.Sat, owed), s.snap.LateSat), LookaheadSat: enforce.TermsOf(s.c).Lookahead(s.snap.Spend.Expected()), BestSat: s.payee.Enforceable()}
+	// Nor is what this side reported late, while the payer can answer it.
+	forgiven := satAdd(s.snap.Forgiven.Sat, s.backlogLocked(now, s.snap.Forgiven.Sat))
+	in := enforce.Inputs{OwedSat: satAdd(owed-min(forgiven, owed), s.snap.LateSat), LookaheadSat: enforce.TermsOf(s.c).Lookahead(s.snap.Spend.Expected()), BestSat: s.payee.Enforceable()}
 	in.BestSat -= min(in.BestSat, s.creditOutSatLocked())
 	s.settledFloorLocked()
 	for n := s.rec.Last(); n > 0 && n+2 > s.rec.Last(); n-- {

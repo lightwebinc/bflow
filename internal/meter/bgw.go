@@ -164,6 +164,7 @@ type BgwTap struct {
 	lastSeq  uint64
 	started  bool
 	stats    TapStats
+	pos      Position
 }
 
 // CheckLoopbackURL refuses any tap URL that is not plain http to a loopback
@@ -263,6 +264,13 @@ func (t *BgwTap) Poll(ctx context.Context) ([]Reading, error) {
 		}
 	}
 	out := t.Map(resp)
+	ends := make([]time.Time, 0, len(resp.Records))
+	for _, r := range resp.Records {
+		if e, err := canon.ParseTime(r.PeriodEnd); err == nil {
+			ends = append(ends, e)
+		}
+	}
+	t.pos.read(ends, len(resp.Records))
 	if resp.Cursor > t.cursor {
 		t.cursor = resp.Cursor
 	}

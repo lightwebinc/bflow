@@ -750,14 +750,18 @@ type snapshot struct {
 	// NetWrittenOffPeer and NetWrittenOffOwn: open credit below dust after
 	// the final period, stated once and written off by both stations
 	// (owing: for the peer; owed: for this station).
-	NetWrittenOffPeer uint64              `json:"net_written_off_peer,omitempty"`
-	NetWrittenOffOwn  uint64              `json:"net_written_off_own,omitempty"`
-	Spend             enforce.Spend       `json:"spend"`
-	Legs              map[uint32]*legInfo `json:"legs"`
-	Signed            map[uint32]uint64   `json:"signed"`                    // payer: recent seq -> cumulative signed
-	SeqPeriod         map[uint32]uint64   `json:"seq_period"`                // recent seq -> reconciled period hashed
-	Pending           json.RawMessage     `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
-	PendingSettled    json.RawMessage     `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
+	NetWrittenOffPeer uint64        `json:"net_written_off_peer,omitempty"`
+	NetWrittenOffOwn  uint64        `json:"net_written_off_own,omitempty"`
+	Spend             enforce.Spend `json:"spend"`
+	// SpendLate is the use Spend leaves out, counted in later periods than
+	// its own. Paid is what the payer last signed over.
+	SpendLate      uint64              `json:"spend_late,omitempty"`
+	Paid           *paidMark           `json:"paid,omitempty"`
+	Legs           map[uint32]*legInfo `json:"legs"`
+	Signed         map[uint32]uint64   `json:"signed"`                    // payer: recent seq -> cumulative signed
+	SeqPeriod      map[uint32]uint64   `json:"seq_period"`                // recent seq -> reconciled period hashed
+	Pending        json.RawMessage     `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
+	PendingSettled json.RawMessage     `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
 	// PendingSettledNext: payer, a LEG_SETTLED of a later leg that arrived
 	// while PendingSettled waits (a re-anchored leg's settlement still short
 	// of depth when the next leg is settled or closed).

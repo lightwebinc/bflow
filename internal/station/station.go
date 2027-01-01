@@ -569,6 +569,12 @@ type Station struct {
 	gateWait bool
 	// noMeter: why the configured meter cannot serve the channel (SetNoMeter).
 	noMeter string
+	// meterAt: how far the meter has read (downtime.go). lateThrough: the last
+	// period this side reported late; lateFrom: since when its use is not held
+	// against the payer.
+	meterAt     meterAt
+	lateThrough uint64
+	lateFrom    time.Time
 	// silence: how long the polls of the meter go unanswered (MeterAnswered).
 	silence    Silence
 	closeHeard time.Time
@@ -782,9 +788,9 @@ func (s *Station) setContract(c *contract.Contract) error {
 	if !pagedContract(c) {
 		mc.MaxKeys = summary.MaxMeterLeaves // versions 3 and 4: one message a period
 	}
-	if s.role == contract.RolePayer && s.cfg.Policy.AwaitPayeeOff {
-		mc.MaxAhead = payerMaxAhead
-	}
+	// As many as one step closes, and what a payer holds open at most while
+	// its payee is away: a station behind reads on while it closes.
+	mc.MaxAhead = payerMaxAhead
 	m, err := meter.New(mc)
 	if err != nil {
 		return err
@@ -1126,6 +1132,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 		s.snap.AcceptedAt = fmtTime(s.now())
 	}
 	s.holdSilentLocked()
+	s.reportedLateLocked(s.endedLocked()) // what is not reconciled yet waited for this start
 	from := s.snap.NoMeterFrom
 	s.snap.NoMeterFrom = 0
 	if s.cfg.Policy.MeterServes != nil && !s.snap.Closed {
@@ -1608,6 +1615,11 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 func (s *Station) Ingest(r meter.Reading) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if n, ok := summary.PeriodOf(s.c, r.PeriodEnd); ok && n > s.m.Closed()+1+meter.DefaultMaxAhead {
+		if cur, _ := summary.PeriodOf(s.c, s.now()); n > cur+1 {
+			return false, fmt.Errorf("%w: period %d is ahead of the clock", meter.ErrReading, n)
+		}
+	}
 	late := s.m.Stats().Late
 	ok, err := s.m.Ingest(r)
 	if err != nil {
@@ -1625,6 +1637,7 @@ func (s *Station) Ingest(r meter.Reading) (bool, error) {
 	}
 	s.journal(op{K: opIngest, Read: rr})
 	if s.m.Stats().Late > late {
+		s.reportedLateLocked(s.m.Closed() + 1)
 		// Its use is billed one period late. Steady late records mean the
 		// period closes before the meter's record is in: a gap the
 		// reconciliation flags only once (the payer then counts more).
@@ -1765,10 +1778,18 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		if err != nil || !end.Before(s.c.End().Add(time.Second)) {
 			return
 		}
-		if now.Before(end.Add(s.closeDelayLocked(n))) {
+		delay := s.closeDelayLocked(n)
+		if now.Before(end.Add(delay)) {
 			if !now.Before(end) {
 				s.dueLeft = dueLater
 			}
+			return
+		}
+		if !now.Before(end.Add(delay + s.c.Period() + s.cfg.Policy.StepInterval)) {
+			s.reportedLateLocked(s.endedLocked()) // this side was away, or its meter
+		}
+		if !s.meterPastLocked(n, end, delay) {
+			s.dueLeft = dueLater
 			return
 		}
 		if closed >= limit {
@@ -1795,6 +1816,7 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		if s.role == contract.RolePayee {
 			off = s.m.OffMarks(n)
 		}
+		spend := s.spendLocked(n)
 		leaves, err := s.m.Close(n)
 		if err != nil {
 			s.logLocked("error", "close period %d: %v", n, err)
@@ -1802,11 +1824,7 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		}
 		s.journal(op{K: opMeterClose, N: n, Adj: adj, Marks: marks})
 		if s.role == contract.RolePayee {
-			// expected_period_spend: owed at each period's end, from this
-			// side's own meter.
-			if owed, err := s.owedLocked(); err == nil {
-				s.snap.Spend.Observe(owed)
-			}
+			spend()
 			if !s.netSettleLocked() {
 				s.snap.Forgiven.close(n, s.m.ClosedUnits())
 			}

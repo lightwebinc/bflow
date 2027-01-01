@@ -439,6 +439,20 @@ this it would add up until an honest payer's gate lapsed.
 - A stale control input (the agent's tee, or a payee that cannot save)
   holds the last state for `stale_windows` credit windows, then throttles.
   An outage alone never drops or escalates.
+- A station back from a stop, or whose meter is back, keeps the periods that
+  ended meanwhile open until its meter has read past them. A meter that gets
+  no further holds them open for the wait of a silent meter at most; then they
+  close with what it has read. This needs a meter that knows how far it has
+  read: `usage-tee`, `bgw-tap` and `flow5-tap` do.
+- What the payer could not see reconciled because of that is not held against
+  it while it can still answer. The gate takes the use of those periods at
+  what the payer's last commitment covers, until a commitment over them comes,
+  and for the wait of a silent meter at most (`stale_windows` credit windows,
+  no less than two periods and 15 seconds) once the payee has closed them. A
+  gate that had lapsed before gains nothing. So a payer that does not sign is
+  served that much longer after each such stop, and no more.
+- Use counted in a later period than its own enters `expected_period_spend`
+  as the average of the periods it is of, not as one period's use.
 - A credit window is `lookahead_periods` periods, at least one.
   `stale_windows` is 1 to 4 in a v4 contract and 1 in a v3 contract.
 - An agent whose payee key window is exhausted treats it as a stale input
