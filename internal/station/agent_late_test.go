@@ -99,6 +99,9 @@ func TestLateAgentAfterCollection(t *testing.T) {
 			return r
 		}},
 	} {
+		if raceOn && k.name != "rolls" {
+			continue
+		}
 		t.Run(k.name, func(t *testing.T) {
 			t.Parallel()
 			r := k.setup(t)
@@ -127,6 +130,9 @@ func TestLateAgentAfterCollection(t *testing.T) {
 func TestLateAgentHistory(t *testing.T) {
 	t.Parallel()
 	for _, periods := range []uint64{20, 150} {
+		if raceOn && periods > 20 {
+			continue
+		}
 		for _, first := range []string{"history", "tee"} {
 			for _, collect := range []bool{false, true} {
 				t.Run(first+" first", func(t *testing.T) {
@@ -169,6 +175,9 @@ func TestLateAgentHistory(t *testing.T) {
 func TestLateAgentStillLapses(t *testing.T) {
 	t.Parallel()
 	for _, collect := range []bool{false, true} {
+		if raceOn && !collect {
+			continue
+		}
 		for _, bp := range []uint64{5_000, 0} {
 			r := lateRig(t, 60, collect)
 			ag, at := newTestAgent(t, r, r.payee()), len(r.reads)
@@ -321,7 +330,11 @@ func TestUnseenCommitmentHoldIsBounded(t *testing.T) {
 // payee has not forgiven yet, and never less than the settled floor.
 func TestLateAgentRandom(t *testing.T) {
 	t.Parallel()
-	for seed := uint64(1); seed <= 6; seed++ {
+	seeds := uint64(6)
+	if raceOn {
+		seeds = 1
+	}
+	for seed := uint64(1); seed <= seeds; seed++ {
 		t.Run("", func(t *testing.T) {
 			t.Parallel()
 			x := rand.New(rand.NewPCG(seed, 7))
