@@ -68,19 +68,22 @@ start.
 
 A `station.Host` serves many channels in one process, one neighbor each.
 One payee `Server` holds every channel on which a neighbor pays the station.
-For each net-settle neighbor the station attaches its own payer half
+For each neighbor it pays the station attaches its own payer half
 (`Host.Attach`). `Host.Step`, looped by `Host.Run`, steps every channel and
-then each net-settle neighbor's `Sovereign.Step`.
+then each net-settle neighbor's `Sovereign.Step`. A neighbor set to prepay
+(`Neighbor.Prepay`) has no net step: its two halves are ordinary prepay
+channels, and the host only carries their close
+([protocol.md](protocol.md#sovereign-mode)).
 
 The relation on a link (RFC 9234: customer, provider, peer) sets the terms,
-not the format. The default is net-settle. A customer with no standing gets
-prepay (`Neighbor.Discipline`). `Neighbor.ScheduleRef`, when set, is the
+not the format. The default is net-settle. A customer with no standing, and
+any neighbor set to prepay, gets prepay (`Neighbor.Discipline`). `Neighbor.ScheduleRef`, when set, is the
 rate schedule every contract from that neighbor must pin.
 
 | Refusal | When |
 | --- | --- |
 | `not_a_neighbor` | the key is not a neighbor |
-| `discipline_not_for_relation` | the discipline is not the relation's |
+| `discipline_not_for_relation` | the discipline is not the one set for the link |
 | `rate_not_for_relation` | the contract pins another schedule |
 | `neighbor_has_open_net_channel` | the neighbor already has an open net-settle channel |
 | `previous_channel_not_settled` | the neighbor's attached payer half, open or closed, is not final |
@@ -112,7 +115,7 @@ safe for concurrent use, with one lock per channel.
 | payer `Station` | `bflow-payer` | the payer key and a wallet | proposes, opens legs, meters, reconciles, signs commitments, checks settlements, refunds, closes |
 | payee `Server` | `bflow-payee` | the payee key | accepts contracts and runs one `Station` per channel: checks funding, verifies commitments, gates, settles, serves the feed and the tee |
 | `Agent` | `bflow-agent` | public keys only | follows the tee, verifies, reconciles, gates, serves its own feed |
-| `Host` | `bflow-station` | the station key and its payer halves | one payee server for all neighbors, plus each net-settle step |
+| `Host` | `bflow-station` | the station key and its payer halves | one payee server for all neighbors, plus each net-settle step and the close of each prepaid link |
 | `Sovereign` | in `Host`, `bflow-sim` | both halves of one station | computes the net summary; for net-settle, pays and verifies net transactions |
 
 A payee server limits what unfunded proposals can cost it

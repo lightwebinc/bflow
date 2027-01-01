@@ -78,7 +78,7 @@ How the pieces fit: [docs/architecture.md](docs/architecture.md).
 | --- | --- |
 | `bflow-payee` | the payee: accepts channels, gates the service, settles, serves the funded-state feed and the tee |
 | `bflow-payer` | the payer: proposes, funds, meters, commits, checks settlements, refunds and closes |
-| `bflow-station` | one station with a channel per neighbor, for sovereign links; `bflow-station close` closes one link |
+| `bflow-station` | one station with a channel per neighbor, for sovereign links that net-settle or prepay both ways; `bflow-station close` closes one link |
 | `bflow-agent` | the edge agent: checks every signed record with public keys only and serves its own feed |
 | `bflow-claim` | settles a channel for the payee from its state file |
 | `bflow-sweep` | collects the settlement tokens paid to a station into its wallet |
