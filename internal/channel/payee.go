@@ -901,6 +901,16 @@ func (p *Payee) Net(leg uint32) (uint64, bool) {
 	return 0, false
 }
 
+// Base is the cumulative leg started from, when the leg is known.
+func (p *Payee) Base(leg uint32) (uint64, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if l := p.legs[leg]; l != nil {
+		return l.SettledBase, true
+	}
+	return 0, false
+}
+
 // FundingTxid is the txid of leg's funding outpoint, when the leg is known:
 // for a leg a re-anchor made, the re-anchor settlement of the leg before.
 func (p *Payee) FundingTxid(leg uint32) (chainhash.Hash, bool) {

@@ -1132,7 +1132,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 // check journalled without the chain's answers.
 func liveLookup(o *op) bool {
 	switch o.K {
-	case opMarkFunded, opLegSettled, opFunded:
+	case opMarkFunded, opLegSettled, opFunded, opTookBack, opResolved:
 		return o.P == nil
 	}
 	return false
@@ -1236,6 +1236,28 @@ func (s *Station) replayOp(ctx context.Context, o *op) error {
 			return err
 		}
 		return s.payer.LeaveLeg(m)
+	case opTookBack, opResolved:
+		beef, err := hex.DecodeString(o.X)
+		if err != nil {
+			return err
+		}
+		tr, err := s.trackerFor(o)
+		if err != nil {
+			return err
+		}
+		if o.K == opResolved {
+			tx, err := s.payer.Refund(o.Leg)
+			if err != nil {
+				return err
+			}
+			_, err = s.payer.ResolveLeg(ctx, o.Leg, *tx.TxID(), beef, tr)
+			return err
+		}
+		m, err := channel.DecodeLegSettled(o.A)
+		if err != nil {
+			return err
+		}
+		return s.payer.TookBack(ctx, m, o.Cum, beef, tr)
 	case opLegSettled:
 		m, err := channel.DecodeLegSettled(o.A)
 		if err != nil {

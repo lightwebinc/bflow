@@ -151,11 +151,18 @@ func (s *Station) pruneDisputesLocked(now time.Time) {
 func (s *Station) stepSettledDepthLocked(ctx context.Context) {
 	for i := range s.snap.Settlements {
 		st := &s.snap.Settlements[i]
-		if st.DepthAt != "" || st.Verified {
+		if st.DepthAt != "" || st.Verified || st.Lost != "" {
 			continue
 		}
 		if !s.atDepthLocked(ctx, st.Txid) {
-			if err := s.sendAgainLocked(ctx, st.Raw); err != nil {
+			if li := s.snap.Legs[st.Leg]; st.Raw == "" {
+				// A record of an earlier version: nothing to send again. When
+				// the payer's refund took the leg, stepLostLocked finds the
+				// proof; where the chain view gives none, the operator says so.
+				if h, err := s.cfg.Chain.CurrentHeight(ctx); err == nil && (li == nil || h >= li.RefundLockTime) {
+					s.logOnceLocked("settlement again "+st.Txid, "settlement_unmined", "leg %d seq %d, txid %s: not at depth, and its transaction is not on file to send again; credit refunds and the close wait for it. If the chain never mines it, and nothing here proves so, write it off: bflow-claim -write-off-settlement %d -why <reason>", st.Leg, st.Seq, st.Txid, st.Leg)
+				}
+			} else if err := s.sendAgainLocked(ctx, st.Raw); err != nil {
 				s.logOnceLocked("settlement again "+st.Txid, "settlement_unmined", "leg %d seq %d, txid %s: not at depth and not taken again by the chain; it is sent at every step until it is: %v", st.Leg, st.Seq, st.Txid, err)
 			}
 			continue
@@ -189,10 +196,24 @@ func (s *Station) sendAgainLocked(ctx context.Context, raw string) error {
 // settledDeepLocked reports whether every settlement up to leg is at depth,
 // or is spent by a transaction with the inputs (txids) given: that one can
 // only be mined with it. Credit is paid back only then: a settlement that is
-// never mined paid nothing, and the payer's refund takes its deposit.
+// never mined paid nothing, and the payer's refund takes its deposit. One
+// proven lost (Settlement.Lost) holds nothing back: the credit due is that
+// much less (Snap.LostSat).
 func (s *Station) settledDeepLocked(ctx context.Context, leg uint32, inputs []string) bool {
+	for _, p := range s.snap.Unbroadcast {
+		if p.Leg > leg || p.Raw == "" {
+			continue
+		}
+		tx, err := transaction.NewTransactionFromHex(p.Raw)
+		if err != nil {
+			return false
+		}
+		if id := tx.TxID().String(); !slices.Contains(inputs, id) && !s.atDepthLocked(ctx, id) {
+			return false
+		}
+	}
 	for _, st := range s.snap.Settlements {
-		if st.Leg <= leg && st.DepthAt == "" && !st.Verified && !slices.Contains(inputs, st.Txid) && !s.atDepthLocked(ctx, st.Txid) {
+		if st.Leg <= leg && st.DepthAt == "" && !st.Verified && st.Lost == "" && !slices.Contains(inputs, st.Txid) && !s.atDepthLocked(ctx, st.Txid) {
 			return false
 		}
 	}

@@ -60,10 +60,12 @@ type credit struct {
 
 // lessLateLocked splits gross, a settlement's credit above the floor, into
 // what is due back and what late owed returns already paid (Snap.LateSat:
-// the settlement is at the floor plus them).
+// the settlement is at the floor plus them). What lost settlements never
+// paid (Snap.LostSat) is not due back either.
 func (s *Station) lessLateLocked(gross uint64) (due, late uint64) {
 	late = min(gross, s.snap.LateSat)
-	return gross - late, late
+	due = gross - late
+	return due - min(due, s.snap.LostSat), late
 }
 
 // noteLateLocked says that a settlement took late off its credit due.
@@ -182,7 +184,7 @@ func (s *Station) earlierTokensLocked(ctx context.Context, floor, in, due uint64
 		if in >= due+channel.CreditFee(n, 2, s.cfg.Policy.CreditFeePerKB)+channel.DustSat {
 			break
 		}
-		if e.Seq == settle.SeqClose || e.Out0Sat == 0 || e.Cumulative <= floor || skip[e.Txid] || s.creditSpentLocked(e.Txid) {
+		if e.Seq == settle.SeqClose || e.Out0Sat == 0 || e.Lost != "" || e.Cumulative <= floor || skip[e.Txid] || s.creditSpentLocked(e.Txid) {
 			continue
 		}
 		if n >= settle.MaxWalletInputs {
@@ -353,7 +355,7 @@ func (s *Station) tokenIn(tx *transaction.Transaction, seq uint32) settle.Wallet
 // tokens, and returns its record. With c not ok the record says why
 // nothing is sent.
 func (s *Station) creditRecLocked(leg, seq uint32, c credit, tokens []settle.WalletInput) *CreditRec {
-	r := &CreditRec{Leg: leg, Seq: seq, DueSat: c.due, OwedSat: c.owed(), At: fmtTime(s.now())}
+	r := &CreditRec{Leg: leg, Seq: seq, DueSat: c.due, OwedSat: c.owed(), LostSat: s.snap.LostSat, At: fmtTime(s.now())}
 	if len(tokens) == 0 {
 		// The tokens that held it were spent elsewhere (or none is on
 		// file): it is owed, for the owed return.
@@ -442,6 +444,9 @@ func (s *Station) sendCreditLocked(ctx context.Context, p *pendingTx) bool {
 	if r == nil || r.Raw == "" || r.Sent {
 		return true
 	}
+	if r.LostSat != s.snap.LostSat {
+		return s.lowerCreditLocked(ctx, p) // built before a settlement was found lost
+	}
 	raw, err := hex.DecodeString(r.Raw)
 	if err != nil {
 		return false
@@ -525,11 +530,21 @@ func (s *Station) stepSentRefundsLocked(ctx context.Context) {
 // does not say.
 func (s *Station) fateLocked(ctx context.Context, tx *transaction.Transaction, why error) (held bool, gone map[string]bool) {
 	sv, ok := s.cfg.Chain.(SpendView)
-	if !ok || errors.Is(why, ErrNotAnswered) {
+	if errors.Is(why, ErrNotAnswered) {
 		return false, nil
 	}
 	for _, in := range tx.Inputs {
 		if in.SourceTXID == nil {
+			continue
+		}
+		if s.lostTokenLocked(in.SourceTXID.String()) {
+			if gone == nil {
+				gone = map[string]bool{}
+			}
+			gone[in.SourceTXID.String()] = true // an output of a settlement that can never be mined
+			continue
+		}
+		if !ok {
 			continue
 		}
 		by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *in.SourceTXID, Index: in.SourceTxOutIndex})
@@ -709,13 +724,7 @@ func (s *Station) creditDeadLocked(ctx context.Context, p *pendingTx, gone map[s
 	r := p.Refund
 	s.forgetLocked(fmt.Sprintf("credit %d %d", p.Leg, p.Seq))
 	s.setRefundLocked(p, nil) // its tokens are free to choose again
-	var own *settle.WalletInput
-	if raw, err := hex.DecodeString(p.Raw); err == nil && p.Raw != "" {
-		if stx, err := transaction.NewTransactionFromBytes(raw); err == nil && len(stx.Outputs) > 0 {
-			in := s.tokenIn(stx, p.Seq)
-			own = &in
-		}
-	}
+	own := s.ownTokenLocked(p)
 	skip := map[string]bool{}
 	for _, id := range r.Tried {
 		skip[id] = true
@@ -776,6 +785,20 @@ func (s *Station) creditDeadLocked(ctx context.Context, p *pendingTx, gone map[s
 	return true
 }
 
+// ownTokenLocked is output 0 of p's settlement as a token input, nil when p
+// carries no settlement.
+func (s *Station) ownTokenLocked(p *pendingTx) *settle.WalletInput {
+	if p.Raw == "" {
+		return nil
+	}
+	tx, err := transaction.NewTransactionFromHex(p.Raw)
+	if err != nil || len(tx.Outputs) == 0 {
+		return nil
+	}
+	in := s.tokenIn(tx, p.Seq)
+	return &in
+}
+
 // setRefundLocked sets p's credit refund to r, in p and in its entry on
 // file.
 func (s *Station) setRefundLocked(p *pendingTx, r *CreditRec) {
@@ -816,6 +839,7 @@ func (s *Station) closeCreditLocked(ctx context.Context, leg uint32, floor, cum,
 	if channel.ZeroOwedClose(settle.SeqClose, cum, cum-out0, keep) {
 		keep = min(cum, keep+channel.CloseTokenSat)
 	}
+	keep = satAdd(keep, s.snap.LostSat) // counted, and never paid
 	late = min(s.snap.LateSat, cum-min(floor, cum))
 	if cum <= keep {
 		s.noteLateLocked(leg, late)

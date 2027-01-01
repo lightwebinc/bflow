@@ -136,7 +136,7 @@ func Tokens(path string) ([]TokenRef, error) {
 			}
 		}
 		for _, st := range sf.Snap.Settlements {
-			if st.Txid == "" || st.Out0Sat == 0 {
+			if st.Txid == "" || st.Out0Sat == 0 || st.Lost != "" {
 				continue
 			}
 			r := TokenRef{Channel: ch.String(), Txid: st.Txid, Payer: c.Parties.Payer.IdentityKey, Sat: st.Out0Sat, Kind: "settlement",

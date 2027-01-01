@@ -99,12 +99,15 @@ func (s *Station) Claim(ctx context.Context) (*Claimed, error) {
 		}
 	}
 	s.republishLocked(ctx)
+	s.stepLostLocked(ctx)
 	s.stepSettledDepthLocked(ctx) // one claimed before is sent again until it is at depth
-	if out.Leg == 0 && len(s.snap.Settlements) > 0 {
-		out.Leg = s.snap.Settlements[len(s.snap.Settlements)-1].Leg
+	for i := len(s.snap.Settlements) - 1; i >= 0 && out.Leg == 0; i-- {
+		if s.snap.Settlements[i].Lost == "" {
+			out.Leg = s.snap.Settlements[i].Leg
+		}
 	}
 	for i := range s.snap.Settlements {
-		if s.snap.Settlements[i].Leg == out.Leg {
+		if s.snap.Settlements[i].Leg == out.Leg && s.snap.Settlements[i].Lost == "" {
 			st := s.snap.Settlements[i]
 			out.Settlement = &st
 		}
