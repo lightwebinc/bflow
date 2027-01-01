@@ -1061,9 +1061,9 @@ whose payment would use the credit. So the statement, the return, the
 write-off below dust and the deadline all wait until the station's own
 close has completed. That wait ends: once every period is final, a close
 waits at most four credit windows after its final period last changed.
-A close whose final period can never be recorded (the peer withholds its
-last `METER_SUMMARY`) does not complete, and the credit waits with it. The
-peer then holds up only its own credit.
+A final period that is not recorded (the peer withholds its last
+`METER_SUMMARY`, or is away) keeps the credit waiting, also after the close
+has ended without the peer. The peer then holds up only its own credit.
 
 | Step | Detail |
 | --- | --- |
@@ -1274,24 +1274,38 @@ pass. Then one station may record periods past the other's final one:
   needed. Its halves stay closed.
 - The peer cannot do that once it has returned credit, since a later payment
   may use that credit again, or once its final period has changed 8 times.
-  Those periods then stay unpaid by the peer. To settle them too, the
-  protocol would need a message that names a debt outside the ledger, with
-  the credit already returned taken off. There is none.
+  Those periods then stay unpaid by the peer, for good. The credit it
+  returned may already have been used: the station owed the credit may have
+  spent it in a payment of one of those periods, so what is still due cannot
+  be told from the periods alone. To settle them too, the protocol would
+  need a message that names a debt outside the ledger, with the credit
+  already returned taken off. There is none.
+- Credit below 20 sat that the peer wrote off still counts for such a
+  payment.
 
 A station that closes with a period not paid says so: `close` logs which side
 owes what and for which periods, `net_unpaid` logs each change, and
 [the metrics](configuration.md#metrics) show it. The periods stay on the
 ledger, and a later payment is still taken.
 
-A close ends without the peer too. If the next period to record is still not
-reconciled at the contract's end, the station closes through the last period
-it recorded. When the final period ended less than four credit windows before
-that, it waits out the four. A peer that comes back later can still settle.
+A close ends without the peer too. If a period through the final one is
+still not reconciled at the contract's end, the station closes then, and
+keeps its final period. It waits until four credit windows after the final
+period ended, or after a close that began past the contract's end. It waits
+up to four more for its own meter to reach the final period.
+
+- The periods not recorded are open: the station metered them, and what they
+  are worth is not agreed. The close log, `Info` and the metrics count them.
+- When the peer comes back, also after a restart of either station, each
+  sends the summaries the other lacks. Every period through the final one is
+  then reconciled, recorded and paid. The gate stays closed.
+- If the peer never comes back, they stay open.
 
 A peer that never names a final period does not hold the close open. A
 peer that does not send its last `METER_SUMMARY` does, until the contract's
-end: the period cannot be reconciled, so there is nothing to record or pay. The gate is closed for
-good once the final period ends, so the peer gets no service meanwhile.
+end: the period cannot be reconciled, so there is nothing to record or pay.
+The gate is closed for good once the final period ends, so the peer gets no
+service meanwhile.
 
 - A notice past the contract's last period is refused.
 - A close before period 1 ends names period 1, and the notice goes out at
@@ -1309,9 +1323,9 @@ proofs until acked, and a payee half still takes proofs for what it is
 owed, gate closed. A net-settle half closes only this way. A peer without
 close notices refuses the notice body (strict canonical decoding).
 
-A closed station sends no summary past its final period. It sends its
-summaries up to that period again when the peer sends one of its own, so a
-peer that was away can finish too.
+A closed station meters nothing more. It sends the summaries it has again
+while the peer lacks them, at most 16 times on one connection, and when the
+peer sends one of its own, so a peer that was away can finish too.
 
 #### After an outage
 

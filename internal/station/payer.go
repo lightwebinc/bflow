@@ -1503,9 +1503,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 	}
 	if s.netSettleLocked() {
 		// Net-settle: no legs and no commitments; the sovereign step pays.
-		if !s.snap.Closed {
-			s.closePeriodsLocked(ctx)
-		}
+		s.closePeriodsLocked(ctx) // closed: only sends again what the peer lacks
 		return
 	}
 	h := s.heightLocked(ctx)

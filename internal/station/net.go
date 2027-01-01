@@ -367,9 +367,13 @@ type netClose struct {
 	Moved    bool `json:"moved,omitempty"`
 	Moves    int  `json:"moves,omitempty"`
 	Restarts int  `json:"restarts,omitempty"`
-	// Gone: the peer reconciled nothing more until the contract's end
-	// (closeGone): the close completes without what it holds back.
+	// Gone: the peer was away at the contract's end (closeGone): the close
+	// completes, and periods through Period are recorded still once the
+	// peer is back.
 	Gone bool `json:"gone,omitempty"`
+	// Missed: the last period past Period that both stations reconciled and
+	// this one cannot record any more (lateFinal).
+	Missed uint64 `json:"missed,omitempty"`
 }
 
 // maxCloseMoves and maxCloseRestarts bound netClose.Moves and Restarts.
@@ -2449,7 +2453,9 @@ func (sv Sovereign) receive(ctx context.Context) {
 	}
 	// avail: the peer's credit not yet used by a payment proven in this
 	// pass, so two payments proven together never use one credit twice.
-	avail := s.snap.NetCreditPeer
+	// Dust written off counts: the peer may have used it in a period
+	// recorded only after this station had closed (lateFinal).
+	avail := satAdd(s.snap.NetCreditPeer, s.snap.NetWrittenOffPeer)
 	for _, e := range inbox {
 		p := e.period
 		if provenNow[p] {
@@ -2584,8 +2590,10 @@ func (sv Sovereign) receive(ctx context.Context) {
 			continue
 		}
 		r.State, r.Txid, r.Height, r.Block, r.Refused = netMined, x.txid, x.height, x.root, ""
-		r.Try, r.Used = x.try, min(x.used, s.snap.NetCreditPeer)
-		s.snap.NetCreditPeer -= r.Used
+		r.Try, r.Used = x.try, min(x.used, satAdd(s.snap.NetCreditPeer, s.snap.NetWrittenOffPeer))
+		open := min(r.Used, s.snap.NetCreditPeer)
+		s.snap.NetCreditPeer -= open
+		s.snap.NetWrittenOffPeer -= r.Used - open
 		delete(s.netBackoff, x.period)
 		note := ""
 		if r.Used > 0 {

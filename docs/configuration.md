@@ -824,8 +824,9 @@ How the close runs:
 
 The answer is JSON with `neighbor`, `channel` and `closed`. `closed` is
 false until the final period is recorded. For a closed link, `unpaid` says
-which side still owes what, and is absent when every period is paid. A link
-can close with a period unpaid ([protocol.md](protocol.md#closing-a-net-settle-link)).
+which side still owes what and which periods were metered and never
+recorded. It is absent when every period is recorded and paid. A link can
+close with a period unpaid, or without the neighbor at the contract's end ([protocol.md](protocol.md#closing-a-net-settle-link)).
 
 | Status | Meaning |
 | --- | --- |
@@ -846,7 +847,8 @@ Without a close, a link closes at its contract's `expires_at`.
 1. Close the link (above).
 2. Keep the daemon running on the old `pays.state` until every period on its
    ledger is final. A period sent and not yet mined, or awaiting the
-   neighbor's proof, still settles on the old link.
+   neighbor's proof, still settles on the old link. So does a period still
+   to be recorded with a neighbor that was away when the link closed.
 3. Stop the daemon.
 4. Point `pays.state` at a new path and `pays.contract` at the new
    contract.
@@ -857,7 +859,9 @@ Safeguards:
 - The daemon refuses to start (exit 2) while a payer state file to the same
   neighbor beside `pays.state` has a period not final. Only the directory
   of `pays.state` is scanned. Paths are compared with symbolic links
-  resolved.
+  resolved. Periods metered and not recorded count as not final. To give
+  them up because the neighbor never returns, move the old file to another
+  directory, and keep it.
 - An old payer state file to the neighbor that is not closed also refuses
   the start (exit 2), even with nothing pending.
 - The library refuses the same replacement (`Host.Attach`). Admission
@@ -1269,7 +1273,9 @@ must match the contract's `leaf_schema`.
 | `flow5:<link>:<seed>[:<scale_bp>]` | `flow5-v1` | synthetic readings, for tests |
 
 - **`usagerecord`**: `<edge_id>` stands in for records that carry none.
-  Records whose `consumer_id` is not a contract subject are skipped.
+  Records whose `consumer_id` is not a contract subject are skipped. The
+  file must exist, empty if need be, before a station with a new contract
+  starts: without it the contract is not accepted, or the gate stays closed.
 - **`usage-tee`**: the site aggregator's `GET /v1/usage/tee`, or a
   consumer's `bflow-rxmeter`. Only records stamped with the contract's
   `channel_id` are billed, from their channel-local cumulatives
@@ -1588,11 +1594,13 @@ are gauges.
 | --- | --- | --- |
 | `bflow_station_closed_unpaid_sat{neighbor,payer}` | `bflow-station` | satoshis a closed link recorded that are not paid. `payer` is who owes them: `neighbor`, or `station` for this one |
 | `bflow_station_closed_unpaid_periods{neighbor,payer}` | `bflow-station` | the periods they are in |
+| `bflow_station_closed_unrecorded_periods{neighbor}` | `bflow-station` | periods a closed link metered and has not recorded with the neighbor. What they are worth is not agreed, so they are in neither metric above |
 | `bflow_station_no_meter{neighbor,channel}` | `bflow-station` | 1 when the configured meter cannot serve an open channel ([Admission](#admission)), 0 when it can or there is none |
 | `bflow_payee_no_meter{channel}` | `bflow-payee` | the same for each of its open channels |
 
 Alert on `payer="neighbor"` above 0 for longer than the contract's
-`settle_blocks`, and on any `no_meter` of 1.
+`settle_blocks`, on `closed_unrecorded_periods` above 0 for as long, and on
+any `no_meter` of 1.
 
 ## Other files
 

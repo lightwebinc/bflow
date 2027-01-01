@@ -555,7 +555,8 @@ type Station struct {
 	noticed      uint64
 	noticedAt    time.Time
 	closeAnswers int
-	// closedSends counts the resends of own summaries on a closed half.
+	// closedSends counts the resends of own summaries on a closed half, on
+	// one connection.
 	closedSends int
 	// gateWait: the payer's receive counter was never read (GateMeter).
 	gateWait bool
@@ -1378,6 +1379,7 @@ func (s *Station) attachLocked(c *lane.Conn) bool {
 	s.behindSteps = 0 // a new link: the step hold starts again
 	s.sentThrough = 0 // nothing sent on it yet (flushOwnLocked)
 	s.echoedThrough = 0
+	s.closedSends = 0
 	return true
 }
 
@@ -1679,9 +1681,7 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		// metered before the close is sent again a few times if the peer
 		// lacks it: it may have recorded that period (lateFinal).
 		if s.rec.Last() < s.m.Closed() && s.closedSends < maxClosedSends {
-			at := s.sentThrough
-			s.resendAheadLocked()
-			if s.sentThrough != at {
+			if s.resendAheadLocked() {
 				s.closedSends++
 			}
 		}
@@ -1692,7 +1692,7 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 	}
 	now := s.now()
 	limit := s.closeBoundLocked()
-	defer s.resendAheadLocked()
+	defer func() { s.resendAheadLocked() }()
 	for closed := 0; ; closed++ {
 		n := s.m.Closed() + 1
 		_, end, err := summary.PeriodBounds(s.c, n)
@@ -2100,8 +2100,8 @@ func (s *Station) applyAdjustLocked(adj []adjRec, marks []markRec) error {
 // when reconciliation has not moved for two steps with own summaries
 // unreconciled, sends those again from the first (one may have been lost),
 // so none is waited for until a reconnect. The peer ignores one it holds
-// or has reconciled.
-func (s *Station) resendAheadLocked() {
+// or has reconciled. It reports whether it sent them again.
+func (s *Station) resendAheadLocked() (again bool) {
 	last := s.rec.Last()
 	switch {
 	case s.m.Closed() <= last || s.conn == nil || !s.peerDueLocked(last+1) || s.resendAt != last:
@@ -2114,11 +2114,12 @@ func (s *Station) resendAheadLocked() {
 		if s.stallSteps >= max(s.stallEvery, 2) {
 			// Send them all again, then wait twice as long for the next.
 			s.stallSteps, s.stallEvery = 0, min(max(s.stallEvery, 2)*2, maxStallEvery)
-			s.sentThrough = last
+			s.sentThrough, again = last, true
 		}
 	}
 	s.resendAt = last
 	s.flushOwnLocked()
+	return again
 }
 
 // maxStallEvery bounds the steps between two resends of the unreconciled
@@ -2890,6 +2891,10 @@ type Info struct {
 	// with either.
 	NetOwed  NetUnpaid `json:"net_owed,omitzero"`
 	NetOwing NetUnpaid `json:"net_owing,omitzero"`
+	// NetOpen is the periods a closed link metered and has not recorded, as
+	// the peer was away or the final period could not move any more. What
+	// they are worth is not agreed: Sat is 0.
+	NetOpen NetUnpaid `json:"net_open,omitzero"`
 	// SaveFailing: the last save of the state file failed; the station
 	// answers no commitment accepted until a save succeeds.
 	SaveFailing bool
@@ -2953,6 +2958,7 @@ func (s *Station) infoLocked() Info {
 	in.SaveFailing = s.saveErr != nil
 	in.NoMeter = s.noMeter
 	in.NetOwed, in.NetOwing = s.netUnpaidLocked()
+	in.NetOpen = s.netOpenLocked()
 	in.NetCreditOpen, in.NetCreditReturned = s.snap.NetCreditOwn, s.snap.NetCreditReturned
 	in.NetCreditOwed, in.NetCreditReturnedPeer = s.snap.NetCreditPeer, s.snap.NetReturnedSat
 	if s.payer != nil {

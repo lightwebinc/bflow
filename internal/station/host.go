@@ -569,7 +569,27 @@ func LedgerFinal(s *Station) bool { return ledgerFinal(s) }
 func ledgerFinal(s *Station) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.snap.Net) == 0
+	return netOpenIn(&s.snap) == 0
+}
+
+// netOpenIn is how many periods of a payer half's net ledger are not final,
+// those a closed link still waits to record with a peer that was away
+// (closeGone) included.
+func netOpenIn(sn *snapshot) int {
+	n := len(sn.Net)
+	if cl := sn.NetClose; cl != nil && cl.Gone {
+		last := uint64(0)
+		if sn.NetBase != nil {
+			last = sn.NetBase.Period
+		}
+		for p := range sn.Net {
+			last = max(last, p)
+		}
+		if cl.Period > last {
+			n += int(cl.Period - last) //nolint:gosec // periods of one contract
+		}
+	}
+	return n
 }
 
 // Step is one period step of the whole station: every channel's step, then
@@ -652,6 +672,7 @@ type NeighborView struct {
 	Closed   bool
 	NetOwed  NetUnpaid
 	NetOwing NetUnpaid
+	NetOpen  NetUnpaid
 	// NoMeter maps every open channel with the neighbor to why its
 	// configured meter cannot serve it ("" when it can).
 	NoMeter map[string]string
@@ -667,7 +688,7 @@ func (h *Host) Neighbors() []NeighborView {
 		v := NeighborView{Name: n.Name, Key: n.key, Relation: n.Relation, Discipline: n.Discipline(), NoMeter: map[string]string{}}
 		if n.pays != nil {
 			in := n.pays.Info()
-			v.Pays, v.Closed, v.NetOwed, v.NetOwing = in.Channel, in.Closed, in.NetOwed, in.NetOwing
+			v.Pays, v.Closed, v.NetOwed, v.NetOwing, v.NetOpen = in.Channel, in.Closed, in.NetOwed, in.NetOwing, in.NetOpen
 			if !in.Closed {
 				v.NoMeter[in.Channel] = in.NoMeter
 			}
@@ -751,5 +772,5 @@ func StateNet(path string) (NetState, error) {
 		due, deposits = creditDue(&sf.Snap), depositsOut(&sf.Snap)
 	}
 	return NetState{CreditDue: due, DepositsOut: deposits, Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
-		Open: len(sf.Snap.Net), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
+		Open: netOpenIn(&sf.Snap), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -58,14 +59,20 @@ func (s *Station) netUnpaidLocked() (owed, owing NetUnpaid) {
 
 // netUnpaidTextLocked says it, "" for nothing.
 func (s *Station) netUnpaidTextLocked() string {
-	return unpaidText(s.netUnpaidLocked())
+	owed, owing := s.netUnpaidLocked()
+	return unpaidText(owed, owing, s.netOpenLocked())
 }
 
-// Unpaid says what a paying half's ledger holds unpaid, "" for nothing.
-func (in Info) Unpaid() string { return unpaidText(in.NetOwed, in.NetOwing) }
+// Unpaid says what a paying half holds unpaid, "" for nothing.
+func (in Info) Unpaid() string { return unpaidText(in.NetOwed, in.NetOwing, in.NetOpen) }
 
-func unpaidText(owed, owing NetUnpaid) string {
+func unpaidText(owed, owing, open NetUnpaid) string {
 	var parts []string
+	if open.Periods == 1 {
+		parts = append(parts, fmt.Sprintf("period %d was metered and is not recorded: what it is worth is not settled with the peer", open.First))
+	} else if open.Periods > 1 {
+		parts = append(parts, fmt.Sprintf("%d periods, %d to %d, were metered and are not recorded: what they are worth is not settled with the peer", open.Periods, open.First, open.Last))
+	}
 	if owed.Periods > 0 {
 		parts = append(parts, fmt.Sprintf("the peer has not paid %s", owed))
 	}
@@ -89,7 +96,7 @@ func (s *Station) sayUnpaid() {
 	}
 	s.snap.NetUnpaidSaid = now
 	if now == "" {
-		s.logLocked("net_unpaid", "every period recorded before the close is paid now")
+		s.logLocked("net_unpaid", "every period metered before the close is recorded and paid now")
 	} else {
 		s.logLocked("net_unpaid", "closed, and not all paid: %s", now)
 	}
@@ -142,6 +149,7 @@ func (sv Sovereign) lateFinal() {
 	case next <= cl.Period:
 		return // the final period is not recorded itself
 	case len(s.snap.NetReturns) > 0 || cl.Moves >= maxCloseMoves || (s.netRecAtLocked(from) == nil):
+		cl.Missed = to
 		s.logOnceLocked("net close late", "net_close_refused", "the peer recorded periods past this station's final period %d: %d to %d are not recorded here, and are not paid. Credit was returned, or the final period can change no more", from, from+1, to)
 		return
 	case !cl.after(heard, 1, enforce.TermsOf(s.c).CreditWindow()):
@@ -153,11 +161,18 @@ func (sv Sovereign) lateFinal() {
 	s.finishLocked()
 }
 
-// closeGone ends a close whose final period can never be reconciled, the
-// peer being gone: at the contract's end, or closeGiveWindows credit windows
-// after the final period's end if that is later, this station closes
-// through the last period it recorded. A peer that comes back later is
-// still paid, and may still pay (lateFinal).
+// closeGone ends a close whose periods were not all reconciled, the peer
+// being away: at the contract's end, or closeGiveWindows credit windows
+// after the final period's end, or after a close that began past the
+// contract's end, if that is later. The final period stays as
+// it was asked for, and the notice goes on naming it: a peer that comes back
+// sends the summaries missing, and every period through it is then
+// reconciled, recorded and paid as any other (record runs on for closed
+// halves). Until then those periods are said to be open (netOpenLocked).
+//
+// Both halves first meter what they have to through the final period, as
+// nothing is metered once they are closed; a meter that does not get there
+// holds the close closeGiveWindows credit windows more at most.
 func (sv Sovereign) closeGone() {
 	s := sv.Pays
 	s.mu.Lock()
@@ -167,11 +182,25 @@ func (sv Sovereign) closeGone() {
 		return
 	}
 	next, _, _ := s.netNextLocked()
-	_, end, err := summary.PeriodBounds(s.c, cl.Period)
-	due := err == nil && next <= cl.Period && !s.now().Before(s.c.End()) &&
-		s.now().After(end.Add(closeGiveWindows*enforce.TermsOf(s.c).CreditWindow()))
+	final, give := cl.Period, closeGiveWindows*enforce.TermsOf(s.c).CreditWindow()
+	_, end, err := summary.PeriodBounds(s.c, final)
+	now, metered := s.now(), s.m.Closed()
+	due := end.Add(give)
+	if e := s.c.End(); due.Before(e) {
+		due = e
+	}
+	// A close that began after the contract's end: the peer may just be back.
+	if at, err := canon.ParseTime(cl.At); err == nil && !at.Before(s.c.End()) && due.Before(at.Add(give)) {
+		due = at.Add(give)
+	}
 	s.mu.Unlock()
-	if !due {
+	if err != nil || next > final || now.Before(due) {
+		return
+	}
+	sv.Paid.mu.Lock()
+	metered = min(metered, sv.Paid.m.Closed())
+	sv.Paid.mu.Unlock()
+	if metered < final && now.Before(due.Add(give)) {
 		return
 	}
 	h := sv.halves()
@@ -182,11 +211,24 @@ func (sv Sovereign) closeGone() {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.logLocked("net_close", "period %d was never reconciled with the peer and the contract has ended: this station closes with what it recorded, through period %d, and not the final period %d", next, next-1, cl.Period)
+	s.logLocked("net_close", "period %d is not reconciled with the peer and the contract has ended: this station closes now. Periods through %d are recorded and paid still if the peer comes back", next, final)
 	cl.Gone = true
-	if next > 1 {
-		cl.move(next-1, s.now())
-		s.writeOffCarryLocked()
-	}
 	s.finishLocked()
+}
+
+// netOpenLocked is the periods this closed link metered and has not put on
+// its ledger: never reconciled with a peer that was away (closeGone), or
+// reconciled past a final period that could not move any more (lateFinal).
+// Their worth is not agreed, so Sat is 0.
+func (s *Station) netOpenLocked() NetUnpaid {
+	cl := s.snap.NetClose
+	if !s.snap.Closed || cl == nil {
+		return NetUnpaid{}
+	}
+	next, _, _ := s.netNextLocked()
+	last := min(max(cl.Period, cl.Missed), s.m.Closed())
+	if last < next {
+		return NetUnpaid{}
+	}
+	return NetUnpaid{Periods: int(last - next + 1), First: next, Last: last} //nolint:gosec // periods of one contract
 }

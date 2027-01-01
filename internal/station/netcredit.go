@@ -285,7 +285,11 @@ func (s *Station) onNetCreditOwedLocked(body, raw []byte) {
 	// with credit lost on the way): the statement is the peer's own word,
 	// so the credit is taken as stated. Less is a fault: this station's
 	// count stands, and both are kept.
-	stated, counted := m.CreditSat-m.UsedSat, s.snap.NetCreditOwn+s.snap.NetCreditReturned+s.snap.NetWrittenOffOwn
+	// Credit this station used in a period past the statement's final one is
+	// open in the peer's count still: the peer has not recorded the period
+	// (lateFinal). It is used, not lost: taking it again would spend it twice.
+	ahead := s.creditUsedPastLocked(m.FinalPeriod)
+	stated, counted := m.CreditSat-m.UsedSat, s.snap.NetCreditOwn+s.snap.NetCreditReturned+s.snap.NetWrittenOffOwn+ahead
 	if stated > counted {
 		s.snap.NetCreditOwn += stated - counted
 		s.snap.NetCreditAdopted += stated - counted
@@ -295,7 +299,7 @@ func (s *Station) onNetCreditOwedLocked(body, raw []byte) {
 	// Written-off dust stays in the statement's open credit (it was stated
 	// open, and is not returned by itself).
 	open := m.CreditSat - m.UsedSat - m.ReturnedSat
-	if open != s.snap.NetCreditOwn+s.snap.NetWrittenOffOwn {
+	if open != s.snap.NetCreditOwn+s.snap.NetWrittenOffOwn+ahead {
 		s.logOnceLocked(fmt.Sprintf("net credit owed %d %d", open, s.snap.NetCreditOwn), "net_credit_disagrees",
 			"the peer states %d sat of credit open for this station (credit %d, used %d, returned %d); this station counts %d: both are kept",
 			open, m.CreditSat, m.UsedSat, m.ReturnedSat, s.snap.NetCreditOwn)
@@ -303,6 +307,24 @@ func (s *Station) onNetCreditOwedLocked(body, raw []byte) {
 	}
 	s.logOnceLocked(fmt.Sprintf("net credit owed ok %d %d", open, m.ReturnedSat), "net_credit_owed", "the peer states %d sat of credit open for this station (credit %d, used %d, returned %d), as counted here", open, m.CreditSat, m.UsedSat, m.ReturnedSat)
 	s.writeOffOwnLocked()
+}
+
+// creditUsedPastLocked is the peer's credit this station's payments of
+// periods after p used.
+func (s *Station) creditUsedPastLocked(p uint64) uint64 {
+	used := uint64(0)
+	add := func(r *netRec) {
+		if r.Self && r.Period > p && !r.CreditBack {
+			used = satAdd(used, r.Used)
+		}
+	}
+	for _, r := range s.snap.Net {
+		add(r)
+	}
+	for _, r := range s.snap.NetDone {
+		add(r)
+	}
+	return used
 }
 
 // writeOffOwnLocked writes off credit open for this station below dust

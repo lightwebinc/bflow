@@ -1,11 +1,14 @@
 package station
 
 import (
+	"fmt"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/lane"
@@ -33,12 +36,16 @@ func (l *netLink) windows(n int) {
 func (l *netLink) allPaid(want uint64) {
 	l.t.Helper()
 	l.closedThrough(want)
+	first := uint64(1)
+	if want > maxNetDone {
+		first = want - maxNetDone + 1 // older final periods are not kept
+	}
 	for name, s := range map[string]Sovereign{"A": l.stA, "B": l.stB} {
 		in := s.Pays.Info()
 		if in.NetOwed.Periods != 0 || in.NetOwing.Periods != 0 {
 			l.t.Fatalf("%s: unpaid: owed %+v, owing %+v; %+v", name, in.NetOwed, in.NetOwing, s.Ledger())
 		}
-		for p := uint64(1); p <= want; p++ {
+		for p := first; p <= want; p++ {
 			if v := l.view(s, p); v.State != netSettled && v.State != netNone {
 				l.t.Fatalf("%s: period %d is %s", name, p, v.State)
 			}
@@ -182,7 +189,7 @@ func TestCloseSaysOwnUnmined(t *testing.T) {
 	}
 	l.mine(netBury + 1)
 	l.step()
-	if in := b.Info(); in.NetOwing.Periods != 0 || countEvents(b, "net_unpaid", "every period recorded before the close is paid now") != 1 {
+	if in := b.Info(); in.NetOwing.Periods != 0 || countEvents(b, "net_unpaid", "every period metered before the close is recorded and paid now") != 1 {
 		t.Fatalf("owing %+v; %+v", in.NetOwing, b.Events())
 	}
 }
@@ -284,5 +291,210 @@ func TestCloseEndsWithoutPeer(t *testing.T) {
 		if n, _ := b.ledgerThrough(); n != recorded {
 			t.Fatalf("recorded through %d, want %d", n, recorded)
 		}
+		open := NetUnpaid{Periods: 1, First: recorded + 1, Last: recorded + 1}
+		if in.NetOpen != open || !strings.Contains(lastClose(b), fmt.Sprintf("period %d was metered and is not recorded", recorded+1)) {
+			t.Fatalf("recorded %d: open %+v, said %q", recorded, in.NetOpen, lastClose(b))
+		}
+		if ns, err := StateNet(l.ba.pcfg.StatePath); err != nil || ns.Open != 1 || !ns.Closed || LedgerFinal(b) {
+			t.Fatalf("recorded %d: the state file says %+v, %v", recorded, ns, err)
+		}
+	}
+}
+
+// alone steps both stations with the lanes down, every half minute for d.
+func (l *netLink) alone(d time.Duration) {
+	l.t.Helper()
+	for end := l.clock.Now().Add(d); l.clock.Now().Before(end); {
+		l.clock.Set(l.clock.Now().Add(30 * time.Second))
+		for _, h := range []*netHalf{l.ab, l.ba} {
+			h.sv.Step(l.ctx)
+			h.payer.Step(l.ctx)
+		}
+		for _, s := range []Sovereign{l.stA, l.stB} {
+			if err := s.Step(l.ctx); err != nil {
+				l.t.Fatal(err)
+			}
+		}
+	}
+}
+
+// restartBoth restores every half of both stations from its state file (the
+// lanes are down).
+func (l *netLink) restartBoth() {
+	l.t.Helper()
+	for i, h := range []*netHalf{l.ab, l.ba} {
+		h.sv.Close()
+		cfg, dir := h.sv.cfg, filepath.Join(filepath.Dir(h.pcfg.StatePath), []string{"a-b", "b-a"}[i]+"-payee")
+		var err error
+		if h.sv, err = NewServer(l.ctx, cfg, dir); err != nil {
+			l.t.Fatal(err)
+		}
+		l.t.Cleanup(h.sv.Close)
+		if err := h.sv.Listen("127.0.0.1:0"); err != nil {
+			l.t.Fatal(err)
+		}
+		if h.payer, err = Restore(l.ctx, h.pcfg); err != nil {
+			l.t.Fatal(err)
+		}
+	}
+	l.stA = Sovereign{Pays: l.ab.payer, Paid: l.ba.payee(l.t)}
+	l.stB = Sovereign{Pays: l.ba.payer, Paid: l.ab.payee(l.t)}
+}
+
+// TestCloseEndThenPeerReturns: the lanes are down over the contract's end
+// while a close is under way. Each station closes alone, says which periods
+// are not recorded, and once the lanes are back every period through the
+// final one asked for is recorded and paid by both, across a restart too.
+func TestCloseEndThenPeerReturns(t *testing.T) {
+	t.Parallel()
+	type tcase struct {
+		name    string
+		ends    uint64 // the contract's minute of end; its last period is one less
+		back    time.Duration
+		both    bool // both asked to close at the last period; else A alone, B not told
+		restart bool
+	}
+	var cases []tcase
+	for _, both := range []bool{true, false} {
+		for _, back := range []time.Duration{3 * time.Minute, 6 * time.Minute, 2 * time.Hour} {
+			cases = append(cases, tcase{"", 8, back, both, false}, tcase{"", 8, back, both, true})
+		}
+	}
+	// More periods than a peer keeps ahead of the last one reconciled.
+	cases = append(cases, tcase{"", 90, 6 * time.Minute, true, false}, tcase{"", 90, 6 * time.Minute, true, true})
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("end %d back %s both %v restart %v", tc.ends, tc.back, tc.both, tc.restart), func(t *testing.T) {
+			t.Parallel()
+			var end time.Time
+			l := newNetLink(t, func(c *contract.Contract) {
+				end = c.Start().Add(time.Duration(tc.ends) * time.Minute)
+				c.ExpiresAt = end.UTC().Format("2006-01-02T15:04:05Z")
+			})
+			last := lastPeriod(l.ab.c)
+			final := uint64(3)
+			l.next(900_000, 300_000)
+			if tc.both {
+				final = last
+				for _, s := range []Sovereign{l.stA, l.stB} {
+					s.Pays.mu.Lock()
+					s.Pays.snap.NetClose = &netClose{At: fmtTime(l.clock.Now()), Reason: "end", Period: last, Own: true}
+					s.Pays.mu.Unlock()
+				}
+			}
+			l.next(900_000, 300_000)
+			l.ab.link.Close()
+			l.ba.link.Close()
+			if !tc.both {
+				if err := l.stA.AskClose("early"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			l.down(int(last - 2)) //nolint:gosec // a few periods
+			l.alone(end.Add(tc.back).Sub(l.clock.Now()))
+			a := l.stA.Pays
+			if in := a.Info(); in.Closed {
+				want := NetUnpaid{Periods: int(final - 2), First: 3, Last: final} //nolint:gosec // a few periods
+				if in.NetOpen != want || strings.Contains(lastClose(a), "is paid") || in.Unpaid() == "" {
+					t.Fatalf("open %+v, want %+v; said %q", in.NetOpen, want, lastClose(a))
+				}
+			} else if !tc.both || tc.back > 5*time.Minute {
+				t.Fatalf("A is open %s after the contract's end", tc.back)
+			}
+			if tc.restart {
+				l.restartBoth()
+				if in := l.stA.Pays.Info(); in.Closed && in.NetOpen.Periods == 0 {
+					t.Fatal("the restart lost the open periods")
+				}
+			}
+			l.up()
+			for i := 0; i < 60; i++ {
+				l.clock.Set(l.clock.Now().Add(30 * time.Second))
+				l.step()
+			}
+			l.allPaid(final)
+			for name, s := range map[string]Sovereign{"A": l.stA, "B": l.stB} {
+				if in := s.Pays.Info(); in.NetOpen.Periods != 0 || in.Unpaid() != "" {
+					t.Fatalf("%s: still open: %+v, %q", name, in.NetOpen, in.Unpaid())
+				}
+			}
+		})
+	}
+}
+
+// TestCloseMetersBeforeItEnds: a station whose meter record is late closes at
+// the contract's end only once it has metered its periods, as nothing is
+// metered after.
+func TestCloseMetersBeforeItEnds(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	l.next(300_000, 900_000)
+	if err := l.stB.AskClose("early"); err != nil {
+		t.Fatal(err)
+	}
+	l.ab.link.Close()
+	l.ba.link.Close()
+	b, q := l.stB.Pays, l.stB.Paid
+	// No step since: nothing past period 1 is metered when the end comes.
+	l.clock.Set(l.ab.c.End())
+	if err := l.stB.Step(l.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if b.Info().Closed {
+		t.Fatal("closed before period 2 was metered")
+	}
+	b.Step(l.ctx)
+	q.Step(l.ctx)
+	if err := l.stB.Step(l.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if in := b.Info(); !in.Closed || in.NetOpen.Periods != 1 || q.Info().MeterClosed < 2 {
+		t.Fatalf("closed %v, open %+v, metered %d", in.Closed, in.NetOpen, q.Info().MeterClosed)
+	}
+}
+
+// TestLateFinalTakesWrittenOffCredit: B has a little credit at A and uses it
+// in a period A does not record before it has closed and written that credit
+// off. A records the period late and takes the payment, less the credit.
+func TestLateFinalTakesWrittenOffCredit(t *testing.T) {
+	t.Parallel()
+	const credit = 10
+	l := newNetLink(t, nil)
+	l.next(900_000, 300_000)
+	var drop atomic.Bool
+	drop.Store(true)
+	dropCloses(l.stA, &drop)
+	if err := l.stA.Close(l.ctx, "early"); err != nil {
+		t.Fatal(err)
+	}
+	a, b := l.stA.Pays, l.stB.Pays
+	l.next(300_000, 900_000)
+	a.mu.Lock()
+	a.snap.NetCreditPeer, a.snap.NetCreditTotal = credit, credit
+	a.mu.Unlock()
+	b.mu.Lock()
+	b.snap.NetCreditOwn = credit
+	b.mu.Unlock()
+	for i := 0; i < 12 && !a.Info().Closed; i++ {
+		l.next(300_000, 900_000)
+	}
+	a.mu.Lock()
+	off := a.snap.NetWrittenOffPeer
+	a.mu.Unlock()
+	if off != credit {
+		t.Fatalf("A wrote off %d: the test proves nothing", off)
+	}
+	drop.Store(false)
+	l.windows(20)
+	l.allPaid(closePeriod(l.stB))
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	used := uint64(0)
+	for _, r := range a.snap.NetDone {
+		if !r.Self {
+			used += r.Used
+		}
+	}
+	if used != credit || a.snap.NetWrittenOffPeer != 0 || a.snap.NetCreditPeer != 0 {
+		t.Fatalf("used %d of %d, %d still written off, %d open", used, credit, a.snap.NetWrittenOffPeer, a.snap.NetCreditPeer)
 	}
 }
