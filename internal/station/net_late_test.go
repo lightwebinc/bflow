@@ -353,17 +353,22 @@ func TestCloseEndThenPeerReturns(t *testing.T) {
 		back    time.Duration
 		both    bool // both asked to close at the last period; else A alone, B not told
 		restart bool
+		// lost: A's payee half has reconciled period 3 and its own summary of
+		// it never came to B before the lanes went down. B's paying half,
+		// closed by then, sends its own again, which A answers.
+		lost bool
 	}
 	var cases []tcase
 	for _, both := range []bool{true, false} {
 		for _, back := range []time.Duration{3 * time.Minute, 6 * time.Minute, 2 * time.Hour} {
-			cases = append(cases, tcase{"", 8, back, both, false}, tcase{"", 8, back, both, true})
+			cases = append(cases, tcase{"", 8, back, both, false, false}, tcase{"", 8, back, both, true, false})
 		}
 	}
 	// More periods than a peer keeps ahead of the last one reconciled.
-	cases = append(cases, tcase{"", 90, 6 * time.Minute, true, false}, tcase{"", 90, 6 * time.Minute, true, true})
+	cases = append(cases, tcase{"", 90, 6 * time.Minute, true, false, false}, tcase{"", 90, 6 * time.Minute, true, true, false})
+	cases = append(cases, tcase{"", 8, 6 * time.Minute, true, false, true})
 	for _, tc := range cases {
-		t.Run(fmt.Sprintf("end %d back %s both %v restart %v", tc.ends, tc.back, tc.both, tc.restart), func(t *testing.T) {
+		t.Run(fmt.Sprintf("end %d back %s both %v restart %v lost %v", tc.ends, tc.back, tc.both, tc.restart, tc.lost), func(t *testing.T) {
 			t.Parallel()
 			var end time.Time
 			l := newNetLink(t, func(c *contract.Contract) {
@@ -382,6 +387,20 @@ func TestCloseEndThenPeerReturns(t *testing.T) {
 				}
 			}
 			l.next(900_000, 300_000)
+			if tc.lost {
+				var lose atomic.Bool
+				lose.Store(true)
+				q := l.stA.Paid
+				q.mu.Lock()
+				q.closeDrop = lose.Load
+				q.sendDrop = func(typ string) bool { return lose.Load() && typ == lane.TypeMeterSummary }
+				q.mu.Unlock()
+				l.next(900_000, 300_000)
+				lose.Store(false)
+				if got, lacks := q.Info().Reconciled, l.stB.Pays.Info().Reconciled; got != 3 || lacks != 2 {
+					t.Fatalf("reconciled through %d and %d, want 3 and 2", got, lacks)
+				}
+			}
 			l.ab.link.Close()
 			l.ba.link.Close()
 			if !tc.both {
@@ -389,11 +408,15 @@ func TestCloseEndThenPeerReturns(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			l.down(int(last - 2)) //nolint:gosec // a few periods
+			l.down(int(last - l.period)) //nolint:gosec // a few periods
 			l.alone(end.Add(tc.back).Sub(l.clock.Now()))
 			a := l.stA.Pays
 			if in := a.Info(); in.Closed {
-				want := NetUnpaid{Periods: int(final - 2), First: 3, Last: final} //nolint:gosec // a few periods
+				first := uint64(3)
+				if tc.lost {
+					first++ // A recorded period 3
+				}
+				want := NetUnpaid{Periods: int(final - first + 1), First: first, Last: final} //nolint:gosec // a few periods
 				if in.NetOpen != want || strings.Contains(lastClose(a), "is paid") || in.Unpaid() == "" {
 					t.Fatalf("open %+v, want %+v; said %q", in.NetOpen, want, lastClose(a))
 				}
