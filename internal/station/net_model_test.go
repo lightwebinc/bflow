@@ -622,6 +622,8 @@ type model struct {
 	trace    []string
 	verbose  bool
 	submits  int
+	tryKeys  map[mTry]string   // keys derived (tryKey)
+	outKeys  map[string]string // keys read, by raw transaction (outKey)
 	msgs     int
 	// lane faults per direction (0: from A, 1: from B)
 	down    [2]int
@@ -842,7 +844,7 @@ func (m *model) parks(id chainhash.Hash) bool {
 		pk = &mPark{id: id, hold: m.z.Float64() < m.parkP}
 		m.parked[k] = pk
 	}
-	return pk.hold && outKey(m.txs[pk.id]) == outKey(x)
+	return pk.hold && m.outKey(m.txs[pk.id]) == m.outKey(x)
 }
 
 // unpark passes a parked transaction on once another try of its period is
@@ -1887,17 +1889,22 @@ func (m *model) bounded(p *mProc) error {
 }
 
 // outKey is the key output 0 of x pays, in hex ("" when it does not
-// parse).
-func outKey(x mTx) string {
-	tx, err := transaction.NewTransactionFromBytes(x.raw)
-	if err != nil || len(tx.Outputs) == 0 || tx.Outputs[0].LockingScript == nil {
-		return ""
+// parse), read once a transaction.
+func (m *model) outKey(x mTx) string {
+	if k, ok := m.outKeys[string(x.raw)]; ok {
+		return k
 	}
-	k, _, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
-	if err != nil {
-		return ""
+	if m.outKeys == nil {
+		m.outKeys = map[string]string{}
 	}
-	return keys.PubKeyHex(k)
+	k := ""
+	if tx, err := transaction.NewTransactionFromBytes(x.raw); err == nil && len(tx.Outputs) > 0 && tx.Outputs[0].LockingScript != nil {
+		if pk, _, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript); err == nil {
+			k = keys.PubKeyHex(pk)
+		}
+	}
+	m.outKeys[string(x.raw)] = k
+	return k
 }
 
 // minedBy is every net transaction mined on the truth now, by direction
@@ -1933,7 +1940,7 @@ func (m *model) safety() error {
 		// each must be a try of its own (its own key), the excess credit.
 		keysSeen := map[string]bool{}
 		for _, x := range xs {
-			k0 := outKey(x)
+			k0 := m.outKey(x)
 			if keysSeen[k0] {
 				return m.fail("DOUBLE PAYMENT: period %d direction %d: %d transactions of one try mined", k[1], k[0], len(xs))
 			}
@@ -2147,6 +2154,32 @@ func (m *model) payeeSafe(p *mProc) error {
 	return nil
 }
 
+// mTry names a key of a half's payee: try t of a period.
+type mTry struct {
+	p      *mProc
+	period uint64
+	try    int
+}
+
+// tryKey is p's key of try t of a period it is paid for, in hex. An identity
+// never changes in a run, and the checks ask for the same keys at every step,
+// so each is derived once.
+func (m *model) tryKey(p *mProc, period uint64, t int) (string, error) {
+	k := mTry{p, period, t}
+	if key, ok := m.tryKeys[k]; ok {
+		return key, nil
+	}
+	key, err := keys.PayeeNetTryKey(p.paid.cfg.Deriver, p.paid.peer, p.paid.ch, period, t)
+	if err != nil {
+		return "", err
+	}
+	if m.tryKeys == nil {
+		m.tryKeys = map[mTry]string{}
+	}
+	m.tryKeys[k] = keys.PubKeyHex(key)
+	return m.tryKeys[k], nil
+}
+
 // paysPeriod is why transaction id does not pay period r of the payee p
 // (direction dir) at least r's amount to p's key of the period, or "".
 func (m *model) paysPeriod(p *mProc, id chainhash.Hash, dir int, r netRec) string {
@@ -2158,17 +2191,17 @@ func (m *model) paysPeriod(p *mProc, id chainhash.Hash, dir int, r netRec) strin
 	if err != nil || len(tx.Outputs) == 0 || tx.Outputs[0].LockingScript == nil {
 		return "does not parse"
 	}
-	got, _, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
-	if err != nil {
-		return err.Error()
+	got := m.outKey(x)
+	if got == "" {
+		return "output 0 is not a token"
 	}
 	ofPeriod := false
 	for t := 1; t <= keys.MaxNetTries; t++ {
-		key, err := keys.PayeeNetTryKey(p.paid.cfg.Deriver, p.paid.peer, p.paid.ch, r.Period, t)
+		key, err := m.tryKey(p, r.Period, t)
 		if err != nil {
 			return err.Error()
 		}
-		ofPeriod = ofPeriod || got.IsEqual(key)
+		ofPeriod = ofPeriod || got == key
 	}
 	switch {
 	case x.dir != dir:
