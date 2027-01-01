@@ -14,9 +14,12 @@
 // ignored). A state file whose channel is closed is refused with
 // -contract: a new contract needs a new state file. Without -contract it
 // resumes, sees the channel closed and exits. While the payee has yet to
-// return credit it runs on after the close, and starts on the closed file
-// again, until the credit is back or it is stopped. By default the chain is the local test chain and the wallet
-// is its faucet, which mints each deposit in a lab faucet transaction.
+// return credit it runs on after the close, for at most -credit-wait, and
+// starts on the closed file again. Exit status: 0 closed, 3 closed with
+// credit still due, 1 or 2 on an error.
+//
+// By default the chain is the local test chain and the wallet is its
+// faucet, which mints each deposit in a lab faucet transaction.
 // Faucet: only on the local test chain (development and tests).
 //
 // With -header-source the payer runs on a real chain instead: it submits

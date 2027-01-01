@@ -331,6 +331,13 @@ func (s *Station) WriteOffSettlement(ctx context.Context, leg uint32, why string
 			if h, err := s.cfg.Chain.CurrentHeight(ctx); err != nil || h < li.RefundLockTime {
 				return fmt.Errorf("%w: leg %d: the payer's refund cannot be mined before height %d (tip %d): the settlement may still be", ErrPolicy, leg, li.RefundLockTime, h)
 			}
+			if sv, ok := s.cfg.Chain.(SpendView); ok {
+				if f, err := chainhash.NewHashFromHex(li.FundingTxid); err == nil {
+					if by, err := sv.SpentBy(ctx, transaction.Outpoint{Txid: *f, Index: li.FundingVout}); err == nil && by != nil && by.TxID().String() == id {
+						return fmt.Errorf("%w: leg %d: the chain view says the settlement %s spent the leg; it may still be mined", ErrPolicy, leg, id)
+					}
+				}
+			}
 		}
 		h, err := chainhash.NewHashFromHex(id)
 		if err != nil {
