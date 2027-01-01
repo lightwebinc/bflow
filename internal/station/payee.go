@@ -1090,11 +1090,16 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 	checked, envOK := false, false
 	envCheck := func() bool {
 		checked = true
-		envOK = s.verifyLocked(e)
+		envOK = s.envelopeLocked(e)
 		return envOK
 	}
 	ecdsa := s.payee.ECDSAVerifies()
 	attr, err := s.payee.Accept(cm, sum, envCheck)
+	if envOK {
+		// Not in envCheck: Accept holds the payee while it runs, and the
+		// resend on a new connection reads the payee.
+		s.authenticatedLocked()
+	}
 	if err == nil {
 		// fresh: payer_sig was verified on this call (Accept's step 8 ran).
 		// Otherwise Accept answered an exact resend of a commitment it
