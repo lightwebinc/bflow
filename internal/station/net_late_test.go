@@ -258,7 +258,7 @@ func TestClosePartitionPaysAll(t *testing.T) {
 func TestCloseEndsWithoutPeer(t *testing.T) {
 	t.Parallel()
 	for _, recorded := range []uint64{0, 2} {
-		l := newNetLink(t, nil)
+		l := newNetLink(t, endsAfter(90))
 		for p := uint64(0); p < recorded; p++ {
 			l.next(300_000, 900_000)
 		}
@@ -283,7 +283,10 @@ func TestCloseEndsWithoutPeer(t *testing.T) {
 		if b.Info().Closed {
 			t.Fatalf("recorded %d: closed before the contract's end: %+v", recorded, b.Events())
 		}
-		step(end)
+		// At once, but for the periods still to close on its own meter.
+		for i := 0; i < 5; i++ {
+			step(end.Add(time.Duration(i) * time.Second))
+		}
 		in := b.Info()
 		if !in.Closed || !l.stB.Paid.Info().Closed {
 			t.Fatalf("recorded %d: still open at the contract's end: %+v", recorded, b.Events())
@@ -449,7 +452,7 @@ func TestCloseEndThenPeerReturns(t *testing.T) {
 // metered after.
 func TestCloseMetersBeforeItEnds(t *testing.T) {
 	t.Parallel()
-	l := newNetLink(t, nil)
+	l := newNetLink(t, endsAfter(90))
 	l.next(300_000, 900_000)
 	if err := l.stB.AskClose("early"); err != nil {
 		t.Fatal(err)
@@ -465,12 +468,13 @@ func TestCloseMetersBeforeItEnds(t *testing.T) {
 	if b.Info().Closed {
 		t.Fatal("closed before period 2 was metered")
 	}
-	b.Step(l.ctx)
-	q.Step(l.ctx)
-	if err := l.stB.Step(l.ctx); err != nil {
-		t.Fatal(err)
+	l.clock.Set(l.ab.c.End().Add(3 * time.Second))
+	l.stepOne(l.stB)
+	if in := b.Info(); in.Closed {
+		t.Fatalf("closed with its meter at period %d of 90", in.MeterClosed)
 	}
-	if in := b.Info(); !in.Closed || in.NetOpen.Periods != 1 || q.Info().MeterClosed < 2 {
+	l.stepOne(l.stB)
+	if in := b.Info(); !in.Closed || in.NetOpen.Periods != 1 || q.Info().MeterClosed < 90 {
 		t.Fatalf("closed %v, open %+v, metered %d", in.Closed, in.NetOpen, q.Info().MeterClosed)
 	}
 }
