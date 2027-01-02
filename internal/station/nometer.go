@@ -122,7 +122,7 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 		return nil
 	}
 	p.now = st.now
-	read, held := false, error(nil)
+	read, good, held := false, false, error(nil)
 	// A station behind reads on, page after page, for about as long as it
 	// waits for one answer.
 	for until, more := time.Now().Add(meterWait), true; more; {
@@ -151,12 +151,15 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 			return err // stopping: it says nothing about the meter
 		}
 		if p.read {
-			read, held = true, p.held
+			read, held, good = true, p.held, good || err == nil
 		}
 		if p.can {
 			st.meterRead(p.read && err == nil, p.answered, p.at())
 		}
 		if err != nil {
+			if good {
+				st.MeterAnswered(held) // the pages before this one
+			}
 			st.MeterAnswered(err)
 			return err
 		}
