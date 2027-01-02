@@ -281,7 +281,9 @@ goes on by itself when the cause is gone. There are two causes:
   payer again with the `-deposit` the log names.
 - The payee took no commitment on the last two legs. The next leg waits until
   it takes one, or until one of the two deposits is back. Look for
-  `commitment_refused` in the payer's log.
+  `commitment_refused` in the payer's log. A state file from before v0.13.0
+  does not say which commitments the payee took, so `open_held` can show
+  right after an upgrade. It ends when the payee takes the next commitment.
 
 Releases up to v0.12.0 could lose a leg's base after light use on a large
 deposit, and then funded a new leg about every block. Upgrade and start the
@@ -1926,7 +1928,18 @@ are gauges.
 
 Alert on `payer="neighbor"` above 0 for longer than the contract's
 `settle_blocks`, on `closed_unrecorded_periods` above 0 for as long, and on
-any `no_meter`, `meter_silent` or `open_held` of 1.
+any `no_meter` or `meter_silent` of 1.
+
+Alert on `open_held` of 1 only when it lasts for 15 minutes or three periods,
+whichever is longer. It can be 1 for a moment and end by itself, when the
+payee takes the next commitment or a deposit comes back. For example, with
+periods of up to five minutes:
+
+```yaml
+- alert: BflowOpenHeld
+  expr: max by (neighbor, channel) (bflow_station_open_held) == 1
+  for: 15m
+```
 
 ## Other files
 
