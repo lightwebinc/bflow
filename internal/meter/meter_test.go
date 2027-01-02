@@ -516,6 +516,47 @@ func TestMeterUsedAndEarly(t *testing.T) {
 	}
 }
 
+// TestMeterMadeUp: a cumulative that makes up for lost records holds use that
+// may be of each of their periods, until its own is closed.
+func TestMeterMadeUp(t *testing.T) {
+	c := usageContract()
+	m := newMeter(t, c)
+	iv, cum := int(c.Settlement.IntervalSec), uint64(0)
+	in := func(n int, units uint64, lost bool) {
+		t.Helper()
+		if cum += units; lost {
+			return
+		}
+		if ok, err := m.Ingest(epochReading(c.Start(), (n-1)*iv, n*iv, 1, cum, units, fmt.Sprint(n))); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	used := func(n uint64, want uint64) {
+		t.Helper()
+		if got := m.Used(n)["egress.bytes"]; got != want {
+			t.Fatalf("through %d: %d, want %d", n, got, want)
+		}
+	}
+	in(1, 100, false)
+	if _, err := m.Close(1); err != nil {
+		t.Fatal(err)
+	}
+	for n, units := range []uint64{10, 20, 30} {
+		in(n+2, units, true)
+	}
+	in(5, 7, false)
+	used(1, 100) // it had read 1
+	used(2, 160) // all it made up for
+	used(4, 160)
+	used(5, 167)
+	for n := uint64(2); n <= 5; n++ {
+		if _, err := m.Close(n); err != nil {
+			t.Fatal(err)
+		}
+		used(n, map[bool]uint64{true: 160, false: 167}[n < 5])
+	}
+}
+
 // TestTimely tells the use of earlier periods apart from a period's own: a
 // record that came after its period closed, and what a cumulative makes up
 // for lost ones. A steady source one period behind counts as one period.

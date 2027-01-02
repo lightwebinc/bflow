@@ -683,3 +683,191 @@ func TestAgentMeterNeverAnswers(t *testing.T) {
 		r.clock.Set(r.clock.Now().Add(5 * time.Second))
 	}
 }
+
+// An agent whose meter loses four records in a row, and then reads one whose
+// cumulative makes up for them, counts that use once, at its own price: also
+// when it closes all those periods in one go, has started without the history,
+// or starts afterwards and reads a history that lacks them.
+func TestAgentLostRecords(t *testing.T) {
+	t.Parallel()
+	dear, cheap := summary.Price{Per: 1_000, Sat: 3}, summary.Price{Per: 5_000, Sat: 1}
+	for _, p := range [][2]summary.Price{{dear, dear}, {dear, cheap}, {cheap, dear}} {
+		for _, from := range []uint64{15, 18, 21} { // the price changes after 20
+			for _, start := range []string{"from the start", "no history", "after"} {
+				for _, how := range []string{"at once", "closed first", "one by one"} {
+					if start == "after" && how != "at once" {
+						continue
+					}
+					t.Run(fmt.Sprintf("%v %d %s %s", p, from, start, how), func(t *testing.T) {
+						if from != 18 || p[0] == p[1] {
+							alikeTest(t)
+						}
+						t.Parallel()
+						r := priceRig(t, p[0], p[1])
+						var ag *Agent
+						at := 0
+						for n := uint64(1); n <= from+12; n++ {
+							r.period(n, lossBytes/2+n*40_000, 10_000)
+							r.mine()
+							if start == "no history" && n < 8 || start == "after" && n < from+4 {
+								continue
+							}
+							if ag == nil {
+								ag = newTestAgent(t, r, r.payee())
+								switch start {
+								case "no history":
+									at = len(r.reads)
+								case "after":
+									for _, rd := range r.reads[:from-1] {
+										if err := ag.Ingest(rd); err != nil {
+											t.Fatal(err)
+										}
+									}
+									at = int(from) + 3
+								}
+							}
+							switch {
+							case n >= from && n < from+4:
+								at = len(r.reads) // lost
+								if how != "one by one" {
+									continue
+								}
+							case n == from+4 && how == "closed first":
+								if err := ag.Ingest(r.reads[at]); err != nil {
+									t.Fatal(err)
+								}
+								at++
+								ag.mu.Lock()
+								ag.closePeriodsLocked()
+								ag.mu.Unlock()
+							}
+							was := uint64(0)
+							if ag.m != nil {
+								was = ag.m.Closed()
+							}
+							at = r.follow(ag, at)
+							if n == from+4 && how == "at once" && ag.m.Closed() < was+5 {
+								t.Fatalf("the run proves nothing: closed %d, then %d", was, ag.m.Closed())
+							}
+							r.sameAs(ag, fmt.Sprintf("period %d", n))
+							if a, q := ag.Info().Gate.Inputs, r.payee().Info().Gate.Inputs; a.OwedSat != q.OwedSat {
+								t.Fatalf("period %d: agent %+v, payee %+v, lift %v", n, a, q, ag.lift)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// The payee's meter is out, and the agent's loses records as that begins, which
+// a later cumulative makes up for, and again as the payee counts the use of its
+// outage at once. The agent takes neither for use it lacks.
+func TestAgentLostRecordsPayeeOut(t *testing.T) {
+	t.Parallel()
+	price := summary.Price{Per: 1_000, Sat: 3}
+	const out, back = 10, 18                    // the payee's meter reads nothing of out..back-1
+	for lost := uint64(5); lost <= 10; lost++ { // the first record
+		for _, asOne := range []bool{false, true} { // one cumulative, or each record
+			t.Run(fmt.Sprintf("%d %v", lost, asOne), func(t *testing.T) {
+				if lost != 6 {
+					alikeTest(t)
+				}
+				t.Parallel()
+				r := priceRig(t, price, price)
+				ag, at, held := newTestAgent(t, r, r.payee()), 0, []meter.Reading(nil)
+				for n := uint64(1); n <= back+12; n++ {
+					if n >= out && n < back {
+						r.cum["payee"] += lossBytes
+						r.cum["payer"] += lossBytes
+						rd := r.reading("payee", n, lossBytes)
+						r.reads, held = append(r.reads, rd), append(held, rd)
+						if _, err := r.payer.Ingest(r.reading("payer", n, lossBytes)); err != nil {
+							t.Fatal(err)
+						}
+						_, end, _ := summary.PeriodBounds(r.c, n)
+						r.clock.Set(end.Add(3 * time.Second))
+						r.step()
+					} else {
+						for _, rd := range held {
+							if asOne {
+								break
+							}
+							if _, err := r.payee().Ingest(rd); err != nil {
+								t.Fatal(err)
+							}
+						}
+						held = nil
+						r.period(n, lossBytes, 10_000)
+					}
+					r.mine()
+					if n >= lost && n < out+2 || n >= back-2 && n < back+2 {
+						at = len(r.reads)
+					}
+					at = r.follow(ag, at)
+					if a, q := ag.Info().Gate.Inputs, r.payee().Info().Gate.Inputs; n >= back && a.OwedSat > q.OwedSat {
+						t.Fatalf("period %d: agent %+v, payee %+v, lift %v", n, a, q, ag.lift)
+					}
+					if n < back+3 {
+						continue
+					}
+					r.sameAs(ag, fmt.Sprintf("period %d", n))
+					if a, q := ag.Info().Gate.Inputs, r.payee().Info().Gate.Inputs; a.OwedSat != q.OwedSat {
+						t.Fatalf("period %d: agent %+v, payee %+v, lift %v", n, a, q, ag.lift)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A payer stops signing just before a price change, and the agent's meter
+// loses the records around it. An agent that starts again once a cumulative
+// has made up for them rates each period's use at its own price.
+func TestAgentLostRecordsPriceChange(t *testing.T) {
+	t.Parallel()
+	dear, cheap := summary.Price{Per: 1_000, Sat: 3}, summary.Price{Per: 5_000, Sat: 1}
+	for _, p := range [][2]summary.Price{{dear, cheap}, {cheap, dear}} {
+		for gone := uint64(17); gone <= 20; gone++ { // the first period not signed
+			t.Run(fmt.Sprintf("%v %d", p, gone), func(t *testing.T) {
+				t.Parallel()
+				r := priceRig(t, p[0], p[1])
+				var left []meter.Reading // those not lost
+				for n := uint64(1); n <= 24; n++ {
+					if n < gone {
+						r.period(n, lossBytes, 10_000)
+					} else {
+						r.payerGone(n)
+					}
+					if n < gone || n > 21 {
+						left = append(left, r.reading("payee", n, lossBytes))
+					}
+				}
+				ag := newTestAgent(t, r, r.payee())
+				ag.cfg.Metered = true
+				r.follow(ag, len(r.reads)) // the contract
+				for _, rd := range left {
+					if err := ag.Ingest(rd); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for n := uint64(24); n <= 30; n++ {
+					if n > 24 {
+						r.payerGone(n)
+						if err := ag.Ingest(r.reading("payee", n, lossBytes)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					r.clock.Set(r.clock.Now().Add(time.Second))
+					ag.meterRead(true, r.clock.Now(), meter.Position{All: true})
+					ag.MeterAnswered(nil)
+					r.follow(ag, len(r.reads))
+					if a, q := ag.Info().Gate.Inputs, r.payee().Info().Gate.Inputs; !ag.joined || a.OwedSat != q.OwedSat {
+						t.Fatalf("period %d: joined %v, agent %+v, payee %+v", n, ag.joined, a, q)
+					}
+				}
+			})
+		}
+	}
+}

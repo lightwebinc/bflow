@@ -46,10 +46,13 @@ type forgiveness struct {
 	// lacked is what was settled beyond this side's own meter, which can only
 	// be use of before it started: an agent that has joined the channel
 	// (raise) adds it to what it meters (Agent.settleLocked).
-	// open is the late use counted so far, as ownAt.late.
-	raise  bool
-	lacked map[string]uint64
-	open   map[string]uint64
+	// held is ownAt.held at the last period worked through, and lateUse, at an
+	// agent, the late use counted or to be counted that may be of the periods
+	// through n, as ownAt.late.
+	raise   bool
+	lacked  map[string]uint64
+	held    map[string]uint64
+	lateUse func(n uint64) map[string]uint64
 	// dropped is what an agent took back from Sat in periods its meter read
 	// low, lateAt ownAt.late at the last one worked through: the payee metered
 	// them in time, so when the record comes late the payer has it again.
@@ -64,6 +67,10 @@ type ownAt struct {
 	// late is, at an agent, the part of Units that is of periods before the
 	// one it was counted in.
 	late map[string]uint64
+	// held is, at an agent, the part of Units that its meter has not counted
+	// by then: what was settled beyond it, until late use fills it or it is
+	// lacked.
+	held map[string]uint64
 }
 
 // settledAt is what is settled through period n.
@@ -236,16 +243,23 @@ func (f *forgiveness) close(n uint64, units map[string]uint64, c *contract.Contr
 	if f.Own == nil {
 		f.Own = map[uint64]ownAt{}
 	}
-	f.Own[n] = ownAt{sat, units, f.Own[n].late}
+	o := f.Own[n]
+	o.Sat, o.Units = sat, units
+	f.Own[n] = o
 	return nil
 }
 
-// counted notes late, the use of earlier periods counted through the close of
-// n.
-func (f *forgiveness) counted(n uint64, late map[string]uint64) {
+// closeLate is close for an agent, whose meter has counted units by then, late
+// of them in a later period than their own.
+func (f *forgiveness) closeLate(n uint64, units, late map[string]uint64, c *contract.Contract, sched map[string]*summary.Schedule) error {
+	held := less(f.held, less(late, f.lateAt))
+	if err := f.close(n, plus(units, held), c, sched); err != nil {
+		return err
+	}
 	o := f.Own[n]
-	o.late = late
+	o.late, o.held = late, held
 	f.Own[n] = o
+	return nil
 }
 
 // start starts the rating at the latest reconciled period last, whose summary
@@ -334,8 +348,21 @@ func (f *forgiveness) restore(seg int, own *ownAt, c *contract.Contract, sched m
 	}
 }
 
-// lack raises own to what is settled, and what came after with it, less what
-// has been counted late since, and reports whether it did.
+// hold notes that held of every own cumulative is not counted yet, with late
+// counted so far.
+func (f *forgiveness) hold(held, late map[string]uint64) {
+	f.held, f.lateAt = held, late
+	for n, o := range f.Own {
+		o.held, o.late = held, late
+		f.Own[n] = o
+	}
+}
+
+// lack raises own to what is settled, and what came after with it, and reports
+// whether it did. It holds what it raises own by. Late use may fill that, and
+// what more is held than there is late use, is lacked. A cumulative that made
+// up for several lost records does not say how much of it is of which period,
+// so this is worked out again at each period, from all that is held.
 func (f *forgiveness) lack(p settledAt, own *ownAt) bool {
 	more := map[string]uint64{}
 	for d, u := range p.units {
@@ -343,18 +370,25 @@ func (f *forgiveness) lack(p settledAt, own *ownAt) bool {
 			more[d] = u - has
 		}
 	}
-	if len(more) == 0 {
-		return false
-	}
-	own.Units = plus(own.Units, more)
-	for d, u := range less(more, less(f.open, own.late)) {
-		if u > 0 {
-			f.lacked = plus(f.lacked, map[string]uint64{d: u})
-		}
-	}
+	own.Units, own.held = plus(own.Units, more), plus(own.held, more)
+	lacked := less(own.held, less(f.lateUse(p.n), own.late))
+	own.held = less(own.held, lacked)
+	f.held, f.lacked = own.held, plus(f.lacked, lacked)
 	for n, o := range f.Own {
-		o.Units = plus(o.Units, less(more, less(o.late, own.late)))
+		held := less(own.held, less(o.late, own.late))
+		o.Units = plus(plus(less(o.Units, o.held), lacked), held)
+		o.held = held
 		f.Own[n] = o
+	}
+	return !allZero(more) || !allZero(lacked)
+}
+
+// allZero reports whether units holds no use.
+func allZero(units map[string]uint64) bool {
+	for _, u := range units {
+		if u > 0 {
+			return false
+		}
 	}
 	return true
 }
@@ -429,7 +463,8 @@ func (f *forgiveness) shift(seg int, sat uint64, units map[string]uint64) {
 		f.Rate.Base = &summary.SegmentBase{Sat: satAdd(b.Sat, sat), Units: plus(b.Units, units)}
 	}
 	for n, o := range f.Own {
-		f.Own[n] = ownAt{satAdd(o.Sat, sat), plus(o.Units, units), o.late}
+		o.Sat, o.Units = satAdd(o.Sat, sat), plus(o.Units, units)
+		f.Own[n] = o
 	}
 	if f.Prev != nil {
 		p := satAdd(*f.Prev, sat)

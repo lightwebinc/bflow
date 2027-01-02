@@ -838,14 +838,15 @@ func (m *Meter) Timely(n uint64) (units map[string]uint64, over uint64) {
 	return m.units(n, withoutLate), over
 }
 
-// Used is Through(n) with the use of the closed periods that came late and is
-// counted in the open one.
+// Used is Through(n) with the use of those periods that is counted in a later,
+// open one. Where a cumulative made up for several lost records, that is all it
+// made up for, also of periods after n.
 func (m *Meter) Used(n uint64) map[string]uint64 { return m.units(n, withLate) }
 
 // How units takes late use.
 const (
 	withoutLate = iota + 1 // leaves it out of the periods it is counted in
-	withLate               // adds that of the closed periods
+	withLate               // adds that counted in later periods
 )
 
 func (m *Meter) units(n uint64, how int) map[string]uint64 {
@@ -866,7 +867,7 @@ func (m *Meter) units(n uint64, how int) map[string]uint64 {
 				for i := range cum {
 					cum[i] -= min(was[i], cum[i])
 				}
-			case how == withLate && q > n && q == m.closed+1:
+			case how == withLate && q > n && m.lateFrom[q] <= n:
 				cum = addTo(cum, was)
 			}
 		}

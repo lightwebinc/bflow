@@ -1837,6 +1837,12 @@ late one. It decides nothing against a payer on incomplete information:
   since, and adds what it meters itself from there. History its meter
   source delivers later replaces that, and is not taken as the use of one
   period.
+- A record its meter loses counts once, when a later cumulative reading makes
+  up for it, in however many steps the agent closes those periods
+  (`TestAgentLostRecords`). Two limits stay. On a path with loss, lost records
+  can cost the payer part of what the gate had forgiven. And over a price
+  change, an agent that ran through the loss can rate some of that use at the
+  other price.
 - One case stays open. Without that history the agent cannot see use carried
   before it joined that the payer has not reported yet. Until that use is
   reported and reconciled, the agent's owed is too low by it, and its gate

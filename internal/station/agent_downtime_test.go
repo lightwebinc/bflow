@@ -454,3 +454,56 @@ func TestAgentJoinsOneBehind(t *testing.T) {
 		}
 	}
 }
+
+// A payee whose own meter was out for many periods counts their use in one. An
+// agent that had counted it in time does not take that for use it lacks, also
+// when it starts again, or its busy meter is a period behind, as the payee
+// catches up.
+func TestAgentPayeeMeterOut(t *testing.T) {
+	t.Parallel()
+	for _, every := range []int{0, 1, 3, 4} { // ticks between the agent's starts
+		for _, busy := range []bool{false, true} {
+			t.Run(fmt.Sprintf("starts %d busy %v", every, busy), func(t *testing.T) {
+				if every != 4 || !busy {
+					alikeTest(t)
+				}
+				t.Parallel()
+				r := newAgentRig(t, 2_400_000)
+				period, had, others := r.c.Period(), 0, 0
+				start := func() {
+					r.restart()
+					if busy { // past a period once it has records of the next
+						c := r.payer.Contract()
+						r.p = NewPoller(&chattyMeter{Adapter: r.p.a.(*onePage).Adapter, src: r.src, rec: func() any {
+							others++
+							return shaped(c, r.n, 1500, 1, 0, true, fmt.Sprintf("other%d", others))
+						}})
+					}
+				}
+				for k := range 4 * 26 {
+					out := k >= 4*6 && k < 4*16
+					r.payeeSrc.set(func() { r.payeeSrc.down = out })
+					if k == 4*6 || every > 0 && k > 4*6 && k%every == 0 {
+						start()
+					}
+					r.next(period / 4)
+					q := r.payee().Info().Gate
+					if k < 4*16 || q.State != enforce.StateFunded {
+						continue
+					}
+					had++
+					// The payee's own may be of a period later than the agent's.
+					if g := r.gate(); g != nil && g.Inputs.OwedSat > q.Inputs.OwedSat+r.sat(1) {
+						t.Fatalf("tick %d: agent %+v, payee %+v, lift %v", k, g.Inputs, q.Inputs, r.ag.lift)
+					}
+				}
+				if had < 20 {
+					t.Fatalf("the run proves nothing: %d", had)
+				}
+				if a, q := r.gate().Inputs, r.payee().Info().Gate.Inputs; a.OwedSat > q.OwedSat {
+					t.Fatalf("agent %+v, payee %+v", a, q)
+				}
+			})
+		}
+	}
+}

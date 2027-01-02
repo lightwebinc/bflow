@@ -245,10 +245,17 @@ func (a *Agent) joinLocked() {
 	// settled the floor, each period reported since its own.
 	f := &a.forgiven
 	f.Sat, f.Rem, f.sums = 0, 0, nil
-	if err := f.start(a.c, a.sched, last, a.rec.Latest(), max(closed, n), a.ownLocked(a.m.Through(n)), func(k uint64) map[string]uint64 { return a.use[k] }); err != nil {
+	own, held := a.ownLocked(a.m.Through(n)), map[string]uint64{}
+	for d, w := range want {
+		if !derived(d) {
+			held[d] = w - min(own[d], w)
+		}
+	}
+	if err := f.start(a.c, a.sched, last, a.rec.Latest(), max(closed, n), plus(own, held), func(k uint64) map[string]uint64 { return a.use[k] }); err != nil {
 		a.logLocked("error", "the meter joins at period %d: %v", last, err)
 		return
 	}
+	f.hold(held, a.lateUse)
 	f.floor = 0
 	if last > 0 {
 		f.floor, _ = a.rateLocked(a.rec.Latest())
@@ -333,11 +340,10 @@ func (a *Agent) earlyLocked() {
 func (a *Agent) ownCloseLocked(n uint64, late map[string]uint64) {
 	a.earlyLocked()
 	a.lateUse = plus(a.lateUse, late)
-	if err := a.forgiven.close(n, a.ownLocked(a.m.ClosedUnits()), a.c, a.sched); err != nil {
+	if err := a.forgiven.closeLate(n, a.ownLocked(a.m.ClosedUnits()), a.lateUse, a.c, a.sched); err != nil {
 		a.logLocked("error", "period %d: %v", n, err)
 		return
 	}
-	a.forgiven.counted(n, a.lateUse)
 	a.settleLocked()
 }
 
@@ -348,13 +354,16 @@ func (a *Agent) ownCloseLocked(n uint64, late map[string]uint64) {
 func (a *Agent) settleLocked() {
 	f := &a.forgiven
 	closed := a.m.Closed()
-	f.open = plus(a.lateUse, less(a.m.Used(closed), a.m.ClosedUnits()))
+	f.lateUse = func(n uint64) map[string]uint64 {
+		return plus(a.lateUse, less(a.m.Used(n), a.m.Through(n)))
+	}
 	f.settle(closed, a.c, a.sched)
-	if len(f.lacked) == 0 || a.m.Join(closed) != nil {
+	if allZero(f.lacked) || a.m.Join(closed) != nil {
 		return
 	}
 	a.joinSeg = segmentOf(a.c, closed)
-	a.lift, f.lacked = plus(a.lift, f.lacked), nil
+	// What came early has filled the lift so far, and fills no more of it.
+	a.lift, f.lacked = plus(plus(a.lift, less(a.early, a.lift)), f.lacked), nil
 }
 
 // owedLocked is owed(c) on this agent's meter, as Station.owedLocked.
