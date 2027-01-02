@@ -283,12 +283,12 @@ func (s *Station) closeAskedPayerLocked(ctx context.Context) {
 		s.endAloneLocked("the last leg's deposit came back by its refund")
 		return
 	}
-	// Every deposit is settled or refunded. While the payee is there, a
-	// CLOSE alone ends the channel, or the next leg pays what is owed first.
-	// With nothing owed and the last period over that needs no payee: it is
-	// told when it is back.
+	// Every deposit is settled or refunded. Once the last period is over, as
+	// for a close signed on a leg, a CLOSE alone ends the channel, or the next
+	// leg pays what is owed first. With nothing owed that needs no payee: it
+	// is told when it is back.
 	err := fmt.Errorf("%w: the last period is not over", ErrNotYet)
-	if s.connLiveLocked() || s.closeDueLocked() {
+	if s.closeDueLocked() {
 		if err = s.closeIdlePayerLocked(s.snap.CloseAsk); err == nil {
 			return
 		}
@@ -355,6 +355,13 @@ func (s *Station) endLocked(why string) {
 	s.snap.Pending = nil
 	if s.role == contract.RolePayer {
 		s.snap.ClosedIdle = true // told with CLOSE on every new connection
+		if used, err := s.owedLocked(); err == nil {
+			for _, l := range s.sortedLegs() {
+				if l.State == "settled" {
+					l.paidFor(used, &s.snap) // no credit is due back for it
+				}
+			}
+		}
 		s.strandedLocked(s.snap.WalletCoin, "channel closed")
 		for i := len(s.ops) - 1; i >= 0; i-- {
 			if k := s.ops[i].K; k == opOpen || k == opReopen {
@@ -389,13 +396,22 @@ func (s *Station) unpaidLocked() (reconciled, metered uint64) {
 				paid = l.BaseAfter
 			}
 		}
-		paid -= min(paid, s.snap.TakenSat)
+		return unpaid(floor, s.meteredLocked(floor), s.snap.servicePaid(paid))
 	}
 	paid -= min(paid, s.snap.LateSat) // given back, or to be
-	used := floor
+	return unpaid(floor, s.meteredLocked(floor), paid)
+}
+
+// meteredLocked is the service of the half by this station's own meter, at
+// least floor.
+func (s *Station) meteredLocked(floor uint64) uint64 {
 	if own, err := s.owedLocked(); err == nil {
-		used = max(used, own)
+		return max(floor, own)
 	}
+	return floor
+}
+
+func unpaid(floor, used, paid uint64) (reconciled, metered uint64) {
 	reconciled = floor - min(floor, paid)
 	return reconciled, used - min(used, paid) - reconciled
 }

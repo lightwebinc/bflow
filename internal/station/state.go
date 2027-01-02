@@ -507,6 +507,10 @@ type legInfo struct {
 	// FloorSat is, on the payer, the settled floor of the period the leg
 	// settled at: what is paid for service whatever credit comes back later.
 	FloorSat uint64 `json:"floor_sat,omitempty"`
+	// AllBack: payer, the payee returned all the credit it counted on the
+	// settled leg (allCreditBack): what it kept is its own settled floor,
+	// which may be a later one than FloorSat.
+	AllBack bool `json:"all_back,omitempty"`
 	// Taken: payer, the payee accepted a commitment on the leg.
 	Taken bool `json:"taken,omitempty"`
 	// OpenBody and FundedBody are the payer's CHANNEL_OPEN and

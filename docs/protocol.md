@@ -1592,7 +1592,13 @@ output ([Contract](#contract)).
 there is nothing to sign: the payer sends `CLOSE` alone and both sides close.
 It works while a return of credit is not mined, if no service was used since
 the last settlement. Both sides refuse such a close while service is owed
-above the floor the last leg settled at; the next leg pays that. Credit on
+above the floor the last leg settled at; the next leg pays that. That floor is
+the payee's own, which the payer may not know: the payee may have settled by
+an older commitment whose headroom already covered later periods. The payer
+counts that service as paid once a verified return of credit for the leg has
+a change output, because the payee takes change only after all that was due.
+Without one it cannot tell such service from credit still to come, and the
+next leg decides. Credit on
 its way back pays for nothing. So with service used since and a return not
 mined, the channel can neither close nor open a leg until the return is
 mined or can never be. Neither side has a deposit at risk then: the payee may
