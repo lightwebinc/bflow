@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/meter"
@@ -802,7 +803,7 @@ func TestMeterHoldIsBounded(t *testing.T) {
 				if tc.pace == 0 && at/(hold-step)%2 == 1 {
 					pos.Through = through.Add(-time.Minute)
 				}
-				w = m.took(w, pollAt{answered: answers, asked: now, now: now, pos: pos, ended: end, own: !pos.Newest(now.Add(time.Minute)).Before(end), hold: hold, period: time.Minute}) // all its records are the channel's
+				w = m.took(w, pollAt{answered: answers, asked: now, now: now, pos: pos, ended: end, hold: hold, period: time.Minute})
 				if ok, gaveUp := m.past(end, end, false); ok || w == nil {
 					if gaveUp != tc.gaveUp {
 						t.Fatalf("after %s: gave up %v", at, gaveUp)
@@ -817,69 +818,101 @@ func TestMeterHoldIsBounded(t *testing.T) {
 	}
 }
 
-// TestMeterWaitOfOthers: a record of another flow through the last ended
-// period does not end the wait for this channel's, and does not count
-// against it either: a busy meter never answers that it has read everything,
-// and this channel may be idle.
-func TestMeterWaitOfOthers(t *testing.T) {
-	t.Parallel()
-	const hold, step = 2 * time.Minute, 5 * time.Second
-	start, _ := time.Parse(time.RFC3339, "2026-09-28T00:00:00Z")
-	poll := func(now time.Time, through time.Time) pollAt {
-		return pollAt{answered: true, asked: now, now: now, pos: meter.Position{Through: through}, ended: now.Truncate(time.Minute), hold: hold, period: time.Minute}
+// busyMeter reads a journal in order, 30 s of it a step. Every page holds a
+// record of somebody else, so it never says that it has read everything. The
+// records of a period come late after its end.
+type busyMeter struct {
+	rs   *[]meter.Reading // this channel's
+	n    int
+	at   time.Time
+	late time.Duration
+	now  func() time.Time
+	out  bool
+}
+
+func (m *busyMeter) Poll(context.Context) ([]meter.Reading, error) {
+	if m.out = !m.out; !m.out {
+		return nil, errNoAnswer // one page a step
 	}
-	t.Run("unread", func(t *testing.T) {
-		var m meterAt
-		var w *ownWait
-		// Every second answer is another flow's newest record, the others an
-		// old one: what is between them is not read.
-		for now := start; !w.over(hold); now = now.Add(step) {
-			if now.Sub(start) > 3*hold {
-				t.Fatalf("still waited for after %s: %+v", now.Sub(start), w)
+	m.at = m.at.Add(30 * time.Second)
+	if top := m.now().Add(-m.late).Truncate(time.Minute); m.at.After(top) {
+		m.at = top
+	}
+	from := m.n
+	for m.n < len(*m.rs) && !(*m.rs)[m.n].PeriodEnd.After(m.at) {
+		m.n++
+	}
+	return slices.Clone((*m.rs)[from:m.n]), nil
+}
+
+func (m *busyMeter) Position() (meter.Position, bool) {
+	return meter.Position{Through: m.at.Truncate(time.Minute)}, true
+}
+
+// TestIdleOnABusyMeter: a channel idles for 30 periods while its meter reads
+// only records of others, each some time after its period's end. That uses up
+// nothing of the wait for the meter: when the channel is used again no record
+// comes too late, and after an outage of the payee its honest payer is not
+// cut off.
+func TestIdleOnABusyMeter(t *testing.T) {
+	t.Parallel()
+	for _, late := range []time.Duration{0, 5 * time.Second, 10 * time.Second, 20 * time.Second} {
+		t.Run(late.String(), func(t *testing.T) {
+			if late != 10*time.Second {
+				sizeTest(t)
 			}
-			through := start.Add(-time.Hour)
-			if now.Sub(start)/step%2 == 1 {
-				through = now.Truncate(time.Minute)
+			t.Parallel()
+			r := newCatchRig(t, 300_000)
+			var js []meter.Reading
+			total := uint64(0)
+			busy := func(at time.Time) {
+				r.pq = NewPoller(&busyMeter{rs: &js, at: at, late: late, now: r.clock.Now})
 			}
-			w = m.took(w, poll(now, through))
-		}
-	})
-	for _, starts := range []time.Duration{0, 5 * time.Second, time.Minute} {
-		t.Run(fmt.Sprintf("idle, restarts every %s", starts), func(t *testing.T) {
-			m, w := meterAt{}, &ownWait{Used: time.Second, Total: time.Second, At: start} // left from before
-			for now := start; now.Before(start.Add(3 * time.Hour)); now = now.Add(step) {
-				if starts > 0 && now.Sub(start)%starts == 0 {
-					m = meterAt{}
+			run := func(periods int, used bool, check func()) {
+				for range periods * int(time.Minute/tickEvery) {
+					r.clock.Set(r.clock.Now().Add(tickEvery))
+					for !r.clock.Now().Before(r.c.Start().Add(time.Duration(r.n+1) * time.Minute)) {
+						r.n++
+						if !used {
+							continue
+						}
+						total += r.use
+						r.payerSrc.add(shaped(r.c, r.n, r.use, total, 0, true, r.c.ChannelID))
+						ps, pe, _ := summary.PeriodBounds(r.c, r.n)
+						w := &meter.UsageWire{ConsumerID: subject, EdgeID: "lab-edge-1", Bytes: r.use, BytesTotal: total, Epoch: 1, RecordID: fmt.Sprint(r.n),
+							PeriodStart: canon.FormatTime(ps), PeriodEnd: canon.FormatTime(pe), Classes: map[string]meter.ClassVolume{"tx": {Bytes: r.use}}}
+						rd, ok, err := meter.UsageRecordConfig{Contract: r.payer.Contract(), EdgeID: "lab-edge-1"}.Map(w, 0)
+						if err != nil || !ok {
+							t.Fatal(ok, err)
+						}
+						js = append(js, rd)
+					}
+					r.pass()
+					if check != nil {
+						check()
+					}
 				}
-				if w = m.took(w, poll(now, now.Truncate(time.Minute))); w == nil || w.Used != time.Second || w.Total != time.Second || m.over {
-					t.Fatalf("after %s: %+v, over %v", now.Sub(start), w, m.over)
+			}
+			steady := func() {
+				r.honest()
+				if q := r.payee(); q.meterAt.over || countEvents(q, "late_record", "") != 0 {
+					t.Fatalf("%s: over %v, %d late records, wait %+v", r.clock.Now().Format(time.TimeOnly), q.meterAt.over, countEvents(q, "late_record", ""), q.snap.MeterWait)
 				}
-				if ok, gaveUp := m.past(now.Truncate(time.Minute).Add(-time.Minute), now.Truncate(time.Minute), false); !ok || gaveUp {
-					t.Fatalf("after %s: the period before is open (gave up %v)", now.Sub(start), gaveUp)
-				}
+			}
+			busy(r.c.Start())
+			run(5, true, steady)
+			run(30, false, steady)
+			run(5, true, steady)
+			r.kill()
+			run(10, true, nil)
+			r.back()
+			busy(r.clock.Now().Add(-12 * time.Minute)) // the source's pages begin there
+			run(30, true, r.honest)
+			if got := r.payee().Info().Floor; got+2*r.use/1000 < total/1000 {
+				t.Fatalf("reconciled %d of %d used", got, total/1000)
 			}
 		})
 	}
-	t.Run("own record", func(t *testing.T) {
-		l := newNetLink(t, nil)
-		l.next(900_000, 300_000)
-		st := l.stB.Pays
-		_, end, _ := summary.PeriodBounds(l.ba.c, 2)
-		l.clock.Set(end.Add(time.Second))
-		now := l.clock.Now()
-		st.meterRead(true, now, meter.Position{Through: end.Add(-time.Minute)})
-		st.meterRead(true, now, meter.Position{Through: end})
-		if st.snap.MeterWait == nil {
-			t.Fatal("another flow's record ended the wait")
-		}
-		if _, err := st.Ingest(netReading(l.ba.c, 2, 600_000, 300_000)); err != nil {
-			t.Fatal(err)
-		}
-		st.meterRead(true, now, meter.Position{Through: end})
-		if st.snap.MeterWait != nil {
-			t.Fatal("the channel's own record did not end the wait")
-		}
-	})
 }
 
 // TestNetWaitOverRestarts: a station whose own meter is dead, slow or creeps
