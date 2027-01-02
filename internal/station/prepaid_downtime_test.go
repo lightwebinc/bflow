@@ -19,11 +19,18 @@ import (
 type linkMeter struct {
 	hf     *ppHalf
 	n, let int
+	// creep is the end of the newest record of somebody else, which it reads
+	// one of a step (crept: not yet in this one) before its own.
+	creep time.Time
+	crept bool
 }
 
 func (m *linkMeter) Poll(context.Context) ([]meter.Reading, error) {
 	switch {
 	case m.n == len(m.hf.readings):
+		return nil, nil
+	case m.crept:
+		m.crept = false
 		return nil, nil
 	case m.n >= m.let:
 		return nil, errNoAnswer
@@ -37,6 +44,9 @@ func (m *linkMeter) Position() (meter.Position, bool) {
 	if m.n == len(m.hf.readings) {
 		return meter.Position{All: true}, true
 	}
+	if !m.creep.IsZero() {
+		return meter.Position{Through: m.creep}, true
+	}
 	_, end, _ := summary.PeriodBounds(m.hf.c, uint64(m.n))
 	return meter.Position{Through: end}, true
 }
@@ -48,6 +58,9 @@ type ppMetered struct {
 	use  uint64
 	pace map[*ppNode]int // records a step; 0: all there are, below: none
 	ms   map[*Station]*Poller
+	// Until busy, the meters of x read records of others, a little faster
+	// than the clock.
+	busy, creep time.Time
 }
 
 // tick passes d and steps what runs.
@@ -66,6 +79,7 @@ func (l *ppMetered) tick(d time.Duration) {
 		}
 	}
 	l.connect()
+	l.creep = l.creep.Add(d + 2*time.Second)
 	for _, hf := range l.halves {
 		for _, e := range []struct {
 			n  *ppNode
@@ -89,6 +103,10 @@ func (l *ppMetered) tick(d time.Duration) {
 				m.let = 1 << 20
 			}
 			m.let = max(m.let, 0)
+			m.creep, m.crept = time.Time{}, false
+			if e.n.name == "x" && l.clock.Now().Before(l.busy) {
+				m.let, m.creep, m.crept = m.n, l.creep, true
+			}
 			for want := max(min(m.let, len(hf.readings)), m.n); ; {
 				err := p.FeedStation(l.ctx, e.st)
 				if m.n == want && p.out == nil && (p.read || err != nil || len(p.rest) > 0) {
@@ -129,13 +147,13 @@ func (l *ppMetered) restart(n *ppNode) { l.down(n); l.up(n) }
 // directions. What does not answer is waited for no longer than documented.
 func TestPrepaidDowntime(t *testing.T) {
 	for _, name := range []string{"closed later", "closed when back", "closed while down", "expired while down",
-		"neighbor signs nothing", "neighbor withholds", "dead meter", "neighbor gone"} {
+		"neighbor signs nothing", "neighbor withholds", "dead meter", "busy meter", "neighbor gone"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			l := &ppMetered{use: 1_000_000, pace: map[*ppNode]int{}, ms: map[*Station]*Poller{}}
 			l.prepaidNet = newPrepaidNet(t, prepaidOpts{mutate: func(c *contract.Contract) {
 				switch name {
-				case "expired while down", "neighbor withholds", "dead meter":
+				case "expired while down", "neighbor withholds", "dead meter", "busy meter":
 					c.ExpiresAt = canon.FormatTime(c.Start().Add(14 * time.Minute))
 				}
 			}})
@@ -159,6 +177,13 @@ func TestPrepaidDowntime(t *testing.T) {
 			if name == "dead meter" {
 				l.pace[x] = -1
 			}
+			hold := SilentHold(in.c)
+			limit := 2*hold + in.payer.closeOverdue() + time.Minute
+			if name == "busy meter" {
+				l.pace[x] = 0
+				l.creep, l.busy = in.c.Start(), l.clock.Now().Add(limit)
+				limit *= 2
+			}
 			l.up(x)
 			back := l.clock.Now()
 			switch name {
@@ -174,8 +199,6 @@ func TestPrepaidDowntime(t *testing.T) {
 				l.run(20*time.Second, func() { funded(in) })
 				l.restart(x)
 			}
-			hold := SilentHold(in.c)
-			limit := 2*hold + in.payer.closeOverdue() + time.Minute
 			exact := true
 			switch name {
 			case "neighbor signs nothing":
@@ -200,7 +223,7 @@ func TestPrepaidDowntime(t *testing.T) {
 					t.Fatalf("x ends with %d of %d\n%s\n%s", ppPaid(in.paid().Info()), best, ppDump(in.paid()), ppDump(out.payer))
 				}
 				return
-			case "neighbor withholds", "dead meter":
+			case "neighbor withholds", "dead meter", "busy meter":
 				exact = false
 			case "closed later":
 				l.run(5*time.Minute, func() { funded(in) })
@@ -217,7 +240,9 @@ func TestPrepaidDowntime(t *testing.T) {
 					l.run(30*time.Second, func() { funded(in) })
 				} else {
 					l.run(30*time.Second, nil)
-					l.restart(x)
+					if name != "busy meter" {
+						l.restart(x)
+					}
 				}
 			}
 			// A close that the neighbor refuses ends at the refund lock time.
@@ -230,6 +255,9 @@ func TestPrepaidDowntime(t *testing.T) {
 					t.Fatalf("%s is open\n%s\n%s", hf.link, ppDump(hf.payer), ppDump(hf.paid()))
 				}
 				n, paid := hf.payer.Info().Reconciled, ppPaid(hf.payer.Info())
+				if name == "busy meter" && hf == out && paid != 14*l.use/1000 {
+					t.Fatalf("x pays %d before its own meter has read all\n%s", paid, ppDump(hf.payer))
+				}
 				if !exact { // what both had counted before is paid
 					if paid < 9*l.use/1000 || paid > hf.cum/1000 {
 						t.Fatalf("%s paid %d of %d\n%s", hf.link, paid, hf.cum/1000, ppDump(hf.payer))
