@@ -678,6 +678,9 @@ type NeighborView struct {
 	NoMeter map[string]string
 	// MeterSilent maps the same channels to Info.MeterSilentCause.
 	MeterSilent map[string]string
+	// OpenHeld is why this station's payer half opens no further leg ("" when
+	// it may).
+	OpenHeld string
 }
 
 // Neighbors lists the neighbors by name.
@@ -693,6 +696,7 @@ func (h *Host) Neighbors() []NeighborView {
 			v.Pays, v.Closed, v.NetOwed, v.NetOwing, v.NetOpen = in.Channel, in.Closed, in.NetOwed, in.NetOwing, in.NetOpen
 			if !in.Closed {
 				v.NoMeter[in.Channel], v.MeterSilent[in.Channel] = in.NoMeter, in.MeterSilentCause
+				v.OpenHeld = in.OpenHeld
 			}
 		}
 		for _, st := range sts {

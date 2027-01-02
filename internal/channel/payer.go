@@ -401,6 +401,31 @@ func (p *Payer) Best() (seq uint32, cumulativeSat uint64) {
 	return p.bestSeq, p.bestCum
 }
 
+// Base is the settled base leg's commitments are signed on. started is false
+// for a leg commitments have not moved to yet: its base is not fixed.
+func (p *Payer) Base(leg uint32) (sat uint64, started bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.legs[leg]
+	if l == nil || (!l.settled && !l.left && leg != p.active) {
+		return 0, false
+	}
+	return l.SettledBase, true
+}
+
+// BaseAfter is what the channel has paid in all once leg is settled, net of
+// the credit returned: what the leg after it starts from. settled is false
+// for a leg that is not.
+func (p *Payer) BaseAfter(leg uint32) (sat uint64, settled bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	l := p.legs[leg]
+	if l == nil || !l.settled {
+		return 0, false
+	}
+	return l.baseAfter, true
+}
+
 // Commit signs the next commitment on the active leg: cumulativeSat owed in
 // total, over the reconciled summary s. The payer holds itself to the
 // payee's bounds: never below the best, never outside

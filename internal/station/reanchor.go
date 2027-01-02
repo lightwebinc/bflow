@@ -462,7 +462,7 @@ func (s *Station) completeReanchorLocked(ctx context.Context, m *channel.Reancho
 	s.pushDescriptorsLocked(m.Leg + 1)
 	s.publishDurableLocked(ctx, pendingTx{
 		Leg: m.Leg, Seq: best.Commitment.Seq, Raw: raw, Reason: "reanchor",
-		Cum: cum, Out0: out0, Period: s.snap.SeqPeriod[best.Commitment.Seq],
+		Cum: cum, Out0: out0, Period: s.acceptedPeriodLocked(best.Commitment.Seq),
 		SummaryHash: hex.EncodeToString(best.Summary.Hash[:]),
 	})
 	return true
@@ -531,7 +531,7 @@ func (s *Station) reanchorFromChainLocked(ctx context.Context, leg uint32) bool 
 	s.logLocked("reanchor", "leg %d: the payer broadcast a re-anchor of seq %d (%s) whose output 1 has no refund counter-signed here; it pays this side the settled floor, %d sat, and is taken as the leg's settlement", leg, best.Commitment.Seq, tx.TxID(), out0)
 	s.byPayerLocked(ctx, pendingTx{
 		Leg: leg, Seq: best.Commitment.Seq,
-		Cum: best.Commitment.CumulativeSat - best.Out0Sat() + out0, Out0: out0, Period: s.snap.SeqPeriod[best.Commitment.Seq],
+		Cum: best.Commitment.CumulativeSat - best.Out0Sat() + out0, Out0: out0, Period: s.acceptedPeriodLocked(best.Commitment.Seq),
 		SummaryHash: hex.EncodeToString(best.Summary.Hash[:]),
 	}, tx)
 	return true

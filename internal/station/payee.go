@@ -1137,7 +1137,7 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 			}
 		}
 		if fresh {
-			s.journal(op{K: opAccept, H: h, A: e.Body, S: refOf(sum)})
+			s.journal(op{K: opAccept, H: h, N: period, A: e.Body, S: refOf(sum)})
 			s.snap.SeqPeriod[cm.Seq] = period
 			for k := range s.snap.SeqPeriod {
 				if len(s.snap.SeqPeriod) <= maxSigned {
@@ -1771,4 +1771,22 @@ func (s *Station) Step(ctx context.Context) {
 		s.stepPayerLocked(ctx)
 	}
 	s.stepCollectLocked(ctx)
+}
+
+// acceptedPeriodLocked is the reconciled period of the summary the
+// commitment accepted at seq hashed: from the snapshot, which keeps the last
+// maxSigned, else from the journal (0 for an older one of a file written
+// before the journal held it).
+func (s *Station) acceptedPeriodLocked(seq uint32) uint64 {
+	if p, ok := s.snap.SeqPeriod[seq]; ok {
+		return p
+	}
+	for i := len(s.ops) - 1; i >= 0; i-- {
+		if o := &s.ops[i]; o.K == opAccept && o.N != 0 {
+			if cm, err := channel.DecodeCommitment(o.A); err == nil && cm.Seq == seq {
+				return o.N
+			}
+		}
+	}
+	return 0
 }
