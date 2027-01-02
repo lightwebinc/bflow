@@ -493,8 +493,10 @@ hold up what a re-anchor carries on
 
 `-close-after` closes the channel after the given time.
 
-- The close pays the final settled floor. With nothing owed above the leg's
-  base, it pays the 21 sat close token. Prepaid credit above the floor is
+- The close pays the final settled floor: what both sides have reconciled when
+  it is signed. With a leg funded, `bflow-payer` signs it at once, and service
+  in the running period is not in it: stop the service first. With nothing owed
+  above the leg's base, it pays the 21 sat close token. Prepaid credit above the floor is
   not paid. The payee returns credit that an earlier roll carried on.
 - The payee may refuse the close as not final (`close_not_final`). It has
   then reconciled a later period, or holds late owed returns the payer has
@@ -504,7 +506,8 @@ hold up what a re-anchor carries on
   leg that has just rolled owes nothing yet.
 - With every leg settled and none funded, the channel closes without a
   transaction.
-- If service was used after the last settlement, that close is refused: only
+- If service was used after the last settlement, in the running period too,
+  that close is refused: only
   a next leg can pay for it, and the next leg waits for a return of credit
   that is not mined. Leave both sides running: once the return is mined, or
   can never be, the next leg opens, pays and closes. Or stop the payer: it
@@ -1027,14 +1030,19 @@ How the close of a link prepaid both ways runs:
 - The request records the close on both halves and tells the neighbor, which
   records it too. It survives a restart of either station.
 - Each half closes on its own, once its last period (the current one when it
-  was asked) is reconciled or overdue. The payer signs the close, the payee
-  settles what was used and returns unused credit.
+  was asked) is reconciled or overdue, also when nothing is used and no leg
+  is funded. A summary is overdue one credit window (`lookahead_periods`), the
+  meters' settle delays, two graces and 30 seconds after the period's end. The
+  payer signs the close, the payee settles what was used and returns unused
+  credit. With no leg funded there is nothing to sign, and a neighbor's summary
+  that never comes ends the half only 36 blocks later, as below.
 - A station that was down when its last period ended first reads its meter and
-  reconciles: the close pays for that use too. The payer waits while periods
-  still come in, for the time a summary may take plus the stale hold after
-  the last of them, and for 8 stale holds at most. Restarts and new
-  connections do not begin this wait again. After it the close covers the
-  periods that are reconciled.
+  reconciles: the close pays for that use too. A neighbor that is connected
+  has the time above plus the stale hold, from the last period that came in,
+  and 8 stale holds at most. Restarts and new connections do not begin this
+  wait again. After it the close covers the periods that are reconciled. With
+  no leg funded the 36 blocks run at the same time and end the half first if
+  they are shorter.
 - A half whose neighbor is gone, or is there and sends nothing that ends the
   channel, ends alone. The deposit is settled from the best commitment or
   refunded first, which can take `refund_blocks` blocks. With

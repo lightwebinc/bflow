@@ -503,10 +503,16 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 	}
 	if params.RefundLockTime < tip {
 		s.logOnceLocked("open policy", "error", "open leg: refund lock time overflows")
+		if why == whyCloseOwes {
+			s.closeNoLeg = fmt.Sprintf("the close needs a leg and none can open: %d refund blocks overflow the refund lock time", p.RefundBlocks)
+		}
 		return
 	}
 	if err := params.Check(); err != nil {
 		s.logOnceLocked("open policy", "error", "open leg: %v", err)
+		if why == whyCloseOwes {
+			s.closeNoLeg = fmt.Sprintf("the close needs a leg and none can open with the values set: %v", err)
+		}
 		return
 	}
 	if s.snap.WalletCoin == nil {
@@ -921,8 +927,12 @@ func (s *Station) onLegSettledLocked(ctx context.Context, body []byte) {
 		s.creditCheckLocked(m, gross, li.Base, refundBEEF)
 	}
 	li.BaseAfter = cum
+	li.AllBack = m.RefundSat != 0 && allCreditBack(refundBEEF)
 	if prev := s.snap.Legs[m.Leg-1]; prev != nil {
 		li.FloorSat = prev.FloorSat
+		if m.Seq == 0 && m.RefundSat == 0 && cum == prev.BaseAfter {
+			li.AllBack = prev.AllBack // it ended where the leg before did
+		}
 	}
 	signed, ok := s.signedAtLocked(m.Seq)
 	if ok {
@@ -1016,6 +1026,7 @@ func (s *Station) onRefundToldLocked(ctx context.Context, m *channel.LegSettled,
 	s.journal(op{K: opLegSettled, A: body, X: hex.EncodeToString(beef), Y: hex.EncodeToString(refundBEEF), P: rt.proof()})
 	s.unpendSettledLocked(m.Leg)
 	s.creditBackLocked(&channel.CreditReturned{Leg: m.Leg, RefundTxid: m.RefundTxid, RefundSat: m.RefundSat}, m.Seq, "credit refund named after the settlement", keys.CreditRefundKeyID(s.ch, m.Leg))
+	li.AllBack = allCreditBack(refundBEEF)
 }
 
 // creditCheckLocked compares what the payee kept of the leg m settles
@@ -1412,17 +1423,36 @@ func (s *Station) closeIdlePayerLocked(reason string) error {
 	if n := s.rec.Last() + 1; len(s.snap.Own[n]) > 0 && len(s.snap.Peer[n]) == 0 {
 		return fmt.Errorf("%w: no funded active leg, and the payee's summary of period %d is not here yet", ErrNotYet, n)
 	}
+	// Nor what this side has metered in the period that is running. What is
+	// metered past the contract's last whole period is never reconciled
+	// (closePeriodsLocked), so nothing is waited for there.
+	now, err := s.owedLocked()
+	if err != nil {
+		return err
+	}
+	closed, err := s.owedOfLocked(s.m.ClosedUnits())
+	if err != nil {
+		return err
+	}
+	if now > closed && s.inWindowLocked(s.m.Closed()+1) {
+		return fmt.Errorf("%w: no funded active leg, and %d sat of service in the running period is not reconciled yet", ErrNotYet, now-closed)
+	}
 	lat, _ := s.latestLocked()
 	floor, err := s.rateLocked(lat)
 	if err != nil {
 		return err
 	}
-	// What the payee kept above the floor the leg settled at is on its way
-	// back, or will be: it pays for no service, also when a later floor has
-	// used it up. A leg of a state file with no FloorSat counts only as paid
-	// for late returns: the next leg, or the return, comes first.
+	last.paidFor(floor, &s.snap)
+	// Else what the payee kept above the floor the leg settled at may be on
+	// its way back: this side cannot tell that from service used before the
+	// settlement. It pays for no service, also when a later floor has used it
+	// up: the payee returns it all the same. A leg of a state file with no
+	// FloorSat counts only as paid for late returns: the next leg, or the
+	// return, comes first.
 	floor, paid := satAdd(floor, s.snap.LateSat), last.BaseAfter
-	if at := satAdd(last.FloorSat, s.snap.LateSat); paid > satAdd(at, channel.DustSat) {
+	// With all credit back nothing of it is: what a settlement never mined
+	// would have paid is in it too, and no later leg can be charged for that.
+	if at := satAdd(last.FloorSat, s.snap.LateSat); !last.AllBack && paid > satAdd(at, channel.DustSat) {
 		paid = at
 	}
 	if floor > paid {
@@ -1471,6 +1501,34 @@ func creditDue(sn *snapshot) (sat uint64) {
 		}
 	}
 	return sat
+}
+
+// paidFor notes that service of used sat in all is paid for by what the payee
+// kept of the settled leg l, as far as that goes, when it returned all the
+// credit: it settled by an older commitment whose headroom covered periods
+// reconciled since.
+func (l *legInfo) paidFor(used uint64, sn *snapshot) {
+	if l.AllBack {
+		l.FloorSat = max(l.FloorSat, min(used, sn.servicePaid(l.BaseAfter)))
+	}
+}
+
+// servicePaid is what of kept, where a payer's settled leg ended, paid for
+// service: late returns are back with the payer, and a settlement that was
+// never mined paid nothing, though the cumulative counts both.
+func (sn *snapshot) servicePaid(kept uint64) uint64 {
+	kept -= min(kept, sn.TakenSat)
+	return kept - min(kept, sn.LateSat)
+}
+
+// allCreditBack reports whether refund, a verified return of credit (Atomic
+// BEEF), returned all the payee owed on the leg. It did when it has change:
+// the payee takes change only from what is left of the tokens above all that
+// is due (channel.CreditSplit, returnOwedLocked). With none it may have been
+// short of tokens, and the rest is still to come.
+func allCreditBack(refund []byte) bool {
+	_, tx, _, err := transaction.ParseBeef(refund)
+	return err == nil && tx != nil && len(tx.Outputs) > 1
 }
 
 // sendIdleCloseLocked tells the payee of a close with no funded leg.
@@ -1594,6 +1652,7 @@ func (s *Station) resolveLegLocked(ctx context.Context, l *legInfo, id chainhash
 		return
 	}
 	l.BaseAfter += paid
+	l.AllBack = false // paid above what the payee says it kept
 	if next := s.snap.Legs[l.Index+1]; next != nil && err == nil {
 		next.Base += paid
 	}
