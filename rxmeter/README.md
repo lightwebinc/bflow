@@ -68,6 +68,19 @@ The payer then reads it with
   counts as idle. Idle closes count in `bflow_rxmeter_idle_closed_total`.
   The default never closes, so a quiet feed is not cut.
 
+## Metrics
+
+`GET /metrics` on the `-tee` address. All are counters.
+
+| Metric | Counts |
+| --- | --- |
+| `bflow_rxmeter_forwarded_total` | datagrams (udp) or reads (tcp) counted and forwarded |
+| `bflow_rxmeter_dropped_total` | datagrams (udp) or connections (tcp) from sources outside `-from`, dropped and not counted |
+| `bflow_rxmeter_forward_errors_total` | forwards that failed (udp: datagrams already counted; tcp: dials or writes) |
+| `bflow_rxmeter_connections_total` | connections relayed (tcp) |
+| `bflow_rxmeter_refused_total` | connections closed unread at `-max-conns` (tcp) |
+| `bflow_rxmeter_idle_closed_total` | connections closed by `-idle` (tcp) |
+
 ## Shutdown and crashes
 
 On shutdown, the open period is flushed as a final partial record. The tee

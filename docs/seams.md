@@ -149,8 +149,8 @@ policy rule, which reads `publishers`.
 A stale or unreachable feed keeps the last state for one credit window (the
 rule's, else `credit_window_ms`), then throttles every publisher. A
 document older than the window is not applied, so a dead writer's file goes
-stale too. bgateway reads one window today. `stale_windows` is there for a
-router to hold more for a registered channel.
+stale too. For a registered channel, `stale_windows` (1 to 4) multiplies that
+window, and bgateway applies it. An entry without it holds one window.
 
 **1BSV consumer edge.** `subjects` is keyed by consumer id, the shape a
 per-consumer admission input would read. That input belongs to the network

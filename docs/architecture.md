@@ -654,7 +654,7 @@ imported. The rest lives under `internal/`.
 | the `MCH` payload is 104 bytes | `settle.PayloadLen`; a test refuses 105 |
 | usage-root trees are RFC 6962 | bcommon `commit`; the root does not bind a leaf count ([protocol.md](protocol.md#usage-summary-and-merkle-tree)) |
 | rolling legs are the default | cooperative re-anchor is opt-in (`-reanchor`), with the rolling leg as fallback |
-| a stale feed holds, then throttles, never drops | the gate here and the router's `funded` rule; each `channels` entry carries `stale_windows` (bgateway reads one window today) |
+| a stale feed holds, then throttles, never drops | the gate here and the router's `funded` rule; each `channels` entry carries `stale_windows`, 1 to 4, and bgateway applies it |
 | commitments are a floor plus prepaid headroom | `floor <= cumulative <= floor + prepay_cap_sat` |
 | the close pays a derived key | `"<channel_id> close"`, carried in every key window |
 | the contract has no `operator_output` | a contract carrying it is refused, and the refusal names it ([configuration.md](configuration.md#contract-file)) |
