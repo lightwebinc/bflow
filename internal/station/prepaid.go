@@ -102,9 +102,9 @@ func (s *Station) WalletAskedSat() uint64 {
 // above it is one above every tip.
 const tipAllowance = 10_000_000
 
-// checkPrepaidHalf refuses, at start, a paying half of a prepaid link whose
-// policy can never open a leg, or whose legs are too short, or too small, to
-// be replaced in time.
+// checkPrepaidHalf is what is wrong with the policy of a paying half of a
+// prepaid link: it can never open a leg, or its legs are too short, or too
+// small, to be replaced in time.
 func checkPrepaidHalf(pays *Station) error {
 	pays.mu.Lock()
 	defer pays.mu.Unlock()
@@ -126,8 +126,25 @@ func checkPrepaidHalf(pays *Station) error {
 	if err := o.Check(); err != nil {
 		return fmt.Errorf("%w: a deposit of %d sat and %d refund blocks can never open a leg: %v", ErrConfig, p.DepositSat, p.RefundBlocks, err)
 	}
-	if least := satAdd(p.RollMarginSat, p.SettleFeeSat); p.DepositSat <= least {
-		return fmt.Errorf("%w: a deposit of %d sat is too small for a prepaid link: a leg is replaced once %d sat or less is left of it (twice the contract's prepay_cap_sat of %d), so each block would take a new one from the wallet; set more than %d", ErrConfig, p.DepositSat, p.RollMarginSat, pays.c.Settlement.PrepayCapSat, least)
+	return pays.checkDepositLocked()
+}
+
+// CheckDeposit refuses a deposit per leg that is too small to carry traffic:
+// a payer commits up to one prepay cap ahead of what is used, and replaces a
+// leg once the roll margin or less is left of it. Below the two and the
+// settlement fee a busy leg is replaced as soon as it is funded, so about
+// every block takes a new deposit from the wallet. It is for a new channel: a
+// station with a state file runs on, or its channel could not be closed.
+func (s *Station) CheckDeposit() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.checkDepositLocked()
+}
+
+func (s *Station) checkDepositLocked() error {
+	p, capSat := s.cfg.Policy, s.c.Settlement.PrepayCapSat
+	if least := satAdd(satAdd(p.RollMarginSat, p.SettleFeeSat), capSat); p.DepositSat < least {
+		return fmt.Errorf("%w: a deposit of %d sat per leg is too small for the contract's prepay_cap_sat of %d: about every block would take a new one from the wallet. The smallest accepted is %d sat (roll margin %d, settlement fee %d and one prepay cap)", ErrConfig, p.DepositSat, capSat, least, p.RollMarginSat, p.SettleFeeSat)
 	}
 	return nil
 }

@@ -349,7 +349,7 @@ func TestStationPrepaidBadValues(t *testing.T) {
 	for _, c := range []struct {
 		deposit uint64
 		blocks  uint32
-	}{{1, 0}, {250, 0}, {20_000, 0}, {3_000_000_000_000_000, 0}, {0, 14}, {0, 600_000_000}, {0, 4_294_967_295}} {
+	}{{1, 0}, {250, 0}, {20_000, 0}, {30_299, 0}, {3_000_000_000_000_000, 0}, {0, 14}, {0, 600_000_000}, {0, 4_294_967_295}} {
 		xc, _ := pairOf(t, r, contract.DisciplinePrepay, contract.DisciplinePrepay)
 		xc.Neighbors[0].Pays.Deposit, xc.Neighbors[0].Pays.RefundBlocks = c.deposit, c.blocks
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -359,6 +359,23 @@ func TestStationPrepaidBadValues(t *testing.T) {
 		}
 		cancel()
 	}
+}
+
+// A deposit below the limit stops the start of a new channel only: with the
+// state file of an open one the daemon warns and runs on.
+func TestStationPrepaidSmallDepositOnFile(t *testing.T) {
+	r := newRig(t)
+	xc, pc := pairOf(t, r, contract.DisciplinePrepay, contract.DisciplinePrepay)
+	xpath := r.write("x.json", xc)
+	x, p := start(t, xpath), start(t, r.write("p.json", pc))
+	x.waitFor("funded to depth, SPV verified; CHANNEL_FUNDED sent")
+	x.stop()
+	xc.Neighbors[0].Pays.Deposit = 20_000
+	x = start(t, r.write("x.json", xc))
+	x.waitFor("The smallest accepted is 30300 sat")
+	x.waitFor("listening on ")
+	x.stop()
+	p.stop()
 }
 
 // pays is taken out of the config while its state file has a deposit out:

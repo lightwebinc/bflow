@@ -438,6 +438,20 @@ refunds, and closes.
   document it does not hold, or one that loosens a party limit past both
   its own setting and its own proposal (`party_limits_not_acceptable`).
 
+### The smallest deposit
+
+A leg must hold the roll margin (twice `prepay_cap_sat`), the settlement fee
+of 300 and one more `prepay_cap_sat`, which the payer may commit ahead of what
+is used. With less, a busy leg is replaced as soon as it is funded, and about
+every block takes a new deposit from the wallet. So the smallest deposit is
+three times `prepay_cap_sat` plus 300: 30,300 for a cap of 10,000, and 3,300
+for a cap of 1,000. Well above it is better: each leg costs transactions.
+
+- A new channel with a smaller `-deposit` is refused (exit 2). The error names
+  the smallest accepted value.
+- With the state file of an open channel the payer warns with the same value
+  and runs on, so that the channel can be closed and its deposits come back.
+
 ### Re-anchor
 
 With `-reanchor`, when the payee asks to settle, the rest of the leg's
@@ -945,12 +959,15 @@ out on one side: then only the other station pays.
   active one would be spent before a new leg is funded (at most half the
   deposit early) or is below twice `prepay_cap_sat`, or some blocks before
   its refund lock time. So traffic waits for a block only before the first
-  leg. Make a deposit worth several blocks of traffic, and well above twice
-  `prepay_cap_sat`. At or below that (plus the settlement fee of 300) a leg
-  would be replaced at every block: the start is refused (exit 2).
-- **Values no leg can open with stop the start** (exit 2): a deposit that
-  does not exceed the settlement fee or is above 2,100,000,000,000,000, or
-  `refund_blocks` above 490,000,000.
+  leg. Make a deposit worth several blocks of traffic.
+- **The smallest deposit** is three times `prepay_cap_sat` plus the
+  settlement fee of 300: 30,300 with a cap of 10,000
+  ([why](#the-smallest-deposit)). A new channel with less stops the start
+  (exit 2), and so do values no leg can open with: a deposit above
+  2,100,000,000,000,000, or `refund_blocks` too low or above 490,000,000.
+  With a state file of an open channel the same is a warning
+  (`policy_warning`) and the station runs on, so that the channel can be
+  closed and its deposits come back.
 - **Removing `pays`** leaves its state file with nothing to run it. The start
   warns when such a file beside the config, in `state_dir` or beside another
   `pays.state` has a deposit out or an open channel. Close the link first.

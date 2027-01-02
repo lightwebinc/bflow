@@ -585,6 +585,8 @@ type Station struct {
 	// unpaid, unpaidRec sat of it reconciled.
 	unpaidSaid bool
 	unpaidRec  uint64
+	// restored: made from a state file (Restore).
+	restored bool
 	// closeNoLeg: the close of a paying half needs a leg, and why the
 	// last step opened none (the wallet refused, or openHeldLocked).
 	closeNoLeg string
@@ -1181,6 +1183,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 	s.sweepLocked() // files a crash left that the state does not name
 	s.boardLocked()
 	s.logLocked("restore", "resumed from %d journal entries, reconciled through period %d", len(s.ops), s.rec.Last())
+	s.restored = true
 	return s, nil
 }
 

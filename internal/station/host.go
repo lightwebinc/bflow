@@ -294,7 +294,14 @@ func (h *Host) Attach(name string, pays *Station) error {
 		return fmt.Errorf("%w: neighbor %s: the paid half paired with %s is still open; step until it closes", ErrConfig, name, n.pays.Channel())
 	}
 	if n.Prepay {
-		if err := checkPrepaidHalf(pays); err != nil {
+		switch err := checkPrepaidHalf(pays); {
+		case err != nil && pays.restored:
+			// It runs on: refused, it could neither close nor take back
+			// its deposits.
+			pays.mu.Lock()
+			pays.logLocked("policy_warning", "WARNING: %v. The channel on file runs on with it; correct the setting, or close the channel", err)
+			pays.mu.Unlock()
+		case err != nil:
 			return fmt.Errorf("neighbor %s: %w", name, err)
 		}
 		if n.pays != nil && n.pays != pays {

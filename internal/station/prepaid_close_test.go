@@ -459,6 +459,31 @@ func TestPrepaidOverWritesNothing(t *testing.T) {
 	}
 }
 
+// An open channel whose state file was made with a smaller deposit, or with
+// one set too small since, is not refused: x warns, runs on, and the channel
+// closes with every deposit back.
+func TestPrepaidSmallDepositOnFile(t *testing.T) {
+	t.Parallel()
+	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
+	l.start()
+	use := map[string]uint64{"link-x-p1": 1_000_000}
+	l.run(6, use)
+	x, hf := l.nodes["x"], l.half("x", "p1")
+	l.down(x)
+	hf.pcfg.Policy.DepositSat = 20_000
+	l.up(x) // fails the test when Attach refuses
+	if !hasEvent(hf.payer.Events(), "policy_warning", "The smallest accepted is 30300 sat") {
+		t.Fatalf("no warning\n%s", ppDump(hf.payer))
+	}
+	l.run(4, use)
+	l.closeAll("x")
+	l.until("the link is over", 120, func() bool { return x.h.PrepaidClosed("p1") })
+	l.mine(40)
+	for _, hf := range l.halves {
+		l.audit(hf, true)
+	}
+}
+
 // Values no leg can open with, or that replace a leg at every block, are
 // refused at start; the smallest deposit taken does not.
 func TestPrepaidStartValues(t *testing.T) {
@@ -483,9 +508,9 @@ func TestPrepaidStartValues(t *testing.T) {
 		{contract.MaxMoneySat + 1, 144, "can never open a leg"},
 		{200_000, 600_000_000, "can never open a leg"},
 		{200_000, 4_294_967_295, "can never open a leg"},
-		{20_000, 144, "too small for a prepaid link"},
-		{20_300, 144, "too small for a prepaid link"},
-		{30_500, 52_560, ""},
+		{20_301, 144, "The smallest accepted is 30300 sat"},
+		{30_299, 144, "The smallest accepted is 30300 sat"},
+		{30_300, 52_560, ""},
 	} {
 		pc := hf.pcfg
 		pc.StatePath = filepath.Join(t.TempDir(), "v.json")
