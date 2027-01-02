@@ -594,6 +594,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	}
 	nothing(math.MaxUint32)
 	owedBack(math.MaxUint32)
+	a.creditUnsent(r)
 	a.creditOwed(r, allBack, unread)
 	late := a.lateNotTaken(r)
 	lost := a.lostCounted(r, unread)
@@ -624,7 +625,18 @@ func (a *auditState) lostCounted(r *AuditReport, unread bool) uint64 {
 // as they are.
 func (a *auditState) creditOwed(r *AuditReport, allBack uint32, unread bool) {
 	payer := a.sf.Role == string(contract.RolePayer)
-	left := r.PaidSat - min(r.PaidSat, r.FloorSat)
+	above := r.PaidSat - min(r.PaidSat, r.FloorSat)
+	if n := len(r.Settlements); n > 0 {
+		l := r.Settlements[n-1]
+		if zeroOwedCloseLine(l.Seq, satAdd(l.PaidSat, a.lostBefore(l.Leg)), l.Out0Sat, l.FloorSat) {
+			above -= min(above, channel.CloseTokenSat) // the payee's own
+		}
+	}
+	left := above
+	if payer {
+		left = r.PaidSat - min(r.PaidSat, r.FloorSat) // keepsAtMost allows for the token
+	}
+	var found uint64
 	for _, cr := range slices.Backward(a.sf.Snap.Credits) {
 		owed := cr.OwedSat
 		if owed == 0 {
@@ -641,10 +653,50 @@ func (a *auditState) creditOwed(r *AuditReport, allBack uint32, unread bool) {
 			left -= owed
 		}
 		if owed == 0 {
-			r.Notes = append(r.Notes, fmt.Sprintf("leg %d: %d sat on file as credit owed back have been used up by later service", cr.Leg, cr.OwedSat))
+			r.Notes = append(r.Notes, fmt.Sprintf("leg %d: %d sat on file as credit owed back are counted with a later leg, or have been used up by later service", cr.Leg, cr.OwedSat))
 			continue
 		}
+		found = satAdd(found, owed)
 		r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, owed)
+	}
+	if above -= min(above, found); above == 0 || unread || len(r.Settlements) == 0 {
+		return
+	}
+	// The rest is small, and each side's file says something else of it: the
+	// payee's what it is, the payer's only that it is not too much.
+	last := r.Settlements[len(r.Settlements)-1]
+	switch {
+	case payer && found == 0 && allBack == last.Leg:
+		r.Notes = append(r.Notes, fmt.Sprintf("leg %d: the payee kept %d sat above what was metered. It may keep up to %d sat of a credit it returned (the refund's fee and dust), so this file cannot tell whether it still owes them: the payee's file can", last.Leg, above, a.keepsAtMost(last.Leg, 0)))
+	case !payer:
+		if n := len(a.sf.Snap.Credits); n > 0 && a.sf.Snap.Credits[n-1].DustSat > 0 {
+			cr := a.sf.Snap.Credits[n-1]
+			r.Notes = append(r.Notes, fmt.Sprintf("leg %d: the payee kept %d sat of unused prepaid credit, too little to send back (below %d sat)", cr.Leg, min(above, cr.DustSat), channel.DustSat))
+		}
+	}
+}
+
+// creditUnsent names the settlements on a payee's file whose credit refund
+// the chain has not taken yet. Such a settlement is not among the ones
+// checked. On a closed channel that is a finding: the payer is still owed the
+// credit. On an open one it is a note: the payee is at it.
+func (a *auditState) creditUnsent(r *AuditReport) {
+	for _, p := range a.sf.Snap.Unbroadcast {
+		what := ""
+		switch {
+		case p.CreditWait:
+			what = "a refund of unused prepaid credit is not built yet (a token it may spend could not be read), so its amount is not known"
+		case p.Refund != nil && !p.Refund.Sent:
+			what = fmt.Sprintf("its refund of %d sat of unused prepaid credit to the payer is not recorded as taken by the chain yet", p.Refund.RefundSat)
+		default:
+			continue
+		}
+		what = fmt.Sprintf("leg %d: its settlement is not checked here: %s. Keep the payee running, and audit again", p.Leg, what)
+		if a.sf.Snap.Closed {
+			r.find("%s", what)
+		} else {
+			r.Notes = append(r.Notes, what)
+		}
 	}
 }
 

@@ -805,6 +805,18 @@ A `note:` line says what this side's state file cannot tell, for example
 that a return of credit spends a coin it does not know. It is no fault and
 does not change the exit status.
 
+Small amounts can differ between the two sides' files, and are notes:
+
+- **The payer's file:** the payee may keep a little more than what was
+  metered: what is too small to send back, and fees. The note gives the
+  amount and the most it may be.
+- **The payee's file:** unused credit below 20 sat is too small to send back.
+
+A credit refund that is not sent yet is a note while the channel is open. On
+a closed channel it is a finding, and the exit status is `1`: the payer does
+not have that credit yet. Keep the payee running until the refund is sent,
+then run the audit again.
+
 Exit status:
 
 - `0`: no finding;
