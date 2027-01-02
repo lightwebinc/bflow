@@ -455,7 +455,7 @@ lapse and delinquency actions. A notifier or a suspend path can consume it.
 
 ## bcommon
 
-bflow requires bcommon v0.69.0 and uses it instead of duplicating code.
+bflow requires bcommon v0.71.1 and uses it instead of duplicating code.
 bflow's wire formats are its own.
 
 | bcommon package | bflow uses it for |
