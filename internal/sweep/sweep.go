@@ -12,10 +12,13 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+
+	"github.com/lightwebinc/bcommon/headers"
 
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/core/keys"
@@ -98,6 +101,9 @@ type Skip struct {
 	Txid   string `json:"txid"`
 	KeyID  string `json:"key_id"`
 	Reason string `json:"reason"`
+	// Unchecked: the chain view or the header source gave no usable answer
+	// on the token, so nothing is known of it.
+	Unchecked bool `json:"unchecked,omitempty"`
 }
 
 // Result is what a sweep did.
@@ -112,6 +118,8 @@ type Result struct {
 	Sent   bool     `json:"sent"`
 	Skips  []Skip   `json:"skips,omitempty"`
 	Swept  []string `json:"swept,omitempty"` // "<txid>:0" of each token spent
+	// Unchecked counts the skips that are so for want of an answer.
+	Unchecked int `json:"unchecked,omitempty"`
 	// MaxFeePerKB, when the inputs do not cover the fee and dust, is the
 	// highest rate at which they would sweep alone (0: none).
 	MaxFeePerKB uint64 `json:"max_fee_per_kb,omitempty"`
@@ -128,6 +136,27 @@ func maxRate(in, size uint64) uint64 {
 		r = MaxFeePerKB
 	}
 	return r
+}
+
+// maxSilence bounds what a sweep waits for answers that do not come: once
+// the calls since the last answer have taken this long together, the rest of
+// the tokens are not asked about. Each call ends by its own timeout (up to
+// 20 s), so a service that hangs would otherwise hold a sweep of many tokens
+// for hours.
+const maxSilence = 2 * time.Minute
+
+// answered reports whether err, of a question about a token, is an answer
+// (not mined, not deep enough, a proof that does not check) and not the want
+// of one.
+func answered(err error) bool {
+	switch {
+	case errors.Is(err, station.ErrNotAnswered), errors.Is(err, settle.ErrUnread):
+		return false
+	case errors.Is(err, station.ErrNotMined), errors.Is(err, headers.ErrNotReached),
+		errors.Is(err, settle.ErrUnmined), errors.Is(err, settle.ErrDepth), errors.Is(err, settle.ErrSPV):
+		return true
+	}
+	return false
 }
 
 // Run sweeps p.Tokens: each is fetched (mined, at least one
@@ -156,6 +185,12 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 	skip := func(t station.TokenRef, why string) {
 		res.Skips = append(res.Skips, Skip{Txid: t.Txid, KeyID: t.KeyID, Reason: why})
 	}
+	var silent time.Duration // spent on calls with no answer since the last one
+	unchecked := func(t station.TokenRef, since time.Time, why string) {
+		silent += time.Since(since)
+		res.Unchecked++
+		res.Skips = append(res.Skips, Skip{Txid: t.Txid, KeyID: t.KeyID, Reason: why, Unchecked: true})
+	}
 	for _, t := range p.Tokens {
 		if t.Held != "" {
 			skip(t, "held: "+t.Held)
@@ -179,30 +214,43 @@ func Run(ctx context.Context, ch Chain, p Params) (Result, error) {
 			skip(t, "bad payer key")
 			continue
 		}
+		from := time.Now()
+		if silent >= maxSilence || ctx.Err() != nil {
+			unchecked(t, from, "not asked: the chain gives no answer, or the sweep was stopped")
+			continue
+		}
 		st, err := ch.TxStatus(ctx, *id)
 		if err != nil {
-			skip(t, fmt.Sprintf("fewer than %d confirmations known: %v", minConf, err))
+			why := fmt.Sprintf("fewer than %d confirmations known: %v", minConf, err)
+			if answered(err) {
+				silent = 0
+				skip(t, why)
+			} else {
+				unchecked(t, from, why)
+			}
 			continue
 		}
 		if !st.Known || st.Confirmations < minConf {
+			silent = 0
 			skip(t, fmt.Sprintf("fewer than %d confirmations", minConf))
 			continue
 		}
 		beef, err := ch.AtomicBEEF(ctx, *id)
 		if err != nil {
-			skip(t, "fetch: "+err.Error())
+			unchecked(t, from, "fetch: "+err.Error())
 			continue
 		}
 		_, src, _, err := transaction.ParseBeef(beef)
 		if err != nil || src == nil || src.TxID().String() != t.Txid {
-			skip(t, "the chain's BEEF is not this transaction")
+			unchecked(t, from, "the chain's BEEF is not this transaction")
 			continue
 		}
 		spender, err := ch.SpentBy(ctx, transaction.Outpoint{Txid: *id, Index: t.Vout})
 		if err != nil {
-			skip(t, "spent check: "+err.Error())
+			unchecked(t, from, "spent check: "+err.Error())
 			continue
 		}
+		silent = 0
 		if spender != nil {
 			skip(t, "spent by "+spender.TxID().String())
 			continue

@@ -27,12 +27,15 @@
 // key id of each period in a-b tried against output 0 of each txid. Without
 // -txid it prints each period's token key, to find the transactions by. State files are read, never
 // written, so a running daemon may own them. Running it again is safe: a
-// token already spent is skipped. With -every it runs until stopped,
-// sweeping each interval (a net-settle payer half keeps only its recent
-// final periods, so sweep it at least that often).
+// token already spent is skipped. With -every it runs until stopped and
+// waits the interval after each sweep, however long that one took.
 //
-// Exit status: 0 swept, or nothing to sweep; 1 the chain refused the sweep
-// or a state file could not be read; 2 bad flags.
+// Exit status: 0 every token was looked at: swept, held, or nothing to
+// sweep; 1 the sweep was not taken, its log not written or a state file not
+// read; 2 bad flags, or a chain service that does not check at the start; 3
+// the chain gave no usable answer on some tokens (unchecked in the output),
+// whatever was swept besides: run it again. With -every each sweep says in
+// the log what it would have exited with, and the status is 0 once stopped.
 package main
 
 import (
@@ -83,7 +86,7 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 	minConf := fs.Uint("min-conf", 1, "confirmations a token needs (at least 1)")
 	logPath := fs.String("log", "", "the sweep log, appended and synced before each submit (default: bflow-sweep.log beside the first -state)")
 	dry := fs.Bool("dry-run", false, "build and sign, print, do not submit")
-	every := fs.Duration("every", 0, "sweep again at this interval until stopped (0: once)")
+	every := fs.Duration("every", 0, "sweep again, this long after the last sweep ended, until stopped (0: once)")
 	mine := fs.Bool("lab-mine", false, "test chain only: mine a block after the sweep")
 	var real realchain.Flags
 	real.Register(fs, true, false)
@@ -100,6 +103,9 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 		return 2
 	case *feePerKB < sweep.MinFeePerKB || *feePerKB > sweep.MaxFeePerKB:
 		say("-fee-per-kb is %d to %d", sweep.MinFeePerKB, sweep.MaxFeePerKB)
+		return 2
+	case *every < 0:
+		say("-every is not negative")
 		return 2
 	case *minConf < 1 || *minConf > 1<<20:
 		say("-min-conf is at least 1")
@@ -214,10 +220,15 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 			MinConf: uint32(*minConf), DryRun: *dry, Log: func(r sweep.Result) error { return appendLog(*logPath, r) }})
 		b, _ := json.Marshal(res)
 		_, _ = fmt.Fprintf(out, "%s\n", b)
+		code := 0
+		if res.Unchecked > 0 {
+			say("%d of %d tokens could not be checked: the chain gave no usable answer (see skips)", res.Unchecked, len(refs))
+			code = 3
+		}
 		switch {
 		case errors.Is(err, sweep.ErrNothing):
 			say("nothing to sweep: %v", err)
-			return 0
+			return code
 		case err != nil:
 			say("%v", err)
 			return 1
@@ -228,18 +239,29 @@ func run(ctx context.Context, args []string, out, log io.Writer) int {
 			}
 		}
 		say("swept %d tokens, %d sat in, %d fee, %d sat to %s (%s)", res.Inputs, res.InSat, res.FeeSat, res.OutSat, res.Txid, map[bool]string{true: "sent", false: "dry run"}[res.Sent])
-		return 0
+		return code
 	}
-	if *every <= 0 {
+	if *every == 0 {
 		return once()
 	}
-	t := time.NewTicker(*every)
-	defer t.Stop()
+	repeat(ctx, *every, func() {
+		if code := once(); code != 0 && ctx.Err() == nil {
+			say("this sweep ends with status %d; the next one is in %s", code, *every)
+		}
+	})
+	return 0
+}
+
+// repeat runs f until ctx ends, each time every after the last one ended: a
+// sweep that took longer than every is not followed by another at once.
+func repeat(ctx context.Context, every time.Duration, f func()) {
 	for {
-		_ = once()
+		f()
+		t := time.NewTimer(every)
 		select {
 		case <-ctx.Done():
-			return 0
+			t.Stop()
+			return
 		case <-t.C:
 		}
 	}

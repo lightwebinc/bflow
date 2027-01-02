@@ -1278,7 +1278,7 @@ Some tokens are held while a channel is open, and reported as skips:
 | `-periods a-b` | none | recovery, with one payer-half `-state`: net periods its file no longer lists |
 | `-txid` | none | with `-periods`: a transaction whose output 0 may hold a net token of those periods; repeatable |
 | `-dry-run` | off | build and sign, print; do not submit or log |
-| `-every` | `0` (once) | sweep again at this interval until stopped |
+| `-every` | `0` (once) | sweep again, this long after the last sweep ended, until stopped |
 | `-lab-mine` | off | mine a block after the sweep (local test chain) |
 
 - The default `-to` key is the station's own key under key id
@@ -1309,15 +1309,26 @@ rest wait for the next. A total below the fee plus 20 sat is left for a
 later sweep. Running it again is safe: a token already spent is skipped.
 
 It prints one JSON line per sweep (`txid`, `key_id`, `inputs`, `in_sat`,
-`fee_sat`, `out_sat`, `sent`, `skips`, `swept`).
+`fee_sat`, `out_sat`, `sent`, `skips`, `swept`, `unchecked`).
+
+A skip with `"unchecked": true` is a token the chain view or the header
+source gave no usable answer on. Nothing is known of it, and `unchecked`
+counts them. A token that is not mined yet, not deep enough or spent is an
+ordinary skip. Once two minutes have gone into calls with no answer since the
+last answer, the sweep asks about no more tokens, and sweeps what it has
+checked.
 
 Exit status:
 
-- `0`: swept, or nothing to sweep. A token the chain view or the header
-  source gave no answer on is a skip too, so read `skips`;
-- `1`: a state file not read, the log not written, or the chain refused the
-  sweep;
-- `2`: bad flags.
+| Status | Meaning | What to do |
+| --- | --- | --- |
+| `0` | every token was looked at: swept, held, or nothing to sweep | nothing |
+| `1` | a state file was not read, the log was not written, or the sweep was not taken | read the message, run it again |
+| `2` | bad flags, or a chain service that could not be used at the start | correct it |
+| `3` | some tokens are `unchecked`; what could be checked was swept | run it again once the services answer |
+
+With `-every` it runs until stopped and then exits `0`. Each sweep that would
+have ended with another status says so on standard error.
 
 ## A real chain
 

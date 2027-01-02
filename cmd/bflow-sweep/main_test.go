@@ -2,16 +2,23 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/lightwebinc/bflow/internal/station"
 	"github.com/lightwebinc/bflow/internal/sweep"
 )
 
@@ -59,6 +66,7 @@ func TestSweepFlags(t *testing.T) {
 		{[]string{"-lab-key", "x", "-state", missing, "-fee-per-kb", "100001"}, 2, "1 to 100000"},
 		{[]string{"-lab-key", "x", "-state", missing, "-fee-per-kb", "18446744073709551615"}, 2, "1 to 100000"},
 		{[]string{"-lab-key", "x", "-state", missing, "-min-conf", "0"}, 2, "-min-conf"},
+		{[]string{"-lab-key", "x", "-state", missing, "-every", "-1m"}, 2, "-every"},
 		{[]string{"-lab-key", "x", "-state", missing, "-state", missing, "-periods", "1-2"}, 2, "one -state"},
 		{[]string{"-lab-key", "x", "-state", missing, "-periods", "3-2"}, 2, "-periods"},
 		{[]string{"-lab-key", "x", "-state", missing, "-txid", "ab"}, 2, "-txid needs -periods"},
@@ -75,6 +83,85 @@ func TestSweepFlags(t *testing.T) {
 		var out, log bytes.Buffer
 		if code := run(context.Background(), c.args, &out, &log); code != c.code || !strings.Contains(log.String(), c.want) {
 			t.Fatalf("%v: exit %d: %s", c.args, code, log.String())
+		}
+	}
+}
+
+// TestRepeatAfterTheLast: the next sweep starts the interval after the last
+// one ended, also when that one took longer than the interval, and none
+// starts once it is stopped.
+func TestRepeatAfterTheLast(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		var starts []time.Duration
+		from := time.Now()
+		repeat(ctx, 10*time.Minute, func() {
+			starts = append(starts, time.Since(from))
+			if len(starts) == 3 {
+				stop()
+				return
+			}
+			time.Sleep(25 * time.Minute)
+		})
+		if want := []time.Duration{0, 35 * time.Minute, 70 * time.Minute}; !slices.Equal(starts, want) {
+			t.Fatalf("sweeps at %v, want %v", starts, want)
+		}
+	})
+}
+
+// paidFile is the state file of a net-settle payer half with periods the peer
+// paid, as v0.11.0 wrote it.
+func paidFile(t *testing.T) string {
+	t.Helper()
+	f, err := os.Open("../../internal/station/testdata/v0.11.0-net.json.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	z, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Files map[string]string `json:"files"`
+	}
+	if err := json.NewDecoder(z).Decode(&fixture); err != nil {
+		t.Fatal(err)
+	}
+	// v0.11.0 left net_paid, the channel the tokens were paid on, to the next
+	// start of the station.
+	body := strings.Replace(fixture.Files["b-a-payer.json"], `"snap":{`, `"snap":{"net_paid":"`+strings.Repeat("ab", 32)+`",`, 1)
+	path := filepath.Join(t.TempDir(), "half.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if refs, err := station.Tokens(path); err != nil || len(refs) == 0 {
+		t.Fatalf("%d tokens: %v", len(refs), err)
+	}
+	return path
+}
+
+// TestSweepNoAnswer: with a chain that gives no answer the sweep does not
+// pass for one with nothing to do: status 3. A chain that answers and does
+// not have the tokens is status 0.
+func TestSweepNoAnswer(t *testing.T) {
+	state := paidFile(t)
+	var down atomic.Bool
+	chain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if down.Load() {
+			http.Error(w, "down", http.StatusBadGateway)
+			return
+		}
+		_, _ = io.WriteString(w, `{"known":false}`)
+	}))
+	defer chain.Close()
+	for _, d := range []bool{false, true} {
+		down.Store(d)
+		want := map[bool]int{false: 0, true: 3}[d]
+		var out, log bytes.Buffer
+		code := run(t.Context(), []string{"-lab-key", "x", "-state", state, "-chain", strings.TrimPrefix(chain.URL, "http://")}, &out, &log)
+		if code != want || strings.Contains(log.String(), "could not be checked") != d || strings.Contains(out.String(), `"unchecked"`) != d {
+			t.Fatalf("down %v: exit %d, want %d: %s", d, code, want, log.String())
 		}
 	}
 }
