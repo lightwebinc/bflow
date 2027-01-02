@@ -507,6 +507,8 @@ type legInfo struct {
 	// FloorSat is, on the payer, the settled floor of the period the leg
 	// settled at: what is paid for service whatever credit comes back later.
 	FloorSat uint64 `json:"floor_sat,omitempty"`
+	// Taken: payer, the payee accepted a commitment on the leg.
+	Taken bool `json:"taken,omitempty"`
 	// OpenBody and FundedBody are the payer's CHANNEL_OPEN and
 	// CHANNEL_FUNDED bodies, kept for resends.
 	OpenBody   json.RawMessage `json:"open_body,omitempty"`
@@ -758,7 +760,7 @@ type snapshot struct {
 	SpendLate      uint64              `json:"spend_late,omitempty"`
 	Paid           *paidMark           `json:"paid,omitempty"`
 	Legs           map[uint32]*legInfo `json:"legs"`
-	Signed         map[uint32]uint64   `json:"signed"`                    // payer: recent seq -> cumulative signed
+	Signed         map[uint32]uint64   `json:"signed"`                    // payer: recent seq -> cumulative signed (all of them: signedAtLocked)
 	SeqPeriod      map[uint32]uint64   `json:"seq_period"`                // recent seq -> reconciled period hashed
 	Pending        json.RawMessage     `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
 	PendingSettled json.RawMessage     `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
