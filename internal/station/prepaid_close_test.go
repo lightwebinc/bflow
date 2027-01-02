@@ -596,7 +596,7 @@ func TestPrepaidCloseInRunningPeriod(t *testing.T) {
 						continue
 					}
 					t.Run(fmt.Sprintf("by %s refuse %v gone %v refunded %v", by, refuse, gone, refunded), func(t *testing.T) {
-						if refuse != refunded {
+						if refuse != refunded || (by == "x" && gone != refuse) {
 							alikeTest(t)
 						}
 						closeInRunningPeriod(t, by, refuse, gone, refunded)

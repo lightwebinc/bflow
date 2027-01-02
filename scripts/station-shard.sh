@@ -11,12 +11,12 @@ i=$1 n=$2
 [[ $i =~ ^[0-9]+$ && $n =~ ^[0-9]+$ ]] && ((i >= 1 && i <= n)) || { echo "station-shard: want I N with 1 <= I <= N" >&2; exit 2; }
 pkg=./internal/station/
 long="TestPrepaidCrashAfterEverySend
-TestPrepaidCloseInRunningPeriod
 TestPrepaidCrashAtEverySave
 TestNetWaitOverRestarts
 TestPrepaidDowntime
 TestUnsignedServiceIsBounded
 TestNetModel
+TestPrepaidCloseInRunningPeriod
 TestCloseEndThenPeerReturns
 TestPrepaidPaysAfterRefund
 TestPrepaidCloseLegRefused
@@ -33,15 +33,7 @@ TestEndedLegModel
 TestForgivenOverSettlements
 TestPrepaidQuietHalf
 TestCloseResendsSlowly
-TestPrepaidStopsSigning
-TestPrepaidNeighborReturns
-TestNetMeterBehind
-TestPrepaidClosedWaitsForSettlement
-TestPrepaidSettlementHeardLate
-TestPrepaidPaidAfterDroppedSettlement
-TestPrepaidGoneEndsWhenFinal
-TestIdleCloseCountsNoReturn
-TestPrepaidCrashAtProposal"
+TestPrepaidStopsSigning"
 all=$(go test -race -list . "$pkg")
 names=$(awk -v i="$i" -v n="$n" -v long="${long//$'\n'/ }" '
   /^(Test|Fuzz|Example)/ { all[++m] = $1; have[$1] = 1 }
