@@ -293,6 +293,18 @@ func TestNoLegFromACoinNotOnFile(t *testing.T) {
 	w := &countWallet{Wallet: r.pcfg.Wallet}
 	gone := filepath.Join(r.dir, "gone")
 	r.pcfg.Wallet, r.pcfg.StatePath = w, filepath.Join(gone, "payer.json")
+	if err := os.Mkdir(gone, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The proposal goes out only once it is on file, so the directory goes
+	// when the payee has accepted it.
+	r.pcfg.Log = func(_ contract.Role, _ string, e Event) {
+		if e.Kind == "contract" && strings.HasPrefix(e.Detail, "payee accepted") {
+			if err := os.Rename(gone, gone+"-away"); err != nil {
+				t.Error(err)
+			}
+		}
+	}
 	r.start()
 	r.step()
 	if w.count() != 1 || len(r.payer.Info().Legs) != 0 || !r.payer.Info().SaveFailing {

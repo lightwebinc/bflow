@@ -833,6 +833,15 @@ type snapshot struct {
 	// ClosedIdle: payer, the channel was closed with no funded leg, by a
 	// CLOSE alone.
 	ClosedIdle bool `json:"closed_idle,omitempty"`
+	// CloseAsk: a half of a prepaid link, the reason it is to close (an
+	// operator, the contract's expiry, the other side), kept until it has;
+	// CloseAskPeriod the period the close should cover, and CloseAskTip the
+	// first tip with no leg left open (stepLink). EndedAlone: payee, it
+	// closed without the payer's close.
+	CloseAsk       string `json:"close_ask,omitempty"`
+	CloseAskPeriod uint64 `json:"close_ask_period,omitempty"`
+	CloseAskTip    uint32 `json:"close_ask_tip,omitempty"`
+	EndedAlone     bool   `json:"ended_alone,omitempty"`
 	// FloorSat: payee, the settled floor, the rated latest reconciled
 	// summary (the lower count). Credit is what settlements paid above it;
 	// the tokens that hold it are kept from the sweeper (Tokens) until the

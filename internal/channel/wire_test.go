@@ -238,3 +238,16 @@ func TestNetCreditWire(t *testing.T) {
 		}
 	}
 }
+
+func TestReasonToken(t *testing.T) {
+	for in, want := range map[string]string{
+		"operator": "operator", "payee_requested": "payee_requested", "": "closed", "  ": "closed", "42": "closed",
+		"End of term, 2027": "end_of_term_2027", "the payee asked: operator": "the_payee_asked_operator",
+		"caf\u00e9 closed": "caf_closed", strings.Repeat("a b", 40): strings.Repeat("a_b", 21) + "a",
+	} {
+		got := ReasonToken(in)
+		if got != want || !validReason(got) {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}

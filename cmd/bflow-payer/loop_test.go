@@ -264,3 +264,52 @@ func TestExitCancelsDial(t *testing.T) {
 		t.Fatal("the exit waits for the dial")
 	}
 }
+
+// TestSmallestDeposit: a deposit below the limit stops a new channel, before
+// anything is on file, and the smallest accepted one does not. On the state
+// file of an open channel it is a warning: the daemon runs on and takes the
+// deposit back.
+func TestSmallestDeposit(t *testing.T) {
+	r := newRig(t)
+	errOut := func(f func()) string {
+		t.Helper()
+		out, err := os.CreateTemp(t.TempDir(), "stderr")
+		if err != nil {
+			t.Fatal(err)
+		}
+		was := os.Stderr
+		os.Stderr = out
+		defer func() { os.Stderr = was }()
+		f()
+		b, err := os.ReadFile(out.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	const want = "The smallest accepted is 30300 sat"
+	fresh := filepath.Join(r.dir, "fresh.json")
+	args := []string{"-lab-key", "payer", "-chain", r.addr, "-state", fresh, "-contract", filepath.Join(r.dir, "contract.json"), "-tick", "10ms", "-payee", "127.0.0.1:1"}
+	code := 0
+	if log := errOut(func() { code = run(t.Context(), append(args, "-deposit", "30299")) }); code != 2 || !strings.Contains(log, want) {
+		t.Fatalf("exit %d: %s", code, log)
+	}
+	if _, err := os.Stat(fresh); err == nil {
+		t.Fatal("the refused channel is on file")
+	}
+	if log := errOut(func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		defer cancel()
+		code = run(ctx, append(args, "-deposit", "30300"))
+	}); code != 0 || strings.Contains(log, want) {
+		t.Fatalf("exit %d: %s", code, log)
+	}
+	r.mature()
+	if log := errOut(func() {
+		stop := r.start("-deposit", "20000")
+		r.until("refunded", func(l map[string]any) bool { return l["state"] == "refunded" })
+		stop()
+	}); !strings.Contains(log, "WARNING") || !strings.Contains(log, want) {
+		t.Fatalf("no warning: %s", log)
+	}
+}

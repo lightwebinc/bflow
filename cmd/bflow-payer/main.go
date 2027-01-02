@@ -225,6 +225,11 @@ func run(ctx context.Context, args []string) int {
 			}
 			return 1
 		}
+		if err := st.CheckDeposit(); err != nil && !st.Info().Closed {
+			// Refused, the channel on file could neither close nor take
+			// back its deposits.
+			fmt.Fprintf(os.Stderr, "bflow-payer: WARNING: %v. The channel on file runs on with it; start again with a larger -deposit, or close the channel\n", err)
+		}
 	} else if errors.Is(err, os.ErrNotExist) {
 		if cfg.ClearWalletHold != "" {
 			fmt.Fprintln(os.Stderr, "bflow-payer: -wallet-clear-hold names a hold in a state file, and there is no state file")
@@ -245,6 +250,10 @@ func run(ctx context.Context, args []string) int {
 		if st, err = station.NewPayer(cfg); err != nil {
 			fmt.Fprintln(os.Stderr, "bflow-payer:", err)
 			return 1
+		}
+		if err := st.CheckDeposit(); err != nil {
+			fmt.Fprintln(os.Stderr, "bflow-payer:", err)
+			return 2
 		}
 	} else {
 		fmt.Fprintln(os.Stderr, "bflow-payer:", err)

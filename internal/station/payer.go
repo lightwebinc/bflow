@@ -284,7 +284,17 @@ func (s *Station) proposeLocked() {
 	if err != nil {
 		return
 	}
+	// On file first, its lane_seq with it: a payer that stops here proposes
+	// again with a higher one, which the payee does not take for a replay.
+	was := s.snap.Status
 	s.snap.Status = StatusProposed
+	s.snap.OutSeq++
+	err = s.durableLocked()
+	s.snap.OutSeq--
+	if err != nil {
+		s.snap.Status = was
+		return
+	}
 	_ = s.sendLocked(contract.TypePropose, b)
 	s.logLocked("contract", "proposed contract %x", s.hash[:6])
 }
@@ -422,6 +432,10 @@ func (s *Station) handlePayerLocked(ctx context.Context, e *lane.Envelope, raw [
 		cl, err := channel.DecodeClose(e.Body)
 		if err == nil {
 			s.logLocked("close_requested", "payee requested close: %s", cl.Reason)
+			if s.cfg.Policy.PrepaidLink && !s.snap.Closed {
+				_ = s.askCloseLocked("the payee asked: " + cl.Reason) // stepLink signs it
+				return
+			}
 			_ = s.closeLocked(ctx, "payee_requested")
 		}
 	case channel.TypeNetAck:
@@ -450,6 +464,9 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 	if s.snap.Closed || s.snap.Status != StatusAccepted {
 		return
 	}
+	if s.snap.CloseAsk != "" && why != whyCloseOwes && s.closeDueLocked() {
+		return // closing: only what is owed is worth a leg
+	}
 	if s.snap.Reanchor != nil {
 		// A re-anchor may still be given up, which takes its leg number
 		// back: no leg is opened beside it, and the wallet is not asked.
@@ -463,8 +480,11 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 	if s.firstLegLateLocked() {
 		return
 	}
-	if why := s.openHeldLocked(); why != "" {
-		s.logOnceLocked("open held", "open_held", "no further leg is opened: %s", why)
+	if held := s.openHeldLocked(); held != "" {
+		s.logOnceLocked("open held", "open_held", "no further leg is opened: %s", held)
+		if why == whyCloseOwes {
+			s.closeNoLeg = "the close needs a leg and none is opened: " + held
+		}
 		return
 	}
 	// Everything that can be refused without the wallet is checked before
@@ -499,6 +519,9 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 		ins, change, err := s.cfg.Wallet.Inputs(ctx, p.LegNeedSat())
 		if err != nil {
 			s.logOnceLocked("open wallet", "error", "wallet: %v", err)
+			if why == whyCloseOwes {
+				s.closeNoLeg = fmt.Sprintf("the close needs a leg of %d sat and the wallet refuses: %v", p.LegNeedSat(), err)
+			}
 			return
 		}
 		// The coin is on file before anything is built from it. Should the
@@ -700,11 +723,12 @@ func (s *Station) fundLocked(ctx context.Context, leg uint32) {
 			}
 		}
 		// An attempt that failed, or got no verdict, is made again at each
-		// step: the chain is asked first what became of the transaction.
+		// step: the chain is asked first what became of the transaction. One
+		// it already holds is sent (a crash came before that was on file).
 		if err := s.broadcastLocked(ctx, ftx); errors.Is(err, ErrNotAnswered) {
 			s.noVerdictLocked("funding", leg)
 			return // no verdict: asked again at the next step
-		} else if err != nil {
+		} else if !chainHolds(err) {
 			s.logOnceLocked(fmt.Sprintf("fund %d", leg), "error", "broadcast funding leg %d (tried again at each step; it may be on chain): %v", leg, err)
 			return
 		}
@@ -1235,7 +1259,7 @@ func (s *Station) commitLocked(ctx context.Context, why string) {
 			want = best
 		}
 	}
-	if limit-min(want, limit) < s.cfg.Policy.RollMarginSat && s.snap.Legs[leg+1] == nil {
+	if limit-min(want, limit) < s.rollMarginLocked(li) && s.snap.Legs[leg+1] == nil {
 		s.openLegLocked(ctx, "deposit near its end")
 	}
 	if want < best || (want == best && s.payer.SignedOn(leg)) || want <= li.Base {
@@ -1321,7 +1345,7 @@ func (s *Station) closeLocked(ctx context.Context, reason string) error {
 	// cooperatively, paying the payee the minimal commitment token and the
 	// payer the rest less the settle fee.
 	zero := channel.ZeroOwedClose(settle.SeqClose, cum, li.Base, floor+s.snap.LateSat)
-	if b, err := (&channel.Close{Reason: reason}).Encode(); err == nil {
+	if b, err := (&channel.Close{Reason: channel.ReasonToken(reason)}).Encode(); err == nil {
 		_ = s.sendLocked(channel.TypeClose, b)
 	}
 	sum, err := s.commitSummaryLocked(lat, settle.SeqClose)
@@ -1414,7 +1438,7 @@ func (s *Station) closeIdlePayerLocked(reason string) error {
 		paid = at
 	}
 	if floor > paid {
-		return fmt.Errorf("%w: no funded active leg, and %d sat is owed above what leg %d settled: the next leg pays it", ErrNotYet, floor-paid, last.Index)
+		return fmt.Errorf("%w: %d sat is owed above what leg %d settled: the next leg pays it", errOwesLeg, floor-paid, last.Index)
 	}
 	s.snap.Closing, s.snap.ClosedIdle = reason, true
 	s.snap.Closed, s.snap.Status = true, StatusClosed
@@ -1473,7 +1497,7 @@ func allCreditBack(refund []byte) bool {
 
 // sendIdleCloseLocked tells the payee of a close with no funded leg.
 func (s *Station) sendIdleCloseLocked() {
-	if b, err := (&channel.Close{Reason: s.snap.Closing}).Encode(); err == nil && s.snap.ClosedIdle {
+	if b, err := (&channel.Close{Reason: channel.ReasonToken(s.snap.Closing)}).Encode(); err == nil && s.snap.ClosedIdle {
 		_ = s.sendLocked(channel.TypeClose, b)
 	}
 }
@@ -1811,6 +1835,7 @@ func (s *Station) stepPayerLocked(ctx context.Context) {
 			}
 		}
 	}
+	s.openAheadLocked(ctx, h)
 	s.resendFundedLocked()
 	s.reopenStaleLocked(ctx, h)
 	// A CHANNEL_OPEN still unacked a step after it was sent is sent again:

@@ -232,6 +232,13 @@ func (w *Wallet) ForChannel() *Wallet {
 	return &Wallet{D: w.D, W: w.W, Budget: w.Budget, Keep: w.Keep, Note: w.Note, Life: w.Life, net: w.net}
 }
 
+// WithBudget is ForChannel with a budget of its own.
+func (w *Wallet) WithBudget(sats uint64) *Wallet {
+	out := w.ForChannel()
+	out.Budget = sats
+	return out
+}
+
 // Flags are the daemons' real-chain flags. A daemon is on a real chain when
 // -header-source is given.
 type Flags struct {
