@@ -153,6 +153,19 @@ periods, plus `-settle-delay`. With the record in, the period closes 2 s
 after its end. Without it, the period closes when the wait ends. Only the
 close and the summary wait. The feed follows the live meter.
 
+After a stop, or an outage of the meter, a period also waits until the meter
+has read its source past the period's end (`usage-tee`, `bgw-tap` and
+`flow5-tap`). If the meter gets no further for the wait of a silent meter, the
+log says `meter_behind` and the period closes with what was read. Use the
+payee reported late is not held against the payer for that same wait; then the
+log says `backlog` ([rules](architecture.md)).
+
+Do not go back to an older release after an outage of more than 4 periods.
+v0.12.0 and older refuse the state file then (`period 12 is more than 4 past the
+open period`). The file is kept: start this release or a later one again, and
+do so before the refund lock time of the open leg, or its deposit can go back
+to the payer with use unpaid.
+
 - The record is an accepted reading that covers the period's end. It starts
   before that end and ends at or after it. A reading wholly in the next
   period does not count.
@@ -299,7 +312,8 @@ this. A meter that was made and whose source does not answer is not this case:
   wait is at least two periods and at least 15 seconds.
 - Only time in which the meter was asked counts. A suspended host, or a clock
   set forward, does not throttle a channel: each failed poll adds at most a
-  quarter of the wait.
+  quarter of the wait. So it takes at least five failed polls in a row, also
+  when they are far apart.
 - Started with `-meter none`, or with no meter for the neighbor, a channel
   that was throttled for this is throttled no more.
 - Cause `no_answer`: the meter cannot be read. Cause `records_refused`: the
@@ -1022,6 +1036,13 @@ How the close of a link prepaid both ways runs:
   payer signs the close, the payee settles what was used and returns unused
   credit. With no leg funded there is nothing to sign, and a neighbor's summary
   that never comes ends the half only 36 blocks later, as below.
+- A station that was down when its last period ended first reads its meter and
+  reconciles: the close pays for that use too. A neighbor that is connected
+  has the time above plus the stale hold, from the last period that came in,
+  and 8 stale holds at most. Restarts and new connections do not begin this
+  wait again. After it the close covers the periods that are reconciled. With
+  no leg funded the 36 blocks run at the same time and end the half first if
+  they are shorter.
 - A half whose neighbor is gone, or is there and sends nothing that ends the
   channel, ends alone. The deposit is settled from the best commitment or
   refunded first, which can take `refund_blocks` blocks. With

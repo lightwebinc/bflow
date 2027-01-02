@@ -219,6 +219,7 @@ func (s *Station) stepLink(ctx context.Context) {
 			return
 		}
 	}
+	s.countCloseLocked()
 	if s.role == contract.RolePayer {
 		if !s.snap.Closed {
 			s.closeAskedPayerLocked(ctx)
@@ -232,15 +233,72 @@ func (s *Station) stepLink(ctx context.Context) {
 	s.finishLocked()
 }
 
+// closeWait is the time a half asked to close has waited, with the other side
+// there, for the period it is to close after. It is kept and counted as
+// ownWait is: while the station runs, and a share of the hold for each new
+// connection or start. Used is the time since a period was last reconciled.
+type closeWait struct {
+	Used  time.Duration `json:"used"`
+	Total time.Duration `json:"total"`
+	Last  uint64        `json:"last"` // the last period reconciled then
+}
+
+// closeOverdue is how long after a period's end the other side's summary of
+// it is overdue.
+func (s *Station) closeOverdue() time.Duration {
+	return creditWindow(s.c) + s.settleDelay() + s.peerSettleDelay() + 2*s.cfg.Policy.Grace + 30*time.Second
+}
+
+// closeReadLocked reports whether the period the close is to cover is over
+// and this station's own meter has read it, or is not waited for any more.
+func (s *Station) closeReadLocked() bool {
+	_, end, err := summary.PeriodBounds(s.c, max(s.snap.CloseAskPeriod, 1))
+	return err != nil || (!s.now().Before(end) && s.meterAt.read(s.snap.CloseAskPeriod, end, s.m.Closed()))
+}
+
+// countCloseLocked counts the wait of a close asked for. Time in which the
+// other side is away, or this station's own meter is behind, is not time the
+// other side had.
+func (s *Station) countCloseLocked() {
+	now := s.now()
+	if s.snap.Closed || s.rec.Last() >= s.snap.CloseAskPeriod || !s.connLiveLocked() || !s.closeReadLocked() {
+		s.closeAt = time.Time{}
+		return
+	}
+	w, hold := closeWait{Last: s.rec.Last()}, SilentHold(s.c)
+	switch was := s.snap.CloseWait; {
+	case was == nil:
+	case s.closeAt.IsZero():
+		w.Used, w.Total = was.Used+hold/startCharge, was.Total+hold/startCharge
+	default:
+		gap := min(max(now.Sub(s.closeAt), 0), hold/4) // as Silence counts
+		w.Used, w.Total = was.Used+gap, was.Total+gap
+	}
+	if was := s.snap.CloseWait; was != nil && w.Last > was.Last {
+		w.Used = 0
+	}
+	s.snap.CloseWait, s.closeAt = &w, now
+}
+
 // closeDueLocked reports whether the close may be signed: the period it is
-// to cover is reconciled, or the other side's summary of it is overdue.
+// to cover is reconciled, or this station's meter has read it and the other
+// side's summary of it is overdue. A side that is there may have been down,
+// and its meter behind: it has until it is overdue, plus SilentHold, from the
+// last period reconciled, and maxWaitHolds in all. One that is away is
+// overdue by the clock.
 func (s *Station) closeDueLocked() bool {
 	if s.rec.Last() >= s.snap.CloseAskPeriod {
 		return true
 	}
+	if !s.closeReadLocked() {
+		return false
+	}
+	if s.connLiveLocked() {
+		w, hold := s.snap.CloseWait, SilentHold(s.c)
+		return w != nil && (w.Used > s.closeOverdue()+hold || w.Total > maxWaitHolds*hold)
+	}
 	_, end, err := summary.PeriodBounds(s.c, max(s.snap.CloseAskPeriod, 1))
-	wait := creditWindow(s.c) + s.settleDelay() + s.peerSettleDelay() + 2*s.cfg.Policy.Grace + 30*time.Second
-	return err != nil || s.now().After(end.Add(wait))
+	return err != nil || s.now().After(end.Add(s.closeOverdue()))
 }
 
 func (s *Station) closeAskedPayerLocked(ctx context.Context) {
@@ -269,7 +327,9 @@ func (s *Station) closeAskedPayerLocked(ctx context.Context) {
 			s.logLocked("close", "the leg the close was signed on ended without it: the close is signed again on the next leg")
 			s.snap.Closing, s.snap.CloseAccepted = "", false
 		}
-		if s.snap.Closing == "" && s.closeDueLocked() {
+		// Not signed for a payee that is away: it would take it when it is
+		// back, before it has reported what it served.
+		if s.snap.Closing == "" && s.connLiveLocked() && s.closeDueLocked() {
 			if err := s.closeLocked(ctx, s.snap.CloseAsk); err != nil {
 				s.logOnceLocked("close asked", "close_deferred", "close, tried again at every step: %v", err)
 			}

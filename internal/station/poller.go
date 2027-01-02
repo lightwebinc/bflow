@@ -18,11 +18,18 @@ const meterWait = 250 * time.Millisecond
 // the next poll starts only once the answer of the one before was taken.
 type Poller struct {
 	a    meter.Adapter
+	can  bool        // a knows its position; asked once, as a poll may be out
 	out  chan polled // the poll out; nil for none
 	slow bool
 	read bool // the last Feed took an answer
 	// held: the alarm that stood after that answer (meter.UsageTee.Held).
 	held error
+	// asked: when the poll out, and the one answered last, was made.
+	asked, answered time.Time
+	pos             meter.Position // after that answer
+	now             func() time.Time
+	// rest: readings the station does not take yet (Station.takes).
+	rest []meter.Reading
 }
 
 type polled struct {
@@ -30,11 +37,12 @@ type polled struct {
 	err  error
 	held error // after this poll
 	took time.Duration
+	pos  meter.Position
 }
 
 // NewPoller is a Poller over a (nil for no meter). One goroutine uses it,
 // and nothing else polls a.
-func NewPoller(a meter.Adapter) *Poller { return &Poller{a: a} }
+func NewPoller(a meter.Adapter) *Poller { return &Poller{a: a, can: positioned(a), now: time.Now} }
 
 // Feed is the function Feed over the meter's answer, if it is there; no
 // answer yet is no error. ctx is the daemon's: it ends the poll.
@@ -62,6 +70,7 @@ func (p *Poller) Feed(ctx context.Context, ingest func(meter.Reading) error) (in
 			return 0, nil
 		}
 	}
+	p.answered, p.pos = p.asked, r.pos
 	p.out, p.slow = nil, r.took > meterWait
 	if p.slow {
 		p.poll(ctx)
@@ -72,7 +81,7 @@ func (p *Poller) Feed(ctx context.Context, ingest func(meter.Reading) error) (in
 
 // poll starts a poll.
 func (p *Poller) poll(ctx context.Context) {
-	p.out = make(chan polled, 1)
+	p.out, p.asked = make(chan polled, 1), p.now()
 	go func(a meter.Adapter, out chan<- polled) {
 		from := time.Now()
 		rs, err := a.Poll(ctx)
@@ -81,7 +90,11 @@ func (p *Poller) poll(ctx context.Context) {
 		if h, ok := a.(interface{ Held() error }); ok {
 			held = h.Held()
 		}
-		out <- polled{rs, err, held, took}
+		var pos meter.Position
+		if at, ok := a.(meter.Positioned); ok {
+			pos, _ = at.Position()
+		}
+		out <- polled{rs, err, held, took, pos}
 	}(p.a, p.out)
 }
 

@@ -121,21 +121,65 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 		st.MeterNone()
 		return nil
 	}
-	p.read, p.held = false, nil
-	_, err := p.Feed(ctx, func(r meter.Reading) error { _, err := st.Ingest(r); return err })
-	if ctx.Err() != nil {
-		return err // stopping: it says nothing about the meter
+	p.now = st.now
+	read, good, held := false, false, error(nil)
+	// A station behind reads on, page after page, for about as long as it
+	// waits for one answer.
+	for until, more := time.Now().Add(meterWait), true; more; {
+		if len(p.rest) > 0 {
+			for len(p.rest) > 0 && st.takes(p.rest[0]) {
+				_, _ = st.Ingest(p.rest[0])
+				p.rest = p.rest[1:]
+			}
+			if p.can {
+				st.meterRead(true, p.answered, p.at())
+			}
+			if len(p.rest) > 0 {
+				break // these first, once the periods before them are closed
+			}
+		}
+		p.read, p.held = false, nil
+		_, err := p.Feed(ctx, func(r meter.Reading) error {
+			if len(p.rest) > 0 || !st.takes(r) {
+				p.rest = append(p.rest, r)
+				return nil
+			}
+			_, err := st.Ingest(r)
+			return err
+		})
+		if ctx.Err() != nil {
+			return err // stopping: it says nothing about the meter
+		}
+		if p.read {
+			read, held, good = true, p.held, good || err == nil
+		}
+		if p.can {
+			st.meterRead(p.read && err == nil, p.answered, p.at())
+		}
+		if err != nil {
+			if good {
+				st.MeterAnswered(held) // the pages before this one
+			}
+			st.MeterAnswered(err)
+			return err
+		}
+		more = p.can && p.read && !p.pos.All && time.Now().Before(until)
 	}
-	said := err
-	switch {
-	case err != nil:
-	case !p.read:
+	said := held // it answers, and this channel's records may be refused
+	if !read && len(p.rest) == 0 {
 		said = errNoAnswer
-	default:
-		said = p.held // it answers, and this channel's records are refused
 	}
+	p.read = read
 	st.MeterAnswered(said)
-	return err
+	return nil
+}
+
+// at is the position of what the station has taken.
+func (p *Poller) at() meter.Position {
+	if len(p.rest) > 0 {
+		return meter.Position{Through: p.rest[0].PeriodStart}
+	}
+	return p.pos
 }
 
 // MeterAnswered tells the station how the poll of its meter before this step
@@ -178,7 +222,7 @@ func (s *Station) MeterAnswered(err error) {
 func (s *Station) MeterNone() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.silence = Silence{}
+	s.silence, s.meterAt, s.snap.MeterWait = Silence{}, meterAt{}, nil
 	s.endSilentLocked("no meter is configured any more")
 }
 

@@ -18,9 +18,11 @@ var ErrNoWriter = errors.New("meter: no process writes the pipe")
 // lines; none from a pipe that a writer holds open is an answer (the source
 // is idle), and from one that no writer does it is ErrNoWriter, until a
 // writer opens the pipe again. A line that does not parse or map, or is over
-// MaxRecordBytes, is counted in Refused and skipped.
+// MaxRecordBytes, is counted in Refused and skipped. A pipe made again at the
+// same path is opened in place of the old one once nobody writes that.
 type UsageRecordPipe struct {
 	cfg        UsageRecordConfig
+	path       string
 	f          *os.File
 	buf        []byte // read and not yet taken
 	skip       bool   // the rest of a line over MaxRecordBytes is to be dropped
@@ -35,13 +37,16 @@ func OpenUsageRecordPipe(path string, cfg UsageRecordConfig) (*UsageRecordPipe, 
 	if err != nil {
 		return nil, err
 	}
-	return &UsageRecordPipe{cfg: cfg, f: f, MaxPerPoll: 4096}, nil
+	return &UsageRecordPipe{cfg: cfg, path: path, f: f, MaxPerPoll: 4096}, nil
 }
+
+// maxPipeReads bounds the reads of one Poll, whatever the writer sends.
+const maxPipeReads = 1024
 
 // Poll implements Adapter.
 func (a *UsageRecordPipe) Poll(ctx context.Context) ([]Reading, error) {
 	var out []Reading
-	for lines := 0; lines < a.MaxPerPoll; {
+	for lines, reads := 0, 0; lines < a.MaxPerPoll && reads < maxPipeReads; {
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
@@ -56,6 +61,7 @@ func (a *UsageRecordPipe) Poll(ctx context.Context) ([]Reading, error) {
 		if len(a.buf) > MaxRecordBytes {
 			a.buf, a.skip = nil, true
 		}
+		reads++
 		b, open, err := a.read()
 		switch {
 		case err != nil:
@@ -75,12 +81,26 @@ func (a *UsageRecordPipe) Poll(ctx context.Context) ([]Reading, error) {
 			}
 			a.buf = nil
 			if lines == 0 {
+				a.reopen()
 				return nil, ErrNoWriter
 			}
 			return out, nil
 		}
 	}
 	return out, nil
+}
+
+// reopen opens the pipe at path when it is another one by now.
+func (a *UsageRecordPipe) reopen() {
+	now, err := os.Stat(a.path)
+	was, err2 := a.f.Stat()
+	if err != nil || err2 != nil || now.Mode()&os.ModeNamedPipe == 0 || os.SameFile(now, was) {
+		return
+	}
+	if f, err := os.OpenFile(a.path, os.O_RDONLY|syscall.O_NONBLOCK, 0); err == nil {
+		_ = a.f.Close()
+		a.f = f
+	}
 }
 
 // take maps a line, or ends one that is dropped.
