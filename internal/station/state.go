@@ -934,6 +934,9 @@ type snapshot struct {
 	// long (MeterAnswered): a restart gives it no new hold.
 	MeterSilent      string `json:"meter_silent,omitempty"`
 	MeterSilentCause string `json:"meter_silent_cause,omitempty"`
+	// MeterWait: the time the station has waited for its own meter to read
+	// the periods that ended (downtime.go); nil: it has.
+	MeterWait *ownWait `json:"meter_wait,omitempty"`
 	// NetUnpaidSaid: what this closed paying half last said is not paid yet.
 	NetUnpaidSaid string `json:"net_unpaid_said,omitempty"`
 	// NetClose: the sovereign close under way (net.go).

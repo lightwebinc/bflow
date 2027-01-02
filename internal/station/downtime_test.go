@@ -3,6 +3,7 @@ package station
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -693,6 +694,21 @@ type pacedMeter struct {
 	all    bool
 	creep  time.Time
 	crept  bool // the next poll does
+	// pages of others to read first, one for each step, up to the present.
+	pages, read int
+}
+
+// step lets the next page, or creep, out; now is the time.
+func (p *pacedMeter) step(start, now time.Time) {
+	if p.pages == 0 {
+		p.crept = !p.creep.IsZero()
+		return
+	}
+	if p.read++; p.read > p.pages {
+		p.let, p.creep = 1<<20, time.Time{}
+		return
+	}
+	p.creep, p.crept = start.Add(now.Sub(start)*time.Duration(p.read)/time.Duration(p.pages+1)), true
 }
 
 func (p *pacedMeter) Poll(context.Context) ([]meter.Reading, error) {
@@ -719,53 +735,283 @@ func (p *pacedMeter) Position() (meter.Position, bool) {
 }
 
 // TestMeterHoldIsBounded: a meter that creeps on is waited for no longer than
-// its first lag and one hold, whatever its pace, and one that catches up at
-// any pace is not given up.
+// its first lag and one hold, whatever its pace, and never longer than
+// maxWaitHolds, and restarts do not begin the wait again. One that catches up
+// is not given up.
 func TestMeterHoldIsBounded(t *testing.T) {
 	t.Parallel()
-	const hold, lag = 2 * time.Minute, 10 * time.Minute
+	const hold, lag, step = 2 * time.Minute, 10 * time.Minute, 5 * time.Second
 	start, _ := time.Parse(time.RFC3339, "2026-09-28T00:00:00Z")
 	for name, tc := range map[string]struct {
+		lag    time.Duration
 		pace   time.Duration // how far it gets in each hold less a step
+		starts time.Duration // the process starts again this often
 		gaveUp bool
 	}{
-		"a second a hold":  {time.Second, true},
-		"half the clock":   {hold / 2, true},
-		"as the clock":     {hold - 5*time.Second, true},
-		"just over":        {hold - 4*time.Second, false},
-		"twice the clock":  {2 * hold, false},
-		"all in one piece": {lag, false},
-		"backwards":        {-time.Second, true},
-		"to and fro":       {0, true},
+		"a second a hold":            {lag, time.Second, 0, true},
+		"half the clock":             {lag, hold / 2, 0, true},
+		"as the clock":               {lag, hold - step, 0, true},
+		"just over":                  {lag, hold - step + time.Second, 0, false},
+		"twice the clock":            {lag, 2 * hold, 0, false},
+		"all in one piece":           {lag, lag, 0, false},
+		"backwards":                  {lag, -time.Second, 0, true},
+		"to and fro":                 {lag, 0, 0, true},
+		"a second, restarts":         {lag, time.Second, 30 * time.Second, true},
+		"to and fro, restarts":       {lag, 0, 60 * time.Second, true},
+		"all at once, restarts":      {lag, lag, 60 * time.Second, false},
+		"an old journal, just over":  {1000 * lag, hold, 0, true},
+		"an old journal, real speed": {1000 * lag, 400 * lag, 0, false},
+		"only the future":            {-lag, 0, 0, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			var m meterAt
+			var w *ownWait
 			// It was away for lag, and the period ends as it comes back.
-			end, through := start, start.Add(-lag)
-			const step = 5 * time.Second
+			end, through := start, start.Add(-tc.lag)
 			for at := time.Duration(0); ; at += step {
 				now := start.Add(at)
+				if tc.starts > 0 && at%tc.starts == 0 {
+					m = meterAt{}
+				}
 				answers := at%(hold-step) == 0 // just before the hold is over
 				if answers && at > 0 {
 					through = through.Add(tc.pace)
+					if through.After(now) && tc.lag > 0 {
+						through = now
+					}
 				}
 				pos := meter.Position{Through: through}
-				if name == "to and fro" && at/(hold-step)%2 == 1 {
+				if tc.pace == 0 && at/(hold-step)%2 == 1 {
 					pos.Through = through.Add(-time.Minute)
 				}
-				m.took(answers, now, pos, now, hold)
-				if ok, gaveUp := m.past(end, end, false); ok {
+				w = m.took(w, pollAt{answered: answers, asked: now, now: now, pos: pos, ended: end, hold: hold, period: time.Minute})
+				if ok, gaveUp := m.past(end, end, false); ok || w == nil {
 					if gaveUp != tc.gaveUp {
 						t.Fatalf("after %s: gave up %v", at, gaveUp)
 					}
 					return
 				}
-				if at > lag+hold {
-					t.Fatalf("still waited for after %s", at)
+				if at > min(max(tc.lag, 0), maxWaitHolds*hold)+hold {
+					t.Fatalf("still waited for after %s: %+v", at, w)
 				}
 			}
 		})
+	}
+}
+
+// TestNetWaitOverRestarts: a station whose own meter is dead, slow or creeps
+// starts again and again, and its peer does not pay, or is gone. The peer is
+// cut off as soon as with a good meter and no restart, plus one hold.
+func TestNetWaitOverRestarts(t *testing.T) {
+	t.Parallel()
+	served := func(t *testing.T, kind string, both, gone bool, every int) time.Duration {
+		l := newNetLink(t, nil)
+		l.next(900_000, 300_000)
+		l.next(900_000, 300_000)
+		l.step()
+		l.noPaymentBlocks()
+		halves, use, n := []*netHalf{l.ab, l.ba}, []uint64{900_000, 300_000}, uint64(2)
+		src := [2]*pacedMeter{{let: 1 << 20}, {let: 1 << 20}}
+		var ps [2]*Poller
+		start := func() { // a new process reads its source from the start
+			for i := range src {
+				m := &pacedMeter{rs: src[i].rs, let: src[i].let}
+				if kind != "good" && (both || i == 1) {
+					m.let = 0
+					switch kind {
+					case "creeps":
+						m.creep = l.ab.c.Start()
+					case "slow":
+						m.pages = 15
+					}
+				}
+				src[i], ps[i] = m, NewPoller(m)
+			}
+		}
+		start()
+		if gone {
+			l.ab.link.Close()
+			l.ba.link.Close()
+		}
+		funded := time.Duration(0)
+		for k := 1; k <= 20*12; k++ {
+			l.clock.Set(l.clock.Now().Add(tickEvery))
+			if _, end, _ := summary.PeriodBounds(l.ab.c, n+1); !l.clock.Now().Before(end) {
+				n++
+				if err := l.chain.MineEmpty(1); err != nil {
+					t.Fatal(err)
+				}
+				for i, h := range halves {
+					src[i].rs = append(src[i].rs, netReading(h.c, n, n*use[i], use[i]))
+				}
+				if !gone {
+					_, _ = l.ab.payer.Ingest(src[0].rs[len(src[0].rs)-1])
+					_, _ = l.ba.payee(t).Ingest(src[1].rs[len(src[1].rs)-1])
+				}
+			}
+			for i, st := range []*Station{l.stB.Paid, l.stB.Pays} {
+				src[i].step(l.ab.c.Start(), l.clock.Now())
+				if kind == "good" || !both && i == 0 {
+					answerAll(l.ctx, ps[i], st)
+				} else {
+					_ = ps[i].FeedStation(l.ctx, st)
+				}
+			}
+			l.ab.sv.Step(l.ctx)
+			l.ba.payer.Step(l.ctx)
+			if !gone { // the peer reports, and its station never pays
+				l.ab.payer.Step(l.ctx)
+				l.ba.sv.Step(l.ctx)
+				l.quiesce()
+			}
+			if err := l.stB.Step(l.ctx); err != nil {
+				t.Fatal(err)
+			}
+			if !gone {
+				l.quiesce()
+			}
+			if l.stB.Paid.Info().Gate.Action == enforce.ActionFunded {
+				funded += tickEvery
+			}
+			if every > 0 && k%every == 0 {
+				l.ab.link.Close()
+				l.ba.link.Close()
+				l.restartB()
+				if !gone {
+					l.connect()
+				}
+				start()
+			}
+		}
+		for _, st := range []*Station{l.stB.Paid, l.stB.Pays} {
+			if got := st.m.Closed(); got+2 < n {
+				t.Errorf("%s closed through %d of %d", st.role, got, n)
+			}
+		}
+		if both && !gone {
+			return 0 // it counts nothing and the peer's summaries are in: nothing is owed
+		}
+		if l.stB.Paid.Info().Gate.Action == enforce.ActionFunded {
+			t.Errorf("funded after 20 minutes")
+		}
+		return funded
+	}
+	base := map[bool]time.Duration{}
+	t.Run("good", func(t *testing.T) {
+		for _, gone := range []bool{false, true} {
+			base[gone] = served(t, "good", false, gone, 0)
+		}
+	})
+	for _, kind := range []string{"dead", "slow", "creeps"} {
+		for _, both := range []bool{false, true} {
+			for _, gone := range []bool{false, true} {
+				for _, every := range []int{1, 6, 12} {
+					t.Run(fmt.Sprintf("%s, both %v, gone %v, every %s", kind, both, gone, time.Duration(every)*tickEvery), func(t *testing.T) {
+						t.Parallel()
+						got := served(t, kind, both, gone, every)
+						if limit := base[gone] + 2*time.Minute + 2*tickEvery; got > limit {
+							t.Errorf("served %s unpaid; %s with a good meter", got, base[gone])
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// TestCloseOverRestarts: a station closes alone after its peer is gone, with
+// meters that are dead or creep, starting again each minute. It has waited
+// for them long before the contract ends.
+func TestCloseOverRestarts(t *testing.T) {
+	t.Parallel()
+	for _, creeps := range []bool{false, true} {
+		t.Run(fmt.Sprintf("creeps %v", creeps), func(t *testing.T) {
+			t.Parallel()
+			l := newNetLink(t, endsAfter(20))
+			l.next(900_000, 300_000)
+			l.next(900_000, 300_000)
+			l.ab.link.Close()
+			l.ba.link.Close()
+			l.clock.Set(l.ab.c.End().Add(-10 * time.Minute))
+			if err := l.stB.Close(l.ctx, "gone"); err != nil {
+				t.Fatal(err)
+			}
+			var ms [2]*pacedMeter
+			var ps [2]*Poller
+			for k := 0; l.clock.Now().Before(l.ab.c.End().Add(2 * tickEvery)); k++ {
+				if k%12 == 0 {
+					if k > 0 {
+						l.restartB()
+					}
+					for i := range ms {
+						ms[i] = &pacedMeter{rs: make([]meter.Reading, 1)}
+						if creeps {
+							ms[i].creep = l.ab.c.Start()
+						}
+						ps[i] = NewPoller(ms[i])
+					}
+					if err := l.chain.MineEmpty(1); err != nil {
+						t.Fatal(err)
+					}
+				}
+				l.clock.Set(l.clock.Now().Add(tickEvery))
+				for i, st := range []*Station{l.stB.Paid, l.stB.Pays} {
+					ms[i].step(l.ab.c.Start(), l.clock.Now())
+					_ = ps[i].FeedStation(l.ctx, st)
+				}
+				l.ab.sv.Step(l.ctx)
+				l.ba.payer.Step(l.ctx)
+				if err := l.stB.Step(l.ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !l.stB.Pays.Info().Closed || !l.stB.Paid.Info().Closed {
+				t.Fatalf("open after the contract's end; closed through %d and %d", l.stB.Paid.m.Closed(), l.stB.Pays.m.Closed())
+			}
+		})
+	}
+}
+
+// noPaymentBlocks ends the mining of a block for each payment.
+func (l *netLink) noPaymentBlocks() {
+	for _, st := range []*Station{l.stA.Pays, l.stA.Paid, l.stB.Pays, l.stB.Paid} {
+		st.mu.Lock()
+		st.cfg.Policy.MineOnBroadcast = false
+		st.mu.Unlock()
+	}
+	for _, h := range []*netHalf{l.ab, l.ba} {
+		h.pcfg.Policy.MineOnBroadcast, h.sv.cfg.Policy.MineOnBroadcast = false, false
+	}
+}
+
+// restartB restores station B alone, its lanes down.
+func (l *netLink) restartB() {
+	l.t.Helper()
+	l.ab.sv.Close()
+	var err error
+	if l.ab.sv, err = NewServer(l.ctx, l.ab.sv.cfg, filepath.Join(filepath.Dir(l.ab.pcfg.StatePath), "a-b-payee")); err != nil {
+		l.t.Fatal(err)
+	}
+	l.t.Cleanup(l.ab.sv.Close)
+	if err := l.ab.sv.Listen("127.0.0.1:0"); err != nil {
+		l.t.Fatal(err)
+	}
+	if l.ba.payer, err = Restore(l.ctx, l.ba.pcfg); err != nil {
+		l.t.Fatal(err)
+	}
+	l.stB = Sovereign{Pays: l.ba.payer, Paid: l.ab.payee(l.t)}
+}
+
+// connect brings both lanes up.
+func (l *netLink) connect() {
+	l.t.Helper()
+	for _, h := range []*netHalf{l.ab, l.ba} {
+		var err error
+		if h.link, err = h.payer.Connect(l.ctx, h.sv.Addr()); err != nil {
+			l.t.Fatal(err)
+		}
+		l.t.Cleanup(h.link.Close)
 	}
 }
 
@@ -814,13 +1060,7 @@ func TestNetMeterBehind(t *testing.T) {
 				l.ab.link.Close()
 				l.ba.link.Close()
 				l.restartBoth()
-				for _, h := range []*netHalf{l.ab, l.ba} {
-					var err error
-					if h.link, err = h.payer.Connect(l.ctx, h.sv.Addr()); err != nil {
-						t.Fatal(err)
-					}
-					t.Cleanup(h.link.Close)
-				}
+				l.connect()
 				sts = []*Station{l.stB.Paid, l.stB.Pays, l.stA.Paid, l.stA.Pays}
 				for i := range ms {
 					if ms[i] != nil {
@@ -881,7 +1121,10 @@ func TestNetMeterBehind(t *testing.T) {
 				if cut {
 					t.Fatal("cut off within the hold")
 				}
-				back()
+				for i := 0; i < 3; i++ {
+					back()
+					pass(0)
+				}
 			}
 			for i := 0; i < 6 && !tc.all; i++ {
 				pass(d)
@@ -939,14 +1182,7 @@ func TestNetComesBack(t *testing.T) {
 	l := newNetLink(t, nil)
 	srcs := [2]*source{{page: 1000}, {page: 1000}}
 	halves := [2]*netHalf{l.ab, l.ba}
-	for _, st := range []*Station{l.stA.Pays, l.stA.Paid, l.stB.Pays, l.stB.Paid} {
-		st.mu.Lock()
-		st.cfg.Policy.MineOnBroadcast = false
-		st.mu.Unlock()
-	}
-	for _, h := range halves {
-		h.pcfg.Policy.MineOnBroadcast, h.sv.cfg.Policy.MineOnBroadcast = false, false
-	}
+	l.noPaymentBlocks()
 	use := [2]uint64{900_000, 300_000}
 	var urls [2]string
 	for i, src := range srcs {

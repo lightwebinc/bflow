@@ -15,7 +15,7 @@ import (
 //
 //   - A period that ended stays open until the meter has read its source past
 //     the period's end (meterPastLocked), for SilentHold at most while the
-//     meter gets no further.
+//     meter gets no further (ownWait).
 //   - What the payer could not see reconciled because of it is not held
 //     against the payer, for SilentHold at most (backlogLocked).
 //   - Use that is counted in a later period than its own counts as that of
@@ -27,11 +27,31 @@ type meterAt struct {
 	can     bool      // the meter can say
 	all     time.Time // everything its source had at this time is read
 	through time.Time // the latest end of a record read
-	// lag is the least the newest record was behind the clock since the meter
-	// last had read everything; 0 for no record since.
-	lag    time.Duration
-	behind Silence // how long it has gained nothing on that
-	stuck  bool    // that is longer than SilentHold
+	asked   time.Time // the last poll
+	lag     bool      // an answer has been compared with ownWait.Lag
+	over    bool      // the wait for it is (ownWait.over)
+}
+
+// ownWait is the time a station has waited for its own meter since that
+// last had read everything there was. It is in the state file, so that
+// restarts do not begin it again. It counts while the station runs, and each
+// further start counts a share of the hold (startCharge).
+type ownWait struct {
+	// Used is the time since the meter last got further, Total all of it.
+	Used  time.Duration `json:"used"`
+	Total time.Duration `json:"total"`
+	// Lag is the least the newest record read was behind the clock; 0 for none
+	// yet. At is when it was last compared: the time down since is added, as
+	// nothing could be read in it.
+	Lag time.Duration `json:"lag,omitempty"`
+	At  time.Time     `json:"at"`
+}
+
+// maxWaitHolds caps the wait, in holds, for a meter that does get further.
+const maxWaitHolds = 8
+
+func (w *ownWait) over(hold time.Duration) bool {
+	return w != nil && (w.Used > hold || w.Total > maxWaitHolds*hold)
 }
 
 // positioned reports whether a knows its position.
@@ -43,42 +63,77 @@ func positioned(a meter.Adapter) bool {
 	return ok
 }
 
-// took notes an answer whose readings were taken: pos came with it, and it
-// was asked for at the time asked. Not answered, it notes only that. now is
-// the time, and hold how long a meter that gets no further is waited for.
+// pollAt is one poll of a meter and its outcome: pos came with the answer,
+// whose readings were taken.
+type pollAt struct {
+	answered   bool
+	asked, now time.Time
+	pos        meter.Position
+	ended      time.Time     // the end of the last period that has ended
+	hold       time.Duration // the wait for a meter that gets no further
+	period     time.Duration
+}
+
+// took notes a poll, and returns w, the wait until then (nil: none), after it.
 //
-// It gets further when it has read everything, or comes nearer to now than it
-// was. One that creeps on more slowly than the clock does not, nor one that
-// goes back, or to and fro. So a period is
-// past at the latest its end, plus the lag at the first answer, plus one hold.
-func (m *meterAt) took(answered bool, asked time.Time, pos meter.Position, now time.Time, hold time.Duration) {
-	m.can = true
-	further := answered && pos.All
-	if further {
-		m.lag = 0
-		if asked.After(m.all) {
-			m.all = asked
+// The wait ends when the meter has read everything, or through the last
+// period that has ended. Until then it gets further when it comes nearer to
+// now than it was. One that creeps on more slowly than the clock does not,
+// nor one that goes back, or to and fro, or one that reads again after each
+// start what it had read before. So a period is past at the latest at its end
+// plus one hold, plus, for a meter that does get further, the lag at the
+// first answer, or maxWaitHolds holds if that is longer.
+func (m *meterAt) took(w *ownWait, p pollAt) *ownWait {
+	first := !m.can
+	gap := min(max(p.now.Sub(m.asked), 0), p.hold/4) // as Silence counts
+	m.can, m.asked = true, p.now
+	newest := p.pos.Newest(p.now.Add(p.period))
+	if p.answered {
+		if p.pos.All && p.asked.After(m.all) {
+			m.all = p.asked
+		}
+		if newest.After(m.through) {
+			m.through = newest
+		}
+		if p.pos.All || !newest.Before(p.ended) {
+			m.over = false
+			return nil
 		}
 	}
-	if answered && !pos.Through.IsZero() {
-		if pos.Through.After(m.through) {
-			m.through = pos.Through
+	switch {
+	case w == nil:
+		w, gap = &ownWait{}, 1 // it begins
+	case first:
+		c := *w
+		w, gap = &c, p.hold/startCharge
+		if w.Lag > 0 {
+			w.Lag += max(p.now.Sub(w.At), 0)
 		}
-		if lag := max(now.Sub(pos.Through), 1); !pos.All && (m.lag == 0 || lag < m.lag) {
-			m.lag, further = lag, true
+	default:
+		c := *w
+		w = &c
+	}
+	w.Used += gap
+	w.Total += gap
+	if p.answered && !newest.IsZero() {
+		lag := max(p.now.Sub(newest), 1)
+		if m.lag && lag < w.Lag {
+			w.Used = 0 // not for the first answer: the time down is a guess
+		}
+		m.lag = true
+		if w.Lag == 0 || lag < w.Lag {
+			w.Lag = lag
 		}
 	}
-	var err error
-	if !further {
-		err = errNoAnswer
-	}
-	m.stuck = m.behind.Poll(now, err, hold)
+	w.At = p.now
+	m.over = w.over(p.hold)
+	return w
 }
 
 // past reports whether the meter has read what it will get of a period that
 // ended at end and closes at due; reached is whether it holds a record
-// through the end. A meter that cannot say where it is has. One that got no
-// further for the hold has too, and gaveUp says that this is why.
+// through the end. A meter that cannot say where it is has. One that the wait
+// is over for has too, and gaveUp says that this is why.
 func (m *meterAt) past(end, due time.Time, reached bool) (ok, gaveUp bool) {
 	switch {
 	case !m.can, !m.all.Before(due), reached && !m.all.Before(end):
@@ -86,7 +141,7 @@ func (m *meterAt) past(end, due time.Time, reached bool) (ok, gaveUp bool) {
 	case m.through.After(end) && !m.through.Before(due):
 		return true, false // it has read records of a later period already
 	}
-	return m.stuck, m.stuck
+	return m.over, m.over
 }
 
 // read reports whether period n, which ended at end, is closed, as the
@@ -102,7 +157,13 @@ func (m *meterAt) read(n uint64, end time.Time, closed uint64) bool {
 func (s *Station) meterRead(answered bool, asked time.Time, pos meter.Position) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.meterAt.took(answered, asked, pos, s.now(), SilentHold(s.c)); !s.meterAt.stuck {
+	ended := s.c.Start() // none has
+	if _, end, err := summary.PeriodBounds(s.c, min(s.endedLocked(), lastPeriod(s.c))); err == nil {
+		ended = end
+	}
+	s.snap.MeterWait = s.meterAt.took(s.snap.MeterWait, pollAt{answered: answered, asked: asked, now: s.now(), pos: pos,
+		ended: ended, hold: SilentHold(s.c), period: s.c.Period()})
+	if !s.meterAt.over {
 		s.forgetLocked("meter behind")
 	}
 }
@@ -112,7 +173,7 @@ func (s *Station) meterRead(answered bool, asked time.Time, pos meter.Position) 
 func (s *Station) meterPastLocked(n uint64, end time.Time, delay time.Duration) bool {
 	ok, gaveUp := s.meterAt.past(end, end.Add(delay), s.m.Reached(n))
 	if gaveUp {
-		s.logOnceLocked("meter behind", "meter_behind", "period %d closes with what the meter has read: it got no further for %s", n, SilentHold(s.c))
+		s.logOnceLocked("meter behind", "meter_behind", "period %d closes with what the meter has read: it did not catch up in %s", n, s.snap.MeterWait.Total.Round(time.Second))
 	}
 	return ok
 }

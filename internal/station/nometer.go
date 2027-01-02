@@ -222,7 +222,7 @@ func (s *Station) MeterAnswered(err error) {
 func (s *Station) MeterNone() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.silence, s.meterAt = Silence{}, meterAt{}
+	s.silence, s.meterAt, s.snap.MeterWait = Silence{}, meterAt{}, nil
 	s.endSilentLocked("no meter is configured any more")
 }
 
