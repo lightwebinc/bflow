@@ -1862,7 +1862,7 @@ tests.
   broadcaster gives no verdict (down, a timeout, an error such as 401, 429
   or 503). So nothing is given up to a dead broadcaster: the payments stay on
   file and are sent once it is back
-  ([protocol.md](protocol.md#net-settle-sovereign-links)).
+  ([protocol.md](protocol.md#net-settlement-sovereign)).
 - **Close notices** are sent until the end of the final period, plus the
   stale hold and one credit window. If the close names a period earlier
   than the contract's last, the count starts from the later of that end and
