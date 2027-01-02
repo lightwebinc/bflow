@@ -3,6 +3,7 @@ package station
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -95,6 +96,11 @@ type Policy struct {
 	// ReanchorWait is how long either side waits for the other's next
 	// re-anchor message before it gives the re-anchor up (default 30 s).
 	ReanchorWait time.Duration
+	// PrepaidLink: the payer is a half of a prepaid link between two
+	// stations, run by a Host (Neighbor.Prepay): it opens its next leg ahead
+	// of need, by blocks and by what it spends, and keeps a close the payee
+	// asked for until it is done.
+	PrepaidLink bool
 	// RollHold: a payer whose next leg has just been funded signs nothing
 	// on the leg before it for this long (default 5 s), waiting for the
 	// payee's LEG_SETTLED: the payee settles that leg, and counts nothing
@@ -572,6 +578,26 @@ type Station struct {
 	// silence: how long the polls of the meter go unanswered (MeterAnswered).
 	silence    Silence
 	closeHeard time.Time
+	// payerClosed: payee, the payer's CLOSE came while this half could not
+	// close yet (a half of a prepaid link then asks for its own, stepLink).
+	payerClosed string
+	// unpaidSaid: a closed half of a prepaid link has said what it leaves
+	// unpaid, unpaidRec sat of it reconciled.
+	unpaidSaid bool
+	unpaidRec  uint64
+	// restored: made from a state file (Restore).
+	restored bool
+	// closeNoLeg: the close of a paying half needs a leg, and why the
+	// last step opened none (the wallet refused, or openHeldLocked).
+	closeNoLeg string
+	// savedClosed is the hash of the state file last written for a closed
+	// half: the same state is not written again.
+	savedClosed [sha256.Size]byte
+	// askedConn, askedAt, askedN: a payee half of a prepaid link, the
+	// connection and time of its last CLOSE and how many it sent there.
+	askedConn uint64
+	askedAt   time.Time
+	askedN    int
 	// peerPages holds the peer's pages of periods not all in yet (in
 	// memory: the peer sends them again on a new link or a stall).
 	peerPages pageCollector
@@ -946,9 +972,17 @@ func (s *Station) saveLocked() error {
 	if len(b) > MaxStateBytes {
 		return fmt.Errorf("%w: state grew to %d bytes (compaction is the operations seam)", ErrState, len(b))
 	}
+	var sum [sha256.Size]byte
+	if s.snap.Closed {
+		if sum = sha256.Sum256(b); sum == s.savedClosed {
+			return nil // on file already: a closed half steps on and rarely changes
+		}
+	}
+	s.savedClosed = [sha256.Size]byte{} // until the write is known to be whole
 	if err := enforce.AtomicWrite(s.cfg.StatePath, b, 0o600); err != nil {
 		return err
 	}
+	s.savedClosed = sum
 	if s.tee != nil {
 		s.tee.durable = s.snap.TeeCount
 	}
@@ -1149,6 +1183,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 	s.sweepLocked() // files a crash left that the state does not name
 	s.boardLocked()
 	s.logLocked("restore", "resumed from %d journal entries, reconciled through period %d", len(s.ops), s.rec.Last())
+	s.restored = true
 	return s, nil
 }
 
@@ -1590,7 +1625,15 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 		// Nothing of it is kept, but the payer on a new connection is sent
 		// the last LEG_SETTLED and every return of credit it may have
 		// missed (authenticatedLocked).
-		_ = s.admitLocked(e, false)
+		if s.admitLocked(e, false) && e.Type == channel.TypeClose {
+			s.closeHeard = s.now() // the payer has ended its side too
+		}
+		return
+	}
+	if s.snap.Closed && !s.gone && s.role == contract.RolePayer && s.snap.ClosedIdle && e.Type == channel.TypeClose {
+		if s.admitLocked(e, false) {
+			s.sendIdleCloseLocked() // the payee has not heard of this close
+		}
 		return
 	}
 	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && e.Type != channel.TypeCreditReturned && !(netMsg && s.netSettleLocked())) {

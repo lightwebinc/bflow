@@ -79,9 +79,11 @@ Details by area:
   file ([architecture.md](architecture.md#a-station-with-many-channels)).
   It runs on a real chain with the payer's and payee's settings
   ([configuration.md](configuration.md#a-real-chain)).
+  A link between parties that extend no credit is prepaid both ways instead
+  ([configuration.md](configuration.md#prepaid-both-ways)).
   Not built: replacing a neighbor's channel
-  in place, a deposit both ways as security, and a durable escalation path
-  for an unpaid net.
+  in place, a deposit as security for an unpaid net, and a durable
+  escalation path for one.
 
 
 ## What bflow offers integrators

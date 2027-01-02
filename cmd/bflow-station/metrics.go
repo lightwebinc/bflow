@@ -14,7 +14,7 @@ var metricLabel = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 // metrics serves GET /metrics: what each closed net-settle link holds
 // unpaid, the channels whose configured meter cannot serve them or is
 // silent, and those on which this station opens no further leg.
-func metrics(h *station.Host) http.Handler {
+func metrics(h *station.Host, d *debts) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		var periods, sat, open, meter, silent, held strings.Builder
 		for _, v := range h.Neighbors() {
@@ -59,6 +59,7 @@ func metrics(h *station.Host) http.Handler {
 		gauge("bflow_station_closed_unpaid_sat", "Satoshis of those periods.", sat.String())
 		gauge("bflow_station_closed_unrecorded_periods", "Periods of a closed link never recorded with the neighbor: their worth is not agreed.", open.String())
 		gauge("bflow_station_no_meter", "1 when the configured meter cannot serve an open channel with the neighbor.", meter.String())
+		d.write(gauge)
 		gauge("bflow_station_meter_silent", "1 when the meter of an open channel has given no usable answer for longer than the stale hold.", silent.String())
 		gauge("bflow_station_open_held", "1 when this station opens no further leg to the neighbor: it could pay nothing on it.", held.String())
 	})
