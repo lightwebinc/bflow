@@ -1,8 +1,10 @@
 package station
 
 import (
+	"encoding/hex"
 	"fmt"
 
+	"github.com/lightwebinc/bflow/internal/channel"
 	"github.com/lightwebinc/bflow/internal/settle"
 )
 
@@ -51,6 +53,7 @@ func (s *Station) signedAtLocked(seq uint32) (rec signedRec, ok bool) {
 // the next leg then started at 0 here, could not hold the best commitment,
 // and nothing was signed on it or on any leg after it.
 func (s *Station) repairBasesLocked() {
+	s.repairAllBackLocked()
 	var was string
 	note := func(leg uint32, what string, old, now uint64) {
 		if was == "" && old != now {
@@ -91,6 +94,45 @@ func (s *Station) repairBasesLocked() {
 	s.logLocked("base_repaired", "the state file had a leg at another base than the channel: %s. It is put right from the journal. The deposits of legs opened meanwhile come back at their refund lock times", was)
 }
 
+// repairAllBackLocked reads from the journal whether the payee returned all
+// the credit of a settled leg (legInfo.AllBack), which releases before v0.13.0
+// did not write down. A leg whose refund the journal does not hold stays as it
+// is: nothing says so. Snap.TakenSat needs no such repair: those releases
+// counted no settlement that their own refund made void, and one they kept
+// waiting is counted when it is looked at again (tookBackLocked).
+func (s *Station) repairAllBackLocked() {
+	back := map[uint32]bool{}
+	for i := range s.ops {
+		switch o := &s.ops[i]; o.K {
+		case opLegSettled:
+			if m, err := channel.DecodeLegSettled(o.A); err == nil {
+				back[m.Leg] = m.RefundSat != 0 && refundHexAllBack(o.Y)
+				li, prev := s.snap.Legs[m.Leg], s.snap.Legs[m.Leg-1]
+				if m.Seq == 0 && m.RefundSat == 0 && li != nil && prev != nil && li.BaseAfter == prev.BaseAfter {
+					back[m.Leg] = back[m.Leg-1] // it ended where the leg before did
+				}
+			}
+		case opCreditReturned:
+			if m, err := channel.DecodeCreditReturned(o.A); err == nil && !m.Late && refundHexAllBack(o.Y) {
+				back[m.Leg] = true
+			}
+		case opResolved:
+			back[o.Leg] = false // paid above what the payee says it kept
+		}
+	}
+	for leg, all := range back {
+		if li := s.snap.Legs[leg]; all && li != nil && li.State == "settled" {
+			li.AllBack = true
+		}
+	}
+}
+
+// refundHexAllBack is allCreditBack of a refund as the journal holds it.
+func refundHexAllBack(beef string) bool {
+	b, err := hex.DecodeString(beef)
+	return err == nil && len(b) > 0 && allCreditBack(b)
+}
+
 // openHeldLocked is why no further leg is opened ("" when one may be): the
 // payer could pay nothing on it, as it pays nothing on the ones it has. It
 // is asked anew each time, so legs are opened again once the cause is gone.
@@ -120,14 +162,16 @@ func (s *Station) openHeldLocked() string {
 	}
 	if len(ls) > 1 {
 		if prev := ls[len(ls)-2]; prev.unpaid() && last.unpaid() {
-			return fmt.Sprintf("the payee took no commitment on legs %d and %d: the next leg waits until it takes one, or the deposit of leg %d is back (refund lock time %d)", prev.Index, last.Index, prev.Index, prev.RefundLockTime)
+			return fmt.Sprintf("no commitment the payee took is on file for legs %d and %d: the next leg waits until it takes one, or the deposit of leg %d is back (refund lock time %d)", prev.Index, last.Index, prev.Index, prev.RefundLockTime)
 		}
 	}
 	return ""
 }
 
-// unpaid reports whether a payer's leg holds its deposit and the payee has
-// taken no commitment on it.
+// unpaid reports whether a payer's leg holds its deposit and no commitment
+// the payee took is on file for it. Releases before v0.13.0 did not write
+// that down: on their files it is not known, and the next leg waits until the
+// payee takes the next commitment.
 func (l *legInfo) unpaid() bool {
 	return !l.Taken && l.SettledSeq == 0 && l.depositOut()
 }
