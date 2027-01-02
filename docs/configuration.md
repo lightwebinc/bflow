@@ -1020,7 +1020,8 @@ How the close of a link prepaid both ways runs:
   is funded. A summary is overdue one credit window (`lookahead_periods`), the
   meters' settle delays, two graces and 30 seconds after the period's end. The
   payer signs the close, the payee settles what was used and returns unused
-  credit.
+  credit. With no leg funded there is nothing to sign, and a neighbor's summary
+  that never comes ends the half only 36 blocks later, as below.
 - A half whose neighbor is gone, or is there and sends nothing that ends the
   channel, ends alone. The deposit is settled from the best commitment or
   refunded first, which can take `refund_blocks` blocks. With

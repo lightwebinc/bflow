@@ -76,8 +76,7 @@ func TestHeadroomUsedBeforeSettlement(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		used, after uint64
-		lost        uint64 // counted in what the leg kept, and never paid
-	}{{"little used", 100_000, 0, 0}, {"most used", 1_500_000, 0, 0}, {"settlement lost before", 1_500_000, 0, 1_000}, {"used again after", 1_500_000, 400_000, 0}} {
+	}{{"little used", 100_000, 0}, {"most used", 1_500_000, 0}, {"used again after", 1_500_000, 400_000}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			r := newRig(t, func(c *contract.Contract) { c.Settlement.PrepayCapSat = 10_000 })
@@ -102,9 +101,6 @@ func TestHeadroomUsedBeforeSettlement(t *testing.T) {
 			}
 			r.restart() // what the payer knows of the leg is on file
 			if tc.after == 0 {
-				r.payer.mu.Lock()
-				r.payer.snap.TakenSat = tc.lost
-				r.payer.mu.Unlock()
 				r.closesWithoutLeg()
 				return
 			}
@@ -180,10 +176,19 @@ func (r *rig) toRefundSafety() {
 // then pays.
 func TestIdleCloseInRunningPeriod(t *testing.T) {
 	t.Parallel()
-	for _, gone := range []bool{false, true} {
-		t.Run(fmt.Sprint("gone ", gone), func(t *testing.T) {
+	for _, tc := range []struct {
+		gone bool
+		end  string // the contract's: period 5 is its last
+	}{{false, ""}, {true, ""}, {false, "2026-09-28T00:05:00Z"}} {
+		gone := tc.gone
+		t.Run(fmt.Sprintf("gone %v end %q", gone, tc.end), func(t *testing.T) {
 			t.Parallel()
-			r := newRig(t, func(c *contract.Contract) { c.Settlement.PrepayCapSat = 10_000 })
+			r := newRig(t, func(c *contract.Contract) {
+				c.Settlement.PrepayCapSat = 10_000
+				if tc.end != "" {
+					c.ExpiresAt = tc.end
+				}
+			})
 			w := &moodyWallet{Wallet: r.pcfg.Wallet}
 			r.pcfg.Wallet = w
 			r.pcfg.Policy.RefundBlocks = 20
@@ -228,23 +233,50 @@ func TestIdleCloseInRunningPeriod(t *testing.T) {
 	}
 }
 
-// TestHeadroomLostSettlement: what a settlement that was never mined would
-// have paid is in the cumulative a leg ends at. It is not counted as paid for
-// service, and not claimed back, by the same figure as the unpaid service.
-func TestHeadroomLostSettlement(t *testing.T) {
+// TestHeadroomAfterLostSettlement: the channel's cumulative counts a
+// settlement that was never mined (the payer's refund took its leg), and the
+// payee then settles the last leg by headroom and returns the rest. The payer
+// closes without another leg and claims nothing back; what was lost is not
+// counted as paid for service.
+func TestHeadroomAfterLostSettlement(t *testing.T) {
 	t.Parallel()
-	for _, late := range []uint64{0, 500} {
-		sn := &snapshot{Closed: true, ClosedIdle: true, TakenSat: 3_000, LateSat: late}
-		l := &legInfo{Index: 1, State: "settled", BaseAfter: 20_000, FloorSat: 9_000, AllBack: true}
-		sn.Legs = map[uint32]*legInfo{1: l}
-		l.paidFor(20_000, sn)
-		if want := 17_000 - late; l.FloorSat != want || creditDue(sn) != 0 {
-			t.Fatalf("late %d: %d paid for service, want %d; %d claimed back", late, l.FloorSat, want, creditDue(sn))
-		}
-		if rec, own := unpaid(19_000, 20_000, sn.servicePaid(l.BaseAfter)); rec != 2_000+late || own != 1_000 {
-			t.Fatalf("late %d: unpaid %d and %d", late, rec, own)
+	for _, after := range []uint64{0, 3_000_000} {
+		t.Run(fmt.Sprint("used after ", after), func(t *testing.T) {
+			t.Parallel()
+			headroomAfterLost(t, after)
+		})
+	}
+}
+
+// headroomAfterLost: service of after bytes more, still below what the leg
+// kept, is no reason for a leg either: none could be charged for it.
+func headroomAfterLost(t *testing.T, after uint64) {
+	r := newRig(t, func(c *contract.Contract) { c.Settlement.PrepayCapSat = 40_000 })
+	n := r.rollLost(60)
+	r.payerAlone(1)
+	r.pcfg.Policy.RefundBlocks, r.pcfg.Policy.HeadroomPeriods = 60, 12
+	w := &moodyWallet{Wallet: r.pcfg.Wallet}
+	r.pcfg.Wallet = w
+	r.restart()
+	r.idle(4)
+	for range 5 {
+		r.period(n, 2_000_000, 10_000)
+		r.mine()
+		n++
+	}
+	w.on = true
+	r.headroomLast(r.payer.Info().Reconciled+1, func() bool { return r.payer.snap.TakenSat > 0 })
+	if p, q := r.payer.snap, r.payee().snap; p.TakenSat != q.LostSat {
+		t.Fatalf("taken %d, lost %d", p.TakenSat, q.LostSat)
+	}
+	if after > 0 {
+		r.period(r.payer.Info().Reconciled+1, after, 10_000)
+		last := r.payer.snap.Legs[uint32(len(r.payer.Info().Legs))]
+		if f := r.payee().Info().Floor; f <= last.BaseAfter-r.payer.snap.TakenSat || f > last.BaseAfter {
+			t.Fatalf("floor %d is not in what was lost: kept %d, taken %d", f, last.BaseAfter, r.payer.snap.TakenSat)
 		}
 	}
+	r.closesOnHeadroom()
 }
 
 // TestHeadroomAfterLateReturn: as above with a return of credit that came
@@ -329,5 +361,45 @@ func (r *rig) closesOnHeadroom() {
 	l.paidFor(last.BaseAfter, sn)
 	if rec, own := unpaid(last.BaseAfter, last.BaseAfter, l.FloorSat); rec+own != sn.TakenSat+sn.LateSat {
 		t.Fatalf("%d sat unpaid of %d used, want %d", rec+own, last.BaseAfter, sn.TakenSat+sn.LateSat)
+	}
+}
+
+// TestIdleCloseUseAfterContract: readings booked to a period that is not whole
+// inside the contract, or that starts after it, are never reconciled. The
+// close does not wait for them.
+func TestIdleCloseUseAfterContract(t *testing.T) {
+	t.Parallel()
+	for name, end := range map[string]string{"inside a period": "2026-09-28T00:04:30Z", "on a boundary": "2026-09-28T00:04:00Z"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, func(c *contract.Contract) {
+				c.Settlement.PrepayCapSat, c.ExpiresAt = 10_000, end
+			})
+			w := &moodyWallet{Wallet: r.pcfg.Wallet}
+			r.pcfg.Wallet = w
+			r.pcfg.Policy.RefundBlocks = 20
+			r.start()
+			w.on = true
+			for n := uint64(1); n <= 3; n++ {
+				r.period(n, 2_000_000, 10_000)
+			}
+			r.lastUse(4, 1_500_000)
+			r.toRefundSafety()
+			r.sv.Step(r.ctx)
+			r.restart()
+			for name, st := range map[string]*Station{"payee": r.payee(), "payer": r.payer} {
+				r.cum[name] += 800_000
+				if _, err := st.Ingest(r.reading(name, 5, 800_000)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.payer.mu.Lock()
+			now, err := r.payer.owedLocked()
+			r.payer.mu.Unlock()
+			if err != nil || now != r.cum["payer"]/1000 {
+				t.Fatalf("the payer's meter counts %d: %v", now, err)
+			}
+			r.closesWithoutLeg()
+		})
 	}
 }

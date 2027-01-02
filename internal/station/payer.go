@@ -1423,7 +1423,9 @@ func (s *Station) closeIdlePayerLocked(reason string) error {
 	if n := s.rec.Last() + 1; len(s.snap.Own[n]) > 0 && len(s.snap.Peer[n]) == 0 {
 		return fmt.Errorf("%w: no funded active leg, and the payee's summary of period %d is not here yet", ErrNotYet, n)
 	}
-	// Nor what this side has metered in the period that is running.
+	// Nor what this side has metered in the period that is running. What is
+	// metered past the contract's last whole period is never reconciled
+	// (closePeriodsLocked), so nothing is waited for there.
 	now, err := s.owedLocked()
 	if err != nil {
 		return err
@@ -1432,7 +1434,7 @@ func (s *Station) closeIdlePayerLocked(reason string) error {
 	if err != nil {
 		return err
 	}
-	if now > closed {
+	if now > closed && s.inWindowLocked(s.m.Closed()+1) {
 		return fmt.Errorf("%w: no funded active leg, and %d sat of service in the running period is not reconciled yet", ErrNotYet, now-closed)
 	}
 	lat, _ := s.latestLocked()
@@ -1444,8 +1446,9 @@ func (s *Station) closeIdlePayerLocked(reason string) error {
 	// Else what the payee kept above the floor the leg settled at may be on
 	// its way back: this side cannot tell that from service used before the
 	// settlement. It pays for no service, also when a later floor has used it
-	// up: the payee returns it all the same. A leg of a state file with no FloorSat counts only as paid
-	// for late returns: the next leg, or the return, comes first.
+	// up: the payee returns it all the same. A leg of a state file with no
+	// FloorSat counts only as paid for late returns: the next leg, or the
+	// return, comes first.
 	floor, paid := satAdd(floor, s.snap.LateSat), last.BaseAfter
 	// With all credit back nothing of it is: what a settlement never mined
 	// would have paid is in it too, and no later leg can be charged for that.
