@@ -572,28 +572,64 @@ func TestPrepaidCloseOwesNothing(t *testing.T) {
 	l.audit(hf, true)
 }
 
-// A close asked inside a period with service, the payee gone and nothing owed
-// before it: the half waits for the period, and the payee that comes back is
-// paid for it.
+// A close asked inside a period with service, by either side, and nothing
+// owed before it: the half waits for the period, the payee there or gone and
+// back later, the wallet willing or not for a while, and pays for it.
 func TestPrepaidCloseInRunningPeriod(t *testing.T) {
 	t.Parallel()
+	for _, by := range []string{"x", "p1"} {
+		for _, refuse := range []bool{false, true} {
+			for _, gone := range []bool{false, true} {
+				for _, refunded := range []bool{false, true} {
+					if by == "p1" && gone {
+						continue
+					}
+					t.Run(fmt.Sprintf("by %s refuse %v gone %v refunded %v", by, refuse, gone, refunded), func(t *testing.T) {
+						closeInRunningPeriod(t, by, refuse, gone, refunded)
+					})
+				}
+			}
+		}
+	}
+}
+
+func closeInRunningPeriod(t *testing.T, by string, refuse, gone, refunded bool) {
+	t.Parallel()
 	l, hf := headroomSettled(t)
-	hf.w.set(false)
+	if refunded { // the next leg came back by its refund
+		hf.w.set(false)
+		l.until("leg 2 is funded", 60, func() bool {
+			in := hf.payer.Info()
+			return len(in.Legs) == 2 && in.Legs[1].State == "funded"
+		})
+		hf.w.set(true)
+		l.down(l.nodes["p1"])
+		l.until("leg 2 is refunded", 200, func() bool { return hf.payer.snap.Legs[2].RefundDeep })
+		l.up(l.nodes["p1"])
+		l.run(2, nil)
+	}
+	hf.w.set(refuse)
 	o := l.half("p1", "x")
 	l.period++
 	hf.cum += 3_000_000
 	hf.readings = append(hf.readings, ppReading{l.period, hf.cum, 3_000_000})
 	o.readings = append(o.readings, ppReading{l.period, o.cum, 0})
 	l.ingest()
-	l.down(l.nodes["p1"])
-	l.closeAll("x")
+	if gone {
+		l.down(l.nodes["p1"])
+	}
+	l.closeAll(by)
 	l.step()
 	l.step()
 	if hf.payer.Info().Closed {
 		t.Fatal("closed before the period was over")
 	}
 	l.run(10, nil)
-	l.up(l.nodes["p1"])
+	if gone {
+		l.up(l.nodes["p1"])
+	}
+	l.run(5, nil)
+	hf.w.set(false)
 	l.until("the half is closed", 2*60, func() bool { return hf.payer.Info().Closed && hf.paid().Info().Closed })
 	if metered, paid := hf.cum/1000, ppPaid(hf.payer.Info()); paid != metered {
 		t.Fatalf("paid %d of %d\n%s", paid, metered, ppDump(hf.payer))

@@ -1423,19 +1423,33 @@ func (s *Station) closeIdlePayerLocked(reason string) error {
 	if n := s.rec.Last() + 1; len(s.snap.Own[n]) > 0 && len(s.snap.Peer[n]) == 0 {
 		return fmt.Errorf("%w: no funded active leg, and the payee's summary of period %d is not here yet", ErrNotYet, n)
 	}
+	// Nor what this side has metered in the period that is running.
+	now, err := s.owedLocked()
+	if err != nil {
+		return err
+	}
+	closed, err := s.owedOfLocked(s.m.ClosedUnits())
+	if err != nil {
+		return err
+	}
+	if now > closed {
+		return fmt.Errorf("%w: no funded active leg, and %d sat of service in the running period is not reconciled yet", ErrNotYet, now-closed)
+	}
 	lat, _ := s.latestLocked()
 	floor, err := s.rateLocked(lat)
 	if err != nil {
 		return err
 	}
-	last.paidFor(floor)
+	last.paidFor(floor, &s.snap)
 	// Else what the payee kept above the floor the leg settled at may be on
 	// its way back: this side cannot tell that from service used before the
 	// settlement. It pays for no service, also when a later floor has used it
 	// up: the payee returns it all the same. A leg of a state file with no FloorSat counts only as paid
 	// for late returns: the next leg, or the return, comes first.
 	floor, paid := satAdd(floor, s.snap.LateSat), last.BaseAfter
-	if at := satAdd(last.FloorSat, s.snap.LateSat); paid > satAdd(at, channel.DustSat) {
+	// With all credit back nothing of it is: what a settlement never mined
+	// would have paid is in it too, and no later leg can be charged for that.
+	if at := satAdd(last.FloorSat, s.snap.LateSat); !last.AllBack && paid > satAdd(at, channel.DustSat) {
 		paid = at
 	}
 	if floor > paid {
@@ -1490,10 +1504,18 @@ func creditDue(sn *snapshot) (sat uint64) {
 // kept of the settled leg l, as far as that goes, when it returned all the
 // credit: it settled by an older commitment whose headroom covered periods
 // reconciled since.
-func (l *legInfo) paidFor(used uint64) {
+func (l *legInfo) paidFor(used uint64, sn *snapshot) {
 	if l.AllBack {
-		l.FloorSat = max(l.FloorSat, min(used, l.BaseAfter))
+		l.FloorSat = max(l.FloorSat, min(used, sn.servicePaid(l.BaseAfter)))
 	}
+}
+
+// servicePaid is what of kept, where a payer's settled leg ended, paid for
+// service: late returns are back with the payer, and a settlement that was
+// never mined paid nothing, though the cumulative counts both.
+func (sn *snapshot) servicePaid(kept uint64) uint64 {
+	kept -= min(kept, sn.TakenSat)
+	return kept - min(kept, sn.LateSat)
 }
 
 // allCreditBack reports whether refund, a verified return of credit (Atomic

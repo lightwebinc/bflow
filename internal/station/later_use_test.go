@@ -3,6 +3,7 @@ package station
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -75,7 +76,8 @@ func TestHeadroomUsedBeforeSettlement(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		used, after uint64
-	}{{"little used", 100_000, 0}, {"most used", 1_500_000, 0}, {"used again after", 1_500_000, 400_000}} {
+		lost        uint64 // counted in what the leg kept, and never paid
+	}{{"little used", 100_000, 0, 0}, {"most used", 1_500_000, 0, 0}, {"settlement lost before", 1_500_000, 0, 1_000}, {"used again after", 1_500_000, 400_000, 0}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			r := newRig(t, func(c *contract.Contract) { c.Settlement.PrepayCapSat = 10_000 })
@@ -100,6 +102,9 @@ func TestHeadroomUsedBeforeSettlement(t *testing.T) {
 			}
 			r.restart() // what the payer knows of the leg is on file
 			if tc.after == 0 {
+				r.payer.mu.Lock()
+				r.payer.snap.TakenSat = tc.lost
+				r.payer.mu.Unlock()
 				r.closesWithoutLeg()
 				return
 			}
@@ -167,4 +172,162 @@ func (r *rig) toRefundSafety() {
 		r.t.Fatal(err)
 	}
 	r.mineN(int(r.payer.Info().Legs[0].RefundLockTime-h) - 2)
+}
+
+// TestIdleCloseInRunningPeriod: all before is paid, and both meters count
+// service in the running period. The payer's own close, which needs no leg
+// otherwise, waits for that period, the payee there or gone; the next leg
+// then pays.
+func TestIdleCloseInRunningPeriod(t *testing.T) {
+	t.Parallel()
+	for _, gone := range []bool{false, true} {
+		t.Run(fmt.Sprint("gone ", gone), func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, func(c *contract.Contract) { c.Settlement.PrepayCapSat = 10_000 })
+			w := &moodyWallet{Wallet: r.pcfg.Wallet}
+			r.pcfg.Wallet = w
+			r.pcfg.Policy.RefundBlocks = 20
+			r.start()
+			w.on = true
+			for n := uint64(1); n <= 3; n++ {
+				r.period(n, 2_000_000, 10_000)
+			}
+			r.lastUse(4, 1_500_000)
+			r.toRefundSafety()
+			r.sv.Step(r.ctx)
+			r.restart()
+			for name, st := range map[string]*Station{"payee": r.payee(), "payer": r.payer} {
+				r.cum[name] += 800_000
+				if _, err := st.Ingest(r.reading(name, 5, 800_000)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if gone {
+				r.link.Close()
+			}
+			if err := r.payer.Close(r.ctx, "test"); !errors.Is(err, ErrNotYet) || r.payer.Info().Closed {
+				t.Fatalf("closed inside the period: %v", err)
+			}
+			_, pe, _ := summary.PeriodBounds(r.payer.Contract(), 5)
+			r.clock.Set(pe.Add(3e9))
+			if gone {
+				r.payer.Step(r.ctx)
+				r.sv.Step(r.ctx) // what it metered is on file
+				if err := r.payer.Close(r.ctx, "test"); !errors.Is(err, ErrNotYet) || r.payer.Info().Closed {
+					t.Fatalf("closed without the payee's summary: %v", err)
+				}
+				r.restart()
+			}
+			r.step()
+			w.on = false
+			r.closesAtTheFloor()
+			if f := r.payee().Info().Floor; f != r.cum["payee"]/1000 {
+				t.Fatalf("paid to %d of %d metered", f, r.cum["payee"]/1000)
+			}
+		})
+	}
+}
+
+// TestHeadroomLostSettlement: what a settlement that was never mined would
+// have paid is in the cumulative a leg ends at. It is not counted as paid for
+// service, and not claimed back, by the same figure as the unpaid service.
+func TestHeadroomLostSettlement(t *testing.T) {
+	t.Parallel()
+	for _, late := range []uint64{0, 500} {
+		sn := &snapshot{Closed: true, ClosedIdle: true, TakenSat: 3_000, LateSat: late}
+		l := &legInfo{Index: 1, State: "settled", BaseAfter: 20_000, FloorSat: 9_000, AllBack: true}
+		sn.Legs = map[uint32]*legInfo{1: l}
+		l.paidFor(20_000, sn)
+		if want := 17_000 - late; l.FloorSat != want || creditDue(sn) != 0 {
+			t.Fatalf("late %d: %d paid for service, want %d; %d claimed back", late, l.FloorSat, want, creditDue(sn))
+		}
+		if rec, own := unpaid(19_000, 20_000, sn.servicePaid(l.BaseAfter)); rec != 2_000+late || own != 1_000 {
+			t.Fatalf("late %d: unpaid %d and %d", late, rec, own)
+		}
+	}
+}
+
+// TestHeadroomAfterLateReturn: as above with a return of credit that came
+// back late, which the cumulative still counts.
+func TestHeadroomAfterLateReturn(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, nil)
+	r.pcfg.Policy.RefundBlocks = 12
+	n, before, _, hold := r.stuckReturn()
+	r.pcfg.Policy.RefundBlocks = 60
+	r.restart()
+	r.leg3OnOldBase(hold)
+	for range 3 {
+		r.step()
+		hold()
+		r.mine()
+	}
+	// leg 3 is the last
+	w := &moodyWallet{Wallet: r.pcfg.Wallet, on: true}
+	r.pcfg.Wallet = w
+	r.payer.mu.Lock()
+	r.payer.cfg.Wallet = w
+	r.payer.mu.Unlock()
+	for k := n + 1; k < n+4; k++ {
+		r.period(k, 500_000, 10_000)
+	}
+	r.idle(2) // the return is mined at last
+	if l := r.payer.Info().Legs; len(l) != 3 || l[2].Base != before {
+		t.Fatalf("leg 3 is not on the old base %d: %+v", before, l)
+	}
+	r.headroomLast(r.payer.Info().Reconciled+1, func() bool { return r.payer.snap.LateSat > 0 })
+	if p, q := r.payer.snap, r.payee().snap; p.LateSat == 0 || p.LateSat != q.LateSat {
+		t.Fatalf("late %d and %d", p.LateSat, q.LateSat)
+	}
+	r.closesOnHeadroom()
+}
+
+// headroomLast has the payee settle the last leg, the payer gone, by headroom
+// that covers a last period n, with the payer back after.
+func (r *rig) headroomLast(n uint64, ready func() bool) {
+	r.t.Helper()
+	if !ready() {
+		r.t.Fatalf("not set up: %+v", r.payer.Info())
+	}
+	r.lastUse(n, 400_000)
+	legs := r.payer.Info().Legs
+	h, err := r.client.CurrentHeight(r.ctx)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.mineN(int(legs[len(legs)-1].RefundLockTime-h) - 2)
+	r.sv.Step(r.ctx)
+	r.restart()
+	r.idle(2)
+	last := r.payer.snap.Legs[uint32(len(legs))]
+	if last.State != "settled" || !last.AllBack {
+		r.t.Fatalf("last leg %+v; payee credits %+v", last, r.payee().Info().Credits)
+	}
+}
+
+// closesOnHeadroom closes the payer, whose wallet refuses, with no further
+// leg, and checks its figures of the last leg against each other.
+func (r *rig) closesOnHeadroom() {
+	t := r.t
+	t.Helper()
+	legs := len(r.payer.Info().Legs)
+	var err error
+	for i := 0; i < 20 && (!r.payer.Info().Closed || !r.payee().Info().Closed); i++ {
+		err = r.payer.Close(r.ctx, "test")
+		r.idle(1)
+	}
+	p, q, sn := r.payer.Info(), r.payee().Info(), &r.payer.snap
+	last := sn.Legs[uint32(legs)]
+	if !p.Closed || !q.Closed || len(p.Legs) != legs || p.CreditDueSat != 0 {
+		t.Fatalf("closed %v and %v, legs %d of %d, credit due %d: %v", p.Closed, q.Closed, len(p.Legs), legs, p.CreditDueSat, err)
+	}
+	if paid := last.BaseAfter - sn.TakenSat - sn.LateSat; last.FloorSat != min(q.Floor, paid) {
+		t.Fatalf("counts %d as paid for service; kept %d, taken %d, late %d, floor %d", last.FloorSat, last.BaseAfter, sn.TakenSat, sn.LateSat, q.Floor)
+	}
+	// More service than that is never counted as paid by it.
+	l := *last
+	l.paidFor(last.BaseAfter, sn)
+	if rec, own := unpaid(last.BaseAfter, last.BaseAfter, l.FloorSat); rec+own != sn.TakenSat+sn.LateSat {
+		t.Fatalf("%d sat unpaid of %d used, want %d", rec+own, last.BaseAfter, sn.TakenSat+sn.LateSat)
+	}
 }
