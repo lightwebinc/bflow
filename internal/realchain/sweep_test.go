@@ -3,8 +3,11 @@ package realchain
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/lightwebinc/bcommon/headers"
 
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/settle"
@@ -50,28 +53,36 @@ func TestSweepOverRealChain(t *testing.T) {
 		return sweep.Run(ctx, &Sweepable{Chain: chainOver(n, hs), Depth: depth}, sweep.Params{Deriver: payee, FeePerKB: 100, MinConf: depth, DryRun: dry,
 			Tokens: []station.TokenRef{{Txid: id, KeyID: keys.NetKeyID(ch, 1), Payer: keys.PubKeyHex(payer.IdentityKey()), Sat: 5_000, Kind: "net"}}})
 	}
-	left := func(what, why string, depth uint32) {
+	// answered: whether the chain said so, or gave no usable answer.
+	left := func(what, why string, depth uint32, answered bool) {
 		t.Helper()
 		res, err := run(depth, false)
+		if len(res.Skips) == 1 && (res.Skips[0].Unchecked == answered || (res.Unchecked == 0) != answered) {
+			t.Fatalf("%s: answered should be %v: %+v", what, answered, res)
+		}
 		if !errors.Is(err, sweep.ErrNothing) || res.Sent || len(res.Skips) != 1 || !strings.Contains(res.Skips[0].Reason, why) {
 			t.Fatalf("%s: %+v, %v", what, res, err)
 		}
 	}
-	left("not mined", "fewer than 1 confirmations", 1)
+	left("not mined", "fewer than 1 confirmations", 1, true)
 	mine()
-	left("one block deep", "fewer than 2 confirmations", 2)
+	left("one block deep", "fewer than 2 confirmations", 2, true)
 	hs.set(func() { hs.err = errors.New("header source down") })
-	left("no headers", "header source down", 1)
+	left("no headers", "header source down", 1, false)
 	hs.set(func() { hs.err = nil })
 	mine()
 	n.set(func() { n.skew = 1 })
-	left("a proof at two heights", "names no single height", 1)
+	left("a proof at two heights", "names no single height", 1, false)
 	n.set(func() { n.skew = 0 })
 	hs.set(func() { hs.depth = errors.New("the blocks on top do not link") })
-	left("blocks that do not link", "do not link", 2)
+	left("blocks that do not link", "do not link", 2, false)
+	hs.set(func() { hs.depth = fmt.Errorf("%w: %w", settle.ErrDepthRefuted, errors.New("another parent")) })
+	left("another chain's blocks", "another parent", 2, true)
+	hs.set(func() { hs.depth = fmt.Errorf("header 9: %w", headers.ErrUnknownHeight) })
+	left("blocks not held yet", "does not hold that height", 2, true)
 	hs.set(func() { hs.depth = nil })
 	n.set(func() { n.spentBy[id+".0"] = coin.TxID().String() })
-	left("spent, by the view", "spent by "+coin.TxID().String(), 1)
+	left("spent, by the view", "spent by "+coin.TxID().String(), 1, true)
 	n.set(func() { delete(n.spentBy, id+".0") })
 
 	dry, err := run(2, true)
@@ -82,7 +93,7 @@ func TestSweepOverRealChain(t *testing.T) {
 	if err != nil || !res.Sent || res.InSat != 5_000 || n.sentCount(res.Txid) != 1 {
 		t.Fatalf("sweep: %+v, %v", res, err)
 	}
-	left("swept", "spent by "+res.Txid, 1)
+	left("swept", "spent by "+res.Txid, 1, true)
 	mine()
-	left("swept and mined", "spent by "+res.Txid, 1)
+	left("swept and mined", "spent by "+res.Txid, 1, true)
 }

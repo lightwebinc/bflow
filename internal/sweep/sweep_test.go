@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -347,5 +350,59 @@ func TestSweepBumpedChange(t *testing.T) {
 	}
 	if !res.Sent || res.Inputs != 1 || res.InSat != 3_600 || res.Swept[0] != change.Txid+":0" {
 		t.Fatalf("sweep %+v", res)
+	}
+}
+
+// quiet is a Chain whose view answers on nothing but the tokens it knows:
+// any other call ends by its timeout.
+type quiet struct {
+	Chain
+	knows map[string]bool
+	asked int
+}
+
+func (q *quiet) TxStatus(ctx context.Context, txid chainhash.Hash) (labchain.Status, error) {
+	q.asked++
+	if q.knows[txid.String()] {
+		return labchain.Status{Known: true}, nil // not mined
+	}
+	time.Sleep(20 * time.Second)
+	return labchain.Status{}, context.DeadlineExceeded
+}
+
+// TestSweepUnchecked: a token the chain gives no answer on is counted as
+// unchecked, one it says is not mined is not. A service that hangs holds the
+// sweep for two minutes and a call, not for every token's timeout; an answer
+// in between starts the count again.
+func TestSweepUnchecked(t *testing.T) {
+	refs := make([]station.TokenRef, 500)
+	payer := keys.PubKeyHex(keys.LabDeriver("sweep payer").IdentityKey())
+	for i := range refs {
+		refs[i] = station.TokenRef{Txid: fmt.Sprintf("%064x", i+1), KeyID: "k", Payer: payer}
+	}
+	for _, tc := range []struct {
+		name             string
+		knows            []int
+		asked, unchecked int
+	}{
+		{"no answer at all", nil, 6, 500},
+		{"an answer in between", []int{4}, 11, 499},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q := &quiet{knows: map[string]bool{}}
+				for _, i := range tc.knows {
+					q.knows[refs[i].Txid] = true
+				}
+				from := time.Now()
+				res, err := Run(t.Context(), q, Params{Deriver: keys.LabDeriver("sweep payee"), Tokens: refs, FeePerKB: 100})
+				if !errors.Is(err, ErrNothing) || len(res.Skips) != len(refs) || res.Unchecked != tc.unchecked || q.asked != tc.asked {
+					t.Fatalf("asked %d, unchecked %d of %d: %v", q.asked, res.Unchecked, len(res.Skips), err)
+				}
+				if took := time.Since(from); took > 4*time.Minute {
+					t.Fatalf("took %v", took)
+				}
+			})
+		})
 	}
 }
