@@ -1688,10 +1688,21 @@ settlements match what was metered:
    (`returned_sat`). Credit still owed (`owed_sat`), an unannounced owed
    return, and written-off credit (`unreturned_sat`) are findings. So is a
    late return (`late: true`) that no later settlement took off the credit
-   it paid back: that credit was returned twice.
+   it paid back: that credit was returned twice. From the payer's file, a
+   return that spends the payer's own coin is a finding. One that spends a
+   coin the file does not know is a note, since a payee may pay it from its
+   wallet. Credit counts as owed back only as far as more is paid than was
+   metered: later service uses it up, and a later settlement returns it.
+   A settlement that was never mined, but that the cumulative counts, is a
+   finding while less is paid than was metered, else a note.
+8. A closed channel has paid at least what was metered. Less is a finding:
+   the settlement of the last leg was lost or never taken, and the payer's
+   refund took the deposit. So is a lost settlement with no leg left to pay
+   for it. A net-settle channel is not compared, since it is paid outside
+   the channel.
 
 It exits 0 when all checks pass, 1 with any finding, and 3 when the state
-file has no settlement to check. It also builds a single-leaf proof from a
+file has no settlement to check and there is no finding. It also builds a single-leaf proof from a
 state file (`-prove <period>:<direction>`) and verifies one against a mined
 settlement's usage root, given only the contract.
 

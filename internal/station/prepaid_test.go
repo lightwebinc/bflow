@@ -616,6 +616,22 @@ func (l *prepaidNet) audit(hf *ppHalf, exact bool) {
 	if got < want || got > want+channel.CloseTokenSat+channel.DustSat || ppPaid(q) != got || in.CreditDueSat != 0 {
 		l.t.Fatalf("%s: paid %d by the payer's file and %d by the payee's, metered %d; credit due %d\npayer %s\npayee %s", hf.link, got, ppPaid(q), want, in.CreditDueSat, ppDump(hf.payer), ppDump(hf.paid()))
 	}
+	for _, st := range []*Station{hf.payer, hf.paid()} {
+		rep := l.auditState(st)
+		if len(rep.Findings) != 0 {
+			l.t.Fatalf("%s, %s: paid %d, floor %d, findings %v", hf.link, rep.Role, rep.PaidSat, rep.FloorSat, rep.Findings)
+		}
+	}
+}
+
+// auditState is the keyless audit of a half's state file.
+func (l *prepaidNet) auditState(st *Station) *AuditReport {
+	l.t.Helper()
+	rep, err := Audit(l.ctx, AuditConfig{StatePath: st.cfg.StatePath, Schedules: st.cfg.Schedules, Chain: st.cfg.Chain})
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return rep
 }
 
 // ppPaid is what the channel paid in all: its last settled leg's end, less

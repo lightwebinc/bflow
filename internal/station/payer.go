@@ -1062,6 +1062,17 @@ func (s *Station) creditCheckLocked(m *channel.LegSettled, gross, base uint64, r
 		li.ShortSat = kept - expect // evidence: a later CREDIT_RETURNED above it is taken and logged
 	}
 	if kept <= expect+channel.DustSat+channel.CreditFee(inputs, 2, channel.MaxCreditFeePerKB) {
+		// The cumulative counts every earlier leg: what an earlier one was
+		// short is returned with this one, or used up.
+		for i := range s.snap.Credits {
+			if e := &s.snap.Credits[i]; e.Leg < m.Leg && e.OwedSat > 0 {
+				s.logLocked("credit", "leg %d: the %d sat of credit found short are settled with leg %d", e.Leg, e.OwedSat, m.Leg)
+				e.Why, e.OwedSat = joinWhy(e.Why, fmt.Sprintf("settled with leg %d", m.Leg)), 0
+				if s.snap.Results["credit_short"] > 0 {
+					s.snap.Results["credit_short"]--
+				}
+			}
+		}
 		return
 	}
 	short := kept - expect

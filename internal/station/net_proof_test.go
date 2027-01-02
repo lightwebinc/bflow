@@ -1640,6 +1640,14 @@ func TestNetClosePaysPending(t *testing.T) {
 		if through, _ := s.NetThrough(); through != 2 || !s.Pays.Info().Closed || !s.Paid.Info().Closed {
 			t.Fatalf("through %d, closed %v %v", through, s.Pays.Info().Closed, s.Paid.Info().Closed)
 		}
+		// Its payments are not settlements of the channel: the audit has
+		// nothing to check, and does not call the channel unpaid.
+		for _, st := range []*Station{s.Pays, s.Paid} {
+			rep, err := Audit(l.ctx, AuditConfig{StatePath: st.cfg.StatePath, Schedules: st.cfg.Schedules, Chain: st.cfg.Chain})
+			if err != nil || rep.FloorSat == 0 && s == l.stA && st == s.Pays || !rep.Empty() {
+				t.Fatalf("audit of a net-settle half: %+v %v", rep, err)
+			}
+		}
 	}
 	l2 := newNetLink(t, nil)
 	if err := l2.stA.Pays.Close(l2.ctx, "direct"); !errors.Is(err, ErrNotYet) {

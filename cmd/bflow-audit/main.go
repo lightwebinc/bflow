@@ -175,6 +175,9 @@ func run(args []string) int {
 		for _, f := range rep.Findings {
 			fmt.Println("FINDING:", f)
 		}
+		for _, n := range rep.Notes {
+			fmt.Println("note:", n)
+		}
 		switch {
 		case rep.Empty():
 			fmt.Println("nothing checked: the state file records no settlement, so nothing was proven on chain")

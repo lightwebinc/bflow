@@ -493,6 +493,7 @@ func TestRollReanchorCloseReturnsCredit(t *testing.T) {
 	}
 	// Nothing owed above the last leg's base: the close pays the floor and
 	// the close token, the rest comes back.
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() || rep.PaidSat != qi.Floor+channel.CloseTokenSat {
 		t.Fatalf("audit %+v, floor %d", rep, qi.Floor)
 	}
@@ -561,6 +562,7 @@ func TestOwedCreditReturnedLater(t *testing.T) {
 	if !change {
 		t.Fatalf("the owed return's change is not listed for the sweep: %+v", refs)
 	}
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() || rep.ReturnedSat != cr.RefundSat+owed {
 		t.Fatalf("audit %+v", rep)
 	}
@@ -758,6 +760,7 @@ func TestCloseCreditWaitBoundedThenOwedReturned(t *testing.T) {
 	}
 	// The close token's own 21 sat could not go back alone (dust); the rest
 	// above the floor and the token did.
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() || rep.PaidSat > qi.Floor+channel.CloseTokenSat+channel.DustSat {
 		t.Fatalf("audit %+v, floor %d", rep, qi.Floor)
 	}
