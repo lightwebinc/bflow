@@ -75,6 +75,8 @@ type rig struct {
 	cum    map[string]uint64
 	// reads: the payee's meter readings, in order (for an agent's own meter).
 	reads []meter.Reading
+	// closing: what runs is closed when the test ends.
+	closing bool
 }
 
 func newRig(t *testing.T, mutate func(*contract.Contract)) *rig {
@@ -126,7 +128,6 @@ func (r *rig) start() {
 	if r.sv, err = NewServer(r.ctx, r.qcfg, filepath.Join(r.dir, "payee")); err != nil {
 		r.t.Fatal(err)
 	}
-	r.t.Cleanup(r.sv.Close)
 	if err := r.sv.Listen("127.0.0.1:0"); err != nil {
 		r.t.Fatal(err)
 	}
@@ -138,7 +139,13 @@ func (r *rig) start() {
 	if r.link, err = r.payer.Connect(r.ctx, r.sv.Addr()); err != nil {
 		r.t.Fatal(err)
 	}
-	r.t.Cleanup(r.link.Close)
+	if !r.closing { // once, or the list keeps every start's stations
+		r.closing = true
+		r.t.Cleanup(func() {
+			r.link.Close()
+			r.sv.Close()
+		})
+	}
 	r.step()
 }
 

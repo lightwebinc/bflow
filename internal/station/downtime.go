@@ -95,6 +95,10 @@ func (m *meterAt) took(w *ownWait, p pollAt) *ownWait {
 		if newest.After(m.through) {
 			m.through = newest
 		}
+		// Any flow's record through the last ended period will do. A busy
+		// meter never says that it has read everything, and while this channel
+		// is idle none of the records is its own: the time each period's
+		// records take to come would add up to the whole wait.
 		if p.pos.All || !newest.Before(p.ended) {
 			m.over = false
 			return nil

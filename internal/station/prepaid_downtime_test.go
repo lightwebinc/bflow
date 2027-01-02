@@ -139,6 +139,15 @@ func (l *ppMetered) run(d time.Duration, check func()) {
 	}
 }
 
+// withhold loses every METER_SUMMARY of st: the one sent as a period closes,
+// and each one sent again.
+func withhold(st *Station) {
+	drop(st, lane.TypeMeterSummary)
+	st.mu.Lock()
+	st.closeDrop = func() bool { return true }
+	st.mu.Unlock()
+}
+
 func (l *ppMetered) restart(n *ppNode) { l.down(n); l.up(n) }
 
 // TestPrepaidDowntime: station x of a link prepaid both ways is down for
@@ -193,8 +202,8 @@ func TestPrepaidDowntime(t *testing.T) {
 			case "neighbor signs nothing":
 				drop(in.payer, channel.TypeCommitment, channel.TypeClose)
 			case "neighbor withholds":
-				drop(in.payer, lane.TypeMeterSummary)
-				drop(out.paid(), lane.TypeMeterSummary)
+				withhold(in.payer)
+				withhold(out.paid())
 			}
 			for range 3 {
 				l.run(20*time.Second, func() { funded(in) })
@@ -295,7 +304,7 @@ func TestPrepaidWaitsWithNoLeg(t *testing.T) {
 			l.creep, l.busy = hf.c.Start(), l.clock.Now().Add(5*time.Minute)
 			if withheld {
 				l.busy = hf.c.End()
-				drop(hf.paid(), lane.TypeMeterSummary)
+				withhold(hf.paid())
 			} else {
 				l.use = 0
 				hf.w.set(false)

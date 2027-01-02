@@ -332,7 +332,6 @@ func (l *netLink) restartBoth() {
 		if h.sv, err = NewServer(l.ctx, cfg, dir); err != nil {
 			l.t.Fatal(err)
 		}
-		l.t.Cleanup(h.sv.Close)
 		if err := h.sv.Listen("127.0.0.1:0"); err != nil {
 			l.t.Fatal(err)
 		}
@@ -372,6 +371,9 @@ func TestCloseEndThenPeerReturns(t *testing.T) {
 	cases = append(cases, tcase{"", 8, 6 * time.Minute, true, false, true})
 	for _, tc := range cases {
 		t.Run(fmt.Sprintf("end %d back %s both %v restart %v lost %v", tc.ends, tc.back, tc.both, tc.restart, tc.lost), func(t *testing.T) {
+			if tc.ends > 64 {
+				sizeTest(t)
+			}
 			t.Parallel()
 			var end time.Time
 			l := newNetLink(t, func(c *contract.Contract) {

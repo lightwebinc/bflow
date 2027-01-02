@@ -73,6 +73,7 @@ type star struct {
 	custConn *Link
 	custCum  map[string]uint64
 	period   uint64
+	closing  bool // what runs is closed when the test ends
 }
 
 var starPeers = []string{"p1", "p2"}
@@ -166,7 +167,6 @@ func (s *star) start() {
 		if n.h, err = NewHost(s.ctx, n.cfg); err != nil {
 			s.t.Fatal(err)
 		}
-		s.t.Cleanup(n.h.Close)
 		if err := n.h.Server().Listen("127.0.0.1:0"); err != nil {
 			s.t.Fatal(err)
 		}
@@ -177,7 +177,6 @@ func (s *star) start() {
 			if hf.conn, err = hf.payer.Connect(s.ctx, hf.to.h.Server().Addr()); err != nil {
 				s.t.Fatal(err)
 			}
-			s.t.Cleanup(hf.conn.Close)
 		}
 		if err := s.x.h.Attach(p, s.out[p].payer); err != nil {
 			s.t.Fatal(err)
@@ -190,7 +189,18 @@ func (s *star) start() {
 	if s.custConn, err = s.cust.Connect(s.ctx, s.x.h.Server().Addr()); err != nil {
 		s.t.Fatal(err)
 	}
-	s.t.Cleanup(s.custConn.Close)
+	if !s.closing { // once, or the list keeps every start's stations
+		s.closing = true
+		s.t.Cleanup(func() {
+			s.custConn.Close()
+			for _, hf := range s.halves() {
+				hf.conn.Close()
+			}
+			for _, n := range s.nodes() {
+				n.h.Close()
+			}
+		})
+	}
 	s.step()
 }
 
