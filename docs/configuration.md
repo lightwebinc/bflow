@@ -985,11 +985,16 @@ How the close of a link prepaid both ways runs:
   settles what was used and returns unused credit.
 - A half whose neighbor is gone, or is there and sends nothing that ends the
   channel, ends alone. The deposit is settled from the best commitment or
-  refunded first, which can take `refund_blocks` blocks. The half then closes
-  at once when the refund is mined to depth, or when nothing is left unpaid.
-  Otherwise it waits 36 blocks more (about six hours on a ten-minute chain):
-  a payer that comes back in that time can still pay, with a next leg, what
-  was used and not settled.
+  refunded first, which can take `refund_blocks` blocks. With
+  nothing unpaid the half then closes as soon as that is mined to
+  `confirmation_depth`. With service unpaid, in either direction, it waits 36
+  blocks more (about six hours on a ten-minute chain): a neighbor that comes
+  back in that time is still paid, or can still pay, with a next leg.
+- **A close can need one more leg**, to pay what is owed above the last one.
+  While this station's wallet refuses it, `waiting` in the answer and the log
+  say `the close needs a leg of N sat and the wallet refuses`, and why. This
+  does not end by itself: the close goes on once the wallet pays (fund it, or
+  raise `wallet_budget` and restart).
 - A close pays through the last period both stations reconciled. A half that
   closes with service unpaid logs `close_unpaid`: the satoshis reconciled and
   never paid, and those this station alone metered after that period.

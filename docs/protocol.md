@@ -196,9 +196,11 @@ but the two stations. What a link adds (`internal/station/prepaid.go`):
   what is owed above the last one.
 - *Ending alone.* A half with a close on file, no open leg, and a peer that
   is gone or sends nothing that ends the channel, ends on its own side.
-  It does so at once when its last deposit came back by the refund, to depth,
-  or nothing is unpaid: no leg would follow. Otherwise it waits 36 blocks,
-  in which a next leg can still pay the rest.
+  With nothing unpaid it does so once the last leg's settlement or refund is
+  at depth. With service unpaid it waits 36 blocks, in which a next leg can
+  still pay the rest: also after a refund, once the payee has said that the
+  refunded leg ended with nothing on it. A payer whose own wallet refuses
+  that leg does not end: it tries again at each step.
 - *Over.* A closed half still has work: a payee's settlement must be mined
   before the payer's refund can be, and a payer's refund must be sent. The
   link is over once each is at depth and no credit return is unsent.

@@ -509,6 +509,9 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 		ins, change, err := s.cfg.Wallet.Inputs(ctx, p.LegNeedSat())
 		if err != nil {
 			s.logOnceLocked("open wallet", "error", "wallet: %v", err)
+			if why == whyCloseOwes {
+				s.closeNoWallet = fmt.Sprintf("the close needs a leg of %d sat and the wallet refuses: %v", p.LegNeedSat(), err)
+			}
 			return
 		}
 		// The coin is on file before anything is built from it. Should the

@@ -227,6 +227,7 @@ func (s *Station) closeDueLocked() bool {
 }
 
 func (s *Station) closeAskedPayerLocked(ctx context.Context) {
+	s.closeNoWallet = "" // found again below while it lasts
 	if s.snap.Status != StatusAccepted {
 		// Never accepted, or dead before its first leg: nothing to sign. A
 		// deposit that may be out comes back by its refund first.
@@ -258,18 +259,22 @@ func (s *Station) closeAskedPayerLocked(ctx context.Context) {
 		}
 		return
 	}
-	if s.lastRefundedLocked() {
-		// No leg follows a refund once a close is on file, and nothing can
-		// settle the one refunded: there is nothing to wait for.
+	if rec, own := s.unpaidLocked(); rec+own == 0 && s.closeDueLocked() && s.lastRefundedLocked() {
+		// Nothing can settle the refunded leg, and nothing is owed. With
+		// service unpaid a payee that comes back says that the leg ended with
+		// nothing on it, and the next leg then pays: that is waited for.
 		s.endAloneLocked("the last leg's deposit came back by its refund")
 		return
 	}
 	// Every deposit is settled or refunded. While the payee is there, a
 	// CLOSE alone ends the channel, or the next leg pays what is owed first.
-	// With nothing owed that needs no payee: it is told when it is back.
-	err := s.closeIdlePayerLocked(s.snap.CloseAsk)
-	if err == nil {
-		return
+	// With nothing owed and the last period over that needs no payee: it is
+	// told when it is back.
+	err := fmt.Errorf("%w: the last period is not over", ErrNotYet)
+	if s.connLiveLocked() || s.closeDueLocked() {
+		if err = s.closeIdlePayerLocked(s.snap.CloseAsk); err == nil {
+			return
+		}
 	}
 	if s.connLiveLocked() {
 		s.logOnceLocked("close asked", "close_deferred", "close, tried again at every step: %v", err)
@@ -395,8 +400,8 @@ func (s *Station) reportUnpaidLocked() {
 // closeAskedPayeeLocked tells the payer to close its half, again with a
 // doubling wait and on every new connection, until the payer's own close has
 // come. A payer that does not close is settled from its best commitment by
-// the refund-safety trigger. Then the half ends alone: at once when nothing is
-// unpaid, else giveUpBlocks later, in which a payer that is back can pay the
+// the refund-safety trigger. Then the half ends alone: once that is mined to
+// depth when nothing is unpaid, else giveUpBlocks later, in which a payer that is back can pay the
 // rest with a next leg.
 func (s *Station) closeAskedPayeeLocked(ctx context.Context) {
 	now := s.now()
@@ -423,7 +428,9 @@ func (s *Station) closeAskedPayeeLocked(ctx context.Context) {
 		s.snap.CloseAskTip = 0
 		return
 	}
-	if rec, own := s.unpaidLocked(); rec+own == 0 && s.closeDueLocked() {
+	// A settlement not at depth pays nothing yet: should the payer's refund
+	// take the leg instead, a payer that comes back pays with a next leg.
+	if rec, own := s.unpaidLocked(); rec+own == 0 && s.leftLocked() == "" && s.closeDueLocked() {
 		s.snap.EndedAlone = true
 		s.endLocked("the last leg has ended and nothing is unpaid")
 		return
@@ -562,22 +569,29 @@ func (s *Station) leftLocked() string {
 
 // prepaidOver reports whether a prepaid link has ended: every half has
 // closed and none has anything left to do. waits is what a link whose halves
-// have all closed still waits for.
+// have all closed still waits for, or why a close cannot go on.
 func (h *Host) prepaidOver(n *hostNeighbor) (over bool, waits string) {
 	sts := h.prepaidHalves(n)
+	open := false
 	for _, st := range sts {
 		st.mu.Lock()
-		closed, left := st.snap.Closed, ""
+		closed, left, wallet := st.snap.Closed, "", st.closeNoWallet
 		if closed {
 			left = st.leftLocked()
 		}
 		st.mu.Unlock()
 		if !closed {
-			return false, ""
+			if wallet != "" {
+				return false, wallet
+			}
+			open = true
 		}
 		if left != "" && !strings.Contains(waits, left) {
 			waits = joinWhy(waits, left)
 		}
+	}
+	if open {
+		return false, ""
 	}
 	if waits != "" {
 		return false, "the link has closed; keep this station running: " + waits
@@ -595,7 +609,8 @@ func (h *Host) PrepaidClosed(name string) bool {
 }
 
 // PrepaidWaits is what name, a prepaid link of which every half has closed,
-// still waits for, or "". A station stopped before then may lose it.
+// still waits for, or why the close of an open half cannot go on (this
+// station's wallet refuses the leg it needs), or "". A station stopped before then may lose it.
 func (h *Host) PrepaidWaits(name string) string {
 	_, waits := h.prepaidNamed(name)
 	return waits

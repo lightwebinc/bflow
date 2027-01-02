@@ -144,10 +144,17 @@ func TestPrepaidPayeeSilentWhileConnected(t *testing.T) {
 // expired and x has signed its close on that leg, which p1 refused. No later
 // period makes x close again: the close is signed again on the leg that pays
 // the rest, and does not wait for that leg's refund lock time.
+// x may die at the save that holds the new close, before it is written or after.
 func TestPrepaidCloseSignedOnSettledLeg(t *testing.T) {
+	for _, die := range []string{"", "before", "after"} {
+		t.Run("die "+die, func(t *testing.T) { closeSignedOnSettledLeg(t, die) })
+	}
+}
+
+func closeSignedOnSettledLeg(t *testing.T, die string) {
 	t.Parallel()
-	const last = 110 // after p1 settles, before the refund lock time
-	l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3, mutate: func(c *contract.Contract) {
+	const last = 42 // after p1 settles, before the refund lock time
+	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2, mutate: func(c *contract.Contract) {
 		c.ExpiresAt = canon.FormatTime(c.Start().Add(last * time.Minute))
 	}})
 	l.start()
@@ -188,6 +195,13 @@ func TestPrepaidCloseSignedOnSettledLeg(t *testing.T) {
 		seq, _ := hf.payer.payer.Best()
 		return hf.payer.snap.Closing != "" && seq == settle.SeqClose && len(hf.payer.snap.Pending) == 0
 	})
+	var died atomic.Bool
+	if die != "" {
+		l.nodes["x"].dieAfter = die == "after"
+		l.nodes["x"].dieWhen = func(st *Station) bool {
+			return st.role == contract.RolePayer && st.snap.Closing != "" && st.snap.Legs[2] != nil && st.snap.Legs[2].State == "funded" && died.CompareAndSwap(false, true)
+		}
+	}
 	heard.Store(true)
 	hf.w.set(false)
 	hf.conn.Close()
@@ -198,22 +212,29 @@ func TestPrepaidCloseSignedOnSettledLeg(t *testing.T) {
 		return len(g) == 2 && (g[1].State == "funded" || g[1].State == "settled")
 	})
 	wait("the half closed", 5, func() bool { return l.closed(hf) })
+	if die != "" && !died.Load() {
+		t.Fatal("x did not die: the test proves nothing")
+	}
 	l.mine(60)
 	for _, hf := range l.halves {
 		l.audit(hf, true)
 	}
 }
 
-// p1 is gone for good. What the chain has made final ends a half at once:
-// x's deposit back by its refund, and p1's half with nothing unpaid. With
-// service unpaid, x's half waits for p1 to come back and pay it.
+// p1 is gone for good. With nothing unpaid each half of x ends as soon as its
+// last leg is final on the chain: x's refund, and x's settlement. With service
+// unpaid both wait giveUpBlocks for p1 to come back, and no longer.
 func TestPrepaidGoneEndsWhenFinal(t *testing.T) {
 	for _, unpaid := range []bool{false, true} {
 		t.Run(fmt.Sprint("unpaid ", unpaid), func(t *testing.T) {
 			t.Parallel()
-			l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+			l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 			l.start()
-			l.run(30, map[string]uint64{"link-x-p1": 1_000_000, "link-p1-x": 1_000_000})
+			use := map[string]uint64{"link-p1-x": 1_000_000}
+			if unpaid {
+				use["link-x-p1"] = 1_000_000
+			}
+			l.run(20, use)
 			x, in, out := l.nodes["x"], l.half("p1", "x"), l.half("x", "p1").payer
 			q := in.paid()
 			if unpaid {
@@ -224,17 +245,162 @@ func TestPrepaidGoneEndsWhenFinal(t *testing.T) {
 			}
 			l.down(l.nodes["p1"])
 			l.closeAll("x")
-			l.until("the refund is at depth", 200, func() bool { return depositsOut(&out.snap) == 0 })
+			l.until("the refund and the settlement are at depth", 150, func() bool { return depositsOut(&out.snap) == 0 && q.leftLocked() == "" && !q.openLegsLocked() })
 			l.step()
-			if !out.Info().Closed {
-				t.Fatalf("the refunded half waits\n%s", ppDump(out))
+			if a, b := out.Info().Closed, q.Info().Closed; a == unpaid || b == unpaid {
+				t.Fatalf("paying half closed %v, paid half closed %v\n%s\n%s", a, b, ppDump(out), ppDump(q))
 			}
-			if got := q.Info().Closed; got == unpaid {
-				t.Fatalf("x's paid half closed %v, want %v\n%s", got, !unpaid, ppDump(q))
-			}
-			l.until("the link is over", 3*(giveUpBlocks+5), func() bool { return x.h.PrepaidClosed("p1") })
+			l.until("the link is over", 2*(giveUpBlocks+3), func() bool { return x.h.PrepaidClosed("p1") })
 			l.audit(l.half("x", "p1"), false)
 		})
+	}
+}
+
+// x dies at the save that ends a half early, before it is written or after:
+// the half ends all the same, and p1, back later, loses nothing.
+func TestPrepaidCrashAtEarlyEnd(t *testing.T) {
+	for _, role := range []contract.Role{contract.RolePayer, contract.RolePayee} {
+		for _, after := range []bool{false, true} {
+			t.Run(fmt.Sprint(role, " after ", after), func(t *testing.T) {
+				t.Parallel()
+				l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
+				x := l.nodes["x"]
+				l.start()
+				l.run(12, map[string]uint64{"link-p1-x": 1_000_000})
+				l.down(l.nodes["p1"])
+				l.closeAll("x")
+				var died atomic.Bool
+				x.dieAfter = after
+				x.dieWhen = func(st *Station) bool {
+					return st.role == role && st.snap.Closed && died.CompareAndSwap(false, true)
+				}
+				l.until("the link is over", 100, func() bool { return x.h.PrepaidClosed("p1") })
+				if !died.Load() {
+					t.Fatal("x did not die: the test proves nothing")
+				}
+				l.up(l.nodes["p1"])
+				l.until("p1's side is over", 200, func() bool { return l.nodes["p1"].h.PrepaidClosed("x") })
+				l.mine(40)
+				for _, hf := range l.halves {
+					l.audit(hf, true)
+				}
+			})
+		}
+	}
+}
+
+// x's deposit is back by its refund, to depth, and service is unpaid. p1
+// comes back within giveUpBlocks: x pays it with a next leg, to the satoshi.
+func TestPrepaidPaysAfterRefund(t *testing.T) {
+	for _, late := range []int{0, 5, 30} {
+		t.Run(fmt.Sprint("blocks after ", late), func(t *testing.T) {
+			t.Parallel()
+			l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
+			l.start()
+			l.run(20, map[string]uint64{"link-x-p1": 1_000_000})
+			hf := l.half("x", "p1")
+			l.down(l.nodes["p1"])
+			l.closeAll("x")
+			l.until("the refund is at depth", 150, func() bool { return hf.payer.snap.Legs[1].RefundDeep })
+			l.run(2*late, nil)
+			if hf.payer.Info().Closed {
+				t.Fatalf("x's half ended with service unpaid\n%s", ppDump(hf.payer))
+			}
+			l.up(l.nodes["p1"])
+			l.until("both halves closed", 200, func() bool { return l.closed(l.halves[0]) && l.closed(l.halves[1]) })
+			l.mine(40)
+			for _, hf := range l.halves {
+				l.audit(hf, true)
+			}
+		})
+	}
+}
+
+// x settles p1's leg with p1 gone; the network drops the settlement, takes it
+// no more, and p1's refund is mined. p1 is back and pays with a next leg: x's
+// half has not ended on a settlement that was only sent.
+func TestPrepaidPaidAfterDroppedSettlement(t *testing.T) {
+	t.Parallel()
+	l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+	x := l.nodes["x"]
+	var off atomic.Bool
+	x.cfg.Payee.Chain = offChain{x.cfg.Payee.Chain.(ppChain), &off, false}
+	l.start()
+	l.run(25, map[string]uint64{"link-p1-x": 1_000_000})
+	hf := l.half("p1", "x")
+	l.down(l.nodes["p1"])
+	l.closeAll("x")
+	q := hf.paid()
+	for i := 0; i < 300 && len(q.snap.Settlements) == 0; i++ {
+		l.next(nil)
+	}
+	if len(q.snap.Settlements) == 0 {
+		t.Fatal("x settled nothing")
+	}
+	if err := l.chain.Reorg(1); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{q.snap.Settlements[0].Txid}
+	for _, c := range q.snap.Credits {
+		if c.Txid != "" {
+			ids = append([]string{c.Txid}, ids...) // it spends the settlement
+		}
+	}
+	for _, v := range ids {
+		id, err := chainhash.NewHashFromHex(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = l.chain.Evict(*id) // false for one that was never sent
+	}
+	off.Store(true)
+	l.run(36, nil)
+	if q.Info().Closed {
+		t.Fatalf("x's half ended on a settlement the chain does not have\n%s", ppDump(q))
+	}
+	l.up(l.nodes["p1"])
+	l.run(6, nil)
+	off.Store(false)
+	l.until("both halves closed", 200, func() bool { return l.closed(l.halves[0]) && l.closed(l.halves[1]) })
+	l.mine(60)
+	if g := hf.payer.Info().Legs[0]; g.RefundTxid == "" {
+		t.Fatalf("leg 1 was not refunded: the test proves nothing\n%s", ppDump(hf.payer))
+	}
+	l.audit(hf, true)
+}
+
+// The close needs a leg and x's own wallet refuses it: x says so, and goes on
+// when the wallet pays. It does not end with the service unpaid.
+func TestPrepaidCloseWalletRefuses(t *testing.T) {
+	t.Parallel()
+	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
+	x, hf := l.nodes["x"], l.half("x", "p1")
+	l.start()
+	use := map[string]uint64{"link-x-p1": 1_000_000}
+	l.run(4, use)
+	hf.w.set(true)
+	for i := 0; i < 100 && hf.payer.Info().Legs[0].State != "settled"; i++ {
+		l.next(use)
+	}
+	l.run(4, use)
+	l.closeAll("x")
+	const want = "the close needs a leg of 201100 sat and the wallet refuses: the wallet does not pay"
+	says := func() bool {
+		return strings.Contains(x.h.PrepaidWaits("p1"), want) && strings.Contains(lastErrOf(x.h, "p1"), want)
+	}
+	l.until("x says that its wallet refuses", 10, says)
+	l.run(2*(giveUpBlocks+5), nil)
+	if !says() || hf.payer.Info().Closed {
+		t.Fatalf("waits %q, error %q, closed %v", x.h.PrepaidWaits("p1"), lastErrOf(x.h, "p1"), hf.payer.Info().Closed)
+	}
+	hf.w.set(false)
+	l.until("the link is over", 60, func() bool { return x.h.PrepaidClosed("p1") })
+	if w, e := x.h.PrepaidWaits("p1"), lastErrOf(x.h, "p1"); w != "" || e != "" {
+		t.Fatalf("still says %q, %q", w, e)
+	}
+	l.mine(40)
+	for _, hf := range l.halves {
+		l.audit(hf, true)
 	}
 }
 

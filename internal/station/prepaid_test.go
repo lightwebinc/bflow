@@ -888,9 +888,9 @@ func TestPrepaidEndedHalfHearsClose(t *testing.T) {
 	for _, lost := range []bool{false, true} {
 		t.Run(fmt.Sprint("first lost ", lost), func(t *testing.T) {
 			t.Parallel()
-			l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+			l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 			l.start()
-			l.run(40, map[string]uint64{"link-x-p1": 1_000_000, "link-p1-x": 1_000_000})
+			l.run(20, map[string]uint64{"link-x-p1": 1_000_000, "link-p1-x": 1_000_000})
 			l.down(l.nodes["p1"])
 			l.closeAll("x")
 			l.until("x ended alone", 400, func() bool { return l.nodes["x"].h.PrepaidClosed("p1") })
@@ -1016,7 +1016,7 @@ func TestPrepaidExpiryCloses(t *testing.T) {
 // other link rolls, stays funded and closes as if nothing were wrong.
 func TestPrepaidTwoNeighborsOneDead(t *testing.T) {
 	t.Parallel()
-	l := newPrepaidNet(t, prepaidOpts{peers: []string{"p1", "p2"}, refund: 40, blockEvery: 3})
+	l := newPrepaidNet(t, prepaidOpts{peers: []string{"p1", "p2"}, refund: 24, blockEvery: 2})
 	l.start()
 	use := map[string]uint64{"link-x-p1": 3_000_000, "link-p1-x": 3_000_000, "link-x-p2": 1_000_000, "link-p2-x": 1_000_000}
 	l.run(30, use)
@@ -1024,7 +1024,7 @@ func TestPrepaidTwoNeighborsOneDead(t *testing.T) {
 	l.down(l.nodes["p2"])
 	good := []*ppHalf{l.half("x", "p1"), l.half("p1", "x")}
 	was := len(good[0].payer.Info().Legs)
-	for i := 0; i < 150; i++ {
+	for i := 0; i < 80; i++ {
 		l.next(use)
 		for _, hf := range good {
 			if a := hf.gateOf(t); a != enforce.ActionFunded {

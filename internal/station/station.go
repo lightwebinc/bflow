@@ -585,6 +585,9 @@ type Station struct {
 	// unpaid, unpaidRec sat of it reconciled.
 	unpaidSaid bool
 	unpaidRec  uint64
+	// closeNoWallet: the close of a paying half needs a leg, and the wallet
+	// refused it at the last step.
+	closeNoWallet string
 	// savedClosed is the hash of the state file last written for a closed
 	// half: the same state is not written again.
 	savedClosed [sha256.Size]byte
