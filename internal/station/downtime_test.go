@@ -470,6 +470,9 @@ func TestUnsignedServiceIsBounded(t *testing.T) {
 	// Ticks of 5 s: 1 is a process that steps once.
 	for _, every := range []int{1, 2, 6, 12, 20, 60} {
 		t.Run((time.Duration(every) * tickEvery).String(), func(t *testing.T) {
+			if every == 1 {
+				sizeTest(t) // 180 restarts
+			}
 			t.Parallel()
 			hold := SilentHold(newRig(t, nil).c)
 			if got := served(t, every); got > never+hold+2*tickEvery {
@@ -799,7 +802,7 @@ func TestMeterHoldIsBounded(t *testing.T) {
 				if tc.pace == 0 && at/(hold-step)%2 == 1 {
 					pos.Through = through.Add(-time.Minute)
 				}
-				w = m.took(w, pollAt{answered: answers, asked: now, now: now, pos: pos, ended: end, hold: hold, period: time.Minute})
+				w = m.took(w, pollAt{answered: answers, asked: now, now: now, pos: pos, ended: end, own: !pos.Newest(now.Add(time.Minute)).Before(end), hold: hold, period: time.Minute}) // all its records are the channel's
 				if ok, gaveUp := m.past(end, end, false); ok || w == nil {
 					if gaveUp != tc.gaveUp {
 						t.Fatalf("after %s: gave up %v", at, gaveUp)
@@ -812,6 +815,71 @@ func TestMeterHoldIsBounded(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestMeterWaitOfOthers: a record of another flow through the last ended
+// period does not end the wait for this channel's, and does not count
+// against it either: a busy meter never answers that it has read everything,
+// and this channel may be idle.
+func TestMeterWaitOfOthers(t *testing.T) {
+	t.Parallel()
+	const hold, step = 2 * time.Minute, 5 * time.Second
+	start, _ := time.Parse(time.RFC3339, "2026-09-28T00:00:00Z")
+	poll := func(now time.Time, through time.Time) pollAt {
+		return pollAt{answered: true, asked: now, now: now, pos: meter.Position{Through: through}, ended: now.Truncate(time.Minute), hold: hold, period: time.Minute}
+	}
+	t.Run("unread", func(t *testing.T) {
+		var m meterAt
+		var w *ownWait
+		// Every second answer is another flow's newest record, the others an
+		// old one: what is between them is not read.
+		for now := start; !w.over(hold); now = now.Add(step) {
+			if now.Sub(start) > 3*hold {
+				t.Fatalf("still waited for after %s: %+v", now.Sub(start), w)
+			}
+			through := start.Add(-time.Hour)
+			if now.Sub(start)/step%2 == 1 {
+				through = now.Truncate(time.Minute)
+			}
+			w = m.took(w, poll(now, through))
+		}
+	})
+	for _, starts := range []time.Duration{0, 5 * time.Second, time.Minute} {
+		t.Run(fmt.Sprintf("idle, restarts every %s", starts), func(t *testing.T) {
+			m, w := meterAt{}, &ownWait{Used: time.Second, Total: time.Second, At: start} // left from before
+			for now := start; now.Before(start.Add(3 * time.Hour)); now = now.Add(step) {
+				if starts > 0 && now.Sub(start)%starts == 0 {
+					m = meterAt{}
+				}
+				if w = m.took(w, poll(now, now.Truncate(time.Minute))); w == nil || w.Used != time.Second || w.Total != time.Second || m.over {
+					t.Fatalf("after %s: %+v, over %v", now.Sub(start), w, m.over)
+				}
+				if ok, gaveUp := m.past(now.Truncate(time.Minute).Add(-time.Minute), now.Truncate(time.Minute), false); !ok || gaveUp {
+					t.Fatalf("after %s: the period before is open (gave up %v)", now.Sub(start), gaveUp)
+				}
+			}
+		})
+	}
+	t.Run("own record", func(t *testing.T) {
+		l := newNetLink(t, nil)
+		l.next(900_000, 300_000)
+		st := l.stB.Pays
+		_, end, _ := summary.PeriodBounds(l.ba.c, 2)
+		l.clock.Set(end.Add(time.Second))
+		now := l.clock.Now()
+		st.meterRead(true, now, meter.Position{Through: end.Add(-time.Minute)})
+		st.meterRead(true, now, meter.Position{Through: end})
+		if st.snap.MeterWait == nil {
+			t.Fatal("another flow's record ended the wait")
+		}
+		if _, err := st.Ingest(netReading(l.ba.c, 2, 600_000, 300_000)); err != nil {
+			t.Fatal(err)
+		}
+		st.meterRead(true, now, meter.Position{Through: end})
+		if st.snap.MeterWait != nil {
+			t.Fatal("the channel's own record did not end the wait")
+		}
+	})
 }
 
 // TestNetWaitOverRestarts: a station whose own meter is dead, slow or creeps
@@ -917,9 +985,9 @@ func TestNetWaitOverRestarts(t *testing.T) {
 			base[gone] = served(t, "good", false, gone, 0)
 		}
 	})
-	// Under the race detector one row for each kind of meter, and each pace
-	// of restarts once: a row steps two stations through 20 minutes.
-	raced := []string{"slow, both false, gone false, every 5s", "dead, both false, gone true, every 30s", "creeps, both true, gone true, every 1m0s"}
+	// Under the race detector one row for each kind of meter, none of those
+	// with 240 restarts: a row steps two stations through 20 minutes.
+	raced := []string{"slow, both false, gone false, every 1m0s", "dead, both false, gone true, every 30s", "creeps, both true, gone true, every 1m0s"}
 	for _, kind := range []string{"dead", "slow", "creeps"} {
 		for _, both := range []bool{false, true} {
 			for _, gone := range []bool{false, true} {

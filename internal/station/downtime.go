@@ -70,14 +70,18 @@ type pollAt struct {
 	asked, now time.Time
 	pos        meter.Position
 	ended      time.Time     // the end of the last period that has ended
+	own        bool          // a record of this channel's own through ended is taken
 	hold       time.Duration // the wait for a meter that gets no further
 	period     time.Duration
 }
 
 // took notes a poll, and returns w, the wait until then (nil: none), after it.
 //
-// The wait ends when the meter has read everything, or through the last
-// period that has ended. Until then it gets further when it comes nearer to
+// The wait ends when the meter has read everything, or a record of this
+// channel through the last period that has ended. One of another flow as late
+// as that only stops the count: this channel's may still be unread, and a
+// meter that keeps up with others while this channel is idle is not behind.
+// Until then it gets further when it comes nearer to
 // now than it was. One that creeps on more slowly than the clock does not,
 // nor one that goes back, or to and fro, or one that reads again after each
 // start what it had read before. So a period is past at the latest at its end
@@ -95,9 +99,17 @@ func (m *meterAt) took(w *ownWait, p pollAt) *ownWait {
 		if newest.After(m.through) {
 			m.through = newest
 		}
-		if p.pos.All || !newest.Before(p.ended) {
+		if p.pos.All || p.own {
 			m.over = false
 			return nil
+		}
+		if !newest.Before(p.ended) {
+			if w != nil {
+				c := *w
+				w, c.At = &c, p.now
+			}
+			m.over = w.over(p.hold)
+			return w
 		}
 	}
 	switch {
@@ -157,12 +169,12 @@ func (m *meterAt) read(n uint64, end time.Time, closed uint64) bool {
 func (s *Station) meterRead(answered bool, asked time.Time, pos meter.Position) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ended := s.c.Start() // none has
-	if _, end, err := summary.PeriodBounds(s.c, min(s.endedLocked(), lastPeriod(s.c))); err == nil {
+	ended, n := s.c.Start(), min(s.endedLocked(), lastPeriod(s.c)) // none has
+	if _, end, err := summary.PeriodBounds(s.c, n); err == nil {
 		ended = end
 	}
 	s.snap.MeterWait = s.meterAt.took(s.snap.MeterWait, pollAt{answered: answered, asked: asked, now: s.now(), pos: pos,
-		ended: ended, hold: SilentHold(s.c), period: s.c.Period()})
+		ended: ended, own: s.m.Reached(n), hold: SilentHold(s.c), period: s.c.Period()})
 	if !s.meterAt.over {
 		s.forgetLocked("meter behind")
 	}
