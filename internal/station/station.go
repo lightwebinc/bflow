@@ -580,6 +580,7 @@ type Station struct {
 	// counted the time that its use is not held against the payer (LateUsed).
 	meterAt     meterAt
 	lateThrough uint64
+	saidLate    uint64 // the lateThrough that the log has named
 	lateFrom    time.Time
 	closeAt     time.Time // when closeWait last counted; zero: not since this connection
 	// silence: how long the polls of the meter go unanswered (MeterAnswered).

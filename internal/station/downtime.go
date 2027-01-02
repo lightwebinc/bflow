@@ -1,7 +1,6 @@
 package station
 
 import (
-	"fmt"
 	"time"
 
 	"github.com/lightwebinc/bflow/core/contract"
@@ -279,7 +278,12 @@ func (s *Station) backlogLocked(now time.Time, forgiven uint64) uint64 {
 	s.lateFrom = now
 	if *used > hold {
 		*used = hold + 1
-		s.logOnceLocked(fmt.Sprintf("backlog %d", s.lateThrough), "backlog", "%d sat used through period %d, which this side reported late, are not signed for %s after it did: held against the payer from now on", owed-paid.Floor, s.lateThrough, hold)
+		best := s.payee.Enforceable()
+		best -= min(best, s.creditOutSatLocked())
+		if owed > best && s.saidLate != s.lateThrough { // else what it signed covers it
+			s.saidLate = s.lateThrough
+			s.logLocked("backlog", "%d sat used through period %d are not signed for %s after this side reported late: held against the payer from now on", owed-best, max(s.lateThrough, s.m.Closed()), hold)
+		}
 		return 0
 	}
 	return owed - paid.Floor
