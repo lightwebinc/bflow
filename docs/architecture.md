@@ -68,19 +68,22 @@ start.
 
 A `station.Host` serves many channels in one process, one neighbor each.
 One payee `Server` holds every channel on which a neighbor pays the station.
-For each net-settle neighbor the station attaches its own payer half
+For each neighbor it pays the station attaches its own payer half
 (`Host.Attach`). `Host.Step`, looped by `Host.Run`, steps every channel and
-then each net-settle neighbor's `Sovereign.Step`.
+then each net-settle neighbor's `Sovereign.Step`. A neighbor set to prepay
+(`Neighbor.Prepay`) has no net step: its two halves are ordinary prepay
+channels, and the host only carries their close
+([protocol.md](protocol.md#sovereign-mode)).
 
 The relation on a link (RFC 9234: customer, provider, peer) sets the terms,
-not the format. The default is net-settle. A customer with no standing gets
-prepay (`Neighbor.Discipline`). `Neighbor.ScheduleRef`, when set, is the
+not the format. The default is net-settle. A customer with no standing, and
+any neighbor set to prepay, gets prepay (`Neighbor.Discipline`). `Neighbor.ScheduleRef`, when set, is the
 rate schedule every contract from that neighbor must pin.
 
 | Refusal | When |
 | --- | --- |
 | `not_a_neighbor` | the key is not a neighbor |
-| `discipline_not_for_relation` | the discipline is not the relation's |
+| `discipline_not_for_relation` | the discipline is not the one set for the link |
 | `rate_not_for_relation` | the contract pins another schedule |
 | `neighbor_has_open_net_channel` | the neighbor already has an open net-settle channel |
 | `previous_channel_not_settled` | the neighbor's attached payer half, open or closed, is not final |
@@ -112,7 +115,7 @@ safe for concurrent use, with one lock per channel.
 | payer `Station` | `bflow-payer` | the payer key and a wallet | proposes, opens legs, meters, reconciles, signs commitments, checks settlements, refunds, closes |
 | payee `Server` | `bflow-payee` | the payee key | accepts contracts and runs one `Station` per channel: checks funding, verifies commitments, gates, settles, serves the feed and the tee |
 | `Agent` | `bflow-agent` | public keys only | follows the tee, verifies, reconciles, gates, serves its own feed |
-| `Host` | `bflow-station` | the station key and its payer halves | one payee server for all neighbors, plus each net-settle step |
+| `Host` | `bflow-station` | the station key and its payer halves | one payee server for all neighbors, plus each net-settle step and the close of each prepaid link |
 | `Sovereign` | in `Host`, `bflow-sim` | both halves of one station | computes the net summary; for net-settle, pays and verifies net transactions |
 
 A payee server limits what unfunded proposals can cost it
@@ -445,13 +448,38 @@ this it would add up until an honest payer's gate lapsed.
 - A stale control input (the agent's tee, or a payee that cannot save)
   holds the last state for `stale_windows` credit windows, then throttles.
   An outage alone never drops or escalates.
+- A station back from a stop, or whose meter is back, keeps the periods that
+  ended meanwhile open until its meter has read past them. This needs a meter
+  that knows how far it has read: `usage-tee`, `bgw-tap` and `flow5-tap` do.
+  - A meter that gets no nearer to the present, also one that creeps on or goes
+    back, holds them open for one hold (the wait of a silent meter). Then they
+    close with what it has read (`meter_behind`).
+  - One that does get nearer holds them open for 8 holds at most. A journal
+    is read in pages for a quarter second a step, so this is ample for a real
+    backlog; the cap is for a journal that is very long or read too slowly.
+  - The time used is in the state file and counts while the station runs; each
+    further start counts a 16th of a hold. It is cleared once the meter has
+    caught up, not by a restart.
+  - Records dated more than a period ahead say nothing about how far it has read.
+- What the payer could not see reconciled because of that is not held against
+  it while it can still answer. The gate takes the use of those periods at
+  what the payer's last commitment covers, until a commitment over them comes,
+  and for the wait of a silent meter at most (`stale_windows` credit windows,
+  no less than two periods and 15 seconds) once the payee has closed them. A
+  gate that had lapsed before gains nothing. The time used is in the state
+  file and only a commitment clears it, so a payer that does not sign is
+  served up to one such wait longer after a restart, however many follow.
+  The payee's time down is not counted; each further start counts a 16th.
+- Use counted in a later period than its own enters `expected_period_spend`
+  as the average of the periods it is of, not as one period's use.
 - A credit window is `lookahead_periods` periods, at least one.
   `stale_windows` is 1 to 4 in a v4 contract and 1 in a v3 contract.
 - An agent whose payee key window is exhausted treats it as a stale input
   and evaluates nothing meanwhile.
-- An agent that has not caught up with the tee or its own meter never
-  decides against a payer: it holds one period and `stale_windows` credit
-  windows, then throttles, never drops.
+- An agent that has not caught up with the tee never decides against a
+  payer: it holds one period and `stale_windows` credit windows, then
+  throttles, never drops. One that waits for its own meter does the same,
+  unless the payee's signed reports alone show that the payer has not paid.
 
 **Funded-state feed.** Each payee and agent publishes its gate on a `Board`:
 `GET /v1/funded`, `?payer=<key>`, `?subject=<id>`, and a file

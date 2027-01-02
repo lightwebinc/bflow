@@ -46,14 +46,19 @@ type forgiveness struct {
 	// lacked is what was settled beyond this side's own meter, which can only
 	// be use of before it started: an agent that has joined the channel
 	// (raise) adds it to what it meters (Agent.settleLocked).
+	// open is the late use counted so far, as ownAt.late.
 	raise  bool
 	lacked map[string]uint64
+	open   map[string]uint64
 }
 
 // ownAt is a side's own cumulative at the close of a period.
 type ownAt struct {
 	Sat   uint64            `json:"sat"`
 	Units map[string]uint64 `json:"units"`
+	// late is, at an agent, the part of Units that is of periods before the
+	// one it was counted in.
+	late map[string]uint64
 }
 
 // settledAt is what is settled through period n.
@@ -226,8 +231,16 @@ func (f *forgiveness) close(n uint64, units map[string]uint64, c *contract.Contr
 	if f.Own == nil {
 		f.Own = map[uint64]ownAt{}
 	}
-	f.Own[n] = ownAt{sat, units}
+	f.Own[n] = ownAt{sat, units, f.Own[n].late}
 	return nil
+}
+
+// counted notes late, the use of earlier periods counted through the close of
+// n.
+func (f *forgiveness) counted(n uint64, late map[string]uint64) {
+	o := f.Own[n]
+	o.late = late
+	f.Own[n] = o
 }
 
 // start starts the rating at the latest reconciled period last, whose summary
@@ -293,8 +306,8 @@ func (f *forgiveness) settle(closed uint64, c *contract.Contract, sched map[stri
 	}
 }
 
-// lack raises own to what is settled, and what came after with it, and
-// reports whether it did.
+// lack raises own to what is settled, and what came after with it, less what
+// has been counted late since, and reports whether it did.
 func (f *forgiveness) lack(p settledAt, own *ownAt) bool {
 	more := map[string]uint64{}
 	for d, u := range p.units {
@@ -305,13 +318,15 @@ func (f *forgiveness) lack(p settledAt, own *ownAt) bool {
 	if len(more) == 0 {
 		return false
 	}
-	if f.lacked == nil {
-		f.lacked = map[string]uint64{}
-	}
 	own.Units = plus(own.Units, more)
-	f.lacked = plus(f.lacked, more)
+	for d, u := range less(more, less(f.open, own.late)) {
+		if u > 0 {
+			f.lacked = plus(f.lacked, map[string]uint64{d: u})
+		}
+	}
 	for n, o := range f.Own {
-		f.Own[n] = ownAt{o.Sat, plus(o.Units, more)}
+		o.Units = plus(o.Units, less(more, less(o.late, own.late)))
+		f.Own[n] = o
 	}
 	return true
 }
@@ -386,7 +401,7 @@ func (f *forgiveness) shift(seg int, sat uint64, units map[string]uint64) {
 		f.Rate.Base = &summary.SegmentBase{Sat: satAdd(b.Sat, sat), Units: plus(b.Units, units)}
 	}
 	for n, o := range f.Own {
-		f.Own[n] = ownAt{satAdd(o.Sat, sat), plus(o.Units, units)}
+		f.Own[n] = ownAt{satAdd(o.Sat, sat), plus(o.Units, units), o.late}
 	}
 	if f.Prev != nil {
 		p := satAdd(*f.Prev, sat)

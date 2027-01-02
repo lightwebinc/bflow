@@ -33,13 +33,13 @@ jobs:
   # seeds (internal/station/net_model_test.go) and leaves out the tests of
   # sizes (sizeTest); the model job below runs them all.
   station-race:
-    name: station race (${{ matrix.shard }}/4)
+    name: station race (${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,7 +51,7 @@ jobs:
         env:
           GOWORK: "off"
           SHARD: ${{ matrix.shard }}
-        run: scripts/station-shard.sh "$SHARD" 4
+        run: scripts/station-shard.sh "$SHARD" 8
 
   # The whole station package with the fault model's full seed set, on every
   # pull request, without the race detector (which slows it about tenfold; the

@@ -507,6 +507,12 @@ type legInfo struct {
 	// FloorSat is, on the payer, the settled floor of the period the leg
 	// settled at: what is paid for service whatever credit comes back later.
 	FloorSat uint64 `json:"floor_sat,omitempty"`
+	// AllBack: payer, the payee returned all the credit it counted on the
+	// settled leg (allCreditBack): what it kept is its own settled floor,
+	// which may be a later one than FloorSat.
+	AllBack bool `json:"all_back,omitempty"`
+	// Taken: payer, the payee accepted a commitment on the leg.
+	Taken bool `json:"taken,omitempty"`
 	// OpenBody and FundedBody are the payer's CHANNEL_OPEN and
 	// CHANNEL_FUNDED bodies, kept for resends.
 	OpenBody   json.RawMessage `json:"open_body,omitempty"`
@@ -750,14 +756,17 @@ type snapshot struct {
 	// NetWrittenOffPeer and NetWrittenOffOwn: open credit below dust after
 	// the final period, stated once and written off by both stations
 	// (owing: for the peer; owed: for this station).
-	NetWrittenOffPeer uint64              `json:"net_written_off_peer,omitempty"`
-	NetWrittenOffOwn  uint64              `json:"net_written_off_own,omitempty"`
-	Spend             enforce.Spend       `json:"spend"`
-	Legs              map[uint32]*legInfo `json:"legs"`
-	Signed            map[uint32]uint64   `json:"signed"`                    // payer: recent seq -> cumulative signed
-	SeqPeriod         map[uint32]uint64   `json:"seq_period"`                // recent seq -> reconciled period hashed
-	Pending           json.RawMessage     `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
-	PendingSettled    json.RawMessage     `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
+	NetWrittenOffPeer uint64        `json:"net_written_off_peer,omitempty"`
+	NetWrittenOffOwn  uint64        `json:"net_written_off_own,omitempty"`
+	Spend             enforce.Spend `json:"spend"`
+	// Paid is what the payer last signed over.
+	Paid           *paidMark           `json:"paid,omitempty"`
+	LateUsed       time.Duration       `json:"late_used,omitempty"` // of the hold, without a commitment (backlogLocked)
+	Legs           map[uint32]*legInfo `json:"legs"`
+	Signed         map[uint32]uint64   `json:"signed"`                    // payer: recent seq -> cumulative signed (all of them: signedAtLocked)
+	SeqPeriod      map[uint32]uint64   `json:"seq_period"`                // recent seq -> reconciled period hashed
+	Pending        json.RawMessage     `json:"pending,omitempty"`         // payer: COMMITMENT body awaiting its result
+	PendingSettled json.RawMessage     `json:"pending_settled,omitempty"` // payer: LEG_SETTLED awaiting depth
 	// PendingSettledNext: payer, a LEG_SETTLED of a later leg that arrived
 	// while PendingSettled waits (a re-anchored leg's settlement still short
 	// of depth when the next leg is settled or closed).
@@ -827,6 +836,17 @@ type snapshot struct {
 	// ClosedIdle: payer, the channel was closed with no funded leg, by a
 	// CLOSE alone.
 	ClosedIdle bool `json:"closed_idle,omitempty"`
+	// CloseAsk: a half of a prepaid link, the reason it is to close (an
+	// operator, the contract's expiry, the other side), kept until it has;
+	// CloseAskPeriod the period the close should cover, and CloseAskTip the
+	// first tip with no leg left open (stepLink). EndedAlone: payee, it
+	// closed without the payer's close.
+	CloseAsk       string `json:"close_ask,omitempty"`
+	CloseAskPeriod uint64 `json:"close_ask_period,omitempty"`
+	CloseAskTip    uint32 `json:"close_ask_tip,omitempty"`
+	// CloseWait: the time waited for that period (prepaid.go).
+	CloseWait  *closeWait `json:"close_wait,omitempty"`
+	EndedAlone bool       `json:"ended_alone,omitempty"`
 	// FloorSat: payee, the settled floor, the rated latest reconciled
 	// summary (the lower count). Credit is what settlements paid above it;
 	// the tokens that hold it are kept from the sweeper (Tokens) until the
@@ -872,7 +892,8 @@ type snapshot struct {
 	// Net: a net-settle payer half, the sovereign station's net ledger
 	// (periods not yet final) and its base (net.go). NetTips: each ended
 	// period's deadline base h_p, this station's header tip at the first
-	// step at or after the period's end (until the period is final).
+	// step at or after the period's end, its own meters having read it
+	// (until the period is final).
 	Net     map[uint64]*netRec `json:"net,omitempty"`
 	NetBase *netBase           `json:"net_base,omitempty"`
 	NetDone []*netRec          `json:"net_done,omitempty"` // the recent final periods
@@ -926,6 +947,9 @@ type snapshot struct {
 	// long (MeterAnswered): a restart gives it no new hold.
 	MeterSilent      string `json:"meter_silent,omitempty"`
 	MeterSilentCause string `json:"meter_silent_cause,omitempty"`
+	// MeterWait: the time the station has waited for its own meter to read
+	// the periods that ended (downtime.go); nil: it has.
+	MeterWait *ownWait `json:"meter_wait,omitempty"`
 	// NetUnpaidSaid: what this closed paying half last said is not paid yet.
 	NetUnpaidSaid string `json:"net_unpaid_said,omitempty"`
 	// NetClose: the sovereign close under way (net.go).

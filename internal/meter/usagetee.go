@@ -87,6 +87,7 @@ type UsageTee struct {
 	cursor   uint64
 	gen      uint64
 	stats    TeeStats
+	pos      Position
 	// require, when set, checks the tee's declared counts on every read;
 	// its error refuses the read (SetRequire).
 	require func(counts []string, declared bool) error
@@ -324,7 +325,7 @@ func (t *UsageTee) decode(b []byte) (*PullResponse, error) {
 	if len(u.Elems) > MaxPullRecords {
 		return nil, fmt.Errorf("%w: %d records", ErrWire, len(u.Elems))
 	}
-	pr.Usage = make([]UsageWire, 0, len(u.Elems))
+	pr.Usage, pr.records = make([]UsageWire, 0, len(u.Elems)), len(u.Elems)
 	for _, e := range u.Elems {
 		w, err := decodeWireValue(e)
 		if err != nil {
@@ -360,6 +361,13 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 	if pr.Cursor > t.cursor {
 		t.cursor = pr.Cursor
 	}
+	ends := make([]time.Time, 0, len(pr.Usage))
+	for i := range pr.Usage {
+		if e, err := parseWireTime(pr.Usage[i].PeriodEnd); err == nil {
+			ends = append(ends, e)
+		}
+	}
+	t.pos.read(ends, pr.records)
 	want := t.cfg.Contract.Period()
 	channel := t.cfg.Contract.ChannelID
 	var out []Reading

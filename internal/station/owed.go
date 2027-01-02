@@ -780,8 +780,8 @@ func (s *Station) WriteOffOwed(leg uint32, why string) (uint64, error) {
 }
 
 func joinWhy(a, b string) string {
-	if a == "" {
-		return b
+	if a == "" || b == "" {
+		return a + b
 	}
 	return a + "; " + b
 }
@@ -836,6 +836,9 @@ func (s *Station) onCreditReturnedLocked(ctx context.Context, body []byte) {
 	s.journal(op{K: opCreditReturned, A: append(json.RawMessage(nil), body...), Y: hex.EncodeToString(beef), P: rt.proof()})
 	s.unpendReturnedLocked(body)
 	s.creditReturnedLocked(m)
+	if !m.Late && allCreditBack(beef) {
+		li.AllBack = true
+	}
 }
 
 // creditReturnedLocked records a verified CREDIT_RETURNED in the payer's

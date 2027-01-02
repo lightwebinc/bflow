@@ -248,7 +248,7 @@ type Agent struct {
 	m         *meter.Meter
 	rec       *reconcile.Reconciler
 	gate      *enforce.Gate
-	spend     *enforce.Spend
+	spend     spentBy
 	forgiven  forgiveness
 	sched     map[string]*summary.Schedule
 	verifier  lane.Verifier
@@ -372,7 +372,7 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	}
 	return &Agent{cfg: cfg, desc: dv, keys: map[uint32]*ec.PublicKey{}, lastSeq: map[string]uint64{},
 		own: map[uint64]json.RawMessage{}, peer: map[uint64]json.RawMessage{}, results: map[uint64]*reconcile.Result{},
-		refused: map[string]uint64{}, returned: map[chainhash.Hash]bool{}, forgiven: forgiveness{Prev: new(uint64)}, told: map[uint32]channel.LegSettled{}, skipped: map[uint32]map[uint32]uint64{}, use: map[uint64]map[string]uint64{}, spend: enforce.NewSpend(enforce.DefaultSpendPeriods)}, nil
+		refused: map[string]uint64{}, returned: map[chainhash.Hash]bool{}, forgiven: forgiveness{Prev: new(uint64)}, told: map[uint32]channel.LegSettled{}, skipped: map[uint32]map[uint32]uint64{}, use: map[uint64]map[string]uint64{}}, nil
 }
 
 func (a *Agent) logLocked(kind, format string, args ...any) {
@@ -464,7 +464,7 @@ func (a *Agent) Follow(ctx context.Context) error {
 		a.holdLocked(now)
 		a.gate.SetHeaderStale(a.hdr.staleSince(a.headerStale, now))
 		closed := (a.answered || !a.cfg.Metered) && a.closePeriodsLocked()
-		if ended && closed && !a.gap && !a.keyGap {
+		if ended && closed && !a.behindLocked() && !a.gap && !a.keyGap {
 			a.joinLocked()
 		}
 		switch {
@@ -475,9 +475,14 @@ func (a *Agent) Follow(ctx context.Context) error {
 			// growing meter: the timers alone run (stale, hold stale_windows
 			// credit windows, then throttle; never drop).
 			a.gate.Tick(now)
+		case !a.joined && ended:
+			// It waits for its own meter, or closes the periods before. The
+			// payee's account of them is enough to act on a payer that has not
+			// paid, so that starting again and again puts off nothing.
+			a.evaluateReportedLocked(now)
 		case !a.joined:
-			// Still reading the channel's history, or closing its periods: it
-			// knows neither what is owed nor what is paid.
+			// Still reading the channel's history: it knows neither what is
+			// owed nor what is paid.
 			a.gate.Tick(now)
 		default:
 			if ended && closed && !a.unseenLocked() {
@@ -720,7 +725,7 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 	if err != nil {
 		return err
 	}
-	m, err := meter.New(meter.Config{Contract: c, Now: a.cfg.Now})
+	m, err := meter.New(meter.Config{Contract: c, Now: a.cfg.Now, MaxAhead: payerMaxAhead})
 	if err != nil {
 		return err
 	}
@@ -1104,27 +1109,35 @@ func (a *Agent) closeBoundLocked() int {
 // closePeriodsLocked closes every period whose end plus grace has passed,
 // at most closeBoundLocked of them in one call (the rest in later calls),
 // so a long backlog never holds the lock unbounded, and reports whether none
-// it can close is left. A period its meter was not asked for since it ended
-// waits for the answer: what is owed stands still until then. Closing is local
-// bookkeeping only: nothing is signed or paid here.
+// it can close is left. A period waits for the meter as the payee's do
+// (meterAt.past), and longer: the agent bills nothing, so it has no need to
+// close one short (behindLocked). One whose meter cannot say how far it has
+// read waits until it was asked since the period ended. What is owed of it counts meanwhile as
+// far as it is read. Closing is local bookkeeping only: nothing is signed or
+// paid here.
 func (a *Agent) closePeriodsLocked() bool {
 	now := a.cfg.Now()
 	limit := a.closeBoundLocked()
 	for closed := 0; ; closed++ {
 		n := a.m.Closed() + 1
 		_, end, err := summary.PeriodBounds(a.c, n)
-		if err != nil || now.Before(end.Add(a.cfg.Grace)) || !end.Before(a.c.End().Add(time.Second)) || !a.silence.Covers(end.Add(a.cfg.Grace)) {
+		if err != nil || now.Before(end.Add(a.cfg.Grace)) || !end.Before(a.c.End().Add(time.Second)) || !a.meterPastLocked(n, end) {
 			a.waiting.feed(a.m, a.c, now, true)
 			return true
 		}
 		if closed >= limit {
 			return false
 		}
+		use := closeSpend(a.c, a.m, n, a.sched)
 		if _, err := a.m.Close(n); err != nil {
 			a.logLocked("error", "close period %d: %v", n, err)
 			return false
 		}
-		a.ownCloseLocked(n)
+		sat, late, err := use()
+		if err == nil {
+			a.spend.own(n, sat)
+		}
+		a.ownCloseLocked(n, late)
 		a.waiting.feed(a.m, a.c, now, false)
 	}
 }
@@ -1161,10 +1174,14 @@ func (a *Agent) evaluateLocked(now time.Time, current bool) {
 	}
 	// Late owed returns are owed on top, and metering differences within the
 	// contract's tolerance are forgiven, as at the payee's own gate.
-	in := enforce.Inputs{OwedSat: satAdd(owed-min(a.forgiven.Sat, owed), a.late), LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected()), BestSat: a.payee.Enforceable()}
-	if a.payee.ActiveLeg() == 0 {
-		in.BestSat = min(in.BestSat, a.settledAt)
+	owed -= min(a.forgiven.Sat, owed)
+	if a.failing || a.wait != nil {
+		// Its own meter lags: what the payee reported counts.
+		if said, err := a.reportedOwedLocked(); err == nil {
+			owed = max(owed, said)
+		}
 	}
+	in := a.inputsLocked(owed)
 	before := a.gate.Status()
 	var after enforce.Status
 	if unseen := a.unseenLocked(); unseen || !current {
@@ -1178,6 +1195,27 @@ func (a *Agent) evaluateLocked(now time.Time, current bool) {
 	if before.State != after.State || before.Action != after.Action {
 		a.logLocked("gate", "%s/%s -> %s/%s (best %d, owed %d, lookahead %d, stale %v)", before.State, before.Action, after.State, after.Action, in.BestSat, in.OwedSat, in.LookaheadSat, after.Stale)
 	}
+}
+
+// inputsLocked is the predicate's inputs with owed.
+func (a *Agent) inputsLocked(owed uint64) enforce.Inputs {
+	in := enforce.Inputs{OwedSat: satAdd(owed, a.late), LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected()), BestSat: a.payee.Enforceable()}
+	if a.payee.ActiveLeg() == 0 {
+		in.BestSat = min(in.BestSat, a.settledAt)
+	}
+	return in
+}
+
+// evaluateReportedLocked runs the gate of an agent that has read the tee to
+// its end and not its own meter: a payer that the payee's account does not
+// fund is not served, and one it funds is on the gate's timers.
+func (a *Agent) evaluateReportedLocked(now time.Time) {
+	owed, err := a.reportedOwedLocked()
+	if err != nil || a.payee.Closed() || a.unseenLocked() {
+		a.gate.Tick(now)
+		return
+	}
+	a.gate.Evaluate(now, a.inputsLocked(owed))
 }
 
 // AgentInfo is a read-only view of an agent.

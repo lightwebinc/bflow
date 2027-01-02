@@ -516,6 +516,7 @@ Each channel test takes about 7,100 satoshis from the wallet:
 | `TestLiveClaim` | the same two re-anchors, then a payer that goes silent: the claim, from the payee's state file on a chain of its own, settles the last leg and waits for the block; the audit follows |
 | `TestLiveNet` | a sovereign link that net-settles: station A pays the net of period 1 and station B the reversal of period 2, each in one transaction from its own wallet payment (about 2,000 satoshis in all); the test waits until each is mined and the payee holds its Merkle proof and acknowledges it, both stations hold the same txid and height, a chain that only reads audits them, and both stations close once period 3, the one holding the close time, is reconciled; station B then collects period 1: it spends that transaction's commitment token to its own key, and the test waits for that spend to be mined |
 | `TestLiveNetHosts` | the same link as `bflow-station` runs it, over two hosts: a restart before the first net payment is mined, an outage of the lanes, and a close by one side (asks the wallet for 3,200 satoshis, plus the wallet's own fees) |
+| `TestLivePrepaidHosts` | two hosts that prepay each other: a leg each way, a second leg opened before the first is used up, a restart with its funding sent, an outage of the lanes, and a close by one side that ends both halves (asks the wallet for 21,100 satoshis a leg, at most 253,200, plus the wallet's own fees; a deposit never used is not collected) |
 
 ```sh
 BFLOW_LIVE=1 BFLOW_LIVE_REGTEST=1 \

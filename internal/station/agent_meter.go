@@ -2,8 +2,11 @@ package station
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"time"
 
+	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/summary"
 )
@@ -26,6 +29,100 @@ type agentMeter struct {
 	answered bool
 	// joinSeg is the price segment of the period it joined at.
 	joinSeg int
+	// meterAt is how far the meter has read, wait how long the agent has
+	// waited for it (downtime.go), failing that its last poll gave no usable
+	// answer. None is kept over a restart: meanwhile the agent acts on what
+	// the payee reported.
+	meterAt meterAt
+	wait    *ownWait
+	failing bool
+	// lateUse is the use of earlier periods its closed ones counted.
+	lateUse map[string]uint64
+}
+
+func (a *Agent) now() time.Time { return a.cfg.Now() }
+
+func (a *Agent) take(r meter.Reading) error { return a.Ingest(r) }
+
+// takes reports whether the agent's meter takes r now, as Station.takes.
+func (a *Agent) takes(r meter.Reading) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.m == nil || takesNow(r, a.m, a.c, a.cfg.Now())
+}
+
+// meterRead is Station.meterRead for the agent's meter.
+func (a *Agent) meterRead(answered bool, asked time.Time, pos meter.Position) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.c != nil {
+		a.wait = a.meterAt.took(a.wait, pollOf(a.c, a.cfg.Now(), answered, asked, pos))
+	}
+}
+
+// errBehind: the meter answers, and did not catch up in the time a payee waits
+// for its own (ownWait.over).
+var errBehind = errors.New("it has not read up to the present")
+
+// behindLocked reports whether the meter still reads what there was when the
+// agent asked. Once the wait for it is over the payee closes its periods short
+// and bills what it has. The agent does not: it goes by the payee's account
+// (reportedOwedLocked), throttled as with a silent meter (MeterAnswered),
+// until it has read them.
+func (a *Agent) behindLocked() bool { return a.wait != nil }
+
+// meterPastLocked is Station.meterPastLocked for the agent's meter.
+func (a *Agent) meterPastLocked(n uint64, end time.Time) bool {
+	due := end.Add(a.cfg.Grace)
+	if !a.meterAt.can {
+		return a.silence.Covers(due)
+	}
+	ok, gaveUp := a.meterAt.past(end, due, a.m.Reached(n))
+	return ok && !gaveUp
+}
+
+// spentBy is the use of the recent periods for the expected spend: what the
+// payee's signed summaries report, and what the agent's own meter counted.
+type spentBy struct {
+	last           uint64 // the last period reported
+	reported, mine map[uint64]uint64
+}
+
+func (s *spentBy) put(m *map[uint64]uint64, n, sat uint64) {
+	if *m == nil {
+		*m = map[uint64]uint64{}
+	}
+	(*m)[n] = sat
+	for q := range *m {
+		if q+enforce.DefaultSpendPeriods <= n {
+			delete(*m, q)
+		}
+	}
+}
+
+func (s *spentBy) report(n, sat uint64) {
+	s.last = max(s.last, n)
+	s.put(&s.reported, n, sat)
+}
+
+func (s *spentBy) own(n, sat uint64) { s.put(&s.mine, n, sat) }
+
+// Expected is the largest use of a recent period the payee reported. A period
+// in which the payee counted use of earlier ones shows more than it used, and
+// its summary does not say so: the agent's own count is taken when it is
+// less. One that counted nothing (it was not there yet) says nothing.
+func (s *spentBy) Expected() uint64 {
+	var most uint64
+	for n, sat := range s.reported {
+		if n+enforce.DefaultSpendPeriods <= s.last {
+			continue
+		}
+		if own := s.mine[n]; own > 0 {
+			sat = min(sat, own)
+		}
+		most = max(most, sat)
+	}
+	return most
 }
 
 // MeterAnswered tells the agent how the last poll of its meter went, as
@@ -39,7 +136,11 @@ func (a *Agent) MeterAnswered(err error) {
 		return
 	}
 	now := a.cfg.Now()
-	past := a.silence.Poll(now, err, SilentHold(a.c))
+	past := a.silence.Poll(now, err, SilentHold(a.c)) || a.meterAt.over
+	a.failing = err != nil
+	if err == nil && a.meterAt.over {
+		err = errBehind
+	}
 	a.answered = a.answered || err == nil
 	switch {
 	case err == nil && a.silent != "":
@@ -86,8 +187,8 @@ func (a *Agent) reportedLocked(n uint64, env json.RawMessage) {
 		return
 	}
 	a.reported, a.use[n] = n, meter.Deltas(leaves)
-	if use, err := periodUse(a.c, n, leaves, a.sched); err == nil {
-		a.spend.Add(use)
+	if sat, err := unitsUse(a.c, n, a.use[n], a.sched); err == nil {
+		a.spend.report(n, sat)
 	}
 }
 
@@ -108,7 +209,7 @@ func (a *Agent) joinLocked() {
 			want[d] = satAdd(want[d], u)
 		}
 	}
-	has, lift := a.m.Through(n), map[string]uint64{}
+	has, lift := a.m.Used(n), map[string]uint64{}
 	for d, w := range want {
 		if h := has[d]; w > h && !derived(d) {
 			lift[d] = w - h
@@ -136,6 +237,28 @@ func (a *Agent) joinLocked() {
 	prev := f.floor
 	f.Prev = &prev
 	a.logLocked("meter", "this agent's meter does not hold all the use reconciled through period %d: it goes on from there", last)
+}
+
+// reportedOwedLocked is what is owed by the payee's account alone: the settled
+// floor and the use it reported since, each period's at its own price.
+func (a *Agent) reportedOwedLocked() (uint64, error) {
+	var owed uint64
+	n := a.rec.Last()
+	if lat := a.rec.Latest(); n > 0 && lat != nil {
+		floor, err := a.rateLocked(lat)
+		if err != nil {
+			return 0, err
+		}
+		owed = floor
+	}
+	for n++; a.use[n] != nil; n++ {
+		sat, err := unitsUse(a.c, n, a.use[n], a.sched)
+		if err != nil {
+			return 0, err
+		}
+		owed = satAdd(owed, sat)
+	}
+	return owed, nil
 }
 
 // ownLocked is units of this agent's meter with what it lacked when it joined
@@ -187,30 +310,31 @@ func (a *Agent) earlyLocked() {
 }
 
 // ownCloseLocked records this agent's own cumulative at the close of n.
-func (a *Agent) ownCloseLocked(n uint64) {
+// late is the use of earlier periods that n counted.
+func (a *Agent) ownCloseLocked(n uint64, late map[string]uint64) {
 	a.earlyLocked()
+	a.lateUse = plus(a.lateUse, late)
 	if err := a.forgiven.close(n, a.ownLocked(a.m.ClosedUnits()), a.c, a.sched); err != nil {
 		a.logLocked("error", "period %d: %v", n, err)
 		return
 	}
+	a.forgiven.counted(n, a.lateUse)
 	a.settleLocked()
 }
 
 // settleLocked works through the reconciled periods this agent has closed.
 // What they settle beyond its own meter is use the payer reported late, from
-// before the agent started: it was missing when it joined.
+// before the agent started, or of which its own record is still to come: it is
+// missing, and a record of it that comes later takes its place.
 func (a *Agent) settleLocked() {
 	f := &a.forgiven
-	f.settle(a.m.Closed(), a.c, a.sched)
-	if len(f.lacked) == 0 {
+	closed := a.m.Closed()
+	f.open = plus(a.lateUse, less(a.m.Used(closed), a.m.ClosedUnits()))
+	f.settle(closed, a.c, a.sched)
+	if len(f.lacked) == 0 || a.m.Join(closed) != nil {
 		return
 	}
-	if a.lift == nil && a.m.Join(a.m.Closed()) != nil {
-		return
-	}
-	if a.lift == nil {
-		a.joinSeg = segmentOf(a.c, a.m.Closed())
-	}
+	a.joinSeg = segmentOf(a.c, closed)
 	a.lift, f.lacked = plus(a.lift, f.lacked), nil
 }
 

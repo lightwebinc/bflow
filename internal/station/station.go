@@ -3,6 +3,7 @@ package station
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -95,6 +96,11 @@ type Policy struct {
 	// ReanchorWait is how long either side waits for the other's next
 	// re-anchor message before it gives the re-anchor up (default 30 s).
 	ReanchorWait time.Duration
+	// PrepaidLink: the payer is a half of a prepaid link between two
+	// stations, run by a Host (Neighbor.Prepay): it opens its next leg ahead
+	// of need, by blocks and by what it spends, and keeps a close the payee
+	// asked for until it is done.
+	PrepaidLink bool
 	// RollHold: a payer whose next leg has just been funded signs nothing
 	// on the leg before it for this long (default 5 s), waiting for the
 	// payee's LEG_SETTLED: the payee settles that leg, and counts nothing
@@ -569,9 +575,36 @@ type Station struct {
 	gateWait bool
 	// noMeter: why the configured meter cannot serve the channel (SetNoMeter).
 	noMeter string
+	// meterAt: how far the meter has read (downtime.go). lateThrough: the last
+	// period this side reported late; lateFrom: when this process last
+	// counted the time that its use is not held against the payer (LateUsed).
+	meterAt     meterAt
+	lateThrough uint64
+	lateFrom    time.Time
+	closeAt     time.Time // when closeWait last counted; zero: not since this connection
 	// silence: how long the polls of the meter go unanswered (MeterAnswered).
 	silence    Silence
 	closeHeard time.Time
+	// payerClosed: payee, the payer's CLOSE came while this half could not
+	// close yet (a half of a prepaid link then asks for its own, stepLink).
+	payerClosed string
+	// unpaidSaid: a closed half of a prepaid link has said what it leaves
+	// unpaid, unpaidRec sat of it reconciled.
+	unpaidSaid bool
+	unpaidRec  uint64
+	// restored: made from a state file (Restore).
+	restored bool
+	// closeNoLeg: the close of a paying half needs a leg, and why the
+	// last step opened none (the wallet refused, or openHeldLocked).
+	closeNoLeg string
+	// savedClosed is the hash of the state file last written for a closed
+	// half: the same state is not written again.
+	savedClosed [sha256.Size]byte
+	// askedConn, askedAt, askedN: a payee half of a prepaid link, the
+	// connection and time of its last CLOSE and how many it sent there.
+	askedConn uint64
+	askedAt   time.Time
+	askedN    int
 	// peerPages holds the peer's pages of periods not all in yet (in
 	// memory: the peer sends them again on a new link or a stall).
 	peerPages pageCollector
@@ -782,9 +815,9 @@ func (s *Station) setContract(c *contract.Contract) error {
 	if !pagedContract(c) {
 		mc.MaxKeys = summary.MaxMeterLeaves // versions 3 and 4: one message a period
 	}
-	if s.role == contract.RolePayer && s.cfg.Policy.AwaitPayeeOff {
-		mc.MaxAhead = payerMaxAhead
-	}
+	// As many as one step closes, and what a payer holds open at most while
+	// its payee is away: a station behind reads on while it closes.
+	mc.MaxAhead = payerMaxAhead
 	m, err := meter.New(mc)
 	if err != nil {
 		return err
@@ -946,9 +979,17 @@ func (s *Station) saveLocked() error {
 	if len(b) > MaxStateBytes {
 		return fmt.Errorf("%w: state grew to %d bytes (compaction is the operations seam)", ErrState, len(b))
 	}
+	var sum [sha256.Size]byte
+	if s.snap.Closed {
+		if sum = sha256.Sum256(b); sum == s.savedClosed {
+			return nil // on file already: a closed half steps on and rarely changes
+		}
+	}
+	s.savedClosed = [sha256.Size]byte{} // until the write is known to be whole
 	if err := enforce.AtomicWrite(s.cfg.StatePath, b, 0o600); err != nil {
 		return err
 	}
+	s.savedClosed = sum
 	if s.tee != nil {
 		s.tee.durable = s.snap.TeeCount
 	}
@@ -1088,6 +1129,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 			s.snap.AcceptedAt = fmtTime(s.now())
 		}
 		s.upgradeCloseLocked()
+		s.repairBasesLocked()
 		if c := s.snap.WalletCoin; c != nil {
 			// Said at every start: a coin that cannot build a leg (the
 			// policy changed under it, say) needs the operator.
@@ -1126,6 +1168,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 		s.snap.AcceptedAt = fmtTime(s.now())
 	}
 	s.holdSilentLocked()
+	s.reportedLateLocked(s.endedLocked()) // what is not reconciled yet waited for this start
 	from := s.snap.NoMeterFrom
 	s.snap.NoMeterFrom = 0
 	if s.cfg.Policy.MeterServes != nil && !s.snap.Closed {
@@ -1148,6 +1191,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 	s.sweepLocked() // files a crash left that the state does not name
 	s.boardLocked()
 	s.logLocked("restore", "resumed from %d journal entries, reconciled through period %d", len(s.ops), s.rec.Last())
+	s.restored = true
 	return s, nil
 }
 
@@ -1589,7 +1633,15 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 		// Nothing of it is kept, but the payer on a new connection is sent
 		// the last LEG_SETTLED and every return of credit it may have
 		// missed (authenticatedLocked).
-		_ = s.admitLocked(e, false)
+		if s.admitLocked(e, false) && e.Type == channel.TypeClose {
+			s.closeHeard = s.now() // the payer has ended its side too
+		}
+		return
+	}
+	if s.snap.Closed && !s.gone && s.role == contract.RolePayer && s.snap.ClosedIdle && e.Type == channel.TypeClose {
+		if s.admitLocked(e, false) {
+			s.sendIdleCloseLocked() // the payee has not heard of this close
+		}
 		return
 	}
 	if s.gone || (s.snap.Closed && e.Type != channel.TypeLegSettled && e.Type != channel.TypeCreditReturned && !(netMsg && s.netSettleLocked())) {
@@ -1608,6 +1660,11 @@ func (s *Station) Handle(ctx context.Context, conn *lane.Conn, e *lane.Envelope,
 func (s *Station) Ingest(r meter.Reading) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if n, ok := summary.PeriodOf(s.c, r.PeriodEnd); ok && n > s.m.Closed()+1+meter.DefaultMaxAhead {
+		if cur, _ := summary.PeriodOf(s.c, s.now()); n > cur+1 {
+			return false, fmt.Errorf("%w: period %d is ahead of the clock", meter.ErrReading, n)
+		}
+	}
 	late := s.m.Stats().Late
 	ok, err := s.m.Ingest(r)
 	if err != nil {
@@ -1625,6 +1682,7 @@ func (s *Station) Ingest(r meter.Reading) (bool, error) {
 	}
 	s.journal(op{K: opIngest, Read: rr})
 	if s.m.Stats().Late > late {
+		s.reportedLateLocked(s.m.Closed() + 1)
 		// Its use is billed one period late. Steady late records mean the
 		// period closes before the meter's record is in: a gap the
 		// reconciliation flags only once (the payer then counts more).
@@ -1762,13 +1820,21 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 	for closed := 0; ; closed++ {
 		n := s.m.Closed() + 1
 		_, end, err := summary.PeriodBounds(s.c, n)
-		if err != nil || !end.Before(s.c.End().Add(time.Second)) {
+		if err != nil || !s.inWindowLocked(n) {
 			return
 		}
-		if now.Before(end.Add(s.closeDelayLocked(n))) {
+		delay := s.closeDelayLocked(n)
+		if now.Before(end.Add(delay)) {
 			if !now.Before(end) {
 				s.dueLeft = dueLater
 			}
+			return
+		}
+		if !now.Before(end.Add(delay + s.c.Period() + s.cfg.Policy.StepInterval)) {
+			s.reportedLateLocked(s.endedLocked()) // this side was away, or its meter
+		}
+		if !s.meterPastLocked(n, end, delay) {
+			s.dueLeft = dueLater
 			return
 		}
 		if closed >= limit {
@@ -1798,6 +1864,7 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		if s.role == contract.RolePayee && !s.netSettleLocked() {
 			s.forgivenLocked() // as of the last close
 		}
+		spend := s.spendLocked(n)
 		leaves, err := s.m.Close(n)
 		if err != nil {
 			s.logLocked("error", "close period %d: %v", n, err)
@@ -1805,11 +1872,7 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		}
 		s.journal(op{K: opMeterClose, N: n, Adj: adj, Marks: marks})
 		if s.role == contract.RolePayee {
-			// expected_period_spend: owed at each period's end, from this
-			// side's own meter.
-			if use, err := periodUse(s.c, n, leaves, s.sched); err == nil {
-				s.snap.Spend.Add(use)
-			}
+			spend()
 			if s.netSettleLocked() {
 				s.netOwnLocked(n)
 			} else if err := s.forgivenLocked().close(n, s.m.ClosedUnits(), s.c, s.sched); err != nil {
@@ -2405,7 +2468,8 @@ func (s *Station) peerHeldLocked() int {
 	return n
 }
 
-// inWindowLocked reports whether period n is one of the contract's.
+// inWindowLocked reports whether period n is one of the contract's: whole,
+// and over by its end. No other is ever closed or reconciled.
 func (s *Station) inWindowLocked(n uint64) bool {
 	if n == 0 {
 		return false
@@ -2685,12 +2749,16 @@ func (s *Station) latestLocked() (*summary.Summary, uint64) {
 }
 
 // owedLocked is owed(c): the payee's rating of its own meter, the period in
-// progress included, each period's use at its own price.
-func (s *Station) owedLocked() (uint64, error) {
+// progress included.
+func (s *Station) owedLocked() (uint64, error) { return s.ownSatLocked(s.m.Units()) }
+
+// ownSatLocked rates cumulative units of the payee's own meter, on a prepay
+// channel each period's use at its own price.
+func (s *Station) ownSatLocked(units map[string]uint64) (uint64, error) {
 	if s.netSettleLocked() {
-		return s.owedOfLocked(s.m.Units())
+		return s.owedOfLocked(units)
 	}
-	return s.forgivenLocked().Rate.sat(s.m.Units(), s.c, s.sched)
+	return s.forgivenLocked().Rate.sat(units, s.c, s.sched)
 }
 
 // forgivenLocked is the prepay payee's rating of its own meter and what it
@@ -2732,14 +2800,14 @@ func summaryLeaves(ms *summary.MeterSummary) ([]leaf.Leaf, error) {
 	return out, nil
 }
 
-// periodUse rates the use of period n in the leaves of its METER_SUMMARY, at
-// the price in force in n.
-func periodUse(c *contract.Contract, n uint64, leaves []leaf.Leaf, sched map[string]*summary.Schedule) (uint64, error) {
+// unitsUse rates the use of period n, per rating dimension, at the price in
+// force in n.
+func unitsUse(c *contract.Contract, n uint64, use map[string]uint64, sched map[string]*summary.Schedule) (uint64, error) {
 	sc, err := segmentSchedule(c, segmentOf(c, n), sched)
 	if err != nil {
 		return 0, err
 	}
-	return summary.RateUnits(meter.Deltas(leaves), summary.SegmentBase{}, sc)
+	return summary.RateUnits(use, summary.SegmentBase{}, sc)
 }
 
 // owedOfLocked rates cumulative units of the payee's own meter in a
@@ -3049,6 +3117,9 @@ type Info struct {
 	// (SilentCauses). A payee's gate is no better than throttled meanwhile.
 	MeterSilent      string `json:"meter_silent,omitempty"`
 	MeterSilentCause string `json:"meter_silent_cause,omitempty"`
+	// OpenHeld is why a payer opens no further leg: it could pay nothing on
+	// it ("" when one may be opened).
+	OpenHeld string `json:"open_held,omitempty"`
 	// Net-settle, this station's paying half: NetOwed is what the peer owes
 	// it in periods with no proof of payment here, NetOwing what this
 	// station owes in periods whose payment is not mined. A link may close
@@ -3132,6 +3203,7 @@ func (s *Station) infoLocked() Info {
 		in.Closing, in.CreditDueSat = s.snap.Closing != "" && !s.snap.Closed, creditDue(&s.snap)
 		in.BestSeq, in.BestCum = s.payer.Best()
 		in.ActiveLeg = s.payer.ActiveLeg()
+		in.OpenHeld = s.openHeldLocked()
 		in.Pending = len(s.snap.Pending) > 0 || len(s.snap.PendingSettled) > 0 || len(s.snap.PendingFunded) > 0 || s.snap.Reanchor != nil
 		for _, l := range s.snap.Legs {
 			if l.State == "opened" || l.State == "acked" {

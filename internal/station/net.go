@@ -84,7 +84,8 @@ import (
 //
 // The net payee's deadline is counted in blocks of its own headers. For
 // period p it records h_p, its header tip at the first step at or after
-// the period's end (NetTips). A period not paid by tip h_p+settle_blocks
+// the period's end at which its own meters have read the period (NetTips;
+// control). A period not paid by tip h_p+settle_blocks
 // is stale (the gate throttles), and by h_p+settle_blocks*(1+stale_windows)
 // it lapses (lapse_action, the gate evaluated with the period owed). A tip
 // that does not move (the payee's own header source down or stalled) makes
@@ -2836,7 +2837,10 @@ func (s *Station) refuseAgainLocked(now time.Time) []peerMsg {
 
 // control sets the payee half's gate input from this station's header tip.
 // Each period that has ended gets its deadline base h_p, the tip at the
-// first step at or after its end (NetTips), reconciled or not. A period the
+// first step at or after its end (NetTips), reconciled or not. A period this
+// station's own meters have not read yet gets it once they have, or have got
+// no further for SilentHold (meterAt.past): until then the peer cannot see
+// it recorded, and pay, whatever it does. A period the
 // peer has not paid (recorded and awaiting, or not recorded yet) is stale
 // from tip h_p+settle_blocks (the gate throttles). From tip
 // h_p+settle_blocks*(1+stale_windows) it lapses (the gate lapses on the
@@ -2865,6 +2869,7 @@ func (sv Sovereign) control(ctx context.Context) {
 		q.observeTipLocked(ctx, tip, now) // header_stale_sec (headerStaleLocked)
 	}
 	closedQ := q.netClosedLocked()
+	readQ, doneQ := q.meterAt, q.m.Closed()
 	nm := q.snap.NetMeter
 	if q.netMeterHook != nil {
 		nm = q.netMeterHook()
@@ -2898,6 +2903,9 @@ func (sv Sovereign) control(ctx context.Context) {
 			h, ok := s.snap.NetTips[m]
 			if !ok {
 				if len(s.snap.NetTips) >= maxNetOpen {
+					break
+				}
+				if !readQ.read(m, end, doneQ) || !s.meterAt.read(m, end, s.m.Closed()) {
 					break
 				}
 				h = tip
@@ -3365,7 +3373,7 @@ func (sv Sovereign) noticeClose() {
 	if s.durableLocked() != nil {
 		return // a restart would not know of the close the peer acts on
 	}
-	if b, err := (&channel.Close{Reason: cl.Reason, FinalPeriod: cl.Period}).Encode(); err == nil {
+	if b, err := (&channel.Close{Reason: channel.ReasonToken(cl.Reason), FinalPeriod: cl.Period}).Encode(); err == nil {
 		if s.sendLocked(channel.TypeClose, b) == nil {
 			// A notice may leave on a connection that is dead already, so
 			// the peer's time to answer starts again on a new one, until

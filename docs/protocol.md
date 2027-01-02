@@ -179,6 +179,35 @@ payee holds the net transaction with a Merkle proof that checks against its
 own headers, and final once buried 6 blocks. A link that wants a deposit
 both ways uses `prepay`.
 
+**Prepay both ways** (`Neighbor.Prepay`) is two prepay channels, one each
+way, with the payer and payee rules of bound mode. The halves share nothing
+but the two stations. What a link adds (`internal/station/prepaid.go`):
+
+- *Legs ahead of need.* With D the smaller of `2 * confirmation_depth + 6`
+  blocks and a third of the leg's refund blocks, the payer opens the next leg
+  D blocks before the active one's refund lock time stops it. It also opens
+  it when what is left of the deposit is less than D blocks of spending at
+  the recent rate (at most half the deposit). A half that carries nothing
+  rolls by the first rule.
+- *A close on file.* Each half records the close and the period it covers
+  before anything is signed, and steps carry it to its end. A payee half
+  sends CLOSE until the payer's own close comes, waiting longer each time.
+  While a close is on file and its period is over, a leg opens only to pay
+  what is owed above the last one.
+- *Ending alone.* A half with a close on file, no open leg, and a peer that
+  is gone or sends nothing that ends the channel, ends on its own side.
+  With nothing unpaid it does so once the last leg's settlement or refund is
+  at depth. With service unpaid it waits 36 blocks, in which a next leg can
+  still pay the rest: also after a refund, once the payee has said that the
+  refunded leg ended with nothing on it. A payer whose own wallet refuses
+  that leg does not end: it tries again at each step.
+- *Over.* A closed half still has work: a payee's settlement must be mined
+  before the payer's refund can be, and a payer's refund must be sent. The
+  link is over once each is at depth and no credit return is unsent.
+
+Both stations set the discipline. A contract of the other one is rejected
+with `discipline_not_for_relation`.
+
 The sovereign meter is synthetic flow5-v1 (`meter.Flow5Synth`) or a
 bgateway site gateway's link meter (`-meter flow5-tap:<url>`).
 
@@ -1251,6 +1280,13 @@ moves, so a header source that dips for a moment costs an honest peer
 nothing. One falsely high tip delays the deadline of the periods first seen
 at it, and later periods get their own.
 
+After a stop, or an outage of its own meter, a station records `h_p` only once
+its own meters have read the period, or its wait for them is over: one wait of
+a silent meter, or up to 8 while they do catch up, over all restarts
+([Fail functional](architecture.md)). Until then it cannot record the period, so the peer cannot pay
+it. This needs a meter that knows how far it has read (`usage-tee`, `bgw-tap`,
+`flow5-tap`). The peer's own downtime still counts against the peer.
+
 | Tip reaches | Unpaid period becomes |
 | --- | --- |
 | `h_p + settle_blocks` | stale: the gate throttles |
@@ -1435,6 +1471,27 @@ period, and if it leaves, it leaves owing about one period more than an
 honest peer would. bflow does not prevent this. Keep periods short, and
 net-settle only with a peer you would extend that much credit.
 
+#### The worst debt of a net-settle link
+
+What a peer that stops paying can use before the gate stops it
+(`station.NetExposureOf`). The gate counts blocks from the end of the first
+unpaid period:
+
+| Stretch | Length | Rate |
+| --- | --- | --- |
+| the unpaid period | `interval_sec` | full |
+| until the payment is late | `settle_blocks` blocks | full |
+| until the lapse | `settle_blocks * stale_windows` blocks | the feed's throttle |
+| after the lapse, `lapse_action` `drop` | - | none |
+| after the lapse, `lapse_action` `throttle` | `max_unsettled_periods` periods when `delinquency_action` is `suspend` or `close` and an escalator acts on it, else without end | the feed's throttle |
+
+The worst debt is the use over these stretches at the contract's prices, plus
+a carried change of `minimum_settlement_sat` less one satoshi. It does not
+count what the reconciliation tolerance hides. bflow counts a block as 10
+minutes. Blocks vary, so plan for twice the figure. Nothing in bflow limits
+use within a period: the full rate is what the link carries, and a slower
+link or a shaper lowers the figure.
+
 ### Payment addresses
 
 All payment keys are BRC-42 keys under `[2, "metered channel"]`:
@@ -1542,7 +1599,13 @@ output ([Contract](#contract)).
 there is nothing to sign: the payer sends `CLOSE` alone and both sides close.
 It works while a return of credit is not mined, if no service was used since
 the last settlement. Both sides refuse such a close while service is owed
-above the floor the last leg settled at; the next leg pays that. Credit on
+above the floor the last leg settled at; the next leg pays that. That floor is
+the payee's own, which the payer may not know: the payee may have settled by
+an older commitment whose headroom already covered later periods. The payer
+counts that service as paid once a verified return of credit for the leg has
+a change output, because the payee takes change only after all that was due.
+Without one it cannot tell such service from credit still to come, and the
+next leg decides. Credit on
 its way back pays for nothing. So with service used since and a return not
 mined, the channel can neither close nor open a leg until the return is
 mined or can never be. Neither side has a deposit at risk then: the payee may
@@ -1644,13 +1707,16 @@ payment on it would show as a gap between the chain and the cumulative.
 `best_commitment.cumulative_sat >= owed(own meter, the period in progress
 included) + lookahead_periods * expected_period_spend`, where expected
 spend is the largest delta of the payee's meter, rated, over the last 3
-periods. The agent reads it from the payee's signed summaries. Each period's
-use is rated at the price in force in that period, so a price change moves
-neither what is owed for earlier use nor the expected spend. Use the payer
-reports late is billed at the price in force when it settles. The gate follows
-the bill: once the price has changed, own sat is the settled floor plus what
-has not settled yet, each part at the price of the period it came in. So when
-everything has settled, owed is what was billed.
+periods. Use counted in a later period than its own enters it as the average
+of the periods it is of. The agent reads it from the payee's signed
+summaries, and takes its own count of a period when that is less: a summary
+does not say that it holds use of earlier periods. Each period's use is rated
+at the price in force in that period, so a price change moves neither what is
+owed for earlier use nor the expected spend. Use the payer reports late is
+billed at the price in force when it settles. The gate follows the bill: once
+the price has changed, own sat is the settled floor plus what has not settled
+yet, each part at the price of the period it came in. So when everything has
+settled, owed is what was billed.
 
 **What the gate forgives.** The lower meter settles, and the gate reads the
 payee's own. On a path with ordinary loss the two differ a little every
@@ -1685,6 +1751,12 @@ The first line is the exposure a prepay gate always had. The second is the
 tolerance of all the use on the channel, each period's at its own price,
 which the lower meter never bills (`TestMostFreeCarriage`). What flows before a lapsed gate is enforced comes
 on top, as before. Set the tolerance to the loss you accept giving away.
+After a stop of the payee, or an outage of its meter, the use of the periods it
+reported late comes on top too, until the payer signs over them or the wait of
+a silent meter is over (`stale_windows` credit windows, at least two periods
+and 15 seconds, from the close of the last of them). So a restart can extend
+unsigned service by up to one such wait. Further restarts do not give it again:
+the payee keeps the time used until the payer signs.
 
 | Gate state | Meaning |
 | --- | --- |
@@ -1709,7 +1781,8 @@ or net-settle, its gate throttles
 (`meter_silent`) until the meter answers, with new records or none. A
 restart does not start that time again once it has run out. The agent does
 the same with its own meter; it keeps no state, so its restart does start the
-time again. A stale control
+time again, but the payee's account goes on counting against the payer
+(below). A stale control
 input (for the agent, the tee) holds the last state for `stale_windows`
 credit windows, then throttles a funded payer. Contract v4 `enforcement.stale_windows` is 1 to 4 and
 required; v3 holds one window. The payee's gate, the agent's gate and the
@@ -1725,8 +1798,15 @@ drops (`TestExhaustedKeyWindowHoldsThenThrottles`).
 **An agent that starts late.** The agent keeps no state, so every start is a
 late one. It decides nothing against a payer on incomplete information:
 
-- Until it has read the tee to its end and closed every period due on its
-  own meter, it holds the gate's state.
+- Until it has read the tee to its end, it holds the gate's state.
+- A period waits for its own meter by the payee's rules, until the meter has
+  read past the period's end. After one hold without progress, or 8 in all,
+  a payee closes it with what there is, as it has to bill. The agent bills
+  nothing: it throttles the payer, as with a silent meter, and waits on.
+- While it waits for its meter it goes by the payee's signed account: the
+  settled floor, and the use the payee reported since. A payer this does not
+  fund lapses. So the wait is not kept over restarts, and restarts put off
+  nothing that the payee has reported (`TestAgentRestartsPutOffNothing`).
 - After that it goes on holding while the payer's last commitment is over a
   summary the payee has collected, which the agent cannot verify, or while
   it cannot read the tee to its end. What it does know may still fund the
@@ -1930,14 +2010,14 @@ An agent that finds records missing reports `ErrTeeGap` and holds its gate
 | Bound-mode lane | Ends at the payee key holder; the agent follows the signed tee. | The agent ends the lane; a signing service signs the payee's messages. |
 | Contract | Only the payer proposes. Segment appends are implemented in `core/contract` and `internal/reconcile`, but stations do not run a mid-channel segment round. | Renegotiation. |
 | Rate schedule | A local `bflow-rates-v1` file pinned by SHA-256. | An operator's rating catalog. |
-| Deposits | A fixed example per leg (`Policy.DepositSat`). | Treasury sizing ([seams.md](seams.md)). |
+| Deposits | A fixed amount per leg (`Policy.DepositSat`), a new one for every leg. | Treasury sizing ([seams.md](seams.md)). |
 | Admission | Example limits (`station.Limits`). | Full admission control. |
 | `LEG_SETTLED` | Carries no BEEF; the payer fetches it. | - |
 | Chain | The test chain or `realchain.Chain`, polled each step. | The fabric-native ingress lane (the `Chain` seam). |
 | Actuation | Shown only by the simulation's stand-in for the listener: a throttled payer's next period arrives at the feed's token-bucket rate. | The listener admission input and the broker's suspend primitive. |
 | Meter | At most 65,536 keys per channel (64 pages of 1,024 leaves), never retired. No eBPF/XDP meter. | Folding excess keys into one leaf; retiring idle keys. |
 | Persistence | The journal is bounded by evidence collection for meter and reconcile entries; channel entries (commitments, legs) still grow with the channel (limit 256 MiB), and the file is rewritten whole each step. A meter keeps 64 periods of folded volume for late off marks, so its checkpoint grows for the first 64 periods. | Compacting channel entries, replication and HA. |
-| Net settlement | Runs on the local test chain and on a real chain. No deposit on either half. A peer that alternates low and full reports floats about one period ([What a peer can float](#what-a-peer-can-float)). | Deposits as security; replacing a neighbor's channel in place. |
+| Net settlement | Runs on the local test chain and on a real chain. No deposit on either half. A peer that alternates low and full reports floats about one period ([What a peer can float](#what-a-peer-can-float)). | Deposits as security for a net; replacing a neighbor's channel in place. |
 
 ## The simulation's invariants
 

@@ -465,9 +465,9 @@ func TestReached(t *testing.T) {
 	}
 }
 
-// Through counts a late reading in the closed periods, and Early only what
+// Used counts a late reading in the closed periods, and Early only what
 // comes, after Join, from before the joined period's end.
-func TestMeterThroughAndEarly(t *testing.T) {
+func TestMeterUsedAndEarly(t *testing.T) {
 	c := usageContract()
 	m := newMeter(t, c)
 	iv := int(c.Settlement.IntervalSec)
@@ -497,7 +497,7 @@ func TestMeterThroughAndEarly(t *testing.T) {
 		t.Fatal(err)
 	}
 	in(1, 3) // late
-	if a, b, e := sum(m.Through(1)), sum(m.Units()), m.Early(); a != 103 || b != 123 || len(e) != 0 || sum(m.ClosedUnits()) != 100 {
+	if a, b, e := sum(m.Used(1)), sum(m.Units()), m.Early(); a != 103 || b != 123 || len(e) != 0 || sum(m.ClosedUnits()) != 100 {
 		t.Fatalf("through 1: %d, in all %d, early %v", a, b, e)
 	}
 	if err := m.Join(1); err != nil {
@@ -505,13 +505,68 @@ func TestMeterThroughAndEarly(t *testing.T) {
 	}
 	in(1, 7)
 	in(3, 1)
-	if e := sum(m.Early()); e != 7 || sum(m.Through(1)) != 110 || sum(m.Through(2)) != 130 || sum(m.Units()) != 131 {
-		t.Fatalf("early %d, through 1 %d, 2 %d", e, sum(m.Through(1)), sum(m.Through(2)))
+	if e := sum(m.Early()); e != 7 || sum(m.Used(1)) != 110 || sum(m.Used(2)) != 130 || sum(m.Units()) != 131 {
+		t.Fatalf("early %d, through 1 %d, 2 %d", e, sum(m.Used(1)), sum(m.Used(2)))
 	}
 	if _, err := m.Close(2); err != nil {
 		t.Fatal(err)
 	}
-	if a := sum(m.Through(2)); a != 130 || sum(m.Early()) != 7 {
+	if a := sum(m.Used(2)); a != 130 || sum(m.Early()) != 7 {
 		t.Fatalf("through 2 after its close: %d", a)
 	}
+}
+
+// TestTimely tells the use of earlier periods apart from a period's own: a
+// record that came after its period closed, and what a cumulative makes up
+// for lost ones. A steady source one period behind counts as one period.
+func TestTimely(t *testing.T) {
+	m := newMeter(t, usageContract())
+	cfg := UsageRecordConfig{Contract: usageContract()}
+	at := func(n int) string {
+		return usageContract().Start().Add(time.Duration(n) * time.Minute).Format(time.RFC3339)
+	}
+	cum := uint64(0)
+	take := func(n int, bytes uint64) {
+		t.Helper()
+		cum += bytes
+		r, ok, err := cfg.Map(&UsageWire{ConsumerID: "cu_lab000000001", EdgeID: "e", Bytes: bytes, BytesTotal: cum, Epoch: 1,
+			RecordID: fmt.Sprint(n), PeriodStart: at(n - 1), PeriodEnd: at(n)}, 0)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if _, err := m.Ingest(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(n, want, over uint64) {
+		t.Helper()
+		st := m.Export()
+		if err := m.Import(st); err != nil {
+			t.Fatal(err)
+		}
+		if u, o := m.Timely(n); u["egress.bytes"] != want || o != over {
+			t.Fatalf("period %d: %d over %d, want %d over %d", n, u["egress.bytes"], o, want, over)
+		}
+		if _, err := m.Close(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	take(1, 10)
+	check(1, 10, 0)
+	check(2, 10, 0) // its record comes after it closed
+	check(3, 10, 0) // and so does this one's
+	take(2, 10)
+	take(3, 10)
+	take(4, 7)
+	check(4, 17, 2)
+	take(5, 10)
+	check(5, 47, 0)
+	cum += 20 // the records of 6 and 7 are lost
+	check(6, 47, 0)
+	check(7, 47, 0)
+	take(8, 10)
+	check(8, 57, 2)
+	check(9, 77, 0)
+	take(9, 10)
+	check(10, 77, 1)
 }

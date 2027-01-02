@@ -790,6 +790,9 @@ func (s *Station) handlePayeeLocked(ctx context.Context, e *lane.Envelope, raw [
 			}
 			s.logLocked("close_requested", "payer requested close: %s", cl.Reason)
 			s.closeIdleLocked(cl.Reason)
+			if !s.snap.Closed {
+				s.payerClosed = "the payer closed: " + cl.Reason
+			}
 		}
 	case channel.TypeNetSettlement:
 		s.onNetSettlementLocked(e.Body)
@@ -1137,8 +1140,9 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 			}
 		}
 		if fresh {
-			s.journal(op{K: opAccept, H: h, A: e.Body, S: refOf(sum)})
+			s.journal(op{K: opAccept, H: h, N: period, A: e.Body, S: refOf(sum)})
 			s.snap.SeqPeriod[cm.Seq] = period
+			s.signedLocked(period, sum.FloorSat)
 			for k := range s.snap.SeqPeriod {
 				if len(s.snap.SeqPeriod) <= maxSigned {
 					break
@@ -1219,7 +1223,9 @@ func (s *Station) evaluateLocked(ctx context.Context, h uint32) {
 	// settlement returned, or a re-anchor did not take, no longer counts.
 	// Late owed returns are owed on top: the payer has them back. Metering
 	// differences within the contract's tolerance are not held against it.
-	in := enforce.Inputs{OwedSat: satAdd(owed-min(s.snap.Forgiven.Sat, owed), s.snap.LateSat), LookaheadSat: enforce.TermsOf(s.c).Lookahead(s.snap.Spend.Expected()), BestSat: s.payee.Enforceable()}
+	// Nor is what this side reported late, while the payer can answer it.
+	forgiven := satAdd(s.snap.Forgiven.Sat, s.backlogLocked(now, s.snap.Forgiven.Sat))
+	in := enforce.Inputs{OwedSat: satAdd(owed-min(forgiven, owed), s.snap.LateSat), LookaheadSat: enforce.TermsOf(s.c).Lookahead(s.snap.Spend.Expected()), BestSat: s.payee.Enforceable()}
 	in.BestSat -= min(in.BestSat, s.creditOutSatLocked())
 	s.settledFloorLocked()
 	for n := s.rec.Last(); n > 0 && n+2 > s.rec.Last(); n-- {
@@ -1409,6 +1415,20 @@ func (s *Station) closeSettleLocked(ctx context.Context) {
 	p.Floor = best.Summary.FloorSat
 	s.closeRefundLocked(ctx, &p, tx)
 	s.publishDurableLocked(ctx, p)
+}
+
+// closeUnsettledLocked reports an accepted close commitment whose leg still
+// waits for its settlement (closeSettleLocked).
+func (s *Station) closeUnsettledLocked() bool {
+	if s.snap.Closed || !s.payee.Closed() {
+		return false
+	}
+	best := s.payee.Best()
+	if best == nil || best.Commitment.Seq != settle.SeqClose {
+		return false
+	}
+	l := s.snap.Legs[best.Commitment.Leg]
+	return l != nil && l.State == "funded"
 }
 
 // closeRefundLocked builds the close p's credit refund (closeCreditLocked)
@@ -1735,6 +1755,13 @@ func (s *Station) stepPayeeLocked(ctx context.Context) {
 		return
 	}
 	s.payee.SetHeight(h)
+	if s.closeUnsettledLocked() {
+		// Accepted and on file, and the station stopped before its
+		// settlement was: nobody sends the close again.
+		s.logLocked("close", "the accepted close commitment is not settled yet: settling it now")
+		s.closeSettleLocked(ctx)
+		return
+	}
 	before := s.m.Closed()
 	s.closePeriodsLocked(ctx)
 	if s.m.Closed() != before {
@@ -1771,4 +1798,22 @@ func (s *Station) Step(ctx context.Context) {
 		s.stepPayerLocked(ctx)
 	}
 	s.stepCollectLocked(ctx)
+}
+
+// acceptedPeriodLocked is the reconciled period of the summary the
+// commitment accepted at seq hashed: from the snapshot, which keeps the last
+// maxSigned, else from the journal (0 for an older one of a file written
+// before the journal held it).
+func (s *Station) acceptedPeriodLocked(seq uint32) uint64 {
+	if p, ok := s.snap.SeqPeriod[seq]; ok {
+		return p
+	}
+	for i := len(s.ops) - 1; i >= 0; i-- {
+		if o := &s.ops[i]; o.K == opAccept && o.N != 0 {
+			if cm, err := channel.DecodeCommitment(o.A); err == nil && cm.Seq == seq {
+				return o.N
+			}
+		}
+	}
+	return 0
 }

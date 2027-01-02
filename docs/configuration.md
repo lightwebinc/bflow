@@ -153,6 +153,19 @@ periods, plus `-settle-delay`. With the record in, the period closes 2 s
 after its end. Without it, the period closes when the wait ends. Only the
 close and the summary wait. The feed follows the live meter.
 
+After a stop, or an outage of the meter, a period also waits until the meter
+has read its source past the period's end (`usage-tee`, `bgw-tap` and
+`flow5-tap`). If the meter gets no further for the wait of a silent meter, the
+log says `meter_behind` and the period closes with what was read. Use the
+payee reported late is not held against the payer for that same wait; then the
+log says `backlog` ([rules](architecture.md)).
+
+Do not go back to an older release after an outage of more than 4 periods.
+v0.12.0 and older refuse the state file then (`period 12 is more than 4 past the
+open period`). The file is kept: start this release or a later one again, and
+do so before the refund lock time of the open leg, or its deposit can go back
+to the payer with use unpaid.
+
 - The record is an accepted reading that covers the period's end. It starts
   before that end and ends at or after it. A reading wholly in the next
   period does not count.
@@ -248,6 +261,21 @@ recover:
 3. Open a new channel, with a new state file on both sides. Keep the old
    files as the record of the old channel.
 
+**When the payer opens no further leg.** A payer that could pay nothing on
+the next leg does not fund it. It logs `open_held` once with the reason, and
+goes on by itself when the cause is gone. There are two causes:
+
+- The deposit is too small for the best commitment already signed. Start the
+  payer again with the `-deposit` the log names.
+- The payee took no commitment on the last two legs. The next leg waits until
+  it takes one, or until one of the two deposits is back. Look for
+  `commitment_refused` in the payer's log.
+
+Releases up to v0.12.0 could lose a leg's base after light use on a large
+deposit, and then funded a new leg about every block. Upgrade and start the
+payer with the same state file: it puts the base right (`base_repaired`) and
+goes on. The deposits of the extra legs come back at their refund lock times.
+
 ### Admission
 
 The payee accepts any valid contract that names it and pins a schedule it
@@ -284,7 +312,8 @@ this. A meter that was made and whose source does not answer is not this case:
   wait is at least two periods and at least 15 seconds.
 - Only time in which the meter was asked counts. A suspended host, or a clock
   set forward, does not throttle a channel: each failed poll adds at most a
-  quarter of the wait.
+  quarter of the wait. So it takes at least five failed polls in a row, also
+  when they are far apart.
 - Started with `-meter none`, or with no meter for the neighbor, a channel
   that was throttled for this is throttled no more.
 - Cause `no_answer`: the meter cannot be read. Cause `records_refused`: the
@@ -423,6 +452,20 @@ refunds, and closes.
   document it does not hold, or one that loosens a party limit past both
   its own setting and its own proposal (`party_limits_not_acceptable`).
 
+### The smallest deposit
+
+A leg must hold the roll margin (twice `prepay_cap_sat`), the settlement fee
+of 300 and one more `prepay_cap_sat`, which the payer may commit ahead of what
+is used. With less, a busy leg is replaced as soon as it is funded, and about
+every block takes a new deposit from the wallet. So the smallest deposit is
+three times `prepay_cap_sat` plus 300: 30,300 for a cap of 10,000, and 3,300
+for a cap of 1,000. Well above it is better: each leg costs transactions.
+
+- A new channel with a smaller `-deposit` is refused (exit 2). The error names
+  the smallest accepted value.
+- With the state file of an open channel the payer warns with the same value
+  and runs on, so that the channel can be closed and its deposits come back.
+
 ### Re-anchor
 
 With `-reanchor`, when the payee asks to settle, the rest of the leg's
@@ -450,8 +493,10 @@ hold up what a re-anchor carries on
 
 `-close-after` closes the channel after the given time.
 
-- The close pays the final settled floor. With nothing owed above the leg's
-  base, it pays the 21 sat close token. Prepaid credit above the floor is
+- The close pays the final settled floor: what both sides have reconciled when
+  it is signed. With a leg funded, `bflow-payer` signs it at once, and service
+  in the running period is not in it: stop the service first. With nothing owed
+  above the leg's base, it pays the 21 sat close token. Prepaid credit above the floor is
   not paid. The payee returns credit that an earlier roll carried on.
 - The payee may refuse the close as not final (`close_not_final`). It has
   then reconciled a later period, or holds late owed returns the payer has
@@ -461,7 +506,8 @@ hold up what a re-anchor carries on
   leg that has just rolled owes nothing yet.
 - With every leg settled and none funded, the channel closes without a
   transaction.
-- If service was used after the last settlement, that close is refused: only
+- If service was used after the last settlement, in the running period too,
+  that close is refused: only
   a next leg can pay for it, and the next leg waits for a return of credit
   that is not mined. Leave both sides running: once the return is mined, or
   can never be, the next leg opens, pays and closes. Or stop the payer: it
@@ -554,7 +600,8 @@ The verify-only edge agent. No flag loads a private key.
   channel whose contract the adapter cannot meter is held throttled
   (`no_meter`). One whose meter gives no usable answer is throttled
   (`meter_silent`) after the same wait as on the payee, and goes on when the
-  meter answers. A restart of the agent starts that wait again.
+  meter answers. A restart of the agent starts that wait again. Meanwhile a
+  payer that has not paid what the payee reported lapses all the same.
 - Channels are followed one after another. So N slow channels can delay a
   tick by up to N times `-follow-timeout`. The feed then ages: the listener
   holds, then throttles.
@@ -571,8 +618,8 @@ The agent builds its meter once the tee has shown it the contract. It keeps
 no state file. It rebuilds from the tee, which keeps every record of the
 channel, so a restart reads each channel again from its first record. Until
 it has caught up it holds a payer's state for one period and
-`stale_windows` credit windows, then throttles, and never drops
-([protocol.md](protocol.md#enforcement)). The
+`stale_windows` credit windows, then throttles. It drops only a payer that
+the payee's signed reports show has not paid ([protocol.md](protocol.md#enforcement)). The
 feed answers 503 until every channel has done one of these:
 
 - read the tee to its end;
@@ -758,8 +805,9 @@ A station with many channels (`station.Host`), on the local test chain or a
 real chain. It runs:
 
 - one payee lane for every channel a neighbor pays it on;
-- its own payer half for each net-settle neighbor;
-- the net settlement step of every link, each period.
+- its own payer half for each neighbor it pays;
+- the net settlement step of every net-settle link, each period;
+- both halves of every link that is [prepaid both ways](#prepaid-both-ways).
 
 `-config` names a JSON host file. Unknown members are refused.
 
@@ -776,7 +824,9 @@ real chain. It runs:
   `30s` on a real chain).
 - `relation` is `customer`, `provider` or `peer`. A customer without
   `standing` prepays. Every other neighbor net-settles and names `pays`,
-  the payer half.
+  the payer half, unless `discipline` says otherwise.
+- `discipline` is `prepay` or `net-settle`. Without it the relation decides,
+  as above. `prepay` makes the link [prepaid both ways](#prepaid-both-ways).
 - `pays.contract` is proposed when `pays.state` does not exist yet.
   Otherwise the state file is restored. `pays.addr` is the neighbor's
   payment lane.
@@ -874,9 +924,98 @@ locked while the daemon runs. Each `pays.state` is locked too, as
 - A `pays.state` that exists but cannot be read exits 1. Only a missing one
   is proposed anew.
 
+### Prepaid both ways
+
+Two stations can each pay the other ahead instead of settling the net. Each
+holds a deposit toward the other, so neither extends credit. Choose it when a
+neighbor is not trusted with the
+[worst debt](protocol.md#the-worst-debt-of-a-net-settle-link) of a
+net-settle link. It costs two deposits, and a few transactions for each leg,
+where net settlement costs one transaction a period.
+
+Both stations set `"discipline":"prepay"` for the link:
+
+```json
+{"key_file":"station.key","listen":"127.0.0.1:9700","http":"127.0.0.1:9720",
+ "header_source":"http://127.0.0.1:8090",
+ "settle":"arcade:http://192.0.2.20:8080","chain_view":"asset:http://192.0.2.21:8090",
+ "wallet":"json+http://127.0.0.1:3321","wallet_budget":500000,
+ "state_dir":"/var/lib/bflow-station","step":"10s",
+ "neighbors":[
+  {"name":"p1","key":"<33-byte hex>","relation":"peer","discipline":"prepay",
+   "meter":"flow5-tap:http://127.0.0.1:9180",
+   "pays":{"contract":"x-p1.contract.json","state":"/var/lib/bflow-station/x-p1.json",
+           "addr":"127.0.0.1:9701",
+           "deposit":200000,"refund_blocks":432,"wallet_budget":2500000}}]}
+```
+
+The neighbor's file is the same with the two stations swapped. The payment
+lane listens and dials on loopback only. Between two hosts, carry it in a
+tunnel: here `127.0.0.1:9701` is the local end of one to the neighbor's
+`listen` address.
+`pays.contract` is a sovereign contract whose `discipline` is `prepay`.
+
+| Member of `pays` | Default | Meaning |
+| --- | --- | --- |
+| `deposit` | `100000` | satoshis per leg, as `bflow-payer -deposit` |
+| `refund_blocks` | `144` | refund lock time above the tip, as `bflow-payer -refund-blocks`; at least 15 with the default minimum window (twice that window, plus 3) |
+| `wallet_budget` | the global `wallet_budget` | the most this channel may take from the wallet over its life; only on a real chain |
+
+All three are refused without `"discipline":"prepay"`. `pays` may be left
+out on one side: then only the other station pays.
+
+- **Both stations must agree.** A station refuses a contract of the other
+  discipline (`discipline_not_for_relation`). Both logs then say that the
+  two stations must set the same discipline. No money moves. Correct the
+  setting, and propose again with a new `pays.state`.
+- **The budget must cover a leg.** Each leg takes the deposit, a funding fee
+  of 100 and 1,000 satoshis. A budget below that stops the start (exit 2).
+  The start-up line says how many legs the budget covers or, once some of it
+  is taken, how many more.
+- **Size the budget for the channel's whole life.** Every new leg takes a
+  whole new deposit from the wallet, and the budget counts each one. What a
+  leg did not spend comes back to keys derived from the station's key, not to
+  the wallet. A quiet half replaces its leg too, once in about
+  `refund_blocks` less 10 blocks (at a `confirmation_depth` of 1). When the budget is spent, no leg opens, and
+  the neighbor's gate stops this station once the last leg is used.
+- **Legs open ahead of need.** The next leg opens when what is left of the
+  active one would be spent before a new leg is funded (at most half the
+  deposit early) or is below twice `prepay_cap_sat`, or some blocks before
+  its refund lock time. So traffic waits for a block only before the first
+  leg. Make a deposit worth several blocks of traffic.
+- **The smallest deposit** is three times `prepay_cap_sat` plus the
+  settlement fee of 300: 30,300 with a cap of 10,000
+  ([why](#the-smallest-deposit)). A new channel with less stops the start
+  (exit 2), and so do values no leg can open with: a deposit above
+  2,100,000,000,000,000, or `refund_blocks` too low or above 490,000,000.
+  With a state file of an open channel the same is a warning
+  (`policy_warning`) and the station runs on, so that the channel can be
+  closed and its deposits come back.
+- **Removing `pays`** leaves its state file with nothing to run it. The start
+  warns when such a file beside the config, in `state_dir` or beside another
+  `pays.state` has a deposit out or an open channel. Close the link first.
+- **`max_unsettled_periods` also replaces legs.** The payee asks for a
+  settlement after that many periods, and each one takes a new leg. Set it
+  high in a contract for a prepaid link: with 60 s periods, `1440` is once a
+  day at most. The example contract's 3 would take a new deposit every few
+  minutes. The same term sets how long a lapse lasts before the gate goes
+  delinquent, so a high value keeps a neighbor that stops paying at
+  `lapse_action` that much longer: use `drop` there.
+- **A neighbor that is gone.** This station settles the neighbor's best
+  commitment before the leg's refund lock time, and takes its own deposit
+  back at its own. Other neighbors are not held up.
+
+The discipline of a link changes only with a new channel: close the link,
+then change `discipline`, `pays.state` and `pays.contract`. A station refuses
+to start (exit 2) while the neighbor's open channel has the other discipline.
+
+An existing file keeps its meaning: `"standing":false` on a provider or a
+peer still does not make the link prepay. An older `bflow-station` refuses a
+file that names `discipline` instead of net-settling the link.
+
 ### Closing a link
 
-With `http` set, close a net-settle neighbor's link with:
+With `http` set, close a neighbor's link with:
 
 ```sh
 bflow-station close -http <http> -config <host config> -neighbor <name> [-reason <text>]
@@ -892,7 +1031,56 @@ stops the start (exit 2). The endpoint requires the token as
 `Authorization: Bearer`, `Content-Type: application/json`, a loopback
 `Host` and no `Origin` header, so a web page cannot trigger it.
 
-How the close runs:
+How the close of a link prepaid both ways runs:
+
+- The request records the close on both halves and tells the neighbor, which
+  records it too. It survives a restart of either station.
+- Each half closes on its own, once its last period (the current one when it
+  was asked) is reconciled or overdue, also when nothing is used and no leg
+  is funded. A summary is overdue one credit window (`lookahead_periods`), the
+  meters' settle delays, two graces and 30 seconds after the period's end. The
+  payer signs the close, the payee settles what was used and returns unused
+  credit. With no leg funded there is nothing to sign, and a neighbor's summary
+  that never comes ends the half only 36 blocks later, as below.
+- A station that was down when its last period ended first reads its meter and
+  reconciles: the close pays for that use too. A neighbor that is connected
+  has the time above plus the stale hold, from the last period that came in,
+  and 8 stale holds at most. Restarts and new connections do not begin this
+  wait again. After it the close covers the periods that are reconciled. With
+  no leg funded the 36 blocks run at the same time and end the half first if
+  they are shorter.
+- A half whose neighbor is gone, or is there and sends nothing that ends the
+  channel, ends alone. The deposit is settled from the best commitment or
+  refunded first, which can take `refund_blocks` blocks. With
+  nothing unpaid the half then closes as soon as that is mined to
+  `confirmation_depth`. With service unpaid, in either direction, it waits 36
+  blocks more (about six hours on a ten-minute chain): a neighbor that comes
+  back in that time is still paid, or can still pay, with a next leg.
+- **A close can need one more leg**, to pay what is owed above the last one.
+  While this station's wallet refuses it, `waiting` in the answer and the log
+  say `the close needs a leg of N sat and the wallet refuses`, and why. This
+  does not end by itself: the close goes on once the wallet pays (fund it, or
+  raise `wallet_budget` and restart). `the close needs a leg and none is
+  opened` is the same for a leg this station holds back, and says why.
+- A close pays through the last period both stations reconciled. A half that
+  closes with service unpaid logs `close_unpaid`: the satoshis reconciled and
+  never paid, and those this station alone metered after that period.
+- `closed` in the answer is true once every half has closed and nothing of
+  this station waits for the chain: each of its deposits is settled, or
+  refunded, to `confirmation_depth`; each settlement it sent for what the
+  neighbor owes is mined to that depth; and the unused credit it owes the
+  neighbor is sent back.
+- **Keep the station running until `closed` is true.** A closed half still
+  sends its settlement and its refund. A station stopped before its
+  settlement is mined loses it to the neighbor's refund at the lock time.
+  While the halves are closed and something is left, `waiting` in the answer,
+  and the log, say what. A repeated request then answers `200`.
+- A settlement that is lost all the same is logged (`settlement_lost`), and
+  `close_unpaid` is logged again with what it would have paid.
+- The contract's expiry closes both halves the same
+  way, with no request.
+
+How the close of a net-settle link runs:
 
 - The request only records the close and tells the neighbor
   (`Host.CloseNeighbor`, `Sovereign.AskClose`). It pays nothing and asks no
@@ -915,16 +1103,16 @@ How the close runs:
   close notice.
 - One request waits at most 30 s for a step to end.
 
-The answer is JSON with `neighbor`, `channel` and `closed`. `closed` is
-false until the final period is recorded. For a closed link, `unpaid` says
+The answer is JSON with `neighbor`, `channel` and `closed`. On a net-settle
+link `closed` is false until the final period is recorded. For a closed link, `unpaid` says
 which side still owes what and which periods were never recorded. It is absent when every period is recorded and paid. A link can
 close with a period unpaid, or without the neighbor at the contract's end ([protocol.md](protocol.md#closing-a-net-settle-link)).
 
 | Status | Meaning |
 | --- | --- |
-| `200` | accepted; `closed` says whether the final period is recorded |
+| `200` | accepted; `closed` says whether the link has ended |
 | `404` | unknown neighbor |
-| `409` | a prepay customer (its payer closes the channel), a link whose paying half the neighbor has not accepted yet, or a link already closed |
+| `409` | a customer that prepays and is not paid (its payer closes the channel), a net-settle link whose paying half the neighbor has not accepted yet, or a link already closed. A half of a link prepaid both ways that is not accepted yet takes the close (`200`) and ends with nothing signed |
 | `500` | any other error, including the 30 s running out |
 
 A `500` may come after the close was recorded. The close then carries on
@@ -964,6 +1152,10 @@ Safeguards:
   (`net_pays`). A restart pairs each only with the other.
 - At start, if an old payer state file beside `pays.state` is closed and
   final but a crash left its paid half open, the paid half is closed.
+- On a link with a `discipline`, an old payer state file of a prepay channel
+  refuses the start (exit 2) while it is open or may have a deposit out. A
+  leg that was opened ahead and never used comes back at its refund lock
+  time, only while a station runs with that file as `pays.state`.
 
 ### Logs and signals
 
@@ -979,6 +1171,7 @@ changes. SIGINT or SIGTERM stops it (exit 0). A bad config exits 2.
 | `throttle` | zero | the feed's bucket for a throttled payer: `bytes_per_second` and `packets_per_second`; zero passes nothing while throttled |
 | `escalations` | none | a file the delinquency evidence is appended to, as with `bflow-payee -escalations` |
 | `neighbors[].meter` | none | the meter of every channel with that neighbor |
+| `neighbors[].max_bytes_per_second` | none | the most of a net-settle neighbor's traffic this station carries in each billed direction; gives its worst debt in satoshis, limits nothing |
 
 - The feed covers every channel the neighbors pay this station on. Its
   `channels` member names each channel's payer, schema and state. No feed
@@ -999,6 +1192,20 @@ changes. SIGINT or SIGTERM stops it (exit 0). A bad config exits 2.
   the readings at a later step. A meter slower than that is still read at
   every step, one reading behind. The payer and the payee read `-meter` the
   same way.
+
+### What a net-settle neighbor can owe
+
+The daemon logs each net-settle neighbor's
+[worst debt](protocol.md#the-worst-debt-of-a-net-settle-link) at start, or as
+soon as the neighbor has proposed its half. With `http` set,
+[the metrics](#metrics) show it beside what the neighbor owes now.
+
+The worst debt needs `max_bytes_per_second` and a rate schedule that prices
+bytes only. Without them, or when nothing ever stops the neighbor
+(`lapse_action` `throttle`, a `throttle` that passes something, and no
+`escalations` with a `suspend` or `close` action), the line says why and
+`bflow_station_net_worst_debt_sat` is absent. Alert when the debt now passes a
+share of it.
 
 ## bflow-sweep
 
@@ -1692,13 +1899,16 @@ are gauges.
 | `bflow_station_closed_unpaid_periods{neighbor,payer}` | `bflow-station` | the periods they are in |
 | `bflow_station_closed_unrecorded_periods{neighbor}` | `bflow-station` | periods of a closed link not recorded with the neighbor. What they are worth is not agreed, so they are in neither metric above |
 | `bflow_station_no_meter{neighbor,channel}` | `bflow-station` | 1 when the configured meter cannot serve an open channel ([Admission](#admission)), 0 when it can or there is none |
+| `bflow_station_net_debt_sat{neighbor}` | `bflow-station` | what a net-settle neighbor owes this station now: its use less this station's use, by this station's own meters, that it has not proven paid; 0 when this station owes |
+| `bflow_station_net_worst_debt_sat{neighbor}` | `bflow-station` | the most it can owe before the gate stops it ([how it is computed](#what-a-net-settle-neighbor-can-owe)) |
 | `bflow_payee_no_meter{channel}` | `bflow-payee` | the same for each of its open channels |
 | `bflow_station_meter_silent{neighbor,channel,cause}` | `bflow-station` | 1 when the meter of an open channel has given no usable answer for longer than the stale hold, until it does. `cause` is `no_answer` or `records_refused` |
 | `bflow_payee_meter_silent{channel,cause}` | `bflow-payee` | the same for each of its open channels |
+| `bflow_station_open_held{neighbor,channel}` | `bflow-station` | 1 when this station opens no further leg to the neighbor, as it could pay nothing on it (`open_held` in the log), 0 otherwise. `bflow-payer` serves no metrics: watch its log |
 
 Alert on `payer="neighbor"` above 0 for longer than the contract's
 `settle_blocks`, on `closed_unrecorded_periods` above 0 for as long, and on
-any `no_meter` or `meter_silent` of 1.
+any `no_meter`, `meter_silent` or `open_held` of 1.
 
 ## Other files
 
