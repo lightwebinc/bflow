@@ -232,7 +232,8 @@ func TestAgentOverPayeeDowntime(t *testing.T) {
 }
 
 // A record of the agent's meter that comes after its period closed is counted
-// once, whether the period was settled before or after.
+// once, whether the period was settled before or after, and costs the payer none
+// of what it was forgiven.
 func TestAgentLateRecord(t *testing.T) {
 	t.Parallel()
 	for _, after := range []uint64{0, 1, 2} { // periods it is late
@@ -265,9 +266,7 @@ func TestAgentLateRecord(t *testing.T) {
 				continue
 			}
 			r.sameAs(ag, "after")
-			// Before what is forgiven, of which a late record costs some.
-			a, q := ag.Info().Gate.Inputs, r.payee().Info().Gate.Inputs
-			if a.OwedSat+ag.forgiven.Sat != q.OwedSat+r.payee().Info().Forgiven || a.LookaheadSat > q.LookaheadSat {
+			if a, q := ag.Info().Gate.Inputs, r.payee().Info().Gate.Inputs; a.OwedSat != q.OwedSat || a.LookaheadSat > q.LookaheadSat {
 				t.Fatalf("%d periods late, period %d: agent %+v, payee %+v", after, n, a, q)
 			}
 		}

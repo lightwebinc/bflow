@@ -50,6 +50,11 @@ type forgiveness struct {
 	raise  bool
 	lacked map[string]uint64
 	open   map[string]uint64
+	// dropped is what an agent took back from Sat in periods its meter read
+	// low, lateAt ownAt.late at the last one worked through: the payee metered
+	// them in time, so when the record comes late the payer has it again.
+	dropped uint64
+	lateAt  map[string]uint64
 }
 
 // ownAt is a side's own cumulative at the close of a period.
@@ -297,12 +302,35 @@ func (f *forgiveness) settle(closed uint64, c *contract.Contract, sched map[stri
 			f.Prev = nil
 			continue
 		}
+		f.restore(segmentOf(c, p.n), &own, c, sched)
+		had := f.Sat
 		if f.Prev != nil {
 			f.allow(own.Sat-min(*f.Prev, own.Sat), c.Settlement.ReconciliationToleranceBp)
 		}
 		f.Prev = &own.Sat
 		f.reprice(p, &own, f.raise && f.lack(p, &own), closed, c, sched)
 		f.clamp()
+		if f.raise {
+			f.dropped = satAdd(f.dropped, had-min(f.Sat, had))
+		}
+	}
+}
+
+// restore gives back what was dropped, up to the late use own counted since
+// the last reconciled period, at the price of segment seg.
+func (f *forgiveness) restore(seg int, own *ownAt, c *contract.Contract, sched map[string]*summary.Schedule) {
+	late := less(own.late, f.lateAt)
+	f.lateAt = own.late
+	if f.dropped == 0 {
+		return
+	}
+	sc, err := segmentSchedule(c, seg, sched)
+	if err != nil {
+		return
+	}
+	if sat, err := summary.RateUnits(late, summary.SegmentBase{}, sc); err == nil {
+		back := min(f.dropped, sat)
+		f.Sat, f.dropped = satAdd(f.Sat, back), f.dropped-back
 	}
 }
 
