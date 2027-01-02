@@ -2,6 +2,7 @@ package station
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -273,6 +274,50 @@ func TestPrepaidDowntime(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+// TestPrepaidWaitsWithNoLeg: x is asked to close with no leg funded and use in
+// the running period, and its meter reads others' records first, over
+// restarts. A neighbor that reports is paid for that use by a next leg. With
+// one that does not, the waits for x's meter, for the summary and for the
+// running period do not add up: the half ends giveUpBlocks after the close
+// was asked for.
+func TestPrepaidWaitsWithNoLeg(t *testing.T) {
+	for _, withheld := range []bool{false, true} {
+		t.Run(fmt.Sprintf("withheld %v", withheld), func(t *testing.T) {
+			t.Parallel()
+			net, hf := headroomSettled(t)
+			l := &ppMetered{prepaidNet: net, use: 1_000_000, pace: map[*ppNode]int{}, ms: map[*Station]*Poller{}}
+			x := l.nodes["x"]
+			l.tick(time.Minute)
+			l.creep, l.busy = hf.c.Start(), l.clock.Now().Add(5*time.Minute)
+			if withheld {
+				l.busy = hf.c.End()
+				drop(hf.paid(), lane.TypeMeterSummary)
+			} else {
+				l.use = 0
+				hf.w.set(false)
+			}
+			l.closeAll("x")
+			blocks := 0
+			for ; !hf.payer.Info().Closed; blocks++ {
+				if blocks > giveUpBlocks+2 {
+					t.Fatalf("open %d blocks after the close was asked for\n%s", blocks, ppDump(hf.payer))
+				}
+				l.run(30*time.Second, nil)
+				if blocks < 6 || withheld {
+					l.restart(x)
+				}
+				if _, err := l.chain.Mine(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if paid := ppPaid(hf.payer.Info()); !withheld && paid != hf.cum/1000 {
+				t.Fatalf("paid %d of %d\n%s", paid, hf.cum/1000, ppDump(hf.payer))
+			}
+			t.Logf("closed after %d blocks", blocks)
 		})
 	}
 }
