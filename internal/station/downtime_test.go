@@ -517,6 +517,240 @@ func TestPayerComesBack(t *testing.T) {
 	}
 }
 
+// answerAll runs FeedStation until an answer had nothing new.
+func answerAll(ctx context.Context, p *Poller, st *Station) {
+	for p.read, p.pos = false, (meter.Position{}); !p.read || !p.pos.All; {
+		if err := p.FeedStation(ctx, st); err != nil {
+			return
+		}
+	}
+}
+
+// pacedMeter hands over the first let of its readings, one a poll, and then
+// does not answer. With all of them out it answers that it has no more.
+// One that creeps answers in between too, with a record of somebody else that
+// is a second newer each time.
+type pacedMeter struct {
+	rs     []meter.Reading
+	n, let int
+	all    bool
+	creep  time.Time
+	crept  bool // the next poll does
+}
+
+func (p *pacedMeter) Poll(context.Context) ([]meter.Reading, error) {
+	p.all = p.n == len(p.rs)
+	switch {
+	case p.all:
+		return nil, nil
+	case p.n == p.let && p.crept:
+		p.crept = false
+		p.creep = p.creep.Add(time.Second)
+		return nil, nil
+	case p.n == p.let:
+		return nil, errNoAnswer
+	}
+	p.n++
+	return p.rs[p.n-1 : p.n], nil
+}
+
+func (p *pacedMeter) Position() (meter.Position, bool) {
+	if p.all || p.n == 0 {
+		return meter.Position{All: p.all, Through: p.creep}, true
+	}
+	return meter.Position{Through: p.rs[p.n-1].PeriodEnd}, true
+}
+
+// TestMeterHoldIsBounded: a meter that creeps on is waited for no longer than
+// its first lag and one hold, whatever its pace, and one that catches up at
+// any pace is not given up.
+func TestMeterHoldIsBounded(t *testing.T) {
+	t.Parallel()
+	const hold, lag = 2 * time.Minute, 10 * time.Minute
+	start, _ := time.Parse(time.RFC3339, "2026-09-28T00:00:00Z")
+	for name, tc := range map[string]struct {
+		pace   time.Duration // how far it gets in each hold less a step
+		gaveUp bool
+	}{
+		"a second a hold":  {time.Second, true},
+		"half the clock":   {hold / 2, true},
+		"as the clock":     {hold - 5*time.Second, true},
+		"just over":        {hold - 4*time.Second, false},
+		"twice the clock":  {2 * hold, false},
+		"all in one piece": {lag, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var m meterAt
+			// It was away for lag, and the period ends as it comes back.
+			end, through := start, start.Add(-lag)
+			const step = 5 * time.Second
+			for at := time.Duration(0); ; at += step {
+				now := start.Add(at)
+				answers := at%(hold-step) == 0 // just before the hold is over
+				if answers && at > 0 {
+					through = through.Add(tc.pace)
+				}
+				m.took(answers, now, meter.Position{Through: through}, now, hold)
+				if ok, gaveUp := m.past(end, end, false); ok {
+					if gaveUp != tc.gaveUp {
+						t.Fatalf("after %s: gave up %v", at, gaveUp)
+					}
+					return
+				}
+				if at > lag+hold {
+					t.Fatalf("still waited for after %s", at)
+				}
+			}
+		})
+	}
+}
+
+// TestNetMeterBehind: both stations of a net-settle link come back to five
+// periods, and some meters do not answer while the chain passes the
+// deadline. A station whose own meter it is does not hold that against its
+// peer, also when it starts again meanwhile, unless the meter stays away, or
+// creeps, for SilentHold. A peer that does not report is late by the
+// contract's blocks, as ever.
+func TestNetMeterBehind(t *testing.T) {
+	t.Parallel()
+	const first, last = 3, 7
+	for name, tc := range map[string]struct {
+		paid, pays bool // of station B, held; else station A's both
+		long       bool // for longer than SilentHold
+		creeps     bool // the held ones
+		restart    bool // both stations, in the middle of the wait
+		funded     bool // B's gate, all the time
+	}{
+		"own, the peer's use":             {paid: true, funded: true},
+		"own, its own use":                {pays: true, funded: true},
+		"own, both":                       {paid: true, pays: true, funded: true},
+		"own, both, restarted":            {paid: true, pays: true, restart: true, funded: true},
+		"own, both, creeping":             {paid: true, pays: true, creeps: true, funded: true},
+		"own, both, for long":             {paid: true, pays: true, long: true},
+		"own, both, creeping for long":    {paid: true, pays: true, long: true, creeps: true},
+		"own, both, restarted, then long": {paid: true, pays: true, long: true, restart: true},
+		"the peer's, not ours":            {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := newNetLink(t, nil)
+			l.next(900_000, 300_000)
+			l.next(900_000, 300_000)
+			l.clock.Set(l.ab.c.Start().Add(last*l.ab.c.Period() + 5*time.Second))
+			peer := !tc.paid && !tc.pays
+			held := []bool{tc.paid, tc.pays, peer, peer}
+			use := []uint64{900_000, 300_000, 300_000, 900_000}
+			ms, ps := make([]*pacedMeter, len(held)), make([]*Poller, len(held))
+			var sts []*Station
+			back := func() {
+				t.Helper()
+				l.ab.link.Close()
+				l.ba.link.Close()
+				l.restartBoth()
+				for _, h := range []*netHalf{l.ab, l.ba} {
+					var err error
+					if h.link, err = h.payer.Connect(l.ctx, h.sv.Addr()); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(h.link.Close)
+				}
+				sts = []*Station{l.stB.Paid, l.stB.Pays, l.stA.Paid, l.stA.Pays}
+				for i := range ms {
+					if ms[i] != nil {
+						ps[i] = NewPoller(ms[i])
+					}
+				}
+			}
+			back()
+			for i, st := range sts {
+				ms[i] = &pacedMeter{let: last}
+				if held[i] {
+					ms[i].let = 0
+					if tc.creeps {
+						ms[i].creep = l.ab.c.Start()
+					}
+				}
+				for n := uint64(first); n <= last; n++ {
+					ms[i].rs = append(ms[i].rs, netReading(st.c, n, n*use[i], use[i]))
+				}
+				ps[i] = NewPoller(ms[i])
+			}
+			cut := false
+			pass := func(d time.Duration) {
+				t.Helper()
+				l.clock.Set(l.clock.Now().Add(d))
+				for i, st := range sts {
+					if ms[i].let == last {
+						answerAll(l.ctx, ps[i], st)
+						continue
+					}
+					ms[i].crept = !ms[i].creep.IsZero()
+					_ = ps[i].FeedStation(l.ctx, st) // held: no answer in the end
+				}
+				l.step()
+				g := l.stB.Paid.Info().Gate
+				cut = cut || g.Action != enforce.ActionFunded
+				if cut && tc.funded {
+					t.Fatalf("tip %d, closed through %d: gate %s (%s)", l.chain.Height(), l.stB.Paid.m.Closed(), g.Action, g.Reason)
+				}
+			}
+			deadline := func() {
+				t.Helper()
+				if err := l.chain.MineEmpty(int(contract.SettleBlocksOf(l.ab.c) * (1 + contract.StaleWindowsOf(l.ab.c)))); err != nil {
+					t.Fatal(err)
+				}
+				pass(time.Second)
+			}
+			d := time.Second
+			if tc.long {
+				d = SilentHold(l.ab.c) / 4
+			}
+			for i := 0; i < 3; i++ {
+				pass(d)
+			}
+			if tc.restart {
+				// The chain passes the deadline once on either side of it.
+				deadline()
+				if cut {
+					t.Fatal("cut off within the hold")
+				}
+				back()
+			}
+			for i := 0; i < 6; i++ {
+				pass(d)
+			}
+			// The chain passes the deadline, and the meters come back.
+			deadline()
+			if cut == tc.funded {
+				t.Fatalf("at the deadline: cut off %v", cut)
+			}
+			for n := 0; n <= last-first; n++ {
+				for i := range ms {
+					if held[i] {
+						ms[i].let, ms[i].creep = n+1, time.Time{}
+					}
+				}
+				pass(time.Second)
+			}
+			for i := 0; i < 20; i++ {
+				pass(2 * time.Second)
+			}
+			if g := l.stB.Paid.Info().Gate; g.Action != enforce.ActionFunded {
+				t.Fatalf("in the end: gate %s (%s)", g.Action, g.Reason)
+			}
+			for _, st := range sts {
+				st.mu.Lock()
+				got := st.rec.Last()
+				st.mu.Unlock()
+				if got < last || got > last && !tc.long {
+					t.Fatalf("%s reconciled through %d", st.role, got)
+				}
+			}
+		})
+	}
+}
+
 // TestNetComesBack: the same on a net-settle link, both halves of one station
 // down at once. What the two bill each other is exact, and nothing is flagged.
 func TestNetComesBack(t *testing.T) {
@@ -561,10 +795,12 @@ func TestNetComesBack(t *testing.T) {
 		if !up {
 			return
 		}
-		rg := &rig{ctx: l.ctx}
+		// Each meter has read all its source has. One half a step behind the
+		// other would be a peer late by the contract's blocks, which this
+		// chain mines with every payment (TestNetMeterBehind).
 		for i, h := range halves {
-			answer(rg, paid[i], h.payee(t))
-			answer(rg, pays[i], h.payer)
+			answerAll(l.ctx, paid[i], h.payee(t))
+			answerAll(l.ctx, pays[i], h.payer)
 		}
 		l.step()
 	}

@@ -876,7 +876,8 @@ type snapshot struct {
 	// Net: a net-settle payer half, the sovereign station's net ledger
 	// (periods not yet final) and its base (net.go). NetTips: each ended
 	// period's deadline base h_p, this station's header tip at the first
-	// step at or after the period's end (until the period is final).
+	// step at or after the period's end, its own meters having read it
+	// (until the period is final).
 	Net     map[uint64]*netRec `json:"net,omitempty"`
 	NetBase *netBase           `json:"net_base,omitempty"`
 	NetDone []*netRec          `json:"net_done,omitempty"` // the recent final periods

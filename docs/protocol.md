@@ -1251,6 +1251,12 @@ moves, so a header source that dips for a moment costs an honest peer
 nothing. One falsely high tip delays the deadline of the periods first seen
 at it, and later periods get their own.
 
+After a stop, or an outage of its own meter, a station records `h_p` only once
+its own meters have read the period, or have got no further for the wait of a
+silent meter. Until then it cannot record the period, so the peer cannot pay
+it. This needs a meter that knows how far it has read (`usage-tee`, `bgw-tap`,
+`flow5-tap`). The peer's own downtime still counts against the peer.
+
 | Tip reaches | Unpaid period becomes |
 | --- | --- |
 | `h_p + settle_blocks` | stale: the gate throttles |

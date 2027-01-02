@@ -27,8 +27,11 @@ type meterAt struct {
 	can     bool      // the meter can say
 	all     time.Time // everything its source had at this time is read
 	through time.Time // the end of the newest record read
-	behind  Silence   // how long it has got no further
-	stuck   bool      // that is longer than SilentHold
+	// lag is the least the newest record was behind the clock since the meter
+	// last had read everything; 0 for no record since.
+	lag    time.Duration
+	behind Silence // how long it has gained nothing on that
+	stuck  bool    // that is longer than SilentHold
 }
 
 // positioned reports whether a knows its position.
@@ -43,15 +46,23 @@ func positioned(a meter.Adapter) bool {
 // took notes an answer whose readings were taken: pos came with it, and it
 // was asked for at the time asked. Not answered, it notes only that. now is
 // the time, and hold how long a meter that gets no further is waited for.
+//
+// It gets further when it has read everything, or comes nearer to now than it
+// was. One that creeps on more slowly than the clock does not. So a period is
+// past at the latest its end, plus the lag at the first answer, plus one hold.
 func (m *meterAt) took(answered bool, asked time.Time, pos meter.Position, now time.Time, hold time.Duration) {
 	m.can = true
-	further := answered && (pos.All || (!pos.Through.IsZero() && !pos.Through.Equal(m.through)))
-	if answered {
-		if pos.All && asked.After(m.all) {
+	further := answered && pos.All
+	if further {
+		m.lag = 0
+		if asked.After(m.all) {
 			m.all = asked
 		}
-		if !pos.Through.IsZero() {
-			m.through = pos.Through
+	}
+	if answered && !pos.Through.IsZero() {
+		m.through = pos.Through
+		if lag := max(now.Sub(pos.Through), 1); !pos.All && (m.lag == 0 || lag < m.lag) {
+			m.lag, further = lag, true
 		}
 	}
 	var err error
@@ -73,6 +84,13 @@ func (m *meterAt) past(end, due time.Time, reached bool) (ok, gaveUp bool) {
 		return true, false // it has read records of a later period already
 	}
 	return m.stuck, m.stuck
+}
+
+// read reports whether period n, which ended at end, is closed, as the
+// periods through closed are, or the meter has read past its end (past).
+func (m *meterAt) read(n uint64, end time.Time, closed uint64) bool {
+	ok, _ := m.past(end, end, false)
+	return ok || n <= closed
 }
 
 // meterRead tells the station how the last poll of a meter that knows its

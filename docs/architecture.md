@@ -441,8 +441,8 @@ this it would add up until an honest payer's gate lapsed.
   An outage alone never drops or escalates.
 - A station back from a stop, or whose meter is back, keeps the periods that
   ended meanwhile open until its meter has read past them. A meter that gets
-  no further holds them open for the wait of a silent meter at most; then they
-  close with what it has read. This needs a meter that knows how far it has
+  no nearer to the present holds them open for the wait of a silent meter at
+  most, also when it creeps on; then they close with what it has read. This needs a meter that knows how far it has
   read: `usage-tee`, `bgw-tap` and `flow5-tap` do.
 - What the payer could not see reconciled because of that is not held against
   it while it can still answer. The gate takes the use of those periods at
