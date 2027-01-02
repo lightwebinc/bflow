@@ -33,6 +33,7 @@ TestLateAgentStillLapses
 TestAgentRestartsPutOffNothing
 TestLateAgentAfterCollection
 TestAgentJoinsOneBehind
+TestAgentLostRecords
 TestAgentMeterSilent
 TestEndedLegModel
 TestForgivenOverSettlements

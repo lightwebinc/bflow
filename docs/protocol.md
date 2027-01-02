@@ -1837,6 +1837,10 @@ late one. It decides nothing against a payer on incomplete information:
   since, and adds what it meters itself from there. History its meter
   source delivers later replaces that, and is not taken as the use of one
   period.
+- A record its meter loses later is the same: what the payee reported of that
+  period counts in its place, until a later cumulative reading makes up for
+  it. That reading does not say how much of it is of which lost period, and
+  the use counts once whichever it was (`TestAgentLostRecords`).
 - One case stays open. Without that history the agent cannot see use carried
   before it joined that the payer has not reported yet. Until that use is
   reported and reconciled, the agent's owed is too low by it, and its gate

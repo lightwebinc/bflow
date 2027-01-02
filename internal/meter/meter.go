@@ -204,8 +204,11 @@ type Meter struct {
 	// last summary.OffWindow closed ones and the open one.
 	applied map[uint64]map[string]bool
 	// joinEnd is the end of period joinAt, which Join named, when joined.
+	// earlyTo is how far what a cumulative made up for, and Early counts,
+	// goes: it may be past joinAt.
 	joined  bool
 	joinAt  uint64
+	earlyTo uint64
 	joinEnd time.Time
 	now     func() time.Time
 }
@@ -639,6 +642,7 @@ func (m *Meter) sample(r Reading, s Sample, n, raw uint64, inChannel, early bool
 			e := make([]uint64, len(units))
 			e[i] = was
 			st.early = addTo(st.early, e)
+			m.earlyTo = max(m.earlyTo, min(raw, n-1))
 		}
 		if q, ok := m.lateFrom[n]; !ok || first < q {
 			if m.lateFrom == nil {
@@ -798,20 +802,21 @@ func (m *Meter) Join(n uint64) error {
 	if err != nil {
 		return err
 	}
-	m.joined, m.joinAt, m.joinEnd = true, n, end
+	m.joined, m.joinAt, m.joinEnd, m.earlyTo = true, n, end, max(m.earlyTo, n)
 	return nil
 }
 
 // Early is the use, per rating dimension, that the readings taken since Join
-// brought of the time before the end of its period.
-func (m *Meter) Early() map[string]uint64 {
+// brought of the time before the end of its period. A cumulative that made up
+// for lost records counts whole: through is the last period its use may be of.
+func (m *Meter) Early() (units map[string]uint64, through uint64) {
 	out := map[string]uint64{}
 	for _, st := range m.keys {
 		if st.early != nil {
 			addDims(out, st.tmpl, st.early)
 		}
 	}
-	return out
+	return out, m.earlyTo
 }
 
 // Units returns the channel-local cumulative per rating dimension, including
@@ -838,14 +843,15 @@ func (m *Meter) Timely(n uint64) (units map[string]uint64, over uint64) {
 	return m.units(n, withoutLate), over
 }
 
-// Used is Through(n) with the use of the closed periods that came late and is
-// counted in the open one.
+// Used is Through(n) with the use of those periods that is counted in a later,
+// open one. Where a cumulative made up for several lost records, that is all it
+// made up for, also of periods after n.
 func (m *Meter) Used(n uint64) map[string]uint64 { return m.units(n, withLate) }
 
 // How units takes late use.
 const (
 	withoutLate = iota + 1 // leaves it out of the periods it is counted in
-	withLate               // adds that of the closed periods
+	withLate               // adds that counted in later periods
 )
 
 func (m *Meter) units(n uint64, how int) map[string]uint64 {
@@ -866,7 +872,7 @@ func (m *Meter) units(n uint64, how int) map[string]uint64 {
 				for i := range cum {
 					cum[i] -= min(was[i], cum[i])
 				}
-			case how == withLate && q > n && q == m.closed+1:
+			case how == withLate && q > n && m.lateFrom[q] <= n:
 				cum = addTo(cum, was)
 			}
 		}

@@ -2649,7 +2649,7 @@ func (s *Station) reconcileNextLocked() bool {
 		if s.role == contract.RolePayee && s.netSettleLocked() {
 			s.netMeterLocked(n, floor)
 		} else if s.role == contract.RolePayee {
-			s.snap.Forgiven.reconciled(n, floor, res.Summary.Units())
+			s.snap.Forgiven.reconciled(n, floor, res.Summary.Units(), nil)
 			s.snap.Forgiven.settle(n, s.c, s.sched)
 		}
 		if len(res.Flags) > 0 {

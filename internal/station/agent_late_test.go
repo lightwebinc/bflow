@@ -683,3 +683,80 @@ func TestAgentMeterNeverAnswers(t *testing.T) {
 		r.clock.Set(r.clock.Now().Add(5 * time.Second))
 	}
 }
+
+// An agent whose meter loses four records in a row, and then reads one whose
+// cumulative makes up for them, counts that use once, at its own price: also
+// when it closes all those periods in one go, has started without the history,
+// or starts afterwards and reads a history that lacks them.
+func TestAgentLostRecords(t *testing.T) {
+	t.Parallel()
+	dear, cheap := summary.Price{Per: 1_000, Sat: 3}, summary.Price{Per: 5_000, Sat: 1}
+	for _, p := range [][2]summary.Price{{dear, dear}, {dear, cheap}, {cheap, dear}} {
+		for _, from := range []uint64{15, 18, 21} { // the price changes after 20
+			for _, start := range []string{"from the start", "no history", "after"} {
+				for _, how := range []string{"at once", "closed first", "one by one"} {
+					if start == "after" && how != "at once" {
+						continue
+					}
+					t.Run(fmt.Sprintf("%v %d %s %s", p, from, start, how), func(t *testing.T) {
+						if from != 18 || p[0] == p[1] {
+							alikeTest(t)
+						}
+						t.Parallel()
+						r := priceRig(t, p[0], p[1])
+						var ag *Agent
+						at := 0
+						for n := uint64(1); n <= from+12; n++ {
+							r.period(n, lossBytes/2+n*40_000, lossWithin)
+							r.mine()
+							if start == "no history" && n < 8 || start == "after" && n < from+4 {
+								continue
+							}
+							if ag == nil {
+								ag = newTestAgent(t, r, r.payee())
+								switch start {
+								case "no history":
+									at = len(r.reads)
+								case "after":
+									for _, rd := range r.reads[:from-1] {
+										if err := ag.Ingest(rd); err != nil {
+											t.Fatal(err)
+										}
+									}
+									at = int(from) + 3
+								}
+							}
+							switch {
+							case n >= from && n < from+4:
+								at = len(r.reads) // lost
+								if how != "one by one" {
+									continue
+								}
+							case n == from+4 && how == "closed first":
+								if err := ag.Ingest(r.reads[at]); err != nil {
+									t.Fatal(err)
+								}
+								at++
+								ag.mu.Lock()
+								ag.closePeriodsLocked()
+								ag.mu.Unlock()
+							}
+							was := uint64(0)
+							if ag.m != nil {
+								was = ag.m.Closed()
+							}
+							at = r.follow(ag, at)
+							if n == from+4 && how == "at once" && ag.m.Closed() < was+5 {
+								t.Fatalf("the run proves nothing: closed %d, then %d", was, ag.m.Closed())
+							}
+							r.sameAs(ag, fmt.Sprintf("period %d", n))
+							if a, q := ag.Info().Gate.Inputs, r.payee().Info().Gate.Inputs; a.OwedSat != q.OwedSat {
+								t.Fatalf("period %d: agent %+v, payee %+v, lift %v", n, a, q, ag.lift)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}

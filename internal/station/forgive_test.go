@@ -393,14 +393,14 @@ func TestForgivenRule(t *testing.T) {
 		}
 	}
 	settle := func(n, floor, settled uint64) {
-		f.reconciled(n, floor, dim(settled))
+		f.reconciled(n, floor, dim(settled), nil)
 		f.settle(n, c, sched)
 	}
 	for n := uint64(1); n <= 100; n++ {
 		floor := (n*297 + 9) / 10 // rated up
 		own(n, n*30_000)
 		settle(n, floor, n*29_700)
-		g.reconciled(n, floor, dim(n*29_700))
+		g.reconciled(n, floor, dim(n*29_700), nil)
 		g.settle(n-1, c, sched)
 		g.settle(n, c, sched)
 		gap := n*30 - floor
