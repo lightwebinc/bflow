@@ -110,6 +110,11 @@ func TestPrepaidClosedWaitsForSettlement(t *testing.T) {
 			if !hasEvent(in.paid().Events(), "settlement_lost", "can never be mined") || !hasEvent(in.paid().Events(), "close_unpaid", "40000 sat reconciled") {
 				t.Fatalf("the loss is not reported\n%s", ppDump(in.paid()))
 			}
+			for _, st := range []*Station{in.payer, in.paid()} {
+				if rep := l.auditState(st); len(rep.Findings) != 1 || !strings.Contains(rep.Findings[0], "the channel is closed with 0 sat paid of the 40000 sat metered") {
+					t.Fatalf("%s: paid %d, floor %d, findings %q", rep.Role, rep.PaidSat, rep.FloorSat, rep.Findings)
+				}
+			}
 		})
 	}
 }

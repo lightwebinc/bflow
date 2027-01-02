@@ -537,6 +537,11 @@ type Settlement struct {
 	// the payer's refund of the leg can be. State written before this field
 	// has none: such a settlement is only watched.
 	Raw string `json:"raw,omitempty"`
+	// SeenTip: payee, the chain tip when the settlement was first found not
+	// at depth, and Unmined how far its settlement_unmined warnings went
+	// (unminedLate, unminedRefund): each is logged once, also over restarts.
+	SeenTip uint32 `json:"seen_tip,omitempty"`
+	Unmined uint8  `json:"unmined,omitempty"`
 	// Lost: payee, why the settlement can never be mined: the txid of the
 	// payer's refund, which took the leg's deposit and is mined to depth, or
 	// the operator's reason (WriteOffSettlement). It paid nothing and holds

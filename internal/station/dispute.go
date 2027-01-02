@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -148,6 +149,10 @@ func (s *Station) pruneDisputesLocked(now time.Time) {
 // also on a closed channel: the network may drop it after taking it, and
 // from the leg's refund lock time the payer's refund would take the deposit
 // in its place.
+//
+// One that stays unmined is logged as settlement_unmined twice: once after
+// unminedBlocks more than it needs, and once when the payer's refund is about
+// to become valid.
 func (s *Station) stepSettledDepthLocked(ctx context.Context) {
 	for i := range s.snap.Settlements {
 		st := &s.snap.Settlements[i]
@@ -165,11 +170,56 @@ func (s *Station) stepSettledDepthLocked(ctx context.Context) {
 			} else if err := s.sendAgainLocked(ctx, st.Raw); err != nil {
 				s.logOnceLocked("settlement again "+st.Txid, "settlement_unmined", "leg %d seq %d, txid %s: not at depth and not taken again by the chain; it is sent at every step until it is: %v", st.Leg, st.Seq, st.Txid, err)
 			}
+			s.warnUnminedLocked(ctx, st)
 			continue
 		}
 		s.forgetLocked("settlement again " + st.Txid)
 		st.DepthAt, st.Verified, st.Raw = fmtTime(s.now()), true, ""
 		s.logLocked("settlement_verified", "leg %d seq %d, txid %s: at depth %d, SPV verified; the dispute windows of the periods it pays for open", st.Leg, st.Seq, st.Txid, s.c.Settlement.ConfirmationDepth)
+	}
+}
+
+// unminedBlocks is how many blocks past the confirmation depth a settlement
+// the chain took may stay unmined before the payee says so.
+const unminedBlocks = 3
+
+// The settlement_unmined warnings of a settlement (Settlement.Unmined).
+const (
+	unminedLate   = 1 // not at depth unminedBlocks after it should be
+	unminedRefund = 2 // not at depth, and the leg's refund can be mined soon
+)
+
+// warnUnminedLocked logs that the settlement st, which is sent again at every
+// step, is still not at depth. Each warning is on file once given. One sent
+// within the refund safety margin first gets the blocks it needs.
+func (s *Station) warnUnminedLocked(ctx context.Context, st *Settlement) {
+	if st.Raw == "" || st.Unmined >= unminedRefund {
+		return
+	}
+	h, err := s.cfg.Chain.CurrentHeight(ctx)
+	if err != nil || h == 0 {
+		return
+	}
+	if st.SeenTip == 0 || h < st.SeenTip {
+		st.SeenTip = h
+		return
+	}
+	waited, depth := uint64(h-st.SeenTip), uint64(s.c.Settlement.ConfirmationDepth)
+	li := s.snap.Legs[st.Leg]
+	switch {
+	case waited > depth && li != nil && li.RefundLockTime != 0 && uint64(h)+1+uint64(s.cfg.Policy.SafetyBlocks) >= uint64(li.RefundLockTime):
+		if w := s.snap.ReanchorWatch; w != nil && w.Txid == st.Txid {
+			return // reanchor_unmined says it
+		}
+		st.Unmined = unminedRefund
+		s.logLocked("settlement_unmined", "leg %d seq %d, txid %s: still not on chain to depth at tip %d, and the payer's refund of the leg can be mined from height %d: it would take the %d sat this settlement pays. It is sent again at every step; keep this payee running, and send the transaction through another broadcaster if you can", st.Leg, st.Seq, st.Txid, h, uint64(li.RefundLockTime)+1, st.Out0Sat)
+	case waited >= depth+unminedBlocks && st.Unmined < unminedLate:
+		st.Unmined = unminedLate
+		until := ""
+		if li != nil && li.RefundLockTime != 0 {
+			until = fmt.Sprintf("; the payer's refund of the leg can be mined from height %d", uint64(li.RefundLockTime)+1)
+		}
+		s.logLocked("settlement_unmined", "leg %d seq %d, txid %s: sent, and still not on chain to depth after %d blocks (tip %d)%s. It is sent again at every step: keep this payee running until settlement_verified", st.Leg, st.Seq, st.Txid, waited, h, until)
 	}
 }
 

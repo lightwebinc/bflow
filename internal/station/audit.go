@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -142,8 +143,8 @@ type AuditReport struct {
 // check also has none: see Empty.
 func (r *AuditReport) OK() bool { return len(r.Findings) == 0 }
 
-// Empty reports an audit that checked no settlement: the state file records
-// none. Nothing was proven on chain, and that is not a pass.
+// Empty reports an audit that checked no settlement and found nothing: the
+// state file records none. Nothing was proven on chain, and that is not a pass.
 func (r *AuditReport) Empty() bool { return len(r.Settlements) == 0 && len(r.Findings) == 0 }
 
 func (r *AuditReport) find(format string, a ...any) {
@@ -346,6 +347,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		prevLeg  uint32
 		prevSeq  uint32
 		closed   bool
+		unread   bool // a settlement on file could not be read: already a finding
 		seenTxid = map[string]bool{}
 	)
 	// Credit refunds of legs that ended with nothing settled (seq 0): the
@@ -422,13 +424,13 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		id, err := chainhash.NewHashFromHex(st.Txid)
 		if err != nil {
 			r.find("%s: bad txid", name)
-			prev = nil
+			prev, unread = nil, true
 			continue
 		}
 		proof, err := verified(*id)
 		if err != nil {
 			r.find("%s: not proven on chain to depth %d: %v", name, depth, err)
-			prev = nil
+			prev, unread = nil, true
 			prevLeg, prevSeq = st.Leg, st.Seq
 			continue
 		}
@@ -436,14 +438,14 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		line := AuditLine{Leg: st.Leg, Seq: st.Seq, Txid: st.Txid, Kind: "commitment", BlockHeight: proof.BlockHeight, Confirmations: proof.Confirmations}
 		if len(tx.Inputs) != 1 || len(tx.Outputs) < 1 || len(tx.Outputs) > 2 || tx.Inputs[0].SourceTXID == nil || tx.Outputs[0].LockingScript == nil {
 			r.find("%s: not a settlement: %d inputs, %d outputs", name, len(tx.Inputs), len(tx.Outputs))
-			prev = nil
+			prev, unread = nil, true
 			prevLeg, prevSeq = st.Leg, st.Seq
 			continue
 		}
 		_, p, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
 		if err != nil {
 			r.find("%s: output 0 is not a commitment token: %v", name, err)
-			prev = nil
+			prev, unread = nil, true
 			prevLeg, prevSeq = st.Leg, st.Seq
 			continue
 		}
@@ -581,11 +583,43 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	}
 	nothing(math.MaxUint32)
 	owedBack(math.MaxUint32)
-	a.lateNotTaken(r)
-	if lost := a.lostBefore(math.MaxUint32); lost > 0 {
+	late := a.lateNotTaken(r)
+	lost := a.lostBefore(math.MaxUint32)
+	if lost > 0 {
 		r.find("%d sat counts as settled and was never paid: the payer's refund took the deposit of a leg whose settlement was never mined", lost)
 	}
+	if !unread {
+		a.unpaidAtEnd(r, satAdd(lost, late))
+	}
 	return r, nil
+}
+
+// unpaidAtEnd finds a channel that ended with less paid than was metered,
+// beyond what other findings say (told): the close's settlement was lost or
+// never taken, and the payer's refund took the deposit. A channel has ended
+// when it is closed, or when a settlement was lost and no leg is left to pay
+// it (a claim). A net-settle channel is paid outside it, and has no
+// settlements to compare.
+func (a *auditState) unpaidAtEnd(r *AuditReport, told uint64) {
+	if a.c.NetSettle() || satAdd(r.PaidSat, told) >= r.FloorSat {
+		return
+	}
+	sn := &a.sf.Snap
+	if !sn.Closed {
+		gone := slices.ContainsFunc(sn.Settlements, func(st Settlement) bool { return st.Lost != "" })
+		for _, li := range sn.Legs {
+			gone = gone && (li.State == "settled" || li.State == "refunded")
+		}
+		if gone {
+			r.find("%d sat paid of the %d sat metered: a settlement was lost, and no leg is open to pay what it would have", r.PaidSat, r.FloorSat)
+		}
+		return
+	}
+	if len(sn.Unbroadcast) > 0 {
+		r.find("the channel is closed with %d sat paid of the %d sat metered: the settlement of leg %d is not recorded as taken by the chain yet", r.PaidSat, r.FloorSat, sn.Unbroadcast[0].Leg)
+		return
+	}
+	r.find("the channel is closed with %d sat paid of the %d sat metered", r.PaidSat, r.FloorSat)
 }
 
 // lostBefore is what settlements that were never mined would have paid on
@@ -611,22 +645,24 @@ func (a *auditState) lostBefore(leg uint32) (sat uint64) {
 // lateNotTaken finds late owed returns no settlement took off: the last one
 // pays the metered floor plus the late returns known to it, so one mined
 // after it (the channel closed, or no leg left to settle) leaves the payer
-// having paid less than was metered.
-func (a *auditState) lateNotTaken(r *AuditReport) {
+// having paid less than was metered. It returns what it found missing.
+func (a *auditState) lateNotTaken(r *AuditReport) uint64 {
 	late := a.lateBefore(math.MaxUint32)
 	if late == 0 || len(r.Settlements) == 0 {
-		return
+		return 0
 	}
 	if !a.sf.Snap.Closed {
 		for _, li := range a.sf.Snap.Legs {
 			if li.State != "settled" && li.State != "refunded" {
-				return // a later settlement takes them off
+				return 0 // a later settlement takes them off
 			}
 		}
 	}
 	if floor := r.Settlements[len(r.Settlements)-1].FloorSat; r.PaidSat < floor {
 		r.find("%d sat of credit was returned late and no settlement took it off: the payer paid %d sat in all of the %d sat metered", min(late, floor-r.PaidSat), r.PaidSat, floor)
+		return floor - r.PaidSat
 	}
+	return 0
 }
 
 // lateBefore is the total of late owed returns of legs before leg:

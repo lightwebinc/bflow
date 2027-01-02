@@ -232,6 +232,18 @@ and next leg behind it waits.
   the leg's funding output in a block explorer. If the payer's refund spent
   it, stop `bflow-payee` and run `bflow-claim -write-off-settlement <leg>
   -refund-txid <txid> -why ...`.
+- **Keep `bflow-payee` running after a close until it logs
+  `settlement_verified`.** `channel closed` only means that the settlement
+  was sent. If the network drops it, only a running payee sends it again. At
+  the refund lock time the payer's refund takes the deposit, and nothing
+  pays for the last leg.
+- While a settlement the chain took stays unmined, the payee logs
+  `settlement_unmined`: once a few blocks after it should be at depth, and
+  once shortly before the payer's refund can be mined. A restart repeats
+  neither. The settlement is sent at every step meanwhile. On the second
+  warning, check the broadcaster, or send the transaction through another.
+- `bflow-audit` reports the loss from either side's state file: `the channel
+  is closed with N sat paid of the M sat metered`, exit status `1`.
 - State files of v0.11.0 and earlier may hold a dropped settlement without
   its raw transaction, so it cannot be sent again. The same two rules apply.
 
@@ -773,8 +785,8 @@ Exit status:
 - `2`: the audit could not run, for example a bad file, a schedule not
   held, a summary signature that does not verify, or a chain that does not
   answer;
-- `3`: the state file records no settlement, so nothing was checked on
-  chain.
+- `3`: the state file records no settlement and there is no finding, so
+  nothing was checked on chain.
 
 ## bflow-station
 
