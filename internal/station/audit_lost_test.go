@@ -198,9 +198,9 @@ func TestAuditLostThenRepaid(t *testing.T) {
 			t.Parallel()
 			r := newRig(t, nil)
 			r.pcfg.Policy.RefundBlocks = 12
+			r.payeeWallet()
 			w := &noCoin{Wallet: r.pcfg.Wallet}
 			r.pcfg.Wallet = w
-			r.payeeWallet()
 			r.start()
 			c := r.loses(1, true)
 			r.restart()
@@ -273,6 +273,57 @@ func TestAuditLateAndLostCountedOnce(t *testing.T) {
 		a.unpaidAtEnd(rep, satAdd(a.lostBefore(math.MaxUint32), late))
 		if got := strings.Contains(strings.Join(rep.Findings, "; "), "the channel is closed with 3000 sat paid"); late != 1_000 || got != tc.found {
 			t.Errorf("floor %d: late %d, findings %q", tc.floor, late, rep.Findings)
+		}
+	}
+}
+
+// A lost settlement the cumulative counts is a finding while the channel is
+// short, and a note once all that was metered is paid even so.
+func TestAuditLostMadeUp(t *testing.T) {
+	t.Parallel()
+	a := &auditState{sf: &stateFile{Role: "payee"}}
+	a.sf.Snap.Legs = map[uint32]*legInfo{1: {Index: 1, State: "settled", SettledSeq: 2, BaseAfter: 3_000}}
+	a.sf.Snap.Settlements = []Settlement{{Leg: 1, Seq: 2, Lost: "x"}}
+	for _, tc := range []struct {
+		paid   uint64
+		unread bool
+		note   bool
+	}{{4_999, false, false}, {5_000, false, true}, {5_000, true, false}} {
+		rep := &AuditReport{PaidSat: tc.paid, FloorSat: 5_000}
+		if lost := a.lostCounted(rep, tc.unread); lost != 3_000 || rep.OK() != tc.note || (len(rep.Notes) == 1) != tc.note {
+			t.Errorf("paid %d, unread %v: lost %d, findings %q, notes %q", tc.paid, tc.unread, lost, rep.Findings, rep.Notes)
+		}
+	}
+}
+
+// Credit on file as owed back is reported only as far as more is paid than
+// was metered, over all legs together, from either side's file.
+func TestAuditOwedNoMoreThanPaid(t *testing.T) {
+	t.Parallel()
+	for _, role := range []string{"payee", "payer"} {
+		a := &auditState{sf: &stateFile{Role: role}}
+		a.sf.Snap.Credits = []CreditRec{{Leg: 2, Seq: 3, OwedSat: 1_000}, {Leg: 3, Seq: 4, OwedSat: 4_076}}
+		for _, tc := range []struct {
+			paid uint64
+			want []string
+		}{
+			{8_000, nil},
+			{9_200, []string{"leg 3: 1200 sat"}},
+			{20_000, []string{"leg 3: 4076 sat", "leg 2: 1000 sat"}},
+		} {
+			rep := &AuditReport{PaidSat: tc.paid, FloorSat: 8_000}
+			a.creditOwed(rep, 0, false)
+			ok := len(rep.Findings) == len(tc.want)
+			for i := 0; ok && i < len(tc.want); i++ {
+				ok = strings.HasPrefix(rep.Findings[i], tc.want[i])
+			}
+			if !ok {
+				t.Errorf("%s, paid %d: findings %q, want %q", role, tc.paid, rep.Findings, tc.want)
+			}
+		}
+		rep := &AuditReport{PaidSat: 0, FloorSat: 8_000}
+		if a.creditOwed(rep, 0, true); len(rep.Findings) != 2 {
+			t.Errorf("%s, a settlement not read: findings %q", role, rep.Findings)
 		}
 	}
 }

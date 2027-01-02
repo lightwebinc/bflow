@@ -460,6 +460,11 @@ func TestOwedReckonedWhenLaterLegUsesIt(t *testing.T) {
 	if qi.ActiveLeg != 3 || qi.Floor <= qi.Legs[2].Base {
 		t.Fatalf("leg 3 did not use the carried credit: payee %+v", qi)
 	}
+	// Used up, and not settled yet: nothing is owed back.
+	if rep := r.audit(r.payeeState()); qi.Credits[0].OwedSat == 0 || !rep.OK() || !strings.Contains(strings.Join(rep.Notes, "; "), "used up by later service") {
+		t.Fatalf("on file as owed %d, paid %d, floor %d, findings %q, notes %q", qi.Credits[0].OwedSat, rep.PaidSat, rep.FloorSat, rep.Findings, rep.Notes)
+	}
+	r.payerClean()
 	if err := r.payer.Close(r.ctx, "test"); err != nil {
 		t.Fatal(err)
 	}

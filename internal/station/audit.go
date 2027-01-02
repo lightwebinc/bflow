@@ -401,11 +401,6 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	}
 	payer := a.sf.Role == string(contract.RolePayer)
 	for _, cr := range a.sf.Snap.Credits {
-		if cr.OwedSat > 0 && !payer { // the payer's: once the settlements are read
-			// Prepaid credit the payee could not return when it settled:
-			// the channel paid that much above the settled floor.
-			r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, cr.OwedSat)
-		}
 		if cr.UnreturnedSat > 0 {
 			r.find("leg %d: %d sat of unused prepaid credit was written off, not returned to the payer (%s)", cr.Leg, cr.UnreturnedSat, cr.Why)
 		}
@@ -599,25 +594,58 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	}
 	nothing(math.MaxUint32)
 	owedBack(math.MaxUint32)
-	if payer {
-		// What this payer found short. The payee returns it with a later
-		// settlement too, or later service uses it up, and no message names
-		// the earlier leg: what was paid in all says whether it is still out.
-		for _, cr := range a.sf.Snap.Credits {
-			if cr.OwedSat > 0 && cr.Leg >= allBack && (unread || r.PaidSat > satAdd(r.FloorSat, a.keepsAtMost(cr.Leg, cr.Seq))) {
-				r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, cr.OwedSat)
-			}
-		}
-	}
+	a.creditOwed(r, allBack, unread)
 	late := a.lateNotTaken(r)
-	lost := a.lostBefore(math.MaxUint32)
-	if lost > 0 {
-		r.find("%d sat counts as settled and was never paid: the payer's refund took the deposit of a leg whose settlement was never mined", lost)
-	}
+	lost := a.lostCounted(r, unread)
 	if !unread {
 		a.unpaidAtEnd(r, satAdd(lost, late))
 	}
 	return r, nil
+}
+
+// lostCounted reports what lost settlements would have paid where the
+// cumulative still counts it, and returns it: a finding, or a note when the
+// channel has paid all that was metered even so.
+func (a *auditState) lostCounted(r *AuditReport, unread bool) uint64 {
+	lost := a.lostBefore(math.MaxUint32)
+	if lost > 0 && !unread && r.PaidSat >= r.FloorSat {
+		r.Notes = append(r.Notes, fmt.Sprintf("a settlement of %d sat was never mined, and the payer's refund took its deposit; credit kept since has made it up: %d sat are paid of the %d sat metered", lost, r.PaidSat, r.FloorSat))
+	} else if lost > 0 {
+		r.find("%d sat counts as settled and was never paid: the payer's refund took the deposit of a leg whose settlement was never mined", lost)
+	}
+	return lost
+}
+
+// creditOwed finds the unused prepaid credit still owed back to the payer: the
+// credits on file as owed, the newest first, and together no more than what
+// was paid above the metered floor. Service since a credit was recorded uses
+// it up. allBack is the last leg that ended with no unused credit kept;
+// unread says that not every settlement could be read, and the records stand
+// as they are.
+func (a *auditState) creditOwed(r *AuditReport, allBack uint32, unread bool) {
+	payer := a.sf.Role == string(contract.RolePayer)
+	left := r.PaidSat - min(r.PaidSat, r.FloorSat)
+	for _, cr := range slices.Backward(a.sf.Snap.Credits) {
+		owed := cr.OwedSat
+		if owed == 0 {
+			continue
+		}
+		if !unread {
+			// What the payer found short: the payee returns it with a later
+			// settlement too, and no message names the earlier leg. What was
+			// paid in all says whether it is still out.
+			if payer && (cr.Leg < allBack || left <= a.keepsAtMost(cr.Leg, cr.Seq)) {
+				continue
+			}
+			owed = min(owed, left)
+			left -= owed
+		}
+		if owed == 0 {
+			r.Notes = append(r.Notes, fmt.Sprintf("leg %d: %d sat on file as credit owed back have been used up by later service", cr.Leg, cr.OwedSat))
+			continue
+		}
+		r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, owed)
+	}
 }
 
 // payerReturns is the owed credit returned to the payer whose state file sf
