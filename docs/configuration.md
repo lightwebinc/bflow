@@ -158,7 +158,7 @@ has read its source past the period's end (`usage-tee`, `bgw-tap` and
 `flow5-tap`). If the meter gets no further for the wait of a silent meter, the
 log says `meter_behind` and the period closes with what was read. Use the
 payee reported late is not held against the payer for that same wait; then the
-log says `backlog` ([rules](architecture.md)).
+log says `backlog` if use is unpaid ([rules](architecture.md)).
 
 Do not go back to an older release after an outage of more than 4 periods.
 v0.12.0 and older refuse the state file then (`period 12 is more than 4 past the

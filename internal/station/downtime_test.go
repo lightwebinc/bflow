@@ -422,6 +422,10 @@ func TestPayeeBacklogEnds(t *testing.T) {
 	if a, why := r.feedAction(); a != enforce.ActionDropped || why != enforce.ReasonLapse {
 		t.Fatalf("after the hold: gate %s (%s)", a, why)
 	}
+	r.run(3*r.c.Period(), tickEvery, nil)
+	if n := r.backlogs(); n != 1 {
+		t.Fatalf("backlog logged %d times: %v", n, r.payee().Events())
+	}
 	// Lapsed, it gains nothing by another restart.
 	r.sv.Close()
 	r.back()
@@ -435,6 +439,38 @@ func TestPayeeBacklogEnds(t *testing.T) {
 	r.run(r.c.Period(), tickEvery, nil)
 	r.run(2*r.c.Period(), tickEvery, r.honest)
 	r.exact()
+}
+
+func (r *catchRig) backlogs() (n int) {
+	for _, e := range r.payee().Events() {
+		if e.Kind == "backlog" {
+			n++
+		}
+	}
+	return n
+}
+
+// TestCoveredBacklogIsQuiet: late use that the payer's last commitment covers
+// is no backlog, however long the payer has no need to sign again.
+func TestCoveredBacklogIsQuiet(t *testing.T) {
+	t.Parallel()
+	r := newCatchRig(t, 100_000)
+	r.run(4*r.c.Period()+30*time.Second, tickEvery, r.honest)
+	r.kill()
+	r.payerOff = true
+	r.run(4*r.c.Period(), r.c.Period()/4, nil)
+	r.back()
+	r.run(SilentHold(r.c)+2*r.c.Period(), tickEvery, r.honest)
+	q := r.payee()
+	q.mu.Lock()
+	used := q.snap.LateUsed
+	q.mu.Unlock()
+	if used <= SilentHold(r.c) {
+		t.Fatalf("the hold of %s did not end: %s used", SilentHold(r.c), used)
+	}
+	if n := r.backlogs(); n != 0 {
+		t.Fatalf("backlog logged %d times: %v", n, q.Events())
+	}
 }
 
 // TestUnsignedServiceIsBounded: a payer that has stopped signing gets one
