@@ -1737,11 +1737,16 @@ late one. It decides nothing against a payer on incomplete information:
   dropped for the agent's backlog (`TestLateAgentHoldIsBounded`).
 - Legs settled over collected summaries are taken from the payer's signed
   envelopes and the payee's signed `LEG_SETTLED` and leg descriptors.
-- Use its own meter lacks is no free carriage. On joining, the agent counts
-  as owed at least what both parties reconciled and what the payee reported
+- Its own meter may lack earlier use. On joining, the agent counts as owed
+  at least what both parties reconciled and what the payee reported
   since, and adds what it meters itself from there. History its meter
   source delivers later replaces that, and is not taken as the use of one
   period.
+- One case stays open. Without that history the agent cannot see use carried
+  before it joined that the payer has not reported yet. Until that use is
+  reported and reconciled, the agent's owed is too low by it, and its gate
+  can be funded while the payee's is not. The payee's own gate, which
+  metered that use, is right.
 
 **The funded-state feed** serves `GET /v1/funded`,
 `GET /v1/funded?payer=<key>` (strict key gate) and
