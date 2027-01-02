@@ -1088,6 +1088,23 @@ func TestNetGatePastEnd(t *testing.T) {
 	}
 }
 
+// TestNetCloseReasonText: an operator's words as the close reason do not
+// keep the notice from the peer.
+func TestNetCloseReasonText(t *testing.T) {
+	t.Parallel()
+	l := newNetLink(t, nil)
+	l.next(900_000, 300_000)
+	if err := l.stA.AskClose("End of term, 2027"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5 && noticeOf(l.stB.Paid) == nil; i++ {
+		l.step()
+	}
+	if noticeOf(l.stB.Paid) == nil {
+		t.Fatal("the peer was never told of the close")
+	}
+}
+
 // TestNetOneSidedClose: A closes; B adopts its notice; the final period's
 // change, below the minimum, is written off by both sides; both close.
 func TestNetOneSidedClose(t *testing.T) {

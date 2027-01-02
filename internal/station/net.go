@@ -3373,7 +3373,7 @@ func (sv Sovereign) noticeClose() {
 	if s.durableLocked() != nil {
 		return // a restart would not know of the close the peer acts on
 	}
-	if b, err := (&channel.Close{Reason: cl.Reason, FinalPeriod: cl.Period}).Encode(); err == nil {
+	if b, err := (&channel.Close{Reason: channel.ReasonToken(cl.Reason), FinalPeriod: cl.Period}).Encode(); err == nil {
 		if s.sendLocked(channel.TypeClose, b) == nil {
 			// A notice may leave on a connection that is dead already, so
 			// the peer's time to answer starts again on a new one, until

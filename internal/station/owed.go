@@ -780,8 +780,8 @@ func (s *Station) WriteOffOwed(leg uint32, why string) (uint64, error) {
 }
 
 func joinWhy(a, b string) string {
-	if a == "" {
-		return b
+	if a == "" || b == "" {
+		return a + b
 	}
 	return a + "; " + b
 }

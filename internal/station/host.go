@@ -39,8 +39,12 @@ type Neighbor struct {
 	Key      *ec.PublicKey // the neighbor's identity key
 	Relation string        // RelationCustomer, RelationProvider or RelationPeer
 	// Standing: a customer with standing net-settles; one without prepays.
-	// Providers and peers always net-settle.
+	// Providers and peers net-settle unless Prepay is set.
 	Standing bool
+	// Prepay makes the link prepaid both ways, whatever the relation: each
+	// station pays the other on a prepay channel of its own (prepaid.go).
+	// Both stations must set it.
+	Prepay bool
 	// ScheduleRef, when set, is the rate schedule every contract the
 	// neighbor proposes to this station must pin, segments included (rates
 	// by relation). "" leaves the choice to Policy.AcceptContract.
@@ -49,7 +53,7 @@ type Neighbor struct {
 
 // Discipline is the neighbor's channel discipline under its relation.
 func (n Neighbor) Discipline() string {
-	if n.Relation == RelationCustomer && !n.Standing {
+	if n.Prepay || (n.Relation == RelationCustomer && !n.Standing) {
 		return contract.DisciplinePrepay
 	}
 	return contract.DisciplineNetSettle
@@ -69,10 +73,12 @@ type HostConfig struct {
 type hostNeighbor struct {
 	Neighbor
 	key  string
-	pays *Station // this station pays the neighbor (net-settle only)
+	pays *Station // this station pays the neighbor (net-settle, or Prepay)
 	// stepMu serializes this neighbor's net steps (StepNeighbor).
 	stepMu sync.Mutex
 	err    error // the last step's error
+	// refused: why the neighbor's last proposal was refused ("" for none).
+	refused string
 }
 
 // Host is a station with many channels. Safe for concurrent use; Step and
@@ -118,7 +124,9 @@ func NewHost(ctx context.Context, cfg HostConfig) (*Host, error) {
 	qcfg.NetSettle = true // the host runs the net step of every net-settle channel
 	next := qcfg.Policy.AcceptContract
 	qcfg.Policy.AcceptContract = func(c *contract.Contract) (string, *contract.Contract) {
-		if why := h.admit(c); why != "" {
+		why := h.admit(c)
+		h.noteRefusal(c, why)
+		if why != "" {
 			return why, nil
 		}
 		if next != nil {
@@ -131,6 +139,10 @@ func NewHost(ctx context.Context, cfg HostConfig) (*Host, error) {
 		return nil, err
 	}
 	h.sv = sv
+	if err := h.checkDisciplines(); err != nil {
+		sv.Close()
+		return nil, err
+	}
 	return h, nil
 }
 
@@ -142,6 +154,8 @@ func (h *Host) add(n Neighbor) error {
 		return fmt.Errorf("%w: neighbor %s has no key", ErrConfig, n.Name)
 	case n.Relation != RelationCustomer && n.Relation != RelationProvider && n.Relation != RelationPeer:
 		return fmt.Errorf("%w: neighbor %s: relation %q", ErrConfig, n.Name, n.Relation)
+	case n.Standing && n.Prepay:
+		return fmt.Errorf("%w: neighbor %s: a neighbor with standing net-settles; it cannot prepay too", ErrConfig, n.Name)
 	case n.Standing && n.Relation != RelationCustomer:
 		return fmt.Errorf("%w: neighbor %s: standing is a customer's", ErrConfig, n.Name)
 	}
@@ -241,10 +255,12 @@ func (h *Host) paidOpen(pays *Station) bool {
 // Server is the host's payee server (Listen, Addr, Close, the feed's board).
 func (h *Host) Server() *Server { return h.sv }
 
-// Attach sets the payer half this station pays a net-settle neighbor on: a
-// payer station (NewPayer or Restore) whose contract is net-settle and
-// names that neighbor as payee. A prepay neighbor is a customer with no
-// standing, which this station never pays. A neighbor's payer half is
+// Attach sets the payer half this station pays a neighbor on: a payer
+// station (NewPayer or Restore) whose contract has the neighbor's
+// discipline and names that neighbor as payee. A customer with no standing
+// is never paid, unless its link is set to prepay both ways
+// (Neighbor.Prepay). A prepay half is replaced once it has closed and no
+// deposit is left in it. A net-settle neighbor's payer half is
 // replaced only once the one attached has closed and every period on its
 // ledger is final: the host steps one link per neighbor, so an earlier
 // link with a period still open (sent, or awaiting the neighbor's proof)
@@ -260,9 +276,11 @@ func (h *Host) Attach(name string, pays *Station) error {
 		return fmt.Errorf("%w: neighbor %s: no payer station", ErrConfig, name)
 	case pays.role != contract.RolePayer:
 		return fmt.Errorf("%w: neighbor %s: not a payer station", ErrConfig, name)
-	case n.Discipline() != contract.DisciplineNetSettle:
+	case n.Discipline() != contract.DisciplineNetSettle && !n.Prepay:
 		return fmt.Errorf("%w: neighbor %s prepays this station; this station does not pay it", ErrConfig, name)
-	case !pays.Contract().NetSettle():
+	case n.Prepay && pays.Contract().NetSettle():
+		return fmt.Errorf("%w: neighbor %s: the payer half is net-settle and the link is set to prepay; the contract of pays and the link must have one discipline", ErrConfig, name)
+	case !n.Prepay && !pays.Contract().NetSettle():
 		return fmt.Errorf("%w: neighbor %s: the payer half is not net-settle", ErrConfig, name)
 	case keys.PubKeyHex(pays.self) != h.self:
 		return fmt.Errorf("%w: neighbor %s: the payer half is another station's", ErrConfig, name)
@@ -274,6 +292,26 @@ func (h *Host) Attach(name string, pays *Station) error {
 		return fmt.Errorf("%w: neighbor %s: the attached half %s has periods not final; wait until the old channel settles", ErrConfig, name, n.pays.Channel())
 	case n.pays != nil && n.pays != pays && h.paidOpen(n.pays):
 		return fmt.Errorf("%w: neighbor %s: the paid half paired with %s is still open; step until it closes", ErrConfig, name, n.pays.Channel())
+	}
+	if n.Prepay {
+		switch err := checkPrepaidHalf(pays); {
+		case err != nil && pays.restored:
+			// It runs on: refused, it could neither close nor take back
+			// its deposits.
+			pays.mu.Lock()
+			pays.logLocked("policy_warning", "WARNING: %v. The channel on file runs on with it; correct the setting, or close the channel", err)
+			pays.mu.Unlock()
+		case err != nil:
+			return fmt.Errorf("neighbor %s: %w", name, err)
+		}
+		if n.pays != nil && n.pays != pays {
+			n.pays.mu.Lock()
+			live := depositsOut(&n.pays.snap)
+			n.pays.mu.Unlock()
+			if live > 0 {
+				return fmt.Errorf("%w: neighbor %s: the attached half %s still has %d deposits out; wait until each is settled or refunded", ErrConfig, name, n.pays.Channel(), live)
+			}
+		}
 	}
 	n.pays = pays
 	return nil
@@ -442,14 +480,19 @@ func collectWallets(sts []*Station, wait time.Duration) {
 	}
 }
 
-// StepNeighbor runs one net-settle neighbor's sovereign step. A prepay
-// neighbor has none (nil); a link not yet paired is ErrNotYet.
+// StepNeighbor runs one net-settle neighbor's sovereign step, or a prepaid
+// link's (stepPrepaid). A customer that prepays has none (nil); a link not
+// yet paired, or refused by the neighbor, is ErrNotYet.
 func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 	h.mu.Lock()
 	n := h.byName[name]
 	if n == nil {
 		h.mu.Unlock()
 		return fmt.Errorf("%w: no neighbor %s", ErrConfig, name)
+	}
+	if n.Prepay {
+		h.mu.Unlock()
+		return h.stepPrepaid(ctx, n)
 	}
 	if n.Discipline() != contract.DisciplineNetSettle {
 		n.err = nil
@@ -463,7 +506,15 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 	h.mu.Lock()
 	sv, err := h.pair(n)
 	pays := n.pays
+	refused := n.refused
 	h.mu.Unlock()
+	if errors.Is(err, ErrNotYet) && pays != nil {
+		pays.mu.Lock()
+		if why := joinWhy(pays.linkTroubleLocked(), refused); why != "" {
+			err = fmt.Errorf("%w; %s", err, why)
+		}
+		pays.mu.Unlock()
+	}
 	switch {
 	case err == nil:
 		err = sv.Step(ctx)
@@ -491,8 +542,9 @@ func (h *Host) StepNeighbor(ctx context.Context, name string) error {
 // so a close never overlaps a host step or that neighbor's net step: a commitment in
 // flight (a period sent and not yet proven) stays on the ledger and
 // settles in later steps, and the close only fixes which period is final.
-// A prepay neighbor pays this station on a prepay channel this station
-// does not pay, so its close is the payer's (ErrConfig). A link not yet
+// A customer that prepays this station closes its channel itself
+// (ErrConfig). On a prepaid link each half is asked to close on its own, as
+// at the contract's expiry (stepLink). A link not yet
 // paired (the neighbor has not proposed its half) is closed by its payer
 // half alone: the neighbor is sent the close notice at once, and the link
 // closes once it is paired and settled; ErrNotYet when there is no payer
@@ -506,6 +558,10 @@ func (h *Host) CloseNeighbor(ctx context.Context, name, reason string) error {
 	if n == nil {
 		h.mu.Unlock()
 		return fmt.Errorf("%w: no neighbor %s", ErrConfig, name)
+	}
+	if n.Prepay {
+		h.mu.Unlock()
+		return h.closePrepaid(n, reason)
 	}
 	if n.Discipline() != contract.DisciplineNetSettle {
 		h.mu.Unlock()
@@ -735,6 +791,11 @@ type NetState struct {
 	// DepositsOut is how many legs of a payer may still hold their deposit
 	// (Station.DepositsOut).
 	DepositsOut int
+	// Discipline is the channel's.
+	Discipline string
+	// Unstarted: a payer's contract that was refused or died, with no
+	// deposit out: nothing more comes of it.
+	Unstarted bool
 }
 
 // ErrChannelClosed refuses a new contract with the state file of a
@@ -777,6 +838,6 @@ func StateNet(path string) (NetState, error) {
 	if contract.Role(sf.Role) == contract.RolePayer {
 		due, deposits = creditDue(&sf.Snap), depositsOut(&sf.Snap)
 	}
-	return NetState{CreditDue: due, DepositsOut: deposits, Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
+	return NetState{Discipline: c.Arrangement.Discipline, CreditDue: due, DepositsOut: deposits, Unstarted: deposits == 0 && !sf.Snap.Closed && (sf.Snap.Status == StatusRejected || sf.Snap.Status == StatusDead), Role: contract.Role(sf.Role), Channel: ch.String(), Payee: c.Parties.Payee.IdentityKey,
 		Open: netOpenIn(&sf.Snap), Closed: sf.Snap.Closed, NetPaid: sf.Snap.NetPaid}, nil
 }
