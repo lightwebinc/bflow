@@ -26,7 +26,7 @@ import (
 type meterAt struct {
 	can     bool      // the meter can say
 	all     time.Time // everything its source had at this time is read
-	through time.Time // the end of the newest record read
+	through time.Time // the latest end of a record read
 	// lag is the least the newest record was behind the clock since the meter
 	// last had read everything; 0 for no record since.
 	lag    time.Duration
@@ -48,7 +48,8 @@ func positioned(a meter.Adapter) bool {
 // the time, and hold how long a meter that gets no further is waited for.
 //
 // It gets further when it has read everything, or comes nearer to now than it
-// was. One that creeps on more slowly than the clock does not. So a period is
+// was. One that creeps on more slowly than the clock does not, nor one that
+// goes back, or to and fro. So a period is
 // past at the latest its end, plus the lag at the first answer, plus one hold.
 func (m *meterAt) took(answered bool, asked time.Time, pos meter.Position, now time.Time, hold time.Duration) {
 	m.can = true
@@ -60,7 +61,9 @@ func (m *meterAt) took(answered bool, asked time.Time, pos meter.Position, now t
 		}
 	}
 	if answered && !pos.Through.IsZero() {
-		m.through = pos.Through
+		if pos.Through.After(m.through) {
+			m.through = pos.Through
+		}
 		if lag := max(now.Sub(pos.Through), 1); !pos.All && (m.lag == 0 || lag < m.lag) {
 			m.lag, further = lag, true
 		}
@@ -159,6 +162,12 @@ func (s *Station) reportedLateLocked(n uint64) {
 // last commitment was signed over. It ends when a commitment over
 // lateThrough comes, or SilentHold after it began and this station has closed
 // what it can: a payer that does not sign is served no longer than that.
+//
+// The time used of the hold is in the state file, so that restarts do not
+// give it again (LateUsed), and only a commitment clears it (signedLocked).
+// It counts while the station runs: its time down is not the payer's. A new
+// process counts startCharge at once, or one that always ends before its
+// second evaluation would count nothing.
 func (s *Station) backlogLocked(now time.Time, forgiven uint64) uint64 {
 	paid := s.snap.Paid
 	if paid == nil { // a state file from before this was kept
@@ -181,14 +190,33 @@ func (s *Station) backlogLocked(now time.Time, forgiven uint64) uint64 {
 	if owed <= paid.Floor {
 		return 0
 	}
-	if s.lateFrom.IsZero() || s.dueLeft == dueNow {
-		s.lateFrom = now
+	hold, used := SilentHold(s.c), &s.snap.LateUsed
+	switch {
+	case *used == 0:
+		*used = 1 // it begins
+	case s.lateFrom.IsZero():
+		*used += hold / startCharge
+	case s.dueLeft != dueNow:
+		*used += min(max(now.Sub(s.lateFrom), 0), hold/4) // as Silence counts
 	}
-	if now.Sub(s.lateFrom) > SilentHold(s.c) {
-		s.logOnceLocked(fmt.Sprintf("backlog %d", s.lateThrough), "backlog", "%d sat used through period %d, which this side reported late, are not signed for %s after it did: held against the payer from now on", owed-paid.Floor, s.lateThrough, SilentHold(s.c))
+	s.lateFrom = now
+	if *used > hold {
+		*used = hold + 1
+		s.logOnceLocked(fmt.Sprintf("backlog %d", s.lateThrough), "backlog", "%d sat used through period %d, which this side reported late, are not signed for %s after it did: held against the payer from now on", owed-paid.Floor, s.lateThrough, hold)
 		return 0
 	}
 	return owed - paid.Floor
+}
+
+// startCharge is the share of the hold that each start of the process uses.
+const startCharge = 16
+
+// signedLocked notes that the payer signed over the floor of period n.
+func (s *Station) signedLocked(n, floor uint64) {
+	s.snap.Paid = &paidMark{n, floor}
+	if n >= s.lateThrough {
+		s.snap.LateUsed, s.lateFrom = 0, time.Time{}
+	}
 }
 
 // spendLocked prepares what the close of period n, which the caller makes

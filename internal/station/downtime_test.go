@@ -421,6 +421,137 @@ func TestPayeeBacklogEnds(t *testing.T) {
 	r.exact()
 }
 
+// TestUnsignedServiceIsBounded: a payer that has stopped signing gets one
+// hold more than without a restart, however often the payee starts again.
+func TestUnsignedServiceIsBounded(t *testing.T) {
+	t.Parallel()
+	const long = 15
+	served := func(t *testing.T, every int) time.Duration {
+		r := newCatchRig(t, 2_400_000)
+		r.run(4*r.c.Period()+30*time.Second, tickEvery, r.honest)
+		r.link.Close()
+		r.payerOff = true
+		funded := time.Duration(0)
+		for i := 1; time.Duration(i)*tickEvery <= long*r.c.Period(); i++ {
+			r.tick(tickEvery)
+			if a, _ := r.feedAction(); a == enforce.ActionFunded {
+				funded += tickEvery
+			}
+			if every > 0 && i%every == 0 {
+				r.sv.Close()
+				r.back()
+				if every > 1 {
+					r.pass()
+				}
+			}
+		}
+		if a, _ := r.feedAction(); a == enforce.ActionFunded {
+			t.Fatalf("funded after %d periods", long)
+		}
+		return funded
+	}
+	var never time.Duration
+	t.Run("never", func(t *testing.T) { never = served(t, 0) })
+	// Ticks of 5 s: 1 is a process that steps once.
+	for _, every := range []int{1, 2, 6, 12, 20, 60} {
+		t.Run((time.Duration(every) * tickEvery).String(), func(t *testing.T) {
+			t.Parallel()
+			hold := SilentHold(newRig(t, nil).c)
+			if got := served(t, every); got > never+hold+2*tickEvery {
+				t.Fatalf("served %s unsigned, %s with no restart, the hold is %s", got, never, hold)
+			}
+		})
+	}
+}
+
+// TestHoldSkipsDowntime: the payee's time down uses up nothing of the hold
+// of a payer that could not answer yet.
+func TestHoldSkipsDowntime(t *testing.T) {
+	t.Parallel()
+	r := newCatchRig(t, 2_400_000)
+	r.run(4*r.c.Period()+30*time.Second, tickEvery, r.honest)
+	r.kill()
+	r.payerOff = true
+	r.run(4*r.c.Period(), r.c.Period()/4, nil)
+	r.back()
+	r.run(SilentHold(r.c)/4, tickEvery, r.honest)
+	r.sv.Close()
+	r.off = true
+	r.run(3*SilentHold(r.c), r.c.Period()/4, nil)
+	r.back()
+	r.pass()
+	r.run(SilentHold(r.c)/4, tickEvery, r.honest)
+	r.payerOff = false
+	r.connect()
+	r.run(3*r.c.Period(), tickEvery, r.honest)
+	r.exact()
+	q := r.payee()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.snap.LateUsed != 0 {
+		t.Fatalf("%s of the hold still used after a commitment", q.snap.LateUsed)
+	}
+}
+
+// TestOnePageAPassIsNoSilence: a meter that answers each pass once, and then
+// fails, is not silent.
+func TestOnePageAPassIsNoSilence(t *testing.T) {
+	t.Parallel()
+	r := newCatchRig(t, 2_400_000)
+	o := &onePage{Adapter: r.pq.a}
+	r.pq = NewPoller(o)
+	for from := r.clock.Now(); r.clock.Now().Sub(from) < 3*SilentHold(r.c); {
+		r.payeeSrc.add(shaped(r.c, 1, 1, 1, 0, true, "other")) // never the last page
+		o.left = 1
+		r.tick(tickEvery)
+		if a, why := r.feedAction(); a != enforce.ActionFunded {
+			t.Fatalf("gate %s (%s)", a, why)
+		}
+	}
+}
+
+// restless is a meter that always has more, of others, whose ends go to and
+// fro (or back).
+type restless struct {
+	from time.Time
+	back bool
+	n    int
+}
+
+func (m *restless) Poll(context.Context) ([]meter.Reading, error) {
+	m.n++
+	if m.n%2 == 0 {
+		return nil, errNoAnswer // ends the feed: one page a pass
+	}
+	return nil, nil
+}
+
+func (m *restless) Position() (meter.Position, bool) {
+	at := m.from.Add(-time.Duration(m.n/2%2) * time.Minute)
+	if m.back {
+		at = m.from.Add(-time.Duration(m.n) * time.Second)
+	}
+	return meter.Position{Through: at}, true
+}
+
+// TestRestlessMeter: a position that goes to and fro, or back, is no progress:
+// the periods close.
+func TestRestlessMeter(t *testing.T) {
+	t.Parallel()
+	for name, back := range map[string]bool{"to and fro": false, "back": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newCatchRig(t, 2_400_000)
+			r.run(4*r.c.Period()+30*time.Second, tickEvery, r.honest)
+			r.pq = NewPoller(&restless{from: r.clock.Now().Add(-r.c.Period()), back: back})
+			r.run(10*r.c.Period(), tickEvery, nil)
+			if got := r.payee().m.Closed(); got < 13 {
+				t.Fatalf("closed through %d of 14", got)
+			}
+		})
+	}
+}
+
 // TestMeterOutage: a meter that cannot be read for less than SilentHold holds
 // its periods open. One that stays away does not for longer, and the records
 // that come after all raise no lookahead and cut nobody off.
@@ -526,6 +657,32 @@ func answerAll(ctx context.Context, p *Poller, st *Station) {
 	}
 }
 
+// onePage lets an adapter read one page for each feedPage, and then does not
+// answer.
+type onePage struct {
+	meter.Adapter
+	left int
+}
+
+func (o *onePage) Poll(ctx context.Context) ([]meter.Reading, error) {
+	if o.left == 0 {
+		return nil, errNoAnswer
+	}
+	o.left--
+	return o.Adapter.Poll(ctx)
+}
+
+func (o *onePage) Position() (meter.Position, bool) { return o.Adapter.(meter.Positioned).Position() }
+
+// feedPage feeds st the next page of p, a Poller of a onePage, however long
+// the answer takes.
+func feedPage(ctx context.Context, p *Poller, st *Station) {
+	o := p.a.(*onePage)
+	for o.left = 1; p.out != nil || o.left > 0; {
+		_ = p.FeedStation(ctx, st) // no answer, past the page
+	}
+}
+
 // pacedMeter hands over the first let of its readings, one a poll, and then
 // does not answer. With all of them out it answers that it has no more.
 // One that creeps answers in between too, with a record of somebody else that
@@ -578,6 +735,8 @@ func TestMeterHoldIsBounded(t *testing.T) {
 		"just over":        {hold - 4*time.Second, false},
 		"twice the clock":  {2 * hold, false},
 		"all in one piece": {lag, false},
+		"backwards":        {-time.Second, true},
+		"to and fro":       {0, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -591,7 +750,11 @@ func TestMeterHoldIsBounded(t *testing.T) {
 				if answers && at > 0 {
 					through = through.Add(tc.pace)
 				}
-				m.took(answers, now, meter.Position{Through: through}, now, hold)
+				pos := meter.Position{Through: through}
+				if name == "to and fro" && at/(hold-step)%2 == 1 {
+					pos.Through = through.Add(-time.Minute)
+				}
+				m.took(answers, now, pos, now, hold)
 				if ok, gaveUp := m.past(end, end, false); ok {
 					if gaveUp != tc.gaveUp {
 						t.Fatalf("after %s: gave up %v", at, gaveUp)
@@ -609,8 +772,9 @@ func TestMeterHoldIsBounded(t *testing.T) {
 // TestNetMeterBehind: both stations of a net-settle link come back to five
 // periods, and some meters do not answer while the chain passes the
 // deadline. A station whose own meter it is does not hold that against its
-// peer, also when it starts again meanwhile, unless the meter stays away, or
-// creeps, for SilentHold. A peer that does not report is late by the
+// peer, also when it starts again meanwhile. It waits for SilentHold: then a
+// meter that stays away throttles its gate (meter_silent), and one that creeps
+// counts nothing, so that nothing is owed. A peer that does not report is late by the
 // contract's blocks, as ever.
 func TestNetMeterBehind(t *testing.T) {
 	t.Parallel()
@@ -620,6 +784,7 @@ func TestNetMeterBehind(t *testing.T) {
 		long       bool // for longer than SilentHold
 		creeps     bool // the held ones
 		restart    bool // both stations, in the middle of the wait
+		all        bool // every meter, and none is held: each hands over one page a pass
 		funded     bool // B's gate, all the time
 	}{
 		"own, the peer's use":             {paid: true, funded: true},
@@ -628,8 +793,9 @@ func TestNetMeterBehind(t *testing.T) {
 		"own, both, restarted":            {paid: true, pays: true, restart: true, funded: true},
 		"own, both, creeping":             {paid: true, pays: true, creeps: true, funded: true},
 		"own, both, for long":             {paid: true, pays: true, long: true},
-		"own, both, creeping for long":    {paid: true, pays: true, long: true, creeps: true},
+		"own, both, creeping for long":    {paid: true, pays: true, long: true, creeps: true, funded: true},
 		"own, both, restarted, then long": {paid: true, pays: true, long: true, restart: true},
+		"all, a page a pass":              {all: true, funded: true},
 		"the peer's, not ours":            {},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -639,7 +805,7 @@ func TestNetMeterBehind(t *testing.T) {
 			l.next(900_000, 300_000)
 			l.clock.Set(l.ab.c.Start().Add(last*l.ab.c.Period() + 5*time.Second))
 			peer := !tc.paid && !tc.pays
-			held := []bool{tc.paid, tc.pays, peer, peer}
+			held := []bool{tc.paid || tc.all, tc.pays || tc.all, peer, peer}
 			use := []uint64{900_000, 300_000, 300_000, 900_000}
 			ms, ps := make([]*pacedMeter, len(held)), make([]*Poller, len(held))
 			var sts []*Station
@@ -706,7 +872,7 @@ func TestNetMeterBehind(t *testing.T) {
 			if tc.long {
 				d = SilentHold(l.ab.c) / 4
 			}
-			for i := 0; i < 3; i++ {
+			for i := 0; i < 3 && !tc.all; i++ {
 				pass(d)
 			}
 			if tc.restart {
@@ -717,13 +883,26 @@ func TestNetMeterBehind(t *testing.T) {
 				}
 				back()
 			}
-			for i := 0; i < 6; i++ {
+			for i := 0; i < 6 && !tc.all; i++ {
 				pass(d)
 			}
-			// The chain passes the deadline, and the meters come back.
-			deadline()
+			// The chain passes the deadline, and the meters come back. With
+			// all of them reading, the payments alone take it past.
+			if !tc.all {
+				deadline()
+			}
 			if cut == tc.funded {
 				t.Fatalf("at the deadline: cut off %v", cut)
+			}
+			// The wait for a meter of its own ends with the hold: the periods
+			// close, and have their deadlines.
+			for i, st := range sts[:2] {
+				if !held[i] || tc.all {
+					continue
+				}
+				if over := st.m.Closed() >= last; over != tc.long {
+					t.Fatalf("%s closed through %d", st.role, st.m.Closed())
+				}
 			}
 			for n := 0; n <= last-first; n++ {
 				for i := range ms {
@@ -752,12 +931,22 @@ func TestNetMeterBehind(t *testing.T) {
 }
 
 // TestNetComesBack: the same on a net-settle link, both halves of one station
-// down at once. What the two bill each other is exact, and nothing is flagged.
+// down at once. What the two bill each other is exact, nothing is flagged and no
+// gate moves, though each meter reads one page a pass. A block comes each
+// minute of the test's clock, and none for a payment.
 func TestNetComesBack(t *testing.T) {
 	t.Parallel()
 	l := newNetLink(t, nil)
 	srcs := [2]*source{{page: 1000}, {page: 1000}}
 	halves := [2]*netHalf{l.ab, l.ba}
+	for _, st := range []*Station{l.stA.Pays, l.stA.Paid, l.stB.Pays, l.stB.Paid} {
+		st.mu.Lock()
+		st.cfg.Policy.MineOnBroadcast = false
+		st.mu.Unlock()
+	}
+	for _, h := range halves {
+		h.pcfg.Policy.MineOnBroadcast, h.sv.cfg.Policy.MineOnBroadcast = false, false
+	}
 	use := [2]uint64{900_000, 300_000}
 	var urls [2]string
 	for i, src := range srcs {
@@ -770,7 +959,7 @@ func TestNetComesBack(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return NewPoller(tap)
+		return NewPoller(&onePage{Adapter: tap})
 	}
 	var paid, pays [2]*Poller
 	for i := range halves {
@@ -786,6 +975,9 @@ func TestNetComesBack(t *testing.T) {
 				break
 			}
 			n++
+			if err := l.chain.MineEmpty(1); err != nil {
+				t.Fatal(err)
+			}
 			for i, src := range srcs {
 				rd := netReading(halves[i].c, n, n*use[i], use[i])
 				src.add(map[string]any{"seq": n, "period_start": start.Format(time.RFC3339), "period_end": end.Format(time.RFC3339),
@@ -795,12 +987,9 @@ func TestNetComesBack(t *testing.T) {
 		if !up {
 			return
 		}
-		// Each meter has read all its source has. One half a step behind the
-		// other would be a peer late by the contract's blocks, which this
-		// chain mines with every payment (TestNetMeterBehind).
 		for i, h := range halves {
-			answerAll(l.ctx, paid[i], h.payee(t))
-			answerAll(l.ctx, pays[i], h.payer)
+			feedPage(l.ctx, paid[i], h.payee(t))
+			feedPage(l.ctx, pays[i], h.payer)
 		}
 		l.step()
 	}

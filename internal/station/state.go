@@ -759,6 +759,7 @@ type snapshot struct {
 	// its own. Paid is what the payer last signed over.
 	SpendLate      uint64              `json:"spend_late,omitempty"`
 	Paid           *paidMark           `json:"paid,omitempty"`
+	LateUsed       time.Duration       `json:"late_used,omitempty"` // of the hold, without a commitment (backlogLocked)
 	Legs           map[uint32]*legInfo `json:"legs"`
 	Signed         map[uint32]uint64   `json:"signed"`                    // payer: recent seq -> cumulative signed (all of them: signedAtLocked)
 	SeqPeriod      map[uint32]uint64   `json:"seq_period"`                // recent seq -> reconciled period hashed

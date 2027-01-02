@@ -570,8 +570,8 @@ type Station struct {
 	// noMeter: why the configured meter cannot serve the channel (SetNoMeter).
 	noMeter string
 	// meterAt: how far the meter has read (downtime.go). lateThrough: the last
-	// period this side reported late; lateFrom: since when its use is not held
-	// against the payer.
+	// period this side reported late; lateFrom: when this process last
+	// counted the time that its use is not held against the payer (LateUsed).
 	meterAt     meterAt
 	lateThrough uint64
 	lateFrom    time.Time

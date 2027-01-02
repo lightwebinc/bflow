@@ -1139,7 +1139,7 @@ func (s *Station) onCommitmentLocked(ctx context.Context, e *lane.Envelope, raw 
 		if fresh {
 			s.journal(op{K: opAccept, H: h, N: period, A: e.Body, S: refOf(sum)})
 			s.snap.SeqPeriod[cm.Seq] = period
-			s.snap.Paid = &paidMark{period, sum.FloorSat}
+			s.signedLocked(period, sum.FloorSat)
 			for k := range s.snap.SeqPeriod {
 				if len(s.snap.SeqPeriod) <= maxSigned {
 					break

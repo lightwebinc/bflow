@@ -1688,7 +1688,9 @@ on top, as before. Set the tolerance to the loss you accept giving away.
 After a stop of the payee, or an outage of its meter, the use of the periods it
 reported late comes on top too, until the payer signs over them or the wait of
 a silent meter is over (`stale_windows` credit windows, at least two periods
-and 15 seconds, from the close of the last of them).
+and 15 seconds, from the close of the last of them). So a restart can extend
+unsigned service by up to one such wait. Further restarts do not give it again:
+the payee keeps the time used until the payer signs.
 
 | Gate state | Meaning |
 | --- | --- |
