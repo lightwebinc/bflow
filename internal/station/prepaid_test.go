@@ -1333,14 +1333,14 @@ func TestPrepaidCrashAfterEverySend(t *testing.T) {
 		if total < 6 {
 			t.Fatalf("%s sent %d transactions, want several rolls", node, total)
 		}
-		stride := int64(1)
+		first, stride := int64(1), int64(1)
 		if testing.Short() {
-			stride = 4
+			first, stride = 2, 4
 		}
 		if raceOn {
-			stride = 19
+			first, stride = 1, 19 // the first transaction and two later ones
 		}
-		for at := min(2, stride); at <= total; at += stride {
+		for at := first; at <= total; at += stride {
 			t.Run(node+"/"+strconv.FormatInt(at, 10), func(t *testing.T) {
 				t.Parallel()
 				ppCrashRun(t, node, 0, false, at)
