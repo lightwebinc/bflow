@@ -1,13 +1,16 @@
 package station
 
 import (
+	"context"
 	"fmt"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/meter"
+	"github.com/lightwebinc/bflow/internal/summary"
 )
 
 // agentRig is a catchRig followed by an agent whose own meter reads a source
@@ -61,7 +64,11 @@ func (r *agentRig) agentTick() {
 		r.ag.SetTee(stationTee{st: r.payee()})
 	}
 	_ = r.ag.Follow(r.ctx)
-	o := r.p.a.(*onePage)
+	o, ok := r.p.a.(*onePage)
+	if !ok || r.ag.Contract() == nil { // its meter is read once it has one
+		_ = r.p.FeedAgent(r.ctx, r.ag)
+		return
+	}
 	for more := true; more; more = !r.page && !r.src.down && !r.p.pos.All {
 		for o.left = 1; r.p.out != nil || o.left > 0; {
 			_ = r.p.FeedAgent(r.ctx, r.ag) // no answer, past the page
@@ -268,6 +275,181 @@ func TestAgentLateRecord(t *testing.T) {
 			r.sameAs(ag, "after")
 			if a, q := ag.Info().Gate.Inputs, r.payee().Info().Gate.Inputs; a.OwedSat != q.OwedSat || a.LookaheadSat > q.LookaheadSat {
 				t.Fatalf("%d periods late, period %d: agent %+v, payee %+v", after, n, a, q)
+			}
+		}
+	}
+}
+
+// chattyMeter has a record of another channel at every poll, so that no answer
+// is empty. A slow one answers only when it is let.
+type chattyMeter struct {
+	meter.Adapter
+	src  *source
+	rec  func() any
+	slow chan struct{} // nil: it answers at once
+}
+
+func (b *chattyMeter) Poll(ctx context.Context) ([]meter.Reading, error) {
+	b.src.add(b.rec())
+	rs, err := b.Adapter.Poll(ctx)
+	if b.slow != nil {
+		<-b.slow
+	}
+	return rs, err
+}
+
+func (b *chattyMeter) Position() (meter.Position, bool) {
+	return b.Adapter.(meter.Positioned).Position()
+}
+
+// An agent started again on a running channel, whose meter has something new
+// at every poll, answering at once or later than a tick waits for, takes up
+// its own count: a payer that pays is served throughout, and one that stops
+// signing is cut off.
+func TestAgentRestartOnBusyMeter(t *testing.T) {
+	t.Parallel()
+	for _, slow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("slow %v", slow), func(t *testing.T) {
+			t.Parallel()
+			r := newAgentRig(t, 2_400_000)
+			period := r.c.Period()
+			for range 40 {
+				r.next(period / 4)
+			}
+			r.restart()
+			busy := &chattyMeter{Adapter: r.p.a.(*onePage).Adapter, src: r.src}
+			if slow {
+				busy.slow = make(chan struct{})
+			}
+			others := atomic.Uint64{}
+			now := atomic.Uint64{}
+			now.Store(r.n)
+			c := r.payer.Contract()
+			busy.rec = func() any {
+				return shaped(c, now.Load(), 1500, 1, 0, true, fmt.Sprintf("other%d", others.Add(1)))
+			}
+			r.p = NewPoller(busy)
+			next := func() {
+				r.next(period / 4)
+				now.Store(r.n)
+				if slow && r.p.out != nil { // after the tick: its answer is there at the next
+					busy.slow <- struct{}{}
+					for len(r.p.out) == 0 {
+						time.Sleep(time.Millisecond)
+					}
+				}
+			}
+			for k := range 40 {
+				next()
+				if g := r.gate(); g.Action != enforce.ActionFunded {
+					t.Fatalf("tick %d: %+v", k, g)
+				}
+			}
+			if a, q := r.gate().Inputs, r.payee().Info().Gate.Inputs; !r.ag.joined || a.OwedSat+r.sat(1) < q.OwedSat || a.OwedSat > q.OwedSat || a.LookaheadSat != q.LookaheadSat {
+				t.Fatalf("joined %v: agent %+v, payee %+v", r.ag.joined, a, q)
+			}
+			r.payerOff = true
+			r.link.Close()
+			for k := 0; r.gate().State == enforce.StateFunded; k++ {
+				if next(); k > 60 {
+					t.Fatalf("still %+v, payee %+v", r.gate(), r.payee().Info().Gate)
+				}
+			}
+		})
+	}
+}
+
+// An agent joins when its meter is not past the last period the parties
+// reconciled. Whether it has read that period's record, reads it afterwards or
+// never does, the use counts once, at its own price.
+func TestAgentJoinsOneBehind(t *testing.T) {
+	t.Parallel()
+	dear, cheap := summary.Price{Per: 1_000, Sat: 3}, summary.Price{Per: 5_000, Sat: 1}
+	for _, p := range [][2]summary.Price{{dear, cheap}, {cheap, dear}} {
+		for _, last := range []uint64{19, 20, 21} { // the price changes after 20
+			for _, gone := range []bool{false, true} { // the payer is, for the last period
+				for _, rec := range []string{"read", "later", "never", "no history"} {
+					t.Run(fmt.Sprintf("%d %v %s", last, gone, rec), func(t *testing.T) {
+						if last != 20 {
+							alikeTest(t)
+						}
+						t.Parallel()
+						r := priceRig(t, p[0], p[1])
+						for n := uint64(1); n <= last; n++ {
+							if gone && n == last {
+								r.cum["payer"] += lossBytes
+								r.payerGone(n)
+								continue
+							}
+							r.period(n, lossBytes, 10_000)
+						}
+						ag := newTestAgent(t, r, r.payee())
+						ag.cfg.Metered = true
+						ag.SetTee(stationTee{st: r.payee()})
+						if err := ag.Follow(r.ctx); err != nil {
+							t.Fatal(err)
+						}
+						take := func(rs []meter.Reading) {
+							t.Helper()
+							for _, rd := range rs {
+								if err := ag.Ingest(rd); err != nil {
+									t.Fatal(err)
+								}
+							}
+						}
+						// Records of the last period are all it has read, so
+						// that is not past.
+						reads := r.reads
+						var mine meter.Reading
+						if gone {
+							mine = r.reading("payee", last, lossBytes)
+						} else {
+							mine, reads = reads[len(reads)-1], reads[:len(reads)-1]
+						}
+						if rec != "no history" {
+							take(reads)
+						}
+						if rec == "read" {
+							take([]meter.Reading{mine})
+						}
+						_, end, _ := summary.PeriodBounds(r.c, last)
+						ag.meterRead(true, r.clock.Now(), meter.Position{Through: end})
+						ag.MeterAnswered(nil)
+						look := func(when string) {
+							t.Helper()
+							if err := ag.Follow(r.ctx); err != nil {
+								t.Fatal(err)
+							}
+							a, q := ag.Info().Gate, r.payee().Info().Gate
+							if !ag.joined || a.Inputs.OwedSat != q.Inputs.OwedSat || (a.State == enforce.StateFunded) != (q.State == enforce.StateFunded) {
+								t.Fatalf("%s: joined %v, agent %s %+v, payee %s %+v", when, ag.joined, a.State, a.Inputs, q.State, q.Inputs)
+							}
+						}
+						look("joined")
+						if got := ag.m.Closed(); got != last-1 {
+							t.Fatalf("the run proves nothing: closed %d", got)
+						}
+						if rec == "later" {
+							take([]meter.Reading{mine})
+							look("its record read")
+						}
+						r.clock.Set(r.clock.Now().Add(time.Second))
+						ag.meterRead(true, r.clock.Now(), meter.Position{All: true})
+						look("closed")
+						if got := ag.m.Closed(); got != last {
+							t.Fatalf("closed %d", got)
+						}
+						if gone {
+							return
+						}
+						for n := last + 1; n <= last+6; n++ {
+							r.period(n, lossBytes, 10_000)
+							take(r.reads[len(r.reads)-1:])
+							ag.meterRead(true, r.clock.Now(), meter.Position{All: true})
+							look(fmt.Sprintf("period %d", n))
+						}
+					})
+				}
 			}
 		}
 	}

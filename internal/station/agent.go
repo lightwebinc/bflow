@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -1199,7 +1200,11 @@ func (a *Agent) evaluateLocked(now time.Time, current bool) {
 
 // inputsLocked is the predicate's inputs with owed.
 func (a *Agent) inputsLocked(owed uint64) enforce.Inputs {
-	in := enforce.Inputs{OwedSat: satAdd(owed, a.late), LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected()), BestSat: a.payee.Enforceable()}
+	through := uint64(math.MaxUint64)
+	if a.joined && a.silent == "" {
+		through = a.m.Closed()
+	}
+	in := enforce.Inputs{OwedSat: satAdd(owed, a.late), LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected(through)), BestSat: a.payee.Enforceable()}
 	if a.payee.ActiveLeg() == 0 {
 		in.BestSat = min(in.BestSat, a.settledAt)
 	}

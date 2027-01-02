@@ -65,11 +65,26 @@ func (a *Agent) meterRead(answered bool, asked time.Time, pos meter.Position) {
 var errBehind = errors.New("it has not read up to the present")
 
 // behindLocked reports whether the meter still reads what there was when the
-// agent asked. Once the wait for it is over the payee closes its periods short
+// agent asked. One that has read all but the last period that ended is not:
+// its answer may be out at every step. Once the wait for it is over the payee closes its periods short
 // and bills what it has. The agent does not: it goes by the payee's account
 // (reportedOwedLocked), throttled as with a silent meter (MeterAnswered),
 // until it has read them.
-func (a *Agent) behindLocked() bool { return a.wait != nil }
+func (a *Agent) behindLocked() bool {
+	if a.wait == nil {
+		return false
+	}
+	n := endedAt(a.c, a.cfg.Now())
+	if n < 2 {
+		return false
+	}
+	_, end, err := summary.PeriodBounds(a.c, n-1)
+	if err != nil {
+		return true
+	}
+	ok, gaveUp := a.meterAt.past(end, end, false)
+	return !ok || gaveUp
+}
 
 // meterPastLocked is Station.meterPastLocked for the agent's meter.
 func (a *Agent) meterPastLocked(n uint64, end time.Time) bool {
@@ -110,11 +125,12 @@ func (s *spentBy) own(n, sat uint64) { s.put(&s.mine, n, sat) }
 // Expected is the largest use of a recent period the payee reported. A period
 // in which the payee counted use of earlier ones shows more than it used, and
 // its summary does not say so: the agent's own count is taken when it is
-// less. One that counted nothing (it was not there yet) says nothing.
-func (s *spentBy) Expected() uint64 {
+// less. One that counted nothing (it was not there yet) says nothing. Of the
+// periods after through its own count is still to come: they wait for it.
+func (s *spentBy) Expected(through uint64) uint64 {
 	var most uint64
 	for n, sat := range s.reported {
-		if n+enforce.DefaultSpendPeriods <= s.last {
+		if n+enforce.DefaultSpendPeriods <= s.last || n > through {
 			continue
 		}
 		if own := s.mine[n]; own > 0 {
@@ -193,10 +209,13 @@ func (a *Agent) reportedLocked(n uint64, env json.RawMessage) {
 }
 
 // joinLocked joins the channel once this side has closed what the parties
-// reconciled.
+// reconciled, but for the last period: a meter that has something new at every
+// poll is past a period only once it reads records of the next. What it lacks
+// of that one is part of the lift, and its record takes the place when it
+// comes.
 func (a *Agent) joinLocked() {
 	last, closed := a.rec.Last(), a.m.Closed()
-	if a.joined || closed < last {
+	if a.joined || closed+1 < last {
 		return
 	}
 	a.joined, a.forgiven.raise = true, true
@@ -204,7 +223,7 @@ func (a *Agent) joinLocked() {
 	if lat := a.rec.Latest(); last > 0 && lat != nil {
 		want = lat.Units()
 	}
-	for ; n < closed && a.use[n+1] != nil; n++ {
+	for ; n <= closed && a.use[n+1] != nil; n++ {
 		for d, u := range a.use[n+1] {
 			want[d] = satAdd(want[d], u)
 		}
@@ -226,7 +245,7 @@ func (a *Agent) joinLocked() {
 	// settled the floor, each period reported since its own.
 	f := &a.forgiven
 	f.Sat, f.Rem, f.sums = 0, 0, nil
-	if err := f.start(a.c, a.sched, last, a.rec.Latest(), closed, a.ownLocked(a.m.ClosedUnits()), func(k uint64) map[string]uint64 { return a.use[k] }); err != nil {
+	if err := f.start(a.c, a.sched, last, a.rec.Latest(), max(closed, n), a.ownLocked(a.m.Through(n)), func(k uint64) map[string]uint64 { return a.use[k] }); err != nil {
 		a.logLocked("error", "the meter joins at period %d: %v", last, err)
 		return
 	}

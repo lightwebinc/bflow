@@ -1814,6 +1814,10 @@ late one. It decides nothing against a payer on incomplete information:
   read past the period's end. After one hold without progress, or 8 in all,
   a payee closes it with what there is, as it has to bill. The agent bills
   nothing: it throttles the payer, as with a silent meter, and waits on.
+- A meter with something new at every poll is past a period only once it reads
+  records of the next. So the agent takes up its own count one period behind;
+  the use of that period counts as the payee reported it until its own record
+  comes.
 - While it waits for its meter it goes by the payee's signed account: the
   settled floor, and the use the payee reported since. A payer this does not
   fund lapses. So the wait is not kept over restarts, and restarts put off

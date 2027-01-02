@@ -203,8 +203,9 @@ type Meter struct {
 	// applied holds the off marks a payer has applied, per period of the
 	// last summary.OffWindow closed ones and the open one.
 	applied map[uint64]map[string]bool
-	// joinEnd is the end of the period Join named, when joined.
+	// joinEnd is the end of period joinAt, which Join named, when joined.
 	joined  bool
+	joinAt  uint64
 	joinEnd time.Time
 	now     func() time.Time
 }
@@ -634,6 +635,11 @@ func (m *Meter) sample(r Reading, s Sample, n, raw uint64, inChannel, early bool
 		if was == 0 || first >= n {
 			continue
 		}
+		if m.joined && !early && first <= m.joinAt { // it makes up for lost ones
+			e := make([]uint64, len(units))
+			e[i] = was
+			st.early = addTo(st.early, e)
+		}
 		if q, ok := m.lateFrom[n]; !ok || first < q {
 			if m.lateFrom == nil {
 				m.lateFrom = map[uint64]uint64{}
@@ -786,18 +792,18 @@ func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
 
 // Join tells the meter that its user takes what was metered through period n
 // from elsewhere: Early then counts the use that readings from before n's end
-// still bring.
+// still bring, and what a later cumulative makes up for lost ones.
 func (m *Meter) Join(n uint64) error {
 	_, end, err := summary.PeriodBounds(m.c, n)
 	if err != nil {
 		return err
 	}
-	m.joined, m.joinEnd = true, end
+	m.joined, m.joinAt, m.joinEnd = true, n, end
 	return nil
 }
 
-// Early is the use, per rating dimension, of the readings taken since Join
-// that start before the end of its period.
+// Early is the use, per rating dimension, that the readings taken since Join
+// brought of the time before the end of its period.
 func (m *Meter) Early() map[string]uint64 {
 	out := map[string]uint64{}
 	for _, st := range m.keys {
