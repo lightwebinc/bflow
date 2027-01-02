@@ -1681,7 +1681,11 @@ settlements match what was metered:
    (`returned_sat`). Credit still owed (`owed_sat`), an unannounced owed
    return, and written-off credit (`unreturned_sat`) are findings. So is a
    late return (`late: true`) that no later settlement took off the credit
-   it paid back: that credit was returned twice.
+   it paid back: that credit was returned twice. From the payer's file, a
+   return that spends the payer's own coin is a finding. One that spends a
+   coin the file does not know is a note, since a payee may pay it from its
+   wallet. Credit the payer found short counts as owed until the amounts
+   paid show that a later settlement returned it or service used it up.
 8. A closed channel has paid at least what was metered. Less is a finding:
    the settlement of the last leg was lost or never taken, and the payer's
    refund took the deposit. So is a lost settlement with no leg left to pay

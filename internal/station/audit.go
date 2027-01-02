@@ -137,6 +137,9 @@ type AuditReport struct {
 	// Findings is everything that did not check. Empty: the settlements
 	// match what was metered.
 	Findings []string `json:"findings"`
+	// Notes is what the state file cannot tell. A note is no fault, and OK
+	// does not count it.
+	Notes []string `json:"notes,omitempty"`
 }
 
 // OK reports an audit with no finding. An audit that found no settlement to
@@ -166,6 +169,11 @@ type auditState struct {
 	collected uint64
 	ckpt      map[uint64]ckptPeriod
 	ckptFloor uint64
+	// owed are the returns of owed credit: the payee's records, or what the
+	// payer's journal holds (payerReturns).
+	owed []OwedReturn
+	// refundIn counts the inputs of each leg's proven credit refund.
+	refundIn map[uint32]int
 }
 
 func loadAudit(path string, schedules map[string]*summary.Schedule) (*auditState, error) {
@@ -211,7 +219,10 @@ func loadAudit(path string, schedules map[string]*summary.Schedule) (*auditState
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
 	}
-	a := &auditState{sf: sf, c: c, hash: hash, sched: sched, results: map[uint64]*reconcile.Result{}}
+	a := &auditState{sf: sf, c: c, hash: hash, sched: sched, results: map[uint64]*reconcile.Result{}, owed: sf.Snap.Owed}
+	if sf.Role == string(contract.RolePayer) {
+		a.owed = payerReturns(sf)
+	}
 	if ref := sf.Snap.Ckpt; ref != nil {
 		signer, err := signerKey(c, sf.Role)
 		if err != nil {
@@ -347,7 +358,8 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		prevLeg  uint32
 		prevSeq  uint32
 		closed   bool
-		unread   bool // a settlement on file could not be read: already a finding
+		allBack  uint32 // the last leg that ended with no unused credit kept
+		unread   bool   // a settlement on file could not be read: already a finding
 		seenTxid = map[string]bool{}
 	)
 	// Credit refunds of legs that ended with nothing settled (seq 0): the
@@ -356,7 +368,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	applied := map[int]bool{}
 	nothing := func(before uint32) {
 		for k, cr := range a.sf.Snap.Credits {
-			if cr.Seq != 0 || !cr.Sent || cr.Txid == "" || applied[k] || cr.Leg >= before {
+			if cr.Seq != 0 || !cr.Sent || cr.Txid == "" || applied[k] || cr.Leg >= before || a.isReturn(cr) {
 				continue
 			}
 			applied[k] = true
@@ -371,7 +383,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	// late lowered the base the next leg's settlements count on.
 	ownBack := map[int]bool{}
 	owedBack := func(before uint32) {
-		for k, o := range a.sf.Snap.Owed {
+		for k, o := range a.owed {
 			if ownBack[k] || o.Leg >= before || (o.Late && before != math.MaxUint32) {
 				continue
 			}
@@ -387,8 +399,9 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 			r.ReturnedSat += back
 		}
 	}
+	payer := a.sf.Role == string(contract.RolePayer)
 	for _, cr := range a.sf.Snap.Credits {
-		if cr.OwedSat > 0 {
+		if cr.OwedSat > 0 && !payer { // the payer's: once the settlements are read
 			// Prepaid credit the payee could not return when it settled:
 			// the channel paid that much above the settled floor.
 			r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, cr.OwedSat)
@@ -579,10 +592,23 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		r.PaidSat -= min(returned, r.PaidSat)
 		r.ReturnedSat += returned
 		r.Settlements = append(r.Settlements, line)
+		if payer && r.PaidSat <= satAdd(line.FloorSat, a.keepsAtMost(st.Leg, st.Seq)+a.lateBefore(st.Leg)) {
+			allBack = st.Leg
+		}
 		prevLeg, prevSeq = st.Leg, st.Seq
 	}
 	nothing(math.MaxUint32)
 	owedBack(math.MaxUint32)
+	if payer {
+		// What this payer found short. The payee returns it with a later
+		// settlement too, or later service uses it up, and no message names
+		// the earlier leg: what was paid in all says whether it is still out.
+		for _, cr := range a.sf.Snap.Credits {
+			if cr.OwedSat > 0 && cr.Leg >= allBack && (unread || r.PaidSat > satAdd(r.FloorSat, a.keepsAtMost(cr.Leg, cr.Seq))) {
+				r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, cr.OwedSat)
+			}
+		}
+	}
 	late := a.lateNotTaken(r)
 	lost := a.lostBefore(math.MaxUint32)
 	if lost > 0 {
@@ -592,6 +618,79 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		a.unpaidAtEnd(r, satAdd(lost, late))
 	}
 	return r, nil
+}
+
+// payerReturns is the owed credit returned to the payer whose state file sf
+// is (CREDIT_RETURNED): each was verified to the payer's own key and depth
+// when it was taken, and its message is in the journal. The credit record
+// alone looks like the refund of a leg that ended with nothing settled, and
+// does not say whether the return was late.
+func payerReturns(sf *stateFile) []OwedReturn {
+	var out []OwedReturn
+	for _, o := range sf.Ops {
+		if o.K != opCreditReturned {
+			continue
+		}
+		if m, err := channel.DecodeCreditReturned(o.A); err == nil {
+			out = append(out, OwedReturn{Leg: m.Leg, N: m.N, RefundSat: m.RefundSat, Txid: m.RefundTxid.String(), Late: m.Late, Sent: true, Announced: true})
+		}
+	}
+	return out
+}
+
+// isReturn reports whether the credit record cr is one of the returns of owed
+// credit.
+func (a *auditState) isReturn(cr CreditRec) bool {
+	return slices.ContainsFunc(a.owed, func(o OwedReturn) bool { return o.Leg == cr.Leg && o.Txid == cr.Txid })
+}
+
+// keepsAtMost is what a payee that returned all the credit may still keep
+// above the floor: dust, the refund's fee and the token of a close.
+func (a *auditState) keepsAtMost(leg, seq uint32) uint64 {
+	n := channel.DustSat + channel.CreditFee(max(1, a.refundIn[leg]), 2, channel.MaxCreditFeePerKB)
+	if seq == settle.SeqClose {
+		n += channel.CloseTokenSat
+	}
+	return n
+}
+
+// returnInputs looks at what the owed credit return o, read from the payer's
+// state file, spends. Any coin of the payee's may fund it (protocol.md
+// "Prepaid credit"). Spending the payer's own coin returns nothing: a
+// finding. A coin the file does not know is a note.
+func (a *auditState) returnInputs(r *AuditReport, name string, tx *transaction.Transaction) bool {
+	mine, theirs := map[string]bool{}, map[string]bool{}
+	for _, st := range a.sf.Snap.Settlements {
+		mine[st.Txid], theirs[st.Txid+":0"] = true, true // output 1: the payer's change or next leg
+	}
+	for _, li := range a.sf.Snap.Legs {
+		if li.ReanchorOf == 0 {
+			mine[li.FundingTxid] = true
+		}
+		mine[li.RefundTxid] = true
+	}
+	for _, cr := range a.sf.Snap.Credits {
+		mine[cr.Txid], theirs[cr.Txid+":1"] = true, true // output 1: the payee's change
+	}
+	unknown := 0
+	for _, in := range tx.Inputs {
+		if in.SourceTXID == nil {
+			continue
+		}
+		id := in.SourceTXID.String()
+		switch {
+		case theirs[fmt.Sprintf("%s:%d", id, in.SourceTxOutIndex)]:
+		case mine[id]:
+			r.find("%s: spends output %d of %.12s, the payer's own coin: it returns nothing", name, in.SourceTxOutIndex, id)
+			return false
+		default:
+			unknown++
+		}
+	}
+	if unknown > 0 {
+		r.Notes = append(r.Notes, fmt.Sprintf("%s: spends %d coin(s) this state file does not know; a payee may fund a return from its own wallet", name, unknown))
+	}
+	return true
 }
 
 // unpaidAtEnd finds a channel that ended with less paid than was metered,
@@ -671,7 +770,7 @@ func (a *auditState) lateNotTaken(r *AuditReport) uint64 {
 // floor. Each is checked on chain with the other owed returns.
 func (a *auditState) lateBefore(leg uint32) uint64 {
 	var sat uint64
-	for _, o := range a.sf.Snap.Owed {
+	for _, o := range a.owed {
 		if o.Late && o.Announced && o.Leg < leg {
 			sat += o.RefundSat
 		}
@@ -729,6 +828,9 @@ func (a *auditState) owedReturned(r *AuditReport, o OwedReturn, verified func(ch
 		r.find("%s: does not return %d sat in its output 0", name, o.RefundSat)
 		return 0
 	}
+	if a.sf.Role == string(contract.RolePayer) && !a.returnInputs(r, name, proof.Tx) {
+		return 0
+	}
 	return o.RefundSat
 }
 
@@ -759,6 +861,10 @@ func (a *auditState) creditReturned(r *AuditReport, name string, st Settlement, 
 			r.find("%s: its credit refund %.12s does not spend its output 0 and return %d sat", name, cr.Txid, cr.RefundSat)
 			return 0
 		}
+		if a.refundIn == nil {
+			a.refundIn = map[uint32]int{}
+		}
+		a.refundIn[cr.Leg] = len(proof.Tx.Inputs)
 		return cr.RefundSat
 	}
 	return 0

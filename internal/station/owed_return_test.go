@@ -356,6 +356,7 @@ func TestOwedReturnRefusedIsBuiltAgain(t *testing.T) {
 		t.Fatalf("payer credits %+v, results %v", pi.Credits, pi.Results)
 	}
 	r.netsAgree(net)
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() {
 		t.Fatalf("audit %+v", rep)
 	}
@@ -420,6 +421,7 @@ func TestOwedReturnFundedByWalletInParts(t *testing.T) {
 			t.Fatalf("held with nothing owed: %+v", ref)
 		}
 	}
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() || rep.ReturnedSat < owed {
 		t.Fatalf("audit %+v, owed %d", rep, owed)
 	}
@@ -470,6 +472,7 @@ func TestOwedReckonedWhenLaterLegUsesIt(t *testing.T) {
 	if !qi.Closed || qi.Credits[0].OwedSat != 0 || !strings.Contains(qi.Credits[0].Why, "reckoned with leg 3") || len(qi.OwedReturns) != 0 {
 		t.Fatalf("closed %v, credits %+v, owed %+v, events %v", qi.Closed, qi.Credits, qi.OwedReturns, q.Events())
 	}
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() {
 		t.Fatalf("audit %+v", rep)
 	}

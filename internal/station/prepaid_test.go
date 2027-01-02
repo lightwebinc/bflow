@@ -618,8 +618,7 @@ func (l *prepaidNet) audit(hf *ppHalf, exact bool) {
 	}
 	for _, st := range []*Station{hf.payer, hf.paid()} {
 		rep := l.auditState(st)
-		unpaid := slices.ContainsFunc(rep.Findings, func(f string) bool { return strings.Contains(f, "is closed with") })
-		if unpaid || (st != hf.payer && len(rep.Findings) != 0) {
+		if len(rep.Findings) != 0 {
 			l.t.Fatalf("%s, %s: paid %d, floor %d, findings %v", hf.link, rep.Role, rep.PaidSat, rep.FloorSat, rep.Findings)
 		}
 	}

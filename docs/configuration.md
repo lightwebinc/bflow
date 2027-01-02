@@ -781,6 +781,10 @@ credit returned. The pass line shows the settlements' total, the credit
 returned and the net. The net is what was metered, so it can be below the
 claim's cumulative.
 
+A `note:` line says what this side's state file cannot tell, for example
+that a return of credit spends a coin it does not know. It is no fault and
+does not change the exit status.
+
 Exit status:
 
 - `0`: no finding;

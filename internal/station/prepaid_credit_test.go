@@ -241,6 +241,7 @@ func TestRefundSafetyAfterRollReturnsAllCredit(t *testing.T) {
 	if len(pi.Credits) != 1 || pi.Credits[0].Txid != cr.Txid {
 		t.Fatalf("payer credits %+v", pi.Credits)
 	}
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() || rep.PaidSat != qi.Floor || rep.ReturnedSat != cr.RefundSat {
 		t.Fatalf("audit %+v", rep)
 	}
@@ -321,6 +322,7 @@ func TestRefundSafetyNothingOnLegReturnsRolledCredit(t *testing.T) {
 	if st := r.chain.TxStatus(*id); !st.Known || st.Confirmations < 1 {
 		t.Fatalf("credit refund %s not mined", cr.Txid)
 	}
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() || rep.PaidSat != qi.Floor || rep.ReturnedSat != cr.RefundSat {
 		t.Fatalf("audit %+v", rep)
 	}
