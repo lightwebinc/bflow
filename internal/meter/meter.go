@@ -204,11 +204,8 @@ type Meter struct {
 	// last summary.OffWindow closed ones and the open one.
 	applied map[uint64]map[string]bool
 	// joinEnd is the end of period joinAt, which Join named, when joined.
-	// earlyTo is how far what a cumulative made up for, and Early counts,
-	// goes: it may be past joinAt.
 	joined  bool
 	joinAt  uint64
-	earlyTo uint64
 	joinEnd time.Time
 	now     func() time.Time
 }
@@ -642,7 +639,6 @@ func (m *Meter) sample(r Reading, s Sample, n, raw uint64, inChannel, early bool
 			e := make([]uint64, len(units))
 			e[i] = was
 			st.early = addTo(st.early, e)
-			m.earlyTo = max(m.earlyTo, min(raw, n-1))
 		}
 		if q, ok := m.lateFrom[n]; !ok || first < q {
 			if m.lateFrom == nil {
@@ -802,21 +798,20 @@ func (m *Meter) Join(n uint64) error {
 	if err != nil {
 		return err
 	}
-	m.joined, m.joinAt, m.joinEnd, m.earlyTo = true, n, end, max(m.earlyTo, n)
+	m.joined, m.joinAt, m.joinEnd = true, n, end
 	return nil
 }
 
 // Early is the use, per rating dimension, that the readings taken since Join
-// brought of the time before the end of its period. A cumulative that made up
-// for lost records counts whole: through is the last period its use may be of.
-func (m *Meter) Early() (units map[string]uint64, through uint64) {
+// brought of the time before the end of its period.
+func (m *Meter) Early() map[string]uint64 {
 	out := map[string]uint64{}
 	for _, st := range m.keys {
 		if st.early != nil {
 			addDims(out, st.tmpl, st.early)
 		}
 	}
-	return out, m.earlyTo
+	return out
 }
 
 // Units returns the channel-local cumulative per rating dimension, including

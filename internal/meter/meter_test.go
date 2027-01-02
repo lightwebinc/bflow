@@ -497,11 +497,7 @@ func TestMeterUsedAndEarly(t *testing.T) {
 		t.Fatal(err)
 	}
 	in(1, 3) // late
-	early := func() map[string]uint64 {
-		u, _ := m.Early()
-		return u
-	}
-	if a, b, e := sum(m.Used(1)), sum(m.Units()), early(); a != 103 || b != 123 || len(e) != 0 || sum(m.ClosedUnits()) != 100 {
+	if a, b, e := sum(m.Used(1)), sum(m.Units()), m.Early(); a != 103 || b != 123 || len(e) != 0 || sum(m.ClosedUnits()) != 100 {
 		t.Fatalf("through 1: %d, in all %d, early %v", a, b, e)
 	}
 	if err := m.Join(1); err != nil {
@@ -509,13 +505,13 @@ func TestMeterUsedAndEarly(t *testing.T) {
 	}
 	in(1, 7)
 	in(3, 1)
-	if e := sum(early()); e != 7 || sum(m.Used(1)) != 110 || sum(m.Used(2)) != 130 || sum(m.Units()) != 131 {
+	if e := sum(m.Early()); e != 7 || sum(m.Used(1)) != 110 || sum(m.Used(2)) != 130 || sum(m.Units()) != 131 {
 		t.Fatalf("early %d, through 1 %d, 2 %d", e, sum(m.Used(1)), sum(m.Used(2)))
 	}
 	if _, err := m.Close(2); err != nil {
 		t.Fatal(err)
 	}
-	if a := sum(m.Used(2)); a != 130 || sum(early()) != 7 {
+	if a := sum(m.Used(2)); a != 130 || sum(m.Early()) != 7 {
 		t.Fatalf("through 2 after its close: %d", a)
 	}
 }
@@ -537,17 +533,12 @@ func TestMeterMadeUp(t *testing.T) {
 	}
 	used := func(n uint64, want uint64) {
 		t.Helper()
-		for d, u := range m.Used(n) {
-			if u != want && u != 0 {
-				t.Fatalf("through %d: %s %d, want %d", n, d, u, want)
-			}
+		if got := m.Used(n)["egress.bytes"]; got != want {
+			t.Fatalf("through %d: %d, want %d", n, got, want)
 		}
 	}
 	in(1, 100, false)
 	if _, err := m.Close(1); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Join(1); err != nil {
 		t.Fatal(err)
 	}
 	for n, units := range []uint64{10, 20, 30} {
@@ -558,30 +549,11 @@ func TestMeterMadeUp(t *testing.T) {
 	used(2, 160) // all it made up for
 	used(4, 160)
 	used(5, 167)
-	if e, _ := m.Early(); len(e) != 0 {
-		t.Fatalf("early %v: none is of 1", e)
-	}
 	for n := uint64(2); n <= 5; n++ {
 		if _, err := m.Close(n); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := m.Join(5); err != nil {
-		t.Fatal(err)
-	}
-	in(6, 5, true)
-	in(7, 5, false)
-	if _, through := m.Early(); through != 5 {
-		t.Fatalf("early through %d: 6 is after the join", through)
-	}
-	if err := m.Join(8); err != nil {
-		t.Fatal(err)
-	}
-	in(8, 5, true)
-	in(9, 5, true)
-	in(10, 5, false)
-	if _, through := m.Early(); through != 9 {
-		t.Fatalf("early through %d, want 9", through)
+		used(n, map[bool]uint64{true: 160, false: 167}[n < 5])
 	}
 }
 

@@ -859,11 +859,11 @@ func (a *Agent) reconcileLocked() {
 		a.ownPages.forget(n)
 		a.peerPages.forget(n)
 		a.results[n] = res
+		delete(a.use, n)
 		if floor, err := a.rateLocked(res.Summary); err == nil {
-			a.forgiven.reconciled(n, floor, res.Summary.Units(), a.use[n])
+			a.forgiven.reconciled(n, floor, res.Summary.Units())
 			a.settleLocked()
 		}
-		delete(a.use, n)
 		delete(a.results, n-4)
 	}
 }

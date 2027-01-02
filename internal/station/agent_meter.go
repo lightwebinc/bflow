@@ -23,10 +23,6 @@ type agentMeter struct {
 	joined bool
 	lift   map[string]uint64
 	early  map[string]uint64 // of the meter's Early, taken into account
-	// earlyTo is the period through which that is, or the one it joined at.
-	// reports is what the payee reported of the last periods.
-	earlyTo uint64
-	reports map[uint64]map[string]uint64
 	// silence is the meter's, silent the cause once it has passed the hold.
 	silence  Silence
 	silent   string
@@ -207,18 +203,10 @@ func (a *Agent) reportedLocked(n uint64, env json.RawMessage) {
 		return
 	}
 	a.reported, a.use[n] = n, meter.Deltas(leaves)
-	if a.reports == nil {
-		a.reports = map[uint64]map[string]uint64{}
-	}
-	a.reports[n] = a.use[n]
-	delete(a.reports, n-min(n, keptReports))
 	if sat, err := unitsUse(a.c, n, a.use[n], a.sched); err == nil {
 		a.spend.report(n, sat)
 	}
 }
-
-// keptReports is how many of the payee's reports an agent keeps.
-const keptReports = 64
 
 // joinLocked joins the channel once this side has closed what the parties
 // reconciled, but for the last period: a meter that has something new at every
@@ -230,54 +218,36 @@ func (a *Agent) joinLocked() {
 	if a.joined || closed+1 < last {
 		return
 	}
-	a.joined = true
-	a.earlyLocked()
+	a.joined, a.forgiven.raise = true, true
 	want, n := map[string]uint64{}, last
 	if lat := a.rec.Latest(); last > 0 && lat != nil {
 		want = lat.Units()
 	}
-	f := &a.forgiven
-	said := map[string]uint64{} // since the last period worked through
-	for _, p := range f.sums {
-		said = plus(said, p.use)
-	}
 	for ; n <= closed && a.use[n+1] != nil; n++ {
-		want, said = plus(want, a.use[n+1]), plus(said, a.use[n+1])
-	}
-	known := len(f.past) > 0
-	if known { // and what this side counted beyond it
-		for d := range f.past[len(f.past)-1].own {
-			want[d] = max(want[d], f.expected(d, said[d]))
+		for d, u := range a.use[n+1] {
+			want[d] = satAdd(want[d], u)
 		}
 	}
-	if !allZero(a.lift) {
-		a.logLocked("meter", "this agent's meter does not hold all the use reconciled through period %d: it goes on from there", last)
-	}
-	has, lift := a.ownLocked(a.m.Used(n)), map[string]uint64{}
+	has, lift := a.m.Used(n), map[string]uint64{}
 	for d, w := range want {
-		if h := has[d]; w > h && !derived(d) && priced(d, a.sched) {
+		if h := has[d]; w > h && !derived(d) {
 			lift[d] = w - h
 		}
 	}
 	if len(lift) == 0 {
-		return // it has the whole history, or what it lacks is settled
+		return // it has the whole history
 	}
 	if a.m.Join(n) != nil {
 		return
 	}
-	a.liftLocked(n, lift)
-	if known {
-		if err := f.fill(last, closed, lift, a.use, a.c, a.sched); err != nil {
-			a.logLocked("error", "the meter joins at period %d: %v", last, err)
-		}
-		return
-	}
+	a.lift, a.joinSeg = lift, segmentOf(a.c, n)
 	// What it takes from the parties has the price they gave it: what is
 	// settled the floor, each period reported since its own.
-	f.Sat, f.Rem, f.sums, f.past = 0, 0, nil, nil
+	f := &a.forgiven
+	f.Sat, f.Rem, f.sums = 0, 0, nil
 	own, held := a.ownLocked(a.m.Through(n)), map[string]uint64{}
 	for d, w := range want {
-		if !derived(d) && priced(d, a.sched) {
+		if !derived(d) {
 			held[d] = w - min(own[d], w)
 		}
 	}
@@ -286,17 +256,13 @@ func (a *Agent) joinLocked() {
 		return
 	}
 	f.hold(held, a.lateUse)
-	at := plus(own, held)
-	for k := last + 1; k <= n; k++ {
-		at = less(at, a.use[k])
-	}
-	f.note(at, nil)
 	f.floor = 0
 	if last > 0 {
 		f.floor, _ = a.rateLocked(a.rec.Latest())
 	}
 	prev := f.floor
 	f.Prev = &prev
+	a.logLocked("meter", "this agent's meter does not hold all the use reconciled through period %d: it goes on from there", last)
 }
 
 // reportedOwedLocked is what is owed by the payee's account alone: the settled
@@ -338,7 +304,7 @@ func (a *Agent) earlyLocked() {
 	if a.lift == nil {
 		return
 	}
-	now, through := a.m.Early()
+	now := a.m.Early()
 	use, over := map[string]uint64{}, map[string]uint64{}
 	for d, e := range now {
 		if was := a.early[d]; e > was {
@@ -349,15 +315,7 @@ func (a *Agent) earlyLocked() {
 	if len(use) == 0 {
 		return
 	}
-	// What one cumulative made up for may also be of periods after: as much as
-	// the payee reported of them.
-	for n := a.earlyTo + 1; n <= through; n++ {
-		if a.reports[n] == nil {
-			over = nil
-		}
-		over = less(over, a.reports[n])
-	}
-	a.early, a.earlyTo = now, through
+	a.early = now
 	var most uint64
 	for i := 0; i <= len(a.c.Segments); i++ {
 		if sc, err := segmentSchedule(a.c, i, a.sched); err == nil {
@@ -394,7 +352,6 @@ func (a *Agent) ownCloseLocked(n uint64, late map[string]uint64) {
 // before the agent started, or of which its own record is still to come: it is
 // missing, and a record of it that comes later takes its place.
 func (a *Agent) settleLocked() {
-	a.earlyLocked()
 	f := &a.forgiven
 	closed := a.m.Closed()
 	f.lateUse = func(n uint64) map[string]uint64 {
@@ -404,15 +361,9 @@ func (a *Agent) settleLocked() {
 	if allZero(f.lacked) || a.m.Join(closed) != nil {
 		return
 	}
-	a.liftLocked(closed, f.lacked)
-	f.lacked = nil
-}
-
-// liftLocked adds to the lift what the meter lacks of the periods through n,
-// where it has just joined. What came early has filled the lift so far, and
-// fills no more of it.
-func (a *Agent) liftLocked(n uint64, lacked map[string]uint64) {
-	a.lift, a.joinSeg, a.earlyTo = plus(plus(a.lift, less(a.early, a.lift)), lacked), segmentOf(a.c, n), max(a.earlyTo, n)
+	a.joinSeg = segmentOf(a.c, closed)
+	// What came early has filled the lift so far, and fills no more of it.
+	a.lift, f.lacked = plus(plus(a.lift, less(a.early, a.lift)), f.lacked), nil
 }
 
 // owedLocked is owed(c) on this agent's meter, as Station.owedLocked.
