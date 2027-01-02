@@ -358,9 +358,13 @@ func (s *Station) closeAskedPayerLocked(ctx context.Context) {
 		if errors.Is(err, errOwesLeg) {
 			s.openLegLocked(ctx, whyCloseOwes)
 			// The payee settled, and the next leg waits for this station's
-			// own wallet: it is given all the time it needs. A leg the payee
-			// does not acknowledge is the payee's silence again.
-			if l := s.snap.Legs[uint32(len(s.snap.Legs))]; l == nil || l.State != "opened" { //nolint:gosec // few legs
+			// own wallet: it is given all the time it needs, until the
+			// contract is over and the last summary overdue. The payee has
+			// nothing more to send then, and its own half ends giveUpBlocks
+			// later. A leg the payee does not acknowledge is the payee's
+			// silence again.
+			over := s.now().After(s.c.End().Add(s.closeOverdue() + SilentHold(s.c)))
+			if l := s.snap.Legs[uint32(len(s.snap.Legs))]; !over && (l == nil || l.State != "opened") { //nolint:gosec // few legs
 				s.snap.CloseAskTip = 0
 				return
 			}
@@ -648,13 +652,16 @@ func (s *Station) leftLocked() string {
 		}
 	}
 	for _, r := range s.snap.Credits {
-		if r.OwedSat > 0 || (r.Raw != "" && !r.Sent) {
+		switch {
+		case r.OwedSat > 0:
+			return fmt.Sprintf("%d sat of credit of leg %d is not returned to the neighbor (bflow-claim -write-off-owed %d ends the wait and keeps it)", r.OwedSat, r.Leg, r.Leg)
+		case r.Raw != "" && !r.Sent:
 			return fmt.Sprintf("credit of leg %d is not returned to the neighbor", r.Leg)
 		}
 	}
 	for _, o := range s.snap.Owed {
 		if !o.Announced {
-			return fmt.Sprintf("credit of leg %d is not returned to the neighbor", o.Leg)
+			return fmt.Sprintf("the return of %d sat of credit of leg %d is not mined to depth", o.RefundSat, o.Leg)
 		}
 	}
 	return ""
