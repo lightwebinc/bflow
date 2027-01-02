@@ -191,14 +191,15 @@ func TestCloseResendsSlowly(t *testing.T) {
 		}
 		halves()
 	}
-	// 200 steps in each of 40 credit windows: 10 more at most.
+	// 50 steps in each of 24 credit windows: one resend in 200 to 264 steps,
+	// 4 to 6 in all. The usual pace, every 64 steps, would make it 18.
 	cw := a.resendSlow() / closeGiveWindows
-	for i := 0; i < 40*200; i++ {
-		l.clock.Set(l.clock.Now().Add(cw / 200))
+	for i := 0; i < 24*50; i++ {
+		l.clock.Set(l.clock.Now().Add(cw / 50))
 		halves()
 	}
-	if n := sends() - maxClosedSends; n < 5 || n > 11 {
-		t.Fatalf("%d more resends in 40 credit windows, want 5 to 11", n)
+	if n := sends() - maxClosedSends; n < 4 || n > 6 {
+		t.Fatalf("%d more resends in 24 credit windows, want 4 to 6", n)
 	}
 	if a.Info().NetOpen.Periods == 0 {
 		t.Fatal("A lacks nothing: the test proves nothing")

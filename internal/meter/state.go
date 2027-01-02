@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"time"
 
@@ -24,6 +25,8 @@ type State struct {
 	// Hist: per period, rows of a key's index in Keys and its values.
 	Hist    map[uint64][][]uint64 `json:"hist,omitempty"`
 	Applied map[uint64][]string   `json:"applied,omitempty"`
+	// LateFrom: per open period, the first period its late use is of.
+	LateFrom map[uint64]uint64 `json:"late_from,omitempty"`
 }
 
 // KeyState is one key's state. K (hex) is left out when it is Tmpl's own
@@ -37,6 +40,7 @@ type KeyState struct {
 	Emitted    []uint64              `json:"emitted,omitempty"`
 	Pending    map[uint64][]uint64   `json:"pending,omitempty"`
 	Touched    []uint64              `json:"touched,omitempty"`
+	Late       map[uint64][]uint64   `json:"late,omitempty"`
 }
 
 // EpochState is a key's mark in one epoch.
@@ -105,6 +109,12 @@ func (m *Meter) Export() *State {
 				e.Pending[q] = cp(v)
 			}
 		}
+		if len(s.late) > 0 {
+			e.Late = map[uint64][]uint64{}
+			for q, v := range s.late {
+				e.Late[q] = cp(v)
+			}
+		}
 		for q, v := range s.touched {
 			if v {
 				e.Touched = append(e.Touched, q)
@@ -117,6 +127,9 @@ func (m *Meter) Export() *State {
 		st.Reached = append(st.Reached, q)
 	}
 	sort.Slice(st.Reached, func(i, j int) bool { return st.Reached[i] < st.Reached[j] })
+	if len(m.lateFrom) > 0 {
+		st.LateFrom = maps.Clone(m.lateFrom)
+	}
 	if len(m.off) > 0 {
 		st.Off = map[uint64][]string{}
 		for q, s := range m.off {
@@ -190,6 +203,12 @@ func (m *Meter) Import(st *State) error {
 		for q, v := range e.Pending {
 			s.pending[q] = cp(v)
 		}
+		if len(e.Late) > 0 {
+			s.late = map[uint64][]uint64{}
+			for q, v := range e.Late {
+				s.late[q] = cp(v)
+			}
+		}
 		for _, q := range e.Touched {
 			s.touched[q] = true
 		}
@@ -235,6 +254,6 @@ func (m *Meter) Import(st *State) error {
 	}
 	m.keys, m.seen, m.seenQ, m.seenHead = keys, seen, append([]string(nil), st.SeenQ...), st.SeenHead
 	m.closed, m.stats, m.latestEnd, m.reached = st.Closed, st.Stats, st.LatestEnd, reached
-	m.off, m.applied, m.hist = off, applied, hist
+	m.off, m.applied, m.hist, m.lateFrom = off, applied, hist, maps.Clone(st.LateFrom)
 	return nil
 }

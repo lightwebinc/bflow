@@ -1280,6 +1280,13 @@ moves, so a header source that dips for a moment costs an honest peer
 nothing. One falsely high tip delays the deadline of the periods first seen
 at it, and later periods get their own.
 
+After a stop, or an outage of its own meter, a station records `h_p` only once
+its own meters have read the period, or its wait for them is over: one wait of
+a silent meter, or up to 8 while they do catch up, over all restarts
+([Fail functional](architecture.md)). Until then it cannot record the period, so the peer cannot pay
+it. This needs a meter that knows how far it has read (`usage-tee`, `bgw-tap`,
+`flow5-tap`). The peer's own downtime still counts against the peer.
+
 | Tip reaches | Unpaid period becomes |
 | --- | --- |
 | `h_p + settle_blocks` | stale: the gate throttles |
@@ -1709,6 +1716,8 @@ payment on it would show as a gap between the chain and the cumulative.
 `best_commitment.cumulative_sat >= owed(own meter, the period in progress
 included) + lookahead_periods * expected_period_spend`, where expected
 spend is the largest delta of the own meter, rated, over the last 3 periods.
+Use counted in a later period than its own enters it as the average of the
+periods it is of.
 
 **What the gate forgives.** The lower meter settles, and the gate reads the
 payee's own. On a path with ordinary loss the two differ a little every
@@ -1742,6 +1751,12 @@ The first line is the exposure a prepay gate always had. The second is the
 tolerance of all the use on the channel, which the lower meter never bills
 (`TestMostFreeCarriage`). What flows before a lapsed gate is enforced comes
 on top, as before. Set the tolerance to the loss you accept giving away.
+After a stop of the payee, or an outage of its meter, the use of the periods it
+reported late comes on top too, until the payer signs over them or the wait of
+a silent meter is over (`stale_windows` credit windows, at least two periods
+and 15 seconds, from the close of the last of them). So a restart can extend
+unsigned service by up to one such wait. Further restarts do not give it again:
+the payee keeps the time used until the payer signs.
 
 | Gate state | Meaning |
 | --- | --- |

@@ -442,6 +442,30 @@ this it would add up until an honest payer's gate lapsed.
 - A stale control input (the agent's tee, or a payee that cannot save)
   holds the last state for `stale_windows` credit windows, then throttles.
   An outage alone never drops or escalates.
+- A station back from a stop, or whose meter is back, keeps the periods that
+  ended meanwhile open until its meter has read past them. This needs a meter
+  that knows how far it has read: `usage-tee`, `bgw-tap` and `flow5-tap` do.
+  - A meter that gets no nearer to the present, also one that creeps on or goes
+    back, holds them open for one hold (the wait of a silent meter). Then they
+    close with what it has read (`meter_behind`).
+  - One that does get nearer holds them open for 8 holds at most. A journal
+    is read in pages for a quarter second a step, so this is ample for a real
+    backlog; the cap is for a journal that is very long or read too slowly.
+  - The time used is in the state file and counts while the station runs; each
+    further start counts a 16th of a hold. It is cleared once the meter has
+    caught up, not by a restart.
+  - Records dated more than a period ahead say nothing about how far it has read.
+- What the payer could not see reconciled because of that is not held against
+  it while it can still answer. The gate takes the use of those periods at
+  what the payer's last commitment covers, until a commitment over them comes,
+  and for the wait of a silent meter at most (`stale_windows` credit windows,
+  no less than two periods and 15 seconds) once the payee has closed them. A
+  gate that had lapsed before gains nothing. The time used is in the state
+  file and only a commitment clears it, so a payer that does not sign is
+  served up to one such wait longer after a restart, however many follow.
+  The payee's time down is not counted; each further start counts a 16th.
+- Use counted in a later period than its own enters `expected_period_spend`
+  as the average of the periods it is of, not as one period's use.
 - A credit window is `lookahead_periods` periods, at least one.
   `stale_windows` is 1 to 4 in a v4 contract and 1 in a v3 contract.
 - An agent whose payee key window is exhausted treats it as a stale input

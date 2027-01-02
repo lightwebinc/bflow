@@ -56,6 +56,7 @@ type netLink struct {
 	ab, ba   *netHalf
 	stA, stB Sovereign
 	period   uint64
+	closing  bool // closeAtEnd
 }
 
 // netV5 makes c a version 5 contract, its party limits the ones the

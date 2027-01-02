@@ -94,6 +94,8 @@ type PullResponse struct {
 	// tee declares none (the site aggregator's).
 	Counts    []string `json:"counts,omitempty"`
 	HasCounts bool     `json:"-"`
+	// records counts the response's records, those skipped too.
+	records int
 }
 
 // Bounds on listener input, checked before a record is decoded.

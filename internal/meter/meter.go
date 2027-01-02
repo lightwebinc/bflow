@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"sort"
 	"time"
@@ -149,6 +150,10 @@ type keyState struct {
 	emitted    []uint64 // local at the last emission
 	pending    map[uint64][]uint64
 	touched    map[uint64]bool
+	// late is the part of pending that was used in earlier periods: what
+	// readings brought whose period was closed, and what a cumulative made up
+	// for readings that were lost.
+	late map[uint64][]uint64
 }
 
 // Meter keeps channel-local cumulatives per leaf key: they
@@ -181,6 +186,9 @@ type Meter struct {
 	// reading wholly in a later period does not mark an earlier one.
 	// Pruned on Close; bounded by maxAhead.
 	reached map[uint64]struct{}
+	// lateFrom is, per open period that holds use of earlier ones
+	// (keyState.late), the first of those.
+	lateFrom map[uint64]uint64
 	// off holds, per period, the subjects an Off reading marked off this
 	// channel, for the last summary.OffWindow closed periods and the open
 	// ones. Pruned on Close.
@@ -256,6 +264,9 @@ func (m *Meter) Reached(n uint64) bool {
 	return ok
 }
 
+// MaxAhead is how many periods past the open one a reading may land in.
+func (m *Meter) MaxAhead() uint64 { return m.maxAhead }
+
 // Closed is the last closed period (0 before the first).
 func (m *Meter) Closed() uint64 { return m.closed }
 
@@ -322,7 +333,7 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 	}
 	used := false
 	for _, s := range r.Leaves {
-		ok, err := m.sample(r, s, n, inChannel)
+		ok, err := m.sample(r, s, n, raw, inChannel)
 		if err != nil {
 			m.stats.SamplesRefused++
 			if errors.Is(err, ErrCapacity) {
@@ -511,7 +522,7 @@ func (m *Meter) MarkApplied(q uint64, subject string) {
 // Applied reports whether the off mark of subject for period q was applied.
 func (m *Meter) Applied(q uint64, subject string) bool { return m.applied[q][subject] }
 
-func (m *Meter) sample(r Reading, s Sample, n uint64, inChannel bool) (bool, error) {
+func (m *Meter) sample(r Reading, s Sample, n, raw uint64, inChannel bool) (bool, error) {
 	l := s.Leaf
 	if l == nil {
 		return false, fmt.Errorf("%w: nil leaf", ErrReading)
@@ -548,6 +559,14 @@ func (m *Meter) sample(r Reading, s Sample, n uint64, inChannel bool) (bool, err
 	}
 	if mk != nil && s.Cumulative && !r.PeriodEnd.After(mk.lastEnd) {
 		return false, nil // stale: an older record of this key in its epoch
+	}
+	// first is the earliest period the sample brings use of: its own, or the
+	// one after the key's last reading when readings between were lost.
+	first := raw
+	if mk != nil && s.Cumulative && mk.hasSrc {
+		if q, ok := summary.PeriodOf(m.c, mk.lastEnd); ok {
+			first = min(first, q+1)
+		}
 	}
 	add := make([]uint64, len(units))
 	for i, u := range units {
@@ -598,6 +617,28 @@ func (m *Meter) sample(r Reading, s Sample, n uint64, inChannel bool) (bool, err
 	}
 	st.pending[n] = p
 	st.touched[n] = true
+	for i, u := range units {
+		was := add[i]
+		if raw == n {
+			was -= min(u.Delta, was)
+		}
+		if was == 0 || first >= n {
+			continue
+		}
+		if q, ok := m.lateFrom[n]; !ok || first < q {
+			if m.lateFrom == nil {
+				m.lateFrom = map[uint64]uint64{}
+			}
+			m.lateFrom[n] = first
+		}
+		if st.late == nil {
+			st.late = map[uint64][]uint64{}
+		}
+		if st.late[n] == nil {
+			st.late[n] = make([]uint64, len(units))
+		}
+		st.late[n][i] = satAdd(st.late[n][i], was)
+	}
 	// Keep the earliest first_seen and the latest last_seen of a flow.
 	if f, ok := l.(leaf.Flow5V1); ok {
 		if old, ok := st.tmpl.(leaf.Flow5V1); ok {
@@ -649,6 +690,11 @@ func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
 	sort.Strings(names)
 	for _, k := range names {
 		st := m.keys[k]
+		for q := range st.late {
+			if q <= n {
+				delete(st.late, q)
+			}
+		}
 		for q, add := range st.pending {
 			if q > n {
 				continue
@@ -705,6 +751,11 @@ func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
 			delete(m.reached, q)
 		}
 	}
+	for q := range m.lateFrom {
+		if q <= n {
+			delete(m.lateFrom, q)
+		}
+	}
 	for q := range m.off {
 		if q+summary.OffWindow <= n {
 			delete(m.off, q)
@@ -727,13 +778,28 @@ func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
 // Units returns the channel-local cumulative per rating dimension, including
 // the period in progress: the payee's own meter for the funded predicate's
 // owed(c). A sum that would overflow saturates.
-func (m *Meter) Units() map[string]uint64 { return m.units(true) }
+func (m *Meter) Units() map[string]uint64 { return m.units(math.MaxUint64, false) }
 
 // ClosedUnits is Units through the last closed period only, without the
 // period in progress.
-func (m *Meter) ClosedUnits() map[string]uint64 { return m.units(false) }
+func (m *Meter) ClosedUnits() map[string]uint64 { return m.units(0, false) }
 
-func (m *Meter) units(pending bool) map[string]uint64 {
+// Through is Units through the end of period n, or of the last closed period
+// when that is later.
+func (m *Meter) Through(n uint64) map[string]uint64 { return m.units(n, false) }
+
+// Timely is Through(n) less the use of earlier periods that came late, and
+// over how many periods before n that use goes back (0: there is none).
+func (m *Meter) Timely(n uint64) (units map[string]uint64, over uint64) {
+	for q, first := range m.lateFrom {
+		if q <= n && first < n {
+			over = max(over, n-first)
+		}
+	}
+	return m.units(n, true), over
+}
+
+func (m *Meter) units(n uint64, timely bool) map[string]uint64 {
 	out := map[string]uint64{}
 	for _, st := range m.keys {
 		if st.tmpl == nil {
@@ -743,9 +809,14 @@ func (m *Meter) units(pending bool) map[string]uint64 {
 		units := make([]leaf.Unit, len(base))
 		for i, u := range base {
 			c := st.local[i]
-			for _, add := range st.pending {
-				if pending {
+			for q, add := range st.pending {
+				if q <= n {
 					c = satAdd(c, add[i])
+				}
+			}
+			for q, was := range st.late {
+				if timely && q <= n {
+					c -= min(was[i], c)
 				}
 			}
 			units[i] = leaf.Unit{Name: u.Name, Cum: c}
