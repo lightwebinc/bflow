@@ -427,6 +427,10 @@ type netMeter struct {
 	Period uint64 `json:"period"`
 	Own    uint64 `json:"own"`
 	Billed uint64 `json:"billed"`
+	// Allowed is the metering difference allowed the peer (allow), Rem its
+	// part under 1 sat; nil in a state file from before it was kept.
+	Allowed *uint64 `json:"allowed,omitempty"`
+	Rem     uint64  `json:"rem,omitempty"`
 }
 
 // netEnd is the payer half's final period, the highest header tip it has
@@ -609,7 +613,9 @@ func (s *Station) netMeterLocked(n, billed uint64) {
 	}
 	switch {
 	case ok:
-		s.snap.NetMeter = &netMeter{Period: n, Own: own, Billed: billed}
+		nm := &netMeter{Period: n, Own: own, Billed: billed}
+		nm.allow(s.snap.NetMeter, s.snap.Spend.Expected(), s.c.Settlement.ReconciliationToleranceBp)
+		s.snap.NetMeter = nm
 		for k := range s.snap.NetUnrated {
 			if k <= n {
 				delete(s.snap.NetUnrated, k) // a later period rates
@@ -2933,7 +2939,7 @@ func (sv Sovereign) control(ctx context.Context) {
 	s.mu.Unlock()
 	var short *enforce.Inputs
 	if nm != nil {
-		in := enforce.Inputs{BestSat: satAdd(nm.Billed, satMul(nm.Own, c.Settlement.ReconciliationToleranceBp)/10_000), OwedSat: nm.Own}
+		in := enforce.Inputs{BestSat: satAdd(nm.Billed, nm.allowed(c.Settlement.ReconciliationToleranceBp)), OwedSat: nm.Own}
 		if !enforce.Funded(in) {
 			short = &in
 		}

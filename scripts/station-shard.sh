@@ -40,7 +40,9 @@ TestEndedLegModel
 TestForgivenOverSettlements
 TestPrepaidQuietHalf
 TestCloseResendsSlowly
-TestPrepaidStopsSigning"
+TestPrepaidStopsSigning
+TestNetSavedTolerance
+TestRefusedBursts"
 all=$(go test -race -list . "$pkg")
 names=$(awk -v i="$i" -v n="$n" -v long="${long//$'\n'/ }" '
   /^(Test|Fuzz|Example)/ { all[++m] = $1; have[$1] = 1 }

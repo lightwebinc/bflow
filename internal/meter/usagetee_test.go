@@ -814,6 +814,16 @@ func TestUsageTeeAlarmEnds(t *testing.T) {
 		delete(m, "channel_bytes_total")
 		return m
 	}
+	// broken does not decode: of this channel, of another's or consumer's, or
+	// of nobody it says.
+	broken := func(edge string, set map[string]any) map[string]any {
+		m := good(edge)
+		m["bytes"] = "10"
+		for k, v := range set {
+			m[k] = v
+		}
+		return m
+	}
 	for name, tc := range map[string]struct {
 		first []map[string]any // in one read
 		every []map[string]any // one each, gap apart, after it
@@ -831,6 +841,16 @@ func TestUsageTeeAlarmEnds(t *testing.T) {
 		"bad longer, two periods":   {first: []map[string]any{rec("a", 15*time.Second, 5*time.Minute)}, every: []map[string]any{nil, nil}, gap: 5 * time.Minute},
 		"bad every other period":    {first: []map[string]any{bad("a")}, every: []map[string]any{nil, bad("a"), nil, nil}, gap: time.Minute, held: true},
 		"bad twice, then idle":      {first: []map[string]any{bad("a")}, every: []map[string]any{bad("a"), nil, nil, nil}, gap: time.Minute},
+		"broken":                    {first: []map[string]any{good("a"), broken("a", nil)}, held: true},
+		"broken, then good":         {first: []map[string]any{broken("a", nil), good("a")}},
+		"broken, another edge good": {first: []map[string]any{broken("a", nil), good("b")}, held: true},
+		"broken ids":                {first: []map[string]any{broken("a", map[string]any{"channel_id": 7, "edge_id": 7})}, held: true},
+		"broken ids, then good":     {first: []map[string]any{broken("a", map[string]any{"channel_id": 7, "edge_id": 7}), good("b")}},
+		"broken, another consumer":  {first: []map[string]any{broken("a", map[string]any{"consumer_id": "cu_lab000000099"})}},
+		"broken, another channel":   {first: []map[string]any{broken("a", map[string]any{"channel_id": "00"})}},
+		"bad edge id":               {first: []map[string]any{good(strings.Repeat("e", 300))}, held: true},
+		"bad three times apart": {first: []map[string]any{bad("a")},
+			every: []map[string]any{nil, nil, bad("a"), nil, nil, bad("a"), nil, nil, nil, nil}, gap: time.Minute, held: true},
 		"the clock set back a year": {first: []map[string]any{bad("a")}, every: []map[string]any{nil, nil}, gap: -365 * 24 * time.Hour, held: true},
 	} {
 		t.Run(name, func(t *testing.T) {

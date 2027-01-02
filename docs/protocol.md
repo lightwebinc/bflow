@@ -1311,9 +1311,12 @@ it. This needs a meter that knows how far it has read (`usage-tee`, `bgw-tap`,
 **Shortfall check.** The payee also applies prepay's funded predicate to
 its own meter. At each period's close it rates its own meter of the peer's
 use (without the period in progress). After reconciling, it compares that
-with what the summary bills (both cumulative). If billed plus
-`reconciliation_tolerance_bp` of its meter is below its meter, that is a
-shortfall (`net_short`). It is stale `settle_blocks` blocks after it is
+with what the summary bills (both cumulative). If billed plus the
+`reconciliation_tolerance_bp` of its use is below its meter, that is a
+shortfall (`net_short`). Tolerance the peer does not use is saved for it, but
+for no more than 24 periods' use (the largest of the recent ones), so a long
+run with no difference does not cover many periods not reported
+(`TestNetAllow`). It is stale `settle_blocks` blocks after it is
 first seen, and lapses with `lapse_action` at
 `settle_blocks * (1 + stale_windows)`. A cure clears it, and a new one
 counts again. A period its meter cannot rate is logged and throttles until
@@ -1746,7 +1749,9 @@ forgiven(n) = min(forgiven(n-1) + own delta sat(n) * reconciliation_tolerance_bp
 - Loss above the tolerance still adds up, and the gate lapses.
 - Only the gate changes: not what settles, what is flagged, or a message. A
   steady loss is still flagged once the cumulative gap passes the tolerance
-  ([a meter that reads low](#metering)).
+  ([a meter that reads low](#metering)), from then on in every period. With a
+  loss of 9% and a tolerance of 10%, 69 of 70 periods are. BRC-287 sets this
+  rule: both parties flag alike, and a flag moves no gate and no payment.
 - The payee keeps `forgiven` in its state file. One from an earlier version
   starts at 0. The agent works it out on its own meter.
 

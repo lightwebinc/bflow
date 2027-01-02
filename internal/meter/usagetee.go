@@ -9,11 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/lightwebinc/bflow/core/canon"
+	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/leaf"
 )
 
@@ -72,6 +74,17 @@ var ErrTeePeriod = fmt.Errorf("%w: record period is not aligned to the contract 
 // it and the tee, is older than those members or drops them.
 var ErrTeeChannelTotals = fmt.Errorf("%w: a record of this channel carries no channel-local totals", ErrTee)
 
+// ErrTeeRecord marks records of this channel that cannot be read at all: one
+// that does not decode, or whose ids or times are not valid. One that says it
+// is of another consumer or channel is not counted here.
+var ErrTeeRecord = fmt.Errorf("%w: a record of this channel cannot be read", ErrTee)
+
+// ErrTeeSpent stands with the refusals above once refused records with use
+// have covered more than refusedLimit periods that no good record of their
+// source made up for. A caller waits no longer then: refused use sent now and
+// then would be free for good.
+var ErrTeeSpent = fmt.Errorf("%w: refused records cover more use than is given away", ErrTee)
+
 // UsageTee is an Adapter over the aggregator's usage tee. It holds its
 // cursor and the journal's generation in memory: a new generation (an
 // aggregator restart) re-reads from the start of the new journal, and the
@@ -94,12 +107,18 @@ type UsageTee struct {
 	// refused holds the sources (edge and consumer) whose newest record of
 	// this channel was refused.
 	refused map[string]refusal
-	// alarmed is the misalignment last reported ("": none), so a poll
-	// returns ErrTeePeriod once per change, not once per record.
-	alarmed string
-	// noTotals is whether ErrTeeChannelTotals was reported and stands, so a
-	// poll returns it when that begins, not once per record.
-	noTotals bool
+	// alarmed is what was last reported and stands, so a poll returns each
+	// alarm when it begins, and ErrTeePeriod when its cause changes, not once
+	// per record.
+	alarmed alarms
+}
+
+// alarms are the refusals that stand.
+type alarms struct {
+	noTotals bool   // ErrTeeChannelTotals
+	bad      string // ErrTeePeriod: the newest misalignment
+	unread   string // ErrTeeRecord: why
+	spent    bool   // ErrTeeSpent
 }
 
 // refusal is what a source's refused records of the channel lacked, since its
@@ -109,57 +128,132 @@ type refusal struct {
 	bad      string        // ErrTeePeriod: the newest misalignment
 	at       time.Time     // of the newest
 	span     time.Duration // the period the newest says it covers
-	again    bool          // one was read before the newest
+	again    bool          // one was read not long before the newest
+	unread   string        // ErrTeeRecord: why
+	// debt is how many periods the refused records with use cover, less the
+	// contract's tolerance of the time through upTo, in the records' own time.
+	debt float64
+	upTo time.Time
 }
 
 // maxRefusalSpan bounds how long one refused record's own period keeps its
 // alarm.
 const maxRefusalSpan = 24 * time.Hour
 
-// refuse notes that source's newest record r is refused: misaligned as bad
-// says, or without its channel totals ("").
-func (t *UsageTee) refuse(source string, r Reading, bad string) {
+// refusedLimit is how many periods of refused use are given away at once: as
+// many as a silent meter is waited for, and two at least. One more is the most
+// held against a source.
+func refusedLimit(c *contract.Contract) float64 {
+	return max(2, float64(contract.StaleWindowsOf(c)*max(c.Settlement.LookaheadPeriods, 1)))
+}
+
+// minRefusedBp is the least share of the time in which refused use is given
+// away, in basis points, where the contract's tolerance is lower: else a
+// source that is never read again would hold the channel without end.
+const minRefusedBp = 10
+
+// refuse notes that source's newest record is refused for why. It covers
+// start to end (zero: not known), and used says whether it has use.
+func (t *UsageTee) refuse(source string, start, end time.Time, used bool, why alarms) {
 	now := t.cfg.Now()
 	f, ok := t.refused[source]
-	f.again = f.again || (ok && now.After(f.at))
-	if f.at, f.span = now, r.PeriodEnd.Sub(r.PeriodStart); bad == "" {
-		f.noTotals = true
-	} else {
-		f.bad = bad
+	f.again = ok && now.Sub(f.at) <= t.standsFor(f, true) && (f.again || now.After(f.at))
+	f.at, f.span = now, end.Sub(start)
+	f.noTotals = f.noTotals || why.noTotals
+	if why.bad != "" {
+		f.bad = why.bad
+	}
+	if why.unread != "" {
+		f.unread = why.unread
+	}
+	if end.IsZero() || end.After(now) {
+		end = now
+	}
+	f.debt = t.debtAt(f, end)
+	if end.After(f.upTo) {
+		f.upTo = end
+	}
+	if used {
+		of := 1.0
+		if f.span > 0 {
+			of = min(1, float64(f.span)/float64(t.periodOf(f)))
+		}
+		f.debt = min(f.debt+of, refusedLimit(t.cfg.Contract)+1)
 	}
 	t.refused[source] = f
 }
 
-// standing returns the alarms that stand: whether a record lacks its
-// channel totals, and the newest misalignment ("": none). A source's alarm
+// good notes a good record of source: its cumulative makes up for those that
+// were refused before it, and for any that did not say whose they were.
+func (t *UsageTee) good(source string) {
+	delete(t.refused, source)
+	delete(t.refused, "")
+}
+
+// periodOf is the contract's period, or that of f's newest record if longer.
+func (t *UsageTee) periodOf(f refusal) time.Duration {
+	return max(t.cfg.Contract.Period(), min(f.span, maxRefusalSpan))
+}
+
+// standsFor is how long f's alarm stands after its newest record.
+func (t *UsageTee) standsFor(f refusal, again bool) time.Duration {
+	period := t.periodOf(f)
+	d := period + max(period/2, 5*time.Second)
+	if again {
+		d += period
+	}
+	return d
+}
+
+// debtAt is f's debt at now.
+func (t *UsageTee) debtAt(f refusal, now time.Time) float64 {
+	if !now.After(f.upTo) {
+		return f.debt
+	}
+	bp := max(t.cfg.Contract.Settlement.ReconciliationToleranceBp, minRefusedBp)
+	return max(0, f.debt-float64(now.Sub(f.upTo))/float64(t.periodOf(f))*float64(bp)/10_000)
+}
+
+// standing returns the alarms that stand. A source's alarm
 // ends when its next record is good, or when one period has passed with no
 // new refused record, two after a second one with no good one between them (a
 // consumer may be off the channel every other period). The period is the
 // contract's or the record's own, whichever is longer, and there is half of
 // it more, at least 5 s, for a record that comes late: a source with a bad
-// record every period stays alarmed.
-func (t *UsageTee) standing() (noTotals bool, bad string) {
+// record every period stays alarmed. Once refused use of all sources covers
+// more than refusedLimit periods (ErrTeeSpent), the alarm stands until a good
+// record of the source, or until the contract's tolerance of the time has
+// given the rest away.
+func (t *UsageTee) standing() (a alarms) {
 	now := t.cfg.Now()
-	var newest time.Time
+	var owes float64
 	for source, f := range t.refused {
-		period := max(t.cfg.Contract.Period(), min(f.span, maxRefusalSpan))
-		late := max(period/2, 5*time.Second)
-		if age := now.Sub(f.at); age > 2*period+late {
-			delete(t.refused, source)
-			continue
-		} else if !f.again && age > period+late {
-			continue // kept, to tell a second one
-		}
 		if f.at.After(now) { // the clock was set back
-			f.at = now
+			f.at, f.upTo = now, now
 			t.refused[source] = f
 		}
-		noTotals = noTotals || f.noTotals
-		if f.bad != "" && (bad == "" || f.at.After(newest) || (f.at.Equal(newest) && f.bad < bad)) {
-			bad, newest = f.bad, f.at
+		debt := t.debtAt(f, now)
+		if debt == 0 && now.Sub(f.at) > t.standsFor(f, true) {
+			delete(t.refused, source)
+			continue
+		}
+		owes += debt
+	}
+	a.spent = owes > refusedLimit(t.cfg.Contract)
+	var newest time.Time
+	for _, f := range t.refused {
+		if now.Sub(f.at) > t.standsFor(f, f.again) && (!a.spent || t.debtAt(f, now) == 0) {
+			continue // kept, to tell a second one, and for its debt
+		}
+		a.noTotals = a.noTotals || f.noTotals
+		if f.unread != "" && (a.unread == "" || f.unread < a.unread) {
+			a.unread = f.unread
+		}
+		if f.bad != "" && (a.bad == "" || f.at.After(newest) || (f.at.Equal(newest) && f.bad < a.bad)) {
+			a.bad, newest = f.bad, f.at
 		}
 	}
-	return noTotals, bad
+	return a
 }
 
 // checkTeeURL allows plain http on loopback or https anywhere.
@@ -330,11 +424,57 @@ func (t *UsageTee) decode(b []byte) (*PullResponse, error) {
 		w, err := decodeWireValue(e)
 		if err != nil {
 			t.stats.Refused++
+			if b, ours := t.unread(e); ours {
+				b.before, b.why = len(pr.Usage), err.Error()
+				pr.unread = append(pr.unread, b)
+			}
 			continue
 		}
 		pr.Usage = append(pr.Usage, *w)
 	}
 	return pr, nil
+}
+
+// unreadRecord is a record that does not decode: its source ("" when it does
+// not say) and period, as far as they can be read, and how many good records
+// came before it.
+type unreadRecord struct {
+	source     string
+	start, end time.Time
+	before     int
+	why        string
+}
+
+// unread reads what it can of a record that does not decode, and reports
+// whether it may be of this channel: false when it names another consumer, or
+// another channel or none.
+func (t *UsageTee) unread(v canon.Value) (b unreadRecord, ours bool) {
+	if v.Kind != canon.Object {
+		return b, true
+	}
+	text := func(key string) string {
+		e, _ := v.Get(key)
+		if e.Kind != canon.String {
+			return ""
+		}
+		return e.Text
+	}
+	who, _ := v.Get("consumer_id")
+	if who.Kind == canon.String && !slices.Contains(t.cfg.Contract.Arrangement.Subjects, who.Text) {
+		return b, false
+	}
+	if ch, ok := v.Get("channel_id"); !ok || ch.Kind == canon.String && ch.Text != t.cfg.Contract.ChannelID {
+		return b, false
+	}
+	if e, ok := v.Get("edge_id"); who.Kind == canon.String && (!ok || e.Kind == canon.String) {
+		b.source = text("edge_id") + "\x00" + who.Text
+	}
+	start, err1 := parseWireTime(text("period_start"))
+	end, err2 := parseWireTime(text("period_end"))
+	if err1 == nil && err2 == nil && start.Before(end) {
+		b.start, b.end = start, end
+	}
+	return b, true
 }
 
 // Poll implements Adapter: one read past the cursor (a second when the
@@ -372,18 +512,29 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 	channel := t.cfg.Contract.ChannelID
 	var out []Reading
 	var lacking int
+	unread := func(through int) { // the records that do not decode, in order
+		for len(pr.unread) > 0 && pr.unread[0].before <= through {
+			b := pr.unread[0]
+			pr.unread = pr.unread[1:]
+			t.refuse(b.source, b.start, b.end, true, alarms{unread: b.why})
+		}
+	}
 	for i := range pr.Usage {
+		unread(i)
 		t.stats.Records++
 		w := &pr.Usage[i]
+		source := w.EdgeID + "\x00" + w.ConsumerID
 		r, ok, err := t.cfg.Map(w, pr.Generation)
 		if err != nil {
 			t.stats.Refused++
+			if w.ChannelID == channel {
+				t.refuse(source, time.Time{}, time.Time{}, hasUse(w), alarms{unread: err.Error()})
+			}
 			continue
 		}
 		if !ok {
 			continue
 		}
-		source := w.EdgeID + "\x00" + w.ConsumerID
 		switch w.ChannelID {
 		case channel:
 			cw, ok := t.channelLocal(w)
@@ -391,7 +542,7 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 				t.stats.Refused++
 				t.stats.NoChannelTotals++
 				lacking++
-				t.refuse(source, r, "")
+				t.refuse(source, r.PeriodStart, r.PeriodEnd, hasUse(w), alarms{noTotals: true})
 				continue
 			}
 			if r, _, err = t.cfg.Map(cw, pr.Generation); err != nil {
@@ -411,7 +562,7 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 		if why := misaligned(r.PeriodStart, r.PeriodEnd, want, w.Fresh); why != "" {
 			t.stats.Refused++
 			t.stats.PeriodMismatch++
-			t.refuse(source, r, why)
+			t.refuse(source, r.PeriodStart, r.PeriodEnd, hasUse(w), alarms{bad: why})
 			continue
 		}
 		if k := int(r.PeriodEnd.Sub(r.PeriodStart) / want); k > 1 {
@@ -420,47 +571,66 @@ func (t *UsageTee) Poll(ctx context.Context) ([]Reading, error) {
 			parts, err := t.splitPeriods(w, k, pr.Generation)
 			if err != nil {
 				t.stats.Refused++
+				t.refuse(source, r.PeriodStart, r.PeriodEnd, hasUse(w), alarms{unread: err.Error()})
 				continue
 			}
 			t.stats.Split++
-			delete(t.refused, source)
+			t.good(source)
 			out = append(out, parts...)
 			continue
 		}
-		delete(t.refused, source)
+		t.good(source)
 		out = append(out, r)
 	}
+	unread(len(pr.Usage))
 	var errs []error
-	noTotals, bad := t.standing()
-	if noTotals && !t.noTotals {
+	now, was := t.standing(), t.alarmed
+	if now.noTotals && !was.noTotals {
 		errs = append(errs, fmt.Errorf("%w: %d refused (no channel_series or channel_*_total on a record stamped %s); nothing is metered from them, so their periods reconcile against zero (the listener and every hop to the tee must carry these members)",
 			ErrTeeChannelTotals, lacking, channel))
 	}
-	if bad != "" && bad != t.alarmed {
+	if now.bad != "" && now.bad != was.bad {
 		errs = append(errs, fmt.Errorf("%w: %s, contract interval_sec %d (%s); records refused (set the listener -meter-period to the contract interval)",
-			ErrTeePeriod, bad, uint64(want/time.Second), want))
+			ErrTeePeriod, now.bad, uint64(want/time.Second), want))
 	}
-	t.noTotals, t.alarmed = noTotals, bad // what ended alarms anew
+	if now.unread != "" && was.unread == "" {
+		errs = append(errs, fmt.Errorf("%w: %s", ErrTeeRecord, now.unread))
+	}
+	if now.spent && !was.spent {
+		errs = append(errs, ErrTeeSpent)
+	}
+	t.alarmed = now // what ended alarms anew
 	return out, errors.Join(errs...)
 }
 
-// Held is the alarm that still stands after the poll that reported it:
-// ErrTeeChannelTotals or ErrTeePeriod while the newest record of this
-// channel from a source was refused for it, until that source sends a good
-// one or a period or two pass with no new refused record (standing). Records of
-// another channel say nothing. Poll reports each once when it begins; a
-// caller that logs changes of state asks Held, so that a quiet poll is not
-// taken for recovery.
+// Held is the alarm that still stands after the poll that reported it: why
+// the newest record of this channel from a source was refused, until that
+// source sends a good one or a period or two pass with no new refused record,
+// and ErrTeeSpent with it when refused records cover too much (standing).
+// Records of another channel say nothing. Poll reports each once when it
+// begins; a caller that logs changes of state asks Held, so that a quiet poll
+// is not taken for recovery.
 func (t *UsageTee) Held() error {
 	var errs []error
-	noTotals, bad := t.standing()
-	if noTotals {
+	a := t.standing()
+	if a.noTotals {
 		errs = append(errs, ErrTeeChannelTotals)
 	}
-	if bad != "" {
-		errs = append(errs, fmt.Errorf("%w: %s", ErrTeePeriod, bad))
+	if a.bad != "" {
+		errs = append(errs, fmt.Errorf("%w: %s", ErrTeePeriod, a.bad))
+	}
+	if a.unread != "" {
+		errs = append(errs, fmt.Errorf("%w: %s", ErrTeeRecord, a.unread))
+	}
+	if a.spent {
+		errs = append(errs, ErrTeeSpent)
 	}
 	return errors.Join(errs...)
+}
+
+// hasUse reports whether record w carries any use.
+func hasUse(w *UsageWire) bool {
+	return w.Bytes|w.Packets|w.Txs|w.IngressBytes|w.IngressPackets|w.IngressTxs != 0
 }
 
 // offReading appends the Off reading of r, a record of a period the
