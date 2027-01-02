@@ -96,6 +96,8 @@ type PullResponse struct {
 	HasCounts bool     `json:"-"`
 	// records counts the response's records, those skipped too.
 	records int
+	// unread are those of them a usage tee could not decode.
+	unread []unreadRecord
 }
 
 // Bounds on listener input, checked before a record is decoded.

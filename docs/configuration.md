@@ -330,11 +330,20 @@ this. A meter that was made and whose source does not answer is not this case:
   that was throttled for this is throttled no more.
 - Cause `no_answer`: the meter cannot be read. Cause `records_refused`: the
   tee answers, but this channel's records have the wrong period length or no
-  channel totals, so nothing is counted. The newest record of each edge
+  channel totals, or cannot be read at all, so nothing is counted. A record
+  that cannot be read counts unless it names another consumer or channel. The
+  newest record of each edge
   decides. This ends with the edge's next good record, or when a period passes
   with no new refused one (two periods if it was not the only one), so one
   stray record throttles nobody. The period is the record's own if that is
   longer, and half of it more is given for a late record.
+- Use in refused periods that no good record of the same edge follows is free.
+  A few such periods are given away: as many as the wait for a silent meter,
+  at least two. After that the channel is throttled at once, and stays so until
+  a good record of that edge, or until the contract's
+  `reconciliation_tolerance_bp` of the time has made up for them (at least 0.1%
+  of it). At 1% that is 100 periods for each one, also for a payer that has
+  moved to another edge: repair the edge and let it send one good record.
 - Of two edges on one channel, one that sends only bad records keeps the
   channel throttled, whatever the other sends: part of the use is not counted.
 - An answer with no new record counts, so an idle customer is not throttled.

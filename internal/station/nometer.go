@@ -68,7 +68,7 @@ var SilentCauses = []string{SilentNoAnswer, SilentRefused}
 
 // SilentCause is the cause of err, a poll with no usable answer.
 func SilentCause(err error) string {
-	if errors.Is(err, meter.ErrTeePeriod) || errors.Is(err, meter.ErrTeeChannelTotals) {
+	if errors.Is(err, meter.ErrTeePeriod) || errors.Is(err, meter.ErrTeeChannelTotals) || errors.Is(err, meter.ErrTeeRecord) {
 		return SilentRefused
 	}
 	return SilentNoAnswer
@@ -228,11 +228,12 @@ func (p *Poller) at() meter.Position {
 // no better than throttled, until the meter answers. It never drops: the
 // predicate goes on underneath on what was counted before. A process counts
 // from its first poll, as it did not ask before; a silence already past the
-// hold goes on.
+// hold goes on. There is no hold once refused records cover too much use
+// (meter.ErrTeeSpent).
 func (s *Station) MeterAnswered(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	past := s.silence.Poll(s.now(), err, SilentHold(s.c))
+	past := s.silence.Poll(s.now(), err, SilentHold(s.c)) || errors.Is(err, meter.ErrTeeSpent)
 	if err == nil {
 		s.endSilentLocked("the configured meter answers again")
 		return

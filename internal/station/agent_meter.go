@@ -152,7 +152,7 @@ func (a *Agent) MeterAnswered(err error) {
 		return
 	}
 	now := a.cfg.Now()
-	past := a.silence.Poll(now, err, SilentHold(a.c)) || a.meterAt.over
+	past := a.silence.Poll(now, err, SilentHold(a.c)) || a.meterAt.over || errors.Is(err, meter.ErrTeeSpent)
 	a.failing = err != nil
 	if err == nil && a.meterAt.over {
 		err = errBehind

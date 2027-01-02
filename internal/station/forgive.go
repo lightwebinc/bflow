@@ -471,3 +471,38 @@ func (f *forgiveness) shift(seg int, sat uint64, units map[string]uint64) {
 		f.Prev = &p
 	}
 }
+
+// netSaved is how many periods' use of unused tolerance a net-settle gate
+// keeps for a peer. With it a path whose loss comes in whole periods, and is
+// within the tolerance on average, is short no longer than with no bound
+// (TestNetAllow); without it a long run with no difference would cover any
+// number of periods the peer then does not report.
+const netSaved = 24
+
+// allow sets the difference m allows a net-settle peer, from that of the
+// period reconciled before it, was: each period adds the tolerance of its own
+// use, and what the gap does not take is saved up to netSaved times period,
+// the largest use of the recent ones.
+func (m *netMeter) allow(was *netMeter, period, bp uint64) {
+	sat, rem := satMul(m.Own, bp), uint64(0)
+	if was != nil && was.Allowed != nil {
+		sat, rem = satMul(m.Own-min(was.Own, m.Own), bp), was.Rem
+		sat = satAdd(sat, rem)
+		rem = sat % 10_000
+		sat = satAdd(*was.Allowed, sat/10_000)
+	} else {
+		sat, rem = sat/10_000, sat%10_000
+	}
+	if most := satAdd(m.Own-min(m.Billed, m.Own), satMul(period, netSaved)); sat >= most {
+		sat, rem = most, 0
+	}
+	m.Allowed, m.Rem = &sat, rem
+}
+
+// allowed is the difference allowed the peer.
+func (m *netMeter) allowed(bp uint64) uint64 {
+	if m.Allowed == nil {
+		return satMul(m.Own, bp) / 10_000
+	}
+	return *m.Allowed
+}

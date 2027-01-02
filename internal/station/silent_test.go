@@ -526,3 +526,97 @@ func TestMeterPipe(t *testing.T) {
 	run(1, true)
 	funded("written again")
 }
+
+// refusedTee is a payee whose records come from a usage tee that the test
+// fills period by period.
+type refusedTee struct {
+	*rig
+	f   *shapedTee
+	p   *Poller
+	n   uint64
+	cum uint64
+}
+
+func newRefusedTee(t *testing.T, mutate func(*contract.Contract)) *refusedTee {
+	t.Helper()
+	r := &refusedTee{rig: newRig(t, mutate), f: &shapedTee{}, n: 1}
+	r.start()
+	r.period(1, 2_000_000, 10_000)
+	srv := httptest.NewServer(r.f)
+	t.Cleanup(srv.Close)
+	tee, err := meter.NewUsageTee(meter.UsageTeeConfig{UsageRecordConfig: meter.UsageRecordConfig{Contract: r.c}, URL: srv.URL + "/v1/usage/tee", Now: r.clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.p = NewPoller(tee)
+	_, end, _ := summary.PeriodBounds(r.c, 1)
+	r.clock.Set(end)
+	return r
+}
+
+// next passes a period and puts its record in the tee: b(ad), one that does
+// not decode (x), g(ood), a bad one of no use (0), or none (.). served is for
+// how many quarters of it the gate was open.
+func (r *refusedTee) next(kind byte) (served int) {
+	r.t.Helper()
+	r.n++
+	for range 4 {
+		if a, _ := r.feedAction(); a == enforce.ActionFunded {
+			served++
+		}
+		r.clock.Set(r.clock.Now().Add(r.c.Period() / 4))
+		if _, end, _ := summary.PeriodBounds(r.c, r.n); !r.clock.Now().Before(end) && kind != '.' {
+			rec := shaped(r.c, r.n, 1000, r.cum+1000, 0, kind == 'g', r.c.ChannelID)
+			r.cum += 1000
+			switch kind {
+			case '0':
+				rec["bytes"], rec["classes"] = 0, map[string]any{}
+			case 'x':
+				rec["bytes"] = "1000"
+			}
+			r.f.next = append(r.f.next, rec)
+		}
+		for r.p.read = false; !r.p.read; {
+			_ = r.p.FeedStation(r.ctx, r.payee())
+		}
+		r.step()
+	}
+	return served
+}
+
+// TestRefusedBursts: use sent only now and then, whose records are refused
+// every time, is given away for a few periods, and then for no more of the
+// time than the contract's tolerance. A payer whose refused records a good one
+// makes up for, or that had a stray one now and then, is never throttled.
+func TestRefusedBursts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		turn   string
+		honest bool
+	}{{"b..", false}, {"b.", false}, {"x..", false}, {"b.........", false}, {"bggg", true}, {"xg", true}, {"b.......................................", true}} {
+		t.Run(tc.turn, func(t *testing.T) {
+			if raceOn && tc.turn != "b.." && tc.turn != "bggg" {
+				t.Skip("covered without the race detector")
+			}
+			t.Parallel()
+			const periods, bp = 80, 250
+			r := newRefusedTee(t, func(c *contract.Contract) { c.Settlement.ReconciliationToleranceBp = bp })
+			free := 0
+			for i := range periods {
+				k := tc.turn[i%len(tc.turn)]
+				served := r.next(k)
+				if tc.honest {
+					if _, why := r.feedAction(); why == enforce.ReasonMeterSilent {
+						t.Fatalf("period %d throttled; %+v", r.n, r.payee().Events())
+					}
+				} else if k != '.' {
+					free += served
+				}
+			}
+			if most := 4 * (3 + periods*bp/10_000); free > most {
+				t.Fatalf("%d of %d quarters of a period free, want at most %d", free, 4*periods, most)
+			}
+			t.Logf("%d quarters free", free)
+		})
+	}
+}
