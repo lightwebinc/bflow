@@ -268,6 +268,9 @@ func TestPrepaidCrashAtEarlyEnd(t *testing.T) {
 	for _, role := range []contract.Role{contract.RolePayer, contract.RolePayee} {
 		for _, after := range []bool{false, true} {
 			t.Run(fmt.Sprint(role, " after ", after), func(t *testing.T) {
+				if after != (role == contract.RolePayee) {
+					alikeTest(t)
+				}
 				t.Parallel()
 				l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 				x := l.nodes["x"]
@@ -304,6 +307,9 @@ func TestPrepaidCrashAtEarlyEnd(t *testing.T) {
 func TestPrepaidPaysAfterRefund(t *testing.T) {
 	for _, late := range []int{0, 5, 30} {
 		t.Run(fmt.Sprint("blocks after ", late), func(t *testing.T) {
+			if late > 5 {
+				sizeTest(t)
+			}
 			t.Parallel()
 			l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 			l.start()
@@ -395,7 +401,12 @@ func TestPrepaidCloseLegRefused(t *testing.T) {
 		{"refund blocks", "the close needs a leg and none can open with the values set: ", func(p *Policy) { p.RefundBlocks = 600_000_000 }},
 		{"overflow", "the close needs a leg and none can open: 4294967295 refund blocks overflow", func(p *Policy) { p.RefundBlocks = math.MaxUint32 }},
 	} {
-		t.Run(c.name, func(t *testing.T) { closeLegRefused(t, c.want, c.bad, set) })
+		t.Run(c.name, func(t *testing.T) {
+			if c.name != "wallet" && c.name != "held" {
+				alikeTest(t)
+			}
+			closeLegRefused(t, c.want, c.bad, set)
+		})
 	}
 }
 
@@ -590,6 +601,9 @@ func TestPrepaidCloseInRunningPeriod(t *testing.T) {
 						continue
 					}
 					t.Run(fmt.Sprintf("by %s refuse %v gone %v refunded %v", by, refuse, gone, refunded), func(t *testing.T) {
+						if refuse != refunded || (by == "x" && gone != refuse) {
+							alikeTest(t)
+						}
 						closeInRunningPeriod(t, by, refuse, gone, refunded)
 					})
 				}

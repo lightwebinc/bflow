@@ -88,6 +88,7 @@ func (r *rig) blocks(n uint64, k int) uint64 {
 // keeps. The payer starts the next leg from what the channel has paid, and
 // the channel goes on with one new coin.
 func TestSettledByOldSeq(t *testing.T) {
+	sizeTest(t)
 	t.Parallel()
 	r, w, n := slowRig(t)
 	q := r.payee()
