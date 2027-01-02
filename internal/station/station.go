@@ -1806,7 +1806,7 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 	for closed := 0; ; closed++ {
 		n := s.m.Closed() + 1
 		_, end, err := summary.PeriodBounds(s.c, n)
-		if err != nil || !end.Before(s.c.End().Add(time.Second)) {
+		if err != nil || !s.inWindowLocked(n) {
 			return
 		}
 		if now.Before(end.Add(s.closeDelayLocked(n))) {
@@ -2447,7 +2447,8 @@ func (s *Station) peerHeldLocked() int {
 	return n
 }
 
-// inWindowLocked reports whether period n is one of the contract's.
+// inWindowLocked reports whether period n is one of the contract's: whole,
+// and over by its end. No other is ever closed or reconciled.
 func (s *Station) inWindowLocked(n uint64) bool {
 	if n == 0 {
 		return false

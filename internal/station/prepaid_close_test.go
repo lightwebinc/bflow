@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -382,11 +383,23 @@ func TestPrepaidPaidAfterDroppedSettlement(t *testing.T) {
 // (openHeldLocked): x says so, and goes on once it can. It does not end with
 // the service unpaid.
 func TestPrepaidCloseLegRefused(t *testing.T) {
-	t.Run("wallet", func(t *testing.T) { closeLegRefused(t, false) })
-	t.Run("held", func(t *testing.T) { closeLegRefused(t, true) })
+	wallet := "the close needs a leg of 201100 sat and the wallet refuses: the wallet does not pay"
+	set := func(p *Policy) { p.DepositSat, p.RefundBlocks = 200_000, 24 }
+	for _, c := range []struct {
+		name, want string
+		bad        func(p *Policy)
+	}{
+		{"wallet", wallet, nil},
+		// a deposit that cannot hold what x has signed
+		{"held", "the close needs a leg and none is opened: leg 1 ends at ", func(p *Policy) { p.DepositSat = 400 }},
+		{"refund blocks", "the close needs a leg and none can open with the values set: ", func(p *Policy) { p.RefundBlocks = 600_000_000 }},
+		{"overflow", "the close needs a leg and none can open: 4294967295 refund blocks overflow", func(p *Policy) { p.RefundBlocks = math.MaxUint32 }},
+	} {
+		t.Run(c.name, func(t *testing.T) { closeLegRefused(t, c.want, c.bad, set) })
+	}
 }
 
-func closeLegRefused(t *testing.T, held bool) {
+func closeLegRefused(t *testing.T, want string, bad, good func(p *Policy)) {
 	t.Parallel()
 	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 	x, hf := l.nodes["x"], l.half("x", "p1")
@@ -399,15 +412,13 @@ func closeLegRefused(t *testing.T, held bool) {
 	}
 	l.run(4, use)
 	l.closeAll("x")
-	want := "the close needs a leg of 201100 sat and the wallet refuses: the wallet does not pay"
-	deposit := func(sat uint64) {
+	policy := func(change func(p *Policy)) {
 		hf.payer.mu.Lock()
-		hf.payer.cfg.Policy.DepositSat = sat
+		change(&hf.payer.cfg.Policy)
 		hf.payer.mu.Unlock()
 	}
-	if held { // a deposit that cannot hold what x has signed
-		want = "the close needs a leg and none is opened: leg 1 ends at "
-		deposit(400)
+	if bad != nil {
+		policy(bad)
 		hf.w.set(false)
 	}
 	says := func() bool {
@@ -418,7 +429,7 @@ func closeLegRefused(t *testing.T, held bool) {
 	if !says() || hf.payer.Info().Closed {
 		t.Fatalf("waits %q, error %q, closed %v", x.h.PrepaidWaits("p1"), lastErrOf(x.h, "p1"), hf.payer.Info().Closed)
 	}
-	deposit(200_000)
+	policy(good)
 	hf.w.set(false)
 	l.until("the link is over", 60, func() bool { return x.h.PrepaidClosed("p1") })
 	if w, e := x.h.PrepaidWaits("p1"), lastErrOf(x.h, "p1"); w != "" || e != "" {
@@ -529,5 +540,121 @@ func TestPrepaidStartValues(t *testing.T) {
 		if (c.want == "") != (err == nil) || (err != nil && (!errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), c.want))) {
 			t.Errorf("deposit %d, refund blocks %d: %v, want %q", c.deposit, c.refund, err, c.want)
 		}
+	}
+}
+
+// headroomSettled is a link whose p1 has settled x's only leg by an older
+// commitment that covers the service used since, and returned the rest: all
+// is paid, and x's wallet refuses.
+func headroomSettled(t *testing.T) (*prepaidNet, *ppHalf) {
+	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
+	l.start()
+	hf := l.half("x", "p1")
+	l.run(12, map[string]uint64{"link-x-p1": 1_000_000})
+	hf.w.set(true)
+	for i := 0; i < 100 && hf.payer.Info().Legs[0].State != "settled"; i++ {
+		l.next(nil)
+	}
+	leg := hf.payer.snap.Legs[1]
+	if metered := hf.cum / 1000; leg.State != "settled" || leg.FloorSat+1_000 >= metered || ppPaid(hf.payer.Info()) != metered || len(hf.payer.Info().Legs) != 1 {
+		t.Fatalf("metered %d, leg 1 %+v", metered, leg)
+	}
+	return l, hf
+}
+
+// A half that owes nothing closes without a leg, though its wallet refuses
+// and the payee settled by a commitment older than the last periods.
+func TestPrepaidCloseOwesNothing(t *testing.T) {
+	t.Parallel()
+	l, hf := headroomSettled(t)
+	x := l.nodes["x"]
+	l.closeAll("x")
+	l.until("the link is over", 60, func() bool { return x.h.PrepaidClosed("p1") })
+	if in := hf.payer.Info(); len(in.Legs) != 1 || in.CreditDueSat != 0 || x.h.PrepaidWaits("p1") != "" {
+		t.Fatalf("legs %d, credit due %d, waits %q", len(in.Legs), in.CreditDueSat, x.h.PrepaidWaits("p1"))
+	}
+	l.mine(40)
+	l.audit(hf, true)
+}
+
+// A close asked inside a period with service, by either side, and nothing
+// owed before it: the half waits for the period, the payee there or gone and
+// back later, the wallet willing or not for a while, and pays for it.
+func TestPrepaidCloseInRunningPeriod(t *testing.T) {
+	t.Parallel()
+	for _, by := range []string{"x", "p1"} {
+		for _, refuse := range []bool{false, true} {
+			for _, gone := range []bool{false, true} {
+				for _, refunded := range []bool{false, true} {
+					if by == "p1" && gone {
+						continue
+					}
+					t.Run(fmt.Sprintf("by %s refuse %v gone %v refunded %v", by, refuse, gone, refunded), func(t *testing.T) {
+						closeInRunningPeriod(t, by, refuse, gone, refunded)
+					})
+				}
+			}
+		}
+	}
+}
+
+func closeInRunningPeriod(t *testing.T, by string, refuse, gone, refunded bool) {
+	t.Parallel()
+	l, hf := headroomSettled(t)
+	if refunded { // the next leg came back by its refund
+		hf.w.set(false)
+		l.until("leg 2 is funded", 60, func() bool {
+			in := hf.payer.Info()
+			return len(in.Legs) == 2 && in.Legs[1].State == "funded"
+		})
+		hf.w.set(true)
+		l.down(l.nodes["p1"])
+		l.until("leg 2 is refunded", 200, func() bool { return hf.payer.snap.Legs[2].RefundDeep })
+		l.up(l.nodes["p1"])
+		l.run(2, nil)
+	}
+	hf.w.set(refuse)
+	o := l.half("p1", "x")
+	l.period++
+	hf.cum += 3_000_000
+	hf.readings = append(hf.readings, ppReading{l.period, hf.cum, 3_000_000})
+	o.readings = append(o.readings, ppReading{l.period, o.cum, 0})
+	l.ingest()
+	if gone {
+		l.down(l.nodes["p1"])
+	}
+	l.closeAll(by)
+	l.step()
+	l.step()
+	if hf.payer.Info().Closed {
+		t.Fatal("closed before the period was over")
+	}
+	l.run(10, nil)
+	if gone {
+		l.up(l.nodes["p1"])
+	}
+	l.run(5, nil)
+	hf.w.set(false)
+	l.until("the half is closed", 2*60, func() bool { return hf.payer.Info().Closed && hf.paid().Info().Closed })
+	if metered, paid := hf.cum/1000, ppPaid(hf.payer.Info()); paid != metered {
+		t.Fatalf("paid %d of %d\n%s", paid, metered, ppDump(hf.payer))
+	}
+}
+
+// The next leg comes back by its refund, the payee gone: the half ends alone
+// and claims no credit of the leg settled before.
+func TestPrepaidEndsAloneClaimsNothing(t *testing.T) {
+	t.Parallel()
+	l, hf := headroomSettled(t)
+	hf.w.set(false)
+	l.until("leg 2 is funded", 60, func() bool {
+		in := hf.payer.Info()
+		return len(in.Legs) == 2 && in.Legs[1].State == "funded"
+	})
+	l.down(l.nodes["p1"])
+	l.closeAll("x")
+	l.until("the half ended", 200, func() bool { return hf.payer.Info().Closed })
+	if in := hf.payer.Info(); in.Legs[1].State != "refunded" || in.CreditDueSat != 0 || ppPaid(in) != hf.cum/1000 {
+		t.Fatalf("leg 2 %s, credit due %d, paid %d of %d\n%s", in.Legs[1].State, in.CreditDueSat, ppPaid(in), hf.cum/1000, ppDump(hf.payer))
 	}
 }
