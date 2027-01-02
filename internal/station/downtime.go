@@ -213,6 +213,7 @@ type paidMark struct {
 // reconciled in time, and that this was not its doing. A payer whose gate had
 // lapsed already gains nothing by it.
 func (s *Station) reportedLateLocked(n uint64) {
+	n = min(n, lastPeriod(s.c))
 	if s.gate != nil && n > s.lateThrough && s.gate.Status().State == enforce.StateFunded {
 		s.lateThrough = n
 	}

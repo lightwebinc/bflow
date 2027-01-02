@@ -842,7 +842,9 @@ type snapshot struct {
 	CloseAsk       string `json:"close_ask,omitempty"`
 	CloseAskPeriod uint64 `json:"close_ask_period,omitempty"`
 	CloseAskTip    uint32 `json:"close_ask_tip,omitempty"`
-	EndedAlone     bool   `json:"ended_alone,omitempty"`
+	// CloseWait: the time waited for that period (prepaid.go).
+	CloseWait  *closeWait `json:"close_wait,omitempty"`
+	EndedAlone bool       `json:"ended_alone,omitempty"`
 	// FloorSat: payee, the settled floor, the rated latest reconciled
 	// summary (the lower count). Credit is what settlements paid above it;
 	// the tokens that hold it are kept from the sweeper (Tokens) until the

@@ -1029,6 +1029,12 @@ How the close of a link prepaid both ways runs:
 - Each half closes on its own, once its last period (the current one when it
   was asked) is reconciled or overdue. The payer signs the close, the payee
   settles what was used and returns unused credit.
+- A station that was down when its last period ended first reads its meter and
+  reconciles: the close pays for that use too. The payer waits while periods
+  still come in, for the time a summary may take plus the stale hold after
+  the last of them, and for 8 stale holds at most. Restarts and new
+  connections do not begin this wait again. After it the close covers the
+  periods that are reconciled.
 - A half whose neighbor is gone, or is there and sends nothing that ends the
   channel, ends alone. The deposit is settled from the best commitment or
   refunded first, which can take `refund_blocks` blocks. With

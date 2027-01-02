@@ -581,6 +581,7 @@ type Station struct {
 	meterAt     meterAt
 	lateThrough uint64
 	lateFrom    time.Time
+	closeAt     time.Time // when closeWait last counted; zero: not since this connection
 	// silence: how long the polls of the meter go unanswered (MeterAnswered).
 	silence    Silence
 	closeHeard time.Time
