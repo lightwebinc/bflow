@@ -793,7 +793,9 @@ Exit status:
   held, a summary signature that does not verify, or a chain that does not
   answer;
 - `3`: the state file records no settlement and there is no finding, so
-  nothing was checked on chain.
+  nothing was checked on chain. It does not mean that the channel is paid.
+  A net-settle channel has no settlement to check. Its payments are made
+  outside the channel, and the audit does not compare them with the meter.
 
 ## bflow-station
 

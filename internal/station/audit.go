@@ -696,8 +696,8 @@ func (a *auditState) returnInputs(r *AuditReport, name string, tx *transaction.T
 // unpaidAtEnd finds a channel that ended with less paid than was metered,
 // beyond what other findings say (told): the close's settlement was lost or
 // never taken, and the payer's refund took the deposit. A channel has ended
-// when it is closed, or when a settlement was lost and no leg is left to pay
-// it (a claim). A net-settle channel is paid outside it, and has no
+// when it is closed, or when its last settlement was lost and no leg is left
+// to pay it (a claim). A net-settle channel is paid outside it, and has no
 // settlements to compare.
 func (a *auditState) unpaidAtEnd(r *AuditReport, told uint64) {
 	if a.c.NetSettle() || satAdd(r.PaidSat, told) >= r.FloorSat {
@@ -705,7 +705,11 @@ func (a *auditState) unpaidAtEnd(r *AuditReport, told uint64) {
 	}
 	sn := &a.sf.Snap
 	if !sn.Closed {
-		gone := slices.ContainsFunc(sn.Settlements, func(st Settlement) bool { return st.Lost != "" })
+		// Only the last settlement says so: a later one that is not lost has
+		// paid for what the lost one would have, and one not yet taken by the
+		// chain still may.
+		n := len(sn.Settlements)
+		gone := n > 0 && sn.Settlements[n-1].Lost != "" && len(sn.Unbroadcast) == 0
 		for _, li := range sn.Legs {
 			gone = gone && (li.State == "settled" || li.State == "refunded")
 		}
@@ -744,7 +748,8 @@ func (a *auditState) lostBefore(leg uint32) (sat uint64) {
 // lateNotTaken finds late owed returns no settlement took off: the last one
 // pays the metered floor plus the late returns known to it, so one mined
 // after it (the channel closed, or no leg left to settle) leaves the payer
-// having paid less than was metered. It returns what it found missing.
+// having paid less than was metered. It returns how much of that the late
+// returns are.
 func (a *auditState) lateNotTaken(r *AuditReport) uint64 {
 	late := a.lateBefore(math.MaxUint32)
 	if late == 0 || len(r.Settlements) == 0 {
@@ -758,8 +763,9 @@ func (a *auditState) lateNotTaken(r *AuditReport) uint64 {
 		}
 	}
 	if floor := r.Settlements[len(r.Settlements)-1].FloorSat; r.PaidSat < floor {
-		r.find("%d sat of credit was returned late and no settlement took it off: the payer paid %d sat in all of the %d sat metered", min(late, floor-r.PaidSat), r.PaidSat, floor)
-		return floor - r.PaidSat
+		late = min(late, floor-r.PaidSat)
+		r.find("%d sat of credit was returned late and no settlement took it off: the payer paid %d sat in all of the %d sat metered", late, r.PaidSat, floor)
+		return late
 	}
 	return 0
 }
