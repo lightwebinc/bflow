@@ -237,17 +237,17 @@ func (a *Agent) joinLocked() {
 		want = lat.Units()
 	}
 	f := &a.forgiven
-	known := len(f.past) > 0
-	if known { // and what this side counted beyond it
-		own := f.past[len(f.past)-1].own
-		for _, p := range f.sums {
-			own = plus(own, p.use)
-		}
-		want = plus(want, less(own, want))
+	said := map[string]uint64{} // since the last period worked through
+	for _, p := range f.sums {
+		said = plus(said, p.use)
 	}
 	for ; n <= closed && a.use[n+1] != nil; n++ {
-		for d, u := range a.use[n+1] {
-			want[d] = satAdd(want[d], u)
+		want, said = plus(want, a.use[n+1]), plus(said, a.use[n+1])
+	}
+	known := len(f.past) > 0
+	if known { // and what this side counted beyond it
+		for d := range f.past[len(f.past)-1].own {
+			want[d] = max(want[d], f.expected(d, said[d]))
 		}
 	}
 	if !allZero(a.lift) {

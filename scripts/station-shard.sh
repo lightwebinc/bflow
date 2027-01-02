@@ -34,6 +34,7 @@ TestAgentRestartsPutOffNothing
 TestLateAgentAfterCollection
 TestAgentJoinsOneBehind
 TestAgentLostRecords
+TestAgentPayeeMeterOut
 TestAgentMeterSilent
 TestEndedLegModel
 TestForgivenOverSettlements

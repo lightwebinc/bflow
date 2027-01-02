@@ -409,8 +409,9 @@ func (f *forgiveness) lack(p settledAt, own *ownAt, c *contract.Contract, sched 
 	return !allZero(more) || !allZero(lacked)
 }
 
-// pastPeriods is how many periods past holds.
-const pastPeriods = 4
+// pastPeriods is how many periods past holds: longer than a payee's meter is
+// expected to be out, whose use of them comes in one period after.
+const pastPeriods = keptReports
 
 // note adds own, the cumulative at the close of a period of which the payee
 // reported use, to past.
