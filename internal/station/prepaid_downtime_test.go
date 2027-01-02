@@ -221,7 +221,7 @@ func TestPrepaidDowntime(t *testing.T) {
 				}
 			}
 			// A close that the neighbor refuses ends at the refund lock time.
-			for i := 0; i < 200 && !(l.closed(in) && l.closed(out)); i++ {
+			for i := 0; i < 200 && (!l.closed(in) || !l.closed(out)); i++ {
 				_, _ = l.chain.Mine()
 				l.tick(10 * time.Second)
 			}
