@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -136,14 +137,17 @@ type AuditReport struct {
 	// Findings is everything that did not check. Empty: the settlements
 	// match what was metered.
 	Findings []string `json:"findings"`
+	// Notes is what the state file cannot tell. A note is no fault, and OK
+	// does not count it.
+	Notes []string `json:"notes,omitempty"`
 }
 
 // OK reports an audit with no finding. An audit that found no settlement to
 // check also has none: see Empty.
 func (r *AuditReport) OK() bool { return len(r.Findings) == 0 }
 
-// Empty reports an audit that checked no settlement: the state file records
-// none. Nothing was proven on chain, and that is not a pass.
+// Empty reports an audit that checked no settlement and found nothing: the
+// state file records none. Nothing was proven on chain, and that is not a pass.
 func (r *AuditReport) Empty() bool { return len(r.Settlements) == 0 && len(r.Findings) == 0 }
 
 func (r *AuditReport) find(format string, a ...any) {
@@ -165,6 +169,11 @@ type auditState struct {
 	collected uint64
 	ckpt      map[uint64]ckptPeriod
 	ckptFloor uint64
+	// owed are the returns of owed credit: the payee's records, or what the
+	// payer's journal holds (payerReturns).
+	owed []OwedReturn
+	// refundIn counts the inputs of each leg's proven credit refund.
+	refundIn map[uint32]int
 }
 
 func loadAudit(path string, schedules map[string]*summary.Schedule) (*auditState, error) {
@@ -210,7 +219,10 @@ func loadAudit(path string, schedules map[string]*summary.Schedule) (*auditState
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrAudit, err)
 	}
-	a := &auditState{sf: sf, c: c, hash: hash, sched: sched, results: map[uint64]*reconcile.Result{}}
+	a := &auditState{sf: sf, c: c, hash: hash, sched: sched, results: map[uint64]*reconcile.Result{}, owed: sf.Snap.Owed}
+	if sf.Role == string(contract.RolePayer) {
+		a.owed = payerReturns(sf)
+	}
 	if ref := sf.Snap.Ckpt; ref != nil {
 		signer, err := signerKey(c, sf.Role)
 		if err != nil {
@@ -346,6 +358,8 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		prevLeg  uint32
 		prevSeq  uint32
 		closed   bool
+		allBack  uint32 // the last leg that ended with no unused credit kept
+		unread   bool   // a settlement on file could not be read: already a finding
 		seenTxid = map[string]bool{}
 	)
 	// Credit refunds of legs that ended with nothing settled (seq 0): the
@@ -354,7 +368,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	applied := map[int]bool{}
 	nothing := func(before uint32) {
 		for k, cr := range a.sf.Snap.Credits {
-			if cr.Seq != 0 || !cr.Sent || cr.Txid == "" || applied[k] || cr.Leg >= before {
+			if cr.Seq != 0 || !cr.Sent || cr.Txid == "" || applied[k] || cr.Leg >= before || a.isReturn(cr) {
 				continue
 			}
 			applied[k] = true
@@ -369,7 +383,7 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 	// late lowered the base the next leg's settlements count on.
 	ownBack := map[int]bool{}
 	owedBack := func(before uint32) {
-		for k, o := range a.sf.Snap.Owed {
+		for k, o := range a.owed {
 			if ownBack[k] || o.Leg >= before || (o.Late && before != math.MaxUint32) {
 				continue
 			}
@@ -385,12 +399,8 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 			r.ReturnedSat += back
 		}
 	}
+	payer := a.sf.Role == string(contract.RolePayer)
 	for _, cr := range a.sf.Snap.Credits {
-		if cr.OwedSat > 0 {
-			// Prepaid credit the payee could not return when it settled:
-			// the channel paid that much above the settled floor.
-			r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, cr.OwedSat)
-		}
 		if cr.UnreturnedSat > 0 {
 			r.find("leg %d: %d sat of unused prepaid credit was written off, not returned to the payer (%s)", cr.Leg, cr.UnreturnedSat, cr.Why)
 		}
@@ -422,13 +432,13 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		id, err := chainhash.NewHashFromHex(st.Txid)
 		if err != nil {
 			r.find("%s: bad txid", name)
-			prev = nil
+			prev, unread = nil, true
 			continue
 		}
 		proof, err := verified(*id)
 		if err != nil {
 			r.find("%s: not proven on chain to depth %d: %v", name, depth, err)
-			prev = nil
+			prev, unread = nil, true
 			prevLeg, prevSeq = st.Leg, st.Seq
 			continue
 		}
@@ -436,14 +446,14 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		line := AuditLine{Leg: st.Leg, Seq: st.Seq, Txid: st.Txid, Kind: "commitment", BlockHeight: proof.BlockHeight, Confirmations: proof.Confirmations}
 		if len(tx.Inputs) != 1 || len(tx.Outputs) < 1 || len(tx.Outputs) > 2 || tx.Inputs[0].SourceTXID == nil || tx.Outputs[0].LockingScript == nil {
 			r.find("%s: not a settlement: %d inputs, %d outputs", name, len(tx.Inputs), len(tx.Outputs))
-			prev = nil
+			prev, unread = nil, true
 			prevLeg, prevSeq = st.Leg, st.Seq
 			continue
 		}
 		_, p, err := settle.DecodeTokenLock(*tx.Outputs[0].LockingScript)
 		if err != nil {
 			r.find("%s: output 0 is not a commitment token: %v", name, err)
-			prev = nil
+			prev, unread = nil, true
 			prevLeg, prevSeq = st.Leg, st.Seq
 			continue
 		}
@@ -577,15 +587,170 @@ func Audit(ctx context.Context, cfg AuditConfig) (*AuditReport, error) {
 		r.PaidSat -= min(returned, r.PaidSat)
 		r.ReturnedSat += returned
 		r.Settlements = append(r.Settlements, line)
+		if payer && r.PaidSat <= satAdd(line.FloorSat, a.keepsAtMost(st.Leg, st.Seq)+a.lateBefore(st.Leg)) {
+			allBack = st.Leg
+		}
 		prevLeg, prevSeq = st.Leg, st.Seq
 	}
 	nothing(math.MaxUint32)
 	owedBack(math.MaxUint32)
-	a.lateNotTaken(r)
-	if lost := a.lostBefore(math.MaxUint32); lost > 0 {
-		r.find("%d sat counts as settled and was never paid: the payer's refund took the deposit of a leg whose settlement was never mined", lost)
+	a.creditOwed(r, allBack, unread)
+	late := a.lateNotTaken(r)
+	lost := a.lostCounted(r, unread)
+	if !unread {
+		a.unpaidAtEnd(r, satAdd(lost, late))
 	}
 	return r, nil
+}
+
+// lostCounted reports what lost settlements would have paid where the
+// cumulative still counts it, and returns it: a finding, or a note when the
+// channel has paid all that was metered even so.
+func (a *auditState) lostCounted(r *AuditReport, unread bool) uint64 {
+	lost := a.lostBefore(math.MaxUint32)
+	if lost > 0 && !unread && r.PaidSat >= r.FloorSat {
+		r.Notes = append(r.Notes, fmt.Sprintf("a settlement of %d sat was never mined, and the payer's refund took its deposit; credit kept since has made it up: %d sat are paid of the %d sat metered", lost, r.PaidSat, r.FloorSat))
+	} else if lost > 0 {
+		r.find("%d sat counts as settled and was never paid: the payer's refund took the deposit of a leg whose settlement was never mined", lost)
+	}
+	return lost
+}
+
+// creditOwed finds the unused prepaid credit still owed back to the payer: the
+// credits on file as owed, the newest first, and together no more than what
+// was paid above the metered floor. Service since a credit was recorded uses
+// it up. allBack is the last leg that ended with no unused credit kept;
+// unread says that not every settlement could be read, and the records stand
+// as they are.
+func (a *auditState) creditOwed(r *AuditReport, allBack uint32, unread bool) {
+	payer := a.sf.Role == string(contract.RolePayer)
+	left := r.PaidSat - min(r.PaidSat, r.FloorSat)
+	for _, cr := range slices.Backward(a.sf.Snap.Credits) {
+		owed := cr.OwedSat
+		if owed == 0 {
+			continue
+		}
+		if !unread {
+			// What the payer found short: the payee returns it with a later
+			// settlement too, and no message names the earlier leg. What was
+			// paid in all says whether it is still out.
+			if payer && (cr.Leg < allBack || left <= a.keepsAtMost(cr.Leg, cr.Seq)) {
+				continue
+			}
+			owed = min(owed, left)
+			left -= owed
+		}
+		if owed == 0 {
+			r.Notes = append(r.Notes, fmt.Sprintf("leg %d: %d sat on file as credit owed back have been used up by later service", cr.Leg, cr.OwedSat))
+			continue
+		}
+		r.find("leg %d: %d sat of unused prepaid credit is still owed back to the payer", cr.Leg, owed)
+	}
+}
+
+// payerReturns is the owed credit returned to the payer whose state file sf
+// is (CREDIT_RETURNED): each was verified to the payer's own key and depth
+// when it was taken, and its message is in the journal. The credit record
+// alone looks like the refund of a leg that ended with nothing settled, and
+// does not say whether the return was late.
+func payerReturns(sf *stateFile) []OwedReturn {
+	var out []OwedReturn
+	for _, o := range sf.Ops {
+		if o.K != opCreditReturned {
+			continue
+		}
+		if m, err := channel.DecodeCreditReturned(o.A); err == nil {
+			out = append(out, OwedReturn{Leg: m.Leg, N: m.N, RefundSat: m.RefundSat, Txid: m.RefundTxid.String(), Late: m.Late, Sent: true, Announced: true})
+		}
+	}
+	return out
+}
+
+// isReturn reports whether the credit record cr is one of the returns of owed
+// credit.
+func (a *auditState) isReturn(cr CreditRec) bool {
+	return slices.ContainsFunc(a.owed, func(o OwedReturn) bool { return o.Leg == cr.Leg && o.Txid == cr.Txid })
+}
+
+// keepsAtMost is what a payee that returned all the credit may still keep
+// above the floor: dust, the refund's fee and the token of a close.
+func (a *auditState) keepsAtMost(leg, seq uint32) uint64 {
+	n := channel.DustSat + channel.CreditFee(max(1, a.refundIn[leg]), 2, channel.MaxCreditFeePerKB)
+	if seq == settle.SeqClose {
+		n += channel.CloseTokenSat
+	}
+	return n
+}
+
+// returnInputs looks at what the owed credit return o, read from the payer's
+// state file, spends. Any coin of the payee's may fund it (protocol.md
+// "Prepaid credit"). Spending the payer's own coin returns nothing: a
+// finding. A coin the file does not know is a note.
+func (a *auditState) returnInputs(r *AuditReport, name string, tx *transaction.Transaction) bool {
+	mine, theirs := map[string]bool{}, map[string]bool{}
+	for _, st := range a.sf.Snap.Settlements {
+		mine[st.Txid], theirs[st.Txid+":0"] = true, true // output 1: the payer's change or next leg
+	}
+	for _, li := range a.sf.Snap.Legs {
+		if li.ReanchorOf == 0 {
+			mine[li.FundingTxid] = true
+		}
+		mine[li.RefundTxid] = true
+	}
+	for _, cr := range a.sf.Snap.Credits {
+		mine[cr.Txid], theirs[cr.Txid+":1"] = true, true // output 1: the payee's change
+	}
+	unknown := 0
+	for _, in := range tx.Inputs {
+		if in.SourceTXID == nil {
+			continue
+		}
+		id := in.SourceTXID.String()
+		switch {
+		case theirs[fmt.Sprintf("%s:%d", id, in.SourceTxOutIndex)]:
+		case mine[id]:
+			r.find("%s: spends output %d of %.12s, the payer's own coin: it returns nothing", name, in.SourceTxOutIndex, id)
+			return false
+		default:
+			unknown++
+		}
+	}
+	if unknown > 0 {
+		r.Notes = append(r.Notes, fmt.Sprintf("%s: spends %d coin(s) this state file does not know; a payee may fund a return from its own wallet", name, unknown))
+	}
+	return true
+}
+
+// unpaidAtEnd finds a channel that ended with less paid than was metered,
+// beyond what other findings say (told): the close's settlement was lost or
+// never taken, and the payer's refund took the deposit. A channel has ended
+// when it is closed, or when its last settlement was lost and no leg is left
+// to pay it (a claim). A net-settle channel is paid outside it, and has no
+// settlements to compare.
+func (a *auditState) unpaidAtEnd(r *AuditReport, told uint64) {
+	if a.c.NetSettle() || satAdd(r.PaidSat, told) >= r.FloorSat {
+		return
+	}
+	sn := &a.sf.Snap
+	if !sn.Closed {
+		// Only the last settlement says so: a later one that is not lost has
+		// paid for what the lost one would have, and one not yet taken by the
+		// chain still may.
+		n := len(sn.Settlements)
+		gone := n > 0 && sn.Settlements[n-1].Lost != "" && len(sn.Unbroadcast) == 0
+		for _, li := range sn.Legs {
+			gone = gone && (li.State == "settled" || li.State == "refunded")
+		}
+		if gone {
+			r.find("%d sat paid of the %d sat metered: a settlement was lost, and no leg is open to pay what it would have", r.PaidSat, r.FloorSat)
+		}
+		return
+	}
+	if len(sn.Unbroadcast) > 0 {
+		r.find("the channel is closed with %d sat paid of the %d sat metered: the settlement of leg %d is not recorded as taken by the chain yet", r.PaidSat, r.FloorSat, sn.Unbroadcast[0].Leg)
+		return
+	}
+	r.find("the channel is closed with %d sat paid of the %d sat metered", r.PaidSat, r.FloorSat)
 }
 
 // lostBefore is what settlements that were never mined would have paid on
@@ -611,22 +776,26 @@ func (a *auditState) lostBefore(leg uint32) (sat uint64) {
 // lateNotTaken finds late owed returns no settlement took off: the last one
 // pays the metered floor plus the late returns known to it, so one mined
 // after it (the channel closed, or no leg left to settle) leaves the payer
-// having paid less than was metered.
-func (a *auditState) lateNotTaken(r *AuditReport) {
+// having paid less than was metered. It returns how much of that the late
+// returns are.
+func (a *auditState) lateNotTaken(r *AuditReport) uint64 {
 	late := a.lateBefore(math.MaxUint32)
 	if late == 0 || len(r.Settlements) == 0 {
-		return
+		return 0
 	}
 	if !a.sf.Snap.Closed {
 		for _, li := range a.sf.Snap.Legs {
 			if li.State != "settled" && li.State != "refunded" {
-				return // a later settlement takes them off
+				return 0 // a later settlement takes them off
 			}
 		}
 	}
 	if floor := r.Settlements[len(r.Settlements)-1].FloorSat; r.PaidSat < floor {
-		r.find("%d sat of credit was returned late and no settlement took it off: the payer paid %d sat in all of the %d sat metered", min(late, floor-r.PaidSat), r.PaidSat, floor)
+		late = min(late, floor-r.PaidSat)
+		r.find("%d sat of credit was returned late and no settlement took it off: the payer paid %d sat in all of the %d sat metered", late, r.PaidSat, floor)
+		return late
 	}
+	return 0
 }
 
 // lateBefore is the total of late owed returns of legs before leg:
@@ -635,7 +804,7 @@ func (a *auditState) lateNotTaken(r *AuditReport) {
 // floor. Each is checked on chain with the other owed returns.
 func (a *auditState) lateBefore(leg uint32) uint64 {
 	var sat uint64
-	for _, o := range a.sf.Snap.Owed {
+	for _, o := range a.owed {
 		if o.Late && o.Announced && o.Leg < leg {
 			sat += o.RefundSat
 		}
@@ -693,6 +862,9 @@ func (a *auditState) owedReturned(r *AuditReport, o OwedReturn, verified func(ch
 		r.find("%s: does not return %d sat in its output 0", name, o.RefundSat)
 		return 0
 	}
+	if a.sf.Role == string(contract.RolePayer) && !a.returnInputs(r, name, proof.Tx) {
+		return 0
+	}
 	return o.RefundSat
 }
 
@@ -723,6 +895,10 @@ func (a *auditState) creditReturned(r *AuditReport, name string, st Settlement, 
 			r.find("%s: its credit refund %.12s does not spend its output 0 and return %d sat", name, cr.Txid, cr.RefundSat)
 			return 0
 		}
+		if a.refundIn == nil {
+			a.refundIn = map[uint32]int{}
+		}
+		a.refundIn[cr.Leg] = len(proof.Tx.Inputs)
 		return cr.RefundSat
 	}
 	return 0

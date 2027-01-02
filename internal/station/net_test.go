@@ -122,7 +122,7 @@ func newNetLink(t *testing.T, mutate func(*contract.Contract)) *netLink {
 		if h.sv, err = NewServer(ctx, qcfg, filepath.Join(dir, label+"-payee")); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(h.sv.Close)
+		t.Cleanup(func() { h.sv.Close() }) // the one there is then
 		if err := h.sv.Listen("127.0.0.1:0"); err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +132,7 @@ func newNetLink(t *testing.T, mutate func(*contract.Contract)) *netLink {
 		if h.link, err = h.payer.Connect(ctx, h.sv.Addr()); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(h.link.Close)
+		t.Cleanup(func() { h.link.Close() })
 		return h
 	}
 	l.ab, l.ba = half("a-b", a, b), half("b-a", b, a)

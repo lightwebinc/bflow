@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lightwebinc/bflow/core/canon"
 	"github.com/lightwebinc/bflow/core/contract"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/meter"
@@ -470,6 +471,9 @@ func TestUnsignedServiceIsBounded(t *testing.T) {
 	// Ticks of 5 s: 1 is a process that steps once.
 	for _, every := range []int{1, 2, 6, 12, 20, 60} {
 		t.Run((time.Duration(every) * tickEvery).String(), func(t *testing.T) {
+			if every == 1 {
+				sizeTest(t) // 180 restarts
+			}
 			t.Parallel()
 			hold := SilentHold(newRig(t, nil).c)
 			if got := served(t, every); got > never+hold+2*tickEvery {
@@ -814,6 +818,103 @@ func TestMeterHoldIsBounded(t *testing.T) {
 	}
 }
 
+// busyMeter reads a journal in order, 30 s of it a step. Every page holds a
+// record of somebody else, so it never says that it has read everything. The
+// records of a period come late after its end.
+type busyMeter struct {
+	rs   *[]meter.Reading // this channel's
+	n    int
+	at   time.Time
+	late time.Duration
+	now  func() time.Time
+	out  bool
+}
+
+func (m *busyMeter) Poll(context.Context) ([]meter.Reading, error) {
+	if m.out = !m.out; !m.out {
+		return nil, errNoAnswer // one page a step
+	}
+	m.at = m.at.Add(30 * time.Second)
+	if top := m.now().Add(-m.late).Truncate(time.Minute); m.at.After(top) {
+		m.at = top
+	}
+	from := m.n
+	for m.n < len(*m.rs) && !(*m.rs)[m.n].PeriodEnd.After(m.at) {
+		m.n++
+	}
+	return slices.Clone((*m.rs)[from:m.n]), nil
+}
+
+func (m *busyMeter) Position() (meter.Position, bool) {
+	return meter.Position{Through: m.at.Truncate(time.Minute)}, true
+}
+
+// TestIdleOnABusyMeter: a channel idles for 30 periods while its meter reads
+// only records of others, each some time after its period's end. That uses up
+// nothing of the wait for the meter: when the channel is used again no record
+// comes too late, and after an outage of the payee its honest payer is not
+// cut off.
+func TestIdleOnABusyMeter(t *testing.T) {
+	t.Parallel()
+	for _, late := range []time.Duration{0, 5 * time.Second, 10 * time.Second, 20 * time.Second} {
+		t.Run(late.String(), func(t *testing.T) {
+			if late != 10*time.Second {
+				sizeTest(t)
+			}
+			t.Parallel()
+			r := newCatchRig(t, 300_000)
+			var js []meter.Reading
+			total := uint64(0)
+			busy := func(at time.Time) {
+				r.pq = NewPoller(&busyMeter{rs: &js, at: at, late: late, now: r.clock.Now})
+			}
+			run := func(periods int, used bool, check func()) {
+				for range periods * int(time.Minute/tickEvery) {
+					r.clock.Set(r.clock.Now().Add(tickEvery))
+					for !r.clock.Now().Before(r.c.Start().Add(time.Duration(r.n+1) * time.Minute)) {
+						r.n++
+						if !used {
+							continue
+						}
+						total += r.use
+						r.payerSrc.add(shaped(r.c, r.n, r.use, total, 0, true, r.c.ChannelID))
+						ps, pe, _ := summary.PeriodBounds(r.c, r.n)
+						w := &meter.UsageWire{ConsumerID: subject, EdgeID: "lab-edge-1", Bytes: r.use, BytesTotal: total, Epoch: 1, RecordID: fmt.Sprint(r.n),
+							PeriodStart: canon.FormatTime(ps), PeriodEnd: canon.FormatTime(pe), Classes: map[string]meter.ClassVolume{"tx": {Bytes: r.use}}}
+						rd, ok, err := meter.UsageRecordConfig{Contract: r.payer.Contract(), EdgeID: "lab-edge-1"}.Map(w, 0)
+						if err != nil || !ok {
+							t.Fatal(ok, err)
+						}
+						js = append(js, rd)
+					}
+					r.pass()
+					if check != nil {
+						check()
+					}
+				}
+			}
+			steady := func() {
+				r.honest()
+				if q := r.payee(); q.meterAt.over || countEvents(q, "late_record", "") != 0 {
+					t.Fatalf("%s: over %v, %d late records, wait %+v", r.clock.Now().Format(time.TimeOnly), q.meterAt.over, countEvents(q, "late_record", ""), q.snap.MeterWait)
+				}
+			}
+			busy(r.c.Start())
+			run(5, true, steady)
+			run(30, false, steady)
+			run(5, true, steady)
+			r.kill()
+			run(10, true, nil)
+			r.back()
+			busy(r.clock.Now().Add(-12 * time.Minute)) // the source's pages begin there
+			run(30, true, r.honest)
+			if got := r.payee().Info().Floor; got+2*r.use/1000 < total/1000 {
+				t.Fatalf("reconciled %d of %d used", got, total/1000)
+			}
+		})
+	}
+}
+
 // TestNetWaitOverRestarts: a station whose own meter is dead, slow or creeps
 // starts again and again, and its peer does not pay, or is gone. The peer is
 // cut off as soon as with a good meter and no restart, plus one hold.
@@ -917,9 +1018,9 @@ func TestNetWaitOverRestarts(t *testing.T) {
 			base[gone] = served(t, "good", false, gone, 0)
 		}
 	})
-	// Under the race detector one row for each kind of meter, and each pace
-	// of restarts once: a row steps two stations through 20 minutes.
-	raced := []string{"slow, both false, gone false, every 5s", "dead, both false, gone true, every 30s", "creeps, both true, gone true, every 1m0s"}
+	// Under the race detector one row for each kind of meter, none of those
+	// with 240 restarts: a row steps two stations through 20 minutes.
+	raced := []string{"slow, both false, gone false, every 1m0s", "dead, both false, gone true, every 30s", "creeps, both true, gone true, every 1m0s"}
 	for _, kind := range []string{"dead", "slow", "creeps"} {
 		for _, both := range []bool{false, true} {
 			for _, gone := range []bool{false, true} {

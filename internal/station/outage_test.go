@@ -62,7 +62,6 @@ func (l *netLink) up() {
 		if h.link, err = h.payer.Connect(l.ctx, h.sv.Addr()); err != nil {
 			l.t.Fatal(err)
 		}
-		l.t.Cleanup(h.link.Close)
 	}
 }
 

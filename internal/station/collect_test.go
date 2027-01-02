@@ -688,6 +688,7 @@ func TestCollectDiskBounded(t *testing.T) {
 	if h, _ := r.payer.Reconciled(periods); h != ph {
 		t.Fatal("restored another reconciled summary")
 	}
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() || rep.CollectedThrough == 0 {
 		t.Fatalf("audit: %+v", rep.Findings)
 	}

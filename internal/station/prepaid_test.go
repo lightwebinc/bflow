@@ -91,6 +91,7 @@ type ppHalf struct {
 	conn     *Link
 	cum      uint64
 	readings []ppReading // what the meters of both ends hold
+	closing  bool        // as ppNode.closing
 }
 
 type ppReading struct{ n, cum, delta uint64 }
@@ -111,6 +112,8 @@ type ppNode struct {
 	cfg   HostConfig
 	h     *Host // nil: down
 	board *enforce.Board
+	// closing: what runs is closed when the test ends.
+	closing bool
 
 	// The crash of a sweep: the process dies at its dieAt-th save, once it
 	// is written (dieAfter) or before it is.
@@ -285,7 +288,14 @@ func (l *prepaidNet) up(n *ppNode) {
 		l.t.Fatal(err)
 	}
 	h := n.h
-	l.t.Cleanup(h.Close)
+	if !n.closing { // once, or the list keeps every start's stations
+		n.closing = true
+		l.t.Cleanup(func() {
+			if n.h != nil {
+				n.h.Close()
+			}
+		})
+	}
 	if err := h.Server().Listen("127.0.0.1:0"); err != nil {
 		l.t.Fatal(err)
 	}
@@ -411,7 +421,14 @@ func (l *prepaidNet) connect() {
 			l.t.Fatal(err)
 		}
 		hf.conn = c
-		l.t.Cleanup(c.Close)
+		if !hf.closing {
+			hf.closing = true
+			l.t.Cleanup(func() {
+				if hf.conn != nil {
+					hf.conn.Close()
+				}
+			})
+		}
 	}
 }
 
@@ -616,6 +633,22 @@ func (l *prepaidNet) audit(hf *ppHalf, exact bool) {
 	if got < want || got > want+channel.CloseTokenSat+channel.DustSat || ppPaid(q) != got || in.CreditDueSat != 0 {
 		l.t.Fatalf("%s: paid %d by the payer's file and %d by the payee's, metered %d; credit due %d\npayer %s\npayee %s", hf.link, got, ppPaid(q), want, in.CreditDueSat, ppDump(hf.payer), ppDump(hf.paid()))
 	}
+	for _, st := range []*Station{hf.payer, hf.paid()} {
+		rep := l.auditState(st)
+		if len(rep.Findings) != 0 {
+			l.t.Fatalf("%s, %s: paid %d, floor %d, findings %v", hf.link, rep.Role, rep.PaidSat, rep.FloorSat, rep.Findings)
+		}
+	}
+}
+
+// auditState is the keyless audit of a half's state file.
+func (l *prepaidNet) auditState(st *Station) *AuditReport {
+	l.t.Helper()
+	rep, err := Audit(l.ctx, AuditConfig{StatePath: st.cfg.StatePath, Schedules: st.cfg.Schedules, Chain: st.cfg.Chain})
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return rep
 }
 
 // ppPaid is what the channel paid in all: its last settled leg's end, less
@@ -887,6 +920,9 @@ func TestPrepaidReturnsToEndedLink(t *testing.T) {
 func TestPrepaidEndedHalfHearsClose(t *testing.T) {
 	for _, lost := range []bool{false, true} {
 		t.Run(fmt.Sprint("first lost ", lost), func(t *testing.T) {
+			if !lost {
+				alikeTest(t)
+			}
 			t.Parallel()
 			l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 			l.start()
@@ -1204,8 +1240,11 @@ func TestPrepaidCrashAtEverySave(t *testing.T) {
 		return
 	}
 	stride := int64(23)
-	if testing.Short() || raceOn {
+	if testing.Short() {
 		stride = 97
+	}
+	if raceOn {
+		stride = 311 // one or two saves a station, others on every run
 	}
 	if os.Getenv("BFLOW_PREPAID_CRASH_ALL") != "" {
 		stride = 1
@@ -1253,7 +1292,13 @@ func TestPrepaidCrashAtAcceptedClose(t *testing.T) {
 func TestPrepaidCrashAtProposal(t *testing.T) {
 	for _, node := range []string{"x", "p1"} {
 		for _, after := range []bool{false, true} {
-			ppCrashRun(t, node, 1, after, 0)
+			t.Run(fmt.Sprint(node, " after ", after), func(t *testing.T) {
+				if after != (node == "x") {
+					alikeTest(t)
+				}
+				t.Parallel()
+				ppCrashRun(t, node, 1, after, 0)
+			})
 		}
 	}
 }
@@ -1288,10 +1333,14 @@ func TestPrepaidCrashAfterEverySend(t *testing.T) {
 		if total < 6 {
 			t.Fatalf("%s sent %d transactions, want several rolls", node, total)
 		}
-		for at := int64(1); at <= total; at++ {
-			if (testing.Short() || raceOn) && at%4 != 2 {
-				continue
-			}
+		stride := int64(1)
+		if testing.Short() {
+			stride = 4
+		}
+		if raceOn {
+			stride = 19
+		}
+		for at := min(2, stride); at <= total; at += stride {
 			t.Run(node+"/"+strconv.FormatInt(at, 10), func(t *testing.T) {
 				t.Parallel()
 				ppCrashRun(t, node, 0, false, at)

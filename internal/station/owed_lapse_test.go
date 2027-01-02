@@ -156,6 +156,7 @@ func TestOwedReturnBumpedThenMined(t *testing.T) {
 	if !found {
 		t.Fatalf("the child's change is not the sweep's: %+v", refs)
 	}
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() {
 		t.Fatalf("audit %+v", rep)
 	}
@@ -418,6 +419,7 @@ func (r *rig) lateAfterLeg3(n, before uint64, o OwedReturn, hold func()) {
 	}
 	r.mine() // what was sent since is mined
 	r.payee().Step(r.ctx)
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() {
 		t.Fatalf("audit %+v", rep)
 	}
@@ -660,6 +662,7 @@ func (r *rig) paysTheFloor(q *Station, o OwedReturn) {
 	if qi.LateSat != o.RefundSat || !hasEvent(q.Events(), "credit", "late owed returns taken off") {
 		r.t.Fatalf("late %d, want %d; events %v", qi.LateSat, o.RefundSat, q.Events())
 	}
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() || rep.FloorSat != qi.Floor || rep.PaidSat != qi.Floor {
 		r.t.Fatalf("audit: paid %d, floor %d (payee %d), returned %d; %+v", rep.PaidSat, rep.FloorSat, qi.Floor, rep.ReturnedSat, rep)
 	}
@@ -844,6 +847,7 @@ func closeBeforeLateVerified(t *testing.T, rolled bool) {
 	if st.Out0Sat == channel.CloseTokenSat {
 		want += channel.CloseTokenSat
 	}
+	r.payerClean()
 	if rep := r.audit(r.payeeState()); !rep.OK() || rep.PaidSat != want {
 		t.Fatalf("audit: paid %d, want %d; %+v", rep.PaidSat, want, rep)
 	}
@@ -953,5 +957,8 @@ func TestAuditFindsLateNotTaken(t *testing.T) {
 	rep := r.audit(r.payeeState())
 	if qi := r.payee().Info(); qi.LateSat != o.RefundSat || rep.OK() || !strings.Contains(strings.Join(rep.Findings, "; "), "no settlement took it off") {
 		t.Fatalf("late %d, paid %d of %d, findings %v", qi.LateSat, rep.PaidSat, rep.FloorSat, rep.Findings)
+	}
+	if rep := r.audit(r.pcfg.StatePath); len(rep.Findings) != 1 || !strings.Contains(rep.Findings[0], "no settlement took it off") {
+		t.Fatalf("the payer's file: paid %d of %d, findings %q", rep.PaidSat, rep.FloorSat, rep.Findings)
 	}
 }
