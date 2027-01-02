@@ -30,8 +30,9 @@ jobs:
 
   # The station package under -race, its tests dealt out over the shards
   # (scripts/station-shard.sh). It runs a smoke set of the fault model's
-  # seeds (internal/station/net_model_test.go) and leaves out the tests of
-  # sizes (sizeTest); the model job below runs them all.
+  # seeds (internal/station/net_model_test.go) and of the crash tests' cases,
+  # and leaves out the tests of sizes (sizeTest) and the cases like others
+  # (alikeTest); the model job below runs them all.
   station-race:
     name: station race (${{ matrix.shard }}/8)
     runs-on: ubuntu-latest

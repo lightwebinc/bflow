@@ -91,6 +91,7 @@ type ppHalf struct {
 	conn     *Link
 	cum      uint64
 	readings []ppReading // what the meters of both ends hold
+	closing  bool        // as ppNode.closing
 }
 
 type ppReading struct{ n, cum, delta uint64 }
@@ -111,6 +112,8 @@ type ppNode struct {
 	cfg   HostConfig
 	h     *Host // nil: down
 	board *enforce.Board
+	// closing: what runs is closed when the test ends.
+	closing bool
 
 	// The crash of a sweep: the process dies at its dieAt-th save, once it
 	// is written (dieAfter) or before it is.
@@ -285,7 +288,14 @@ func (l *prepaidNet) up(n *ppNode) {
 		l.t.Fatal(err)
 	}
 	h := n.h
-	l.t.Cleanup(h.Close)
+	if !n.closing { // once, or the list keeps every start's stations
+		n.closing = true
+		l.t.Cleanup(func() {
+			if n.h != nil {
+				n.h.Close()
+			}
+		})
+	}
 	if err := h.Server().Listen("127.0.0.1:0"); err != nil {
 		l.t.Fatal(err)
 	}
@@ -411,7 +421,14 @@ func (l *prepaidNet) connect() {
 			l.t.Fatal(err)
 		}
 		hf.conn = c
-		l.t.Cleanup(c.Close)
+		if !hf.closing {
+			hf.closing = true
+			l.t.Cleanup(func() {
+				if hf.conn != nil {
+					hf.conn.Close()
+				}
+			})
+		}
 	}
 }
 
@@ -887,6 +904,9 @@ func TestPrepaidReturnsToEndedLink(t *testing.T) {
 func TestPrepaidEndedHalfHearsClose(t *testing.T) {
 	for _, lost := range []bool{false, true} {
 		t.Run(fmt.Sprint("first lost ", lost), func(t *testing.T) {
+			if !lost {
+				alikeTest(t)
+			}
 			t.Parallel()
 			l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 			l.start()
@@ -1204,8 +1224,11 @@ func TestPrepaidCrashAtEverySave(t *testing.T) {
 		return
 	}
 	stride := int64(23)
-	if testing.Short() || raceOn {
+	if testing.Short() {
 		stride = 97
+	}
+	if raceOn {
+		stride = 311 // one or two saves a station, others on every run
 	}
 	if os.Getenv("BFLOW_PREPAID_CRASH_ALL") != "" {
 		stride = 1
@@ -1253,7 +1276,13 @@ func TestPrepaidCrashAtAcceptedClose(t *testing.T) {
 func TestPrepaidCrashAtProposal(t *testing.T) {
 	for _, node := range []string{"x", "p1"} {
 		for _, after := range []bool{false, true} {
-			ppCrashRun(t, node, 1, after, 0)
+			t.Run(fmt.Sprint(node, " after ", after), func(t *testing.T) {
+				if after != (node == "x") {
+					alikeTest(t)
+				}
+				t.Parallel()
+				ppCrashRun(t, node, 1, after, 0)
+			})
 		}
 	}
 }
@@ -1288,10 +1317,14 @@ func TestPrepaidCrashAfterEverySend(t *testing.T) {
 		if total < 6 {
 			t.Fatalf("%s sent %d transactions, want several rolls", node, total)
 		}
-		for at := int64(1); at <= total; at++ {
-			if (testing.Short() || raceOn) && at%4 != 2 {
-				continue
-			}
+		stride := int64(1)
+		if testing.Short() {
+			stride = 4
+		}
+		if raceOn {
+			stride = 19
+		}
+		for at := min(2, stride); at <= total; at += stride {
 			t.Run(node+"/"+strconv.FormatInt(at, 10), func(t *testing.T) {
 				t.Parallel()
 				ppCrashRun(t, node, 0, false, at)
