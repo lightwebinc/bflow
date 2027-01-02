@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -75,6 +76,7 @@ type catchRig struct {
 	lossBp             uint64 // of each period, missed by the payer's meter
 	off                bool   // the payee is down
 	payerOff           bool
+	closing            bool
 }
 
 func newCatchRig(t *testing.T, use uint64) *catchRig {
@@ -180,7 +182,7 @@ func (r *catchRig) back() {
 	if r.sv, err = NewServer(r.ctx, r.qcfg, filepath.Join(r.dir, "payee")); err != nil {
 		r.t.Fatal(err)
 	}
-	r.t.Cleanup(r.sv.Close)
+	r.closeAtEnd()
 	if err := r.sv.Listen("127.0.0.1:0"); err != nil {
 		r.t.Fatal(err)
 	}
@@ -196,7 +198,19 @@ func (r *catchRig) connect() {
 	if r.link, err = r.payer.Connect(r.ctx, r.sv.Addr()); err != nil {
 		r.t.Fatal(err)
 	}
-	r.t.Cleanup(r.link.Close)
+	r.closeAtEnd()
+}
+
+// closeAtEnd is netLink.closeAtEnd.
+func (r *catchRig) closeAtEnd() {
+	if r.closing {
+		return
+	}
+	r.closing = true
+	r.t.Cleanup(func() {
+		r.link.Close()
+		r.sv.Close()
+	})
 }
 
 // honest fails when the payer, which pays for everything, is cut off, held
@@ -903,11 +917,18 @@ func TestNetWaitOverRestarts(t *testing.T) {
 			base[gone] = served(t, "good", false, gone, 0)
 		}
 	})
+	// Under the race detector one row for each kind of meter, and each pace
+	// of restarts once: a row steps two stations through 20 minutes.
+	raced := []string{"slow, both false, gone false, every 5s", "dead, both false, gone true, every 30s", "creeps, both true, gone true, every 1m0s"}
 	for _, kind := range []string{"dead", "slow", "creeps"} {
 		for _, both := range []bool{false, true} {
 			for _, gone := range []bool{false, true} {
 				for _, every := range []int{1, 6, 12} {
-					t.Run(fmt.Sprintf("%s, both %v, gone %v, every %s", kind, both, gone, time.Duration(every)*tickEvery), func(t *testing.T) {
+					name := fmt.Sprintf("%s, both %v, gone %v, every %s", kind, both, gone, time.Duration(every)*tickEvery)
+					t.Run(name, func(t *testing.T) {
+						if !slices.Contains(raced, name) {
+							sizeTest(t)
+						}
 						t.Parallel()
 						got := served(t, kind, both, gone, every)
 						if limit := base[gone] + 2*time.Minute + 2*tickEvery; got > limit {
@@ -993,7 +1014,7 @@ func (l *netLink) restartB() {
 	if l.ab.sv, err = NewServer(l.ctx, l.ab.sv.cfg, filepath.Join(filepath.Dir(l.ab.pcfg.StatePath), "a-b-payee")); err != nil {
 		l.t.Fatal(err)
 	}
-	l.t.Cleanup(l.ab.sv.Close)
+	l.closeAtEnd()
 	if err := l.ab.sv.Listen("127.0.0.1:0"); err != nil {
 		l.t.Fatal(err)
 	}
@@ -1011,8 +1032,22 @@ func (l *netLink) connect() {
 		if h.link, err = h.payer.Connect(l.ctx, h.sv.Addr()); err != nil {
 			l.t.Fatal(err)
 		}
-		l.t.Cleanup(h.link.Close)
 	}
+	l.closeAtEnd()
+}
+
+// closeAtEnd closes what runs when the test ends. It is registered once, not
+// for each start: the list would keep every station there was in memory.
+func (l *netLink) closeAtEnd() {
+	if l.closing {
+		return
+	}
+	l.closing = true
+	l.t.Cleanup(func() {
+		l.ab.link.Close()
+		l.ba.link.Close()
+		l.ab.sv.Close()
+	})
 }
 
 // TestNetMeterBehind: both stations of a net-settle link come back to five
