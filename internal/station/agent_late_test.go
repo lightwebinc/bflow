@@ -767,7 +767,7 @@ func TestAgentLostRecords(t *testing.T) {
 func TestAgentLostRecordsPayeeOut(t *testing.T) {
 	t.Parallel()
 	price := summary.Price{Per: 1_000, Sat: 3}
-	const out, back = 10, 18 // the payee's meter reads nothing of out..back-1
+	const out, back = 10, 18                    // the payee's meter reads nothing of out..back-1
 	for lost := uint64(5); lost <= 10; lost++ { // the first record
 		for _, asOne := range []bool{false, true} { // one cumulative, or each record
 			t.Run(fmt.Sprintf("%d %v", lost, asOne), func(t *testing.T) {
