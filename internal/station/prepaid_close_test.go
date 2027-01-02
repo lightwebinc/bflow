@@ -452,6 +452,68 @@ func closeLegRefused(t *testing.T, want string, bad, good func(p *Policy)) {
 	}
 }
 
+// The contract ends with x's wallet refusing the leg the close needs, and p1
+// connected: p1's half ends giveUpBlocks later, and so does x's, with what is
+// unpaid in the log. Before that x waits for its wallet.
+func TestPrepaidCloseLegRefusedExpired(t *testing.T) {
+	t.Parallel()
+	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2, mutate: func(c *contract.Contract) {
+		c.ExpiresAt = canon.FormatTime(c.Start().Add(80 * time.Minute))
+	}})
+	after := func(blocks int, done func() bool) { // the contract is over: no more periods
+		t.Helper()
+		for i := 0; !done(); i++ {
+			if i > blocks {
+				t.Fatalf("not within %d blocks\n%s\n%s", blocks, ppDump(l.halves[0].payer), ppDump(l.halves[0].paid()))
+			}
+			l.clock.Set(l.clock.Now().Add(time.Minute))
+			l.step()
+			l.mine(1)
+		}
+	}
+	x, hf := l.nodes["x"], l.half("x", "p1")
+	l.start()
+	use := map[string]uint64{"link-x-p1": 1_000_000}
+	l.run(4, use)
+	hf.w.set(true)
+	l.until("leg 1 is settled", 60, func() bool { return hf.payer.Info().Legs[0].State == "settled" })
+	l.run(4, use)
+	l.closeAll("x")
+	l.run(80-int(l.period), nil)
+	n := 0
+	after(10, func() bool { n++; return n > 10 })
+	if hf.payer.Info().Closed || !strings.Contains(x.h.PrepaidWaits("p1"), "the wallet refuses") {
+		t.Fatalf("x gave up at once, or does not say what it waits for: %q\n%s", x.h.PrepaidWaits("p1"), ppDump(hf.payer))
+	}
+	after(giveUpBlocks+10, func() bool { return hf.paid().Info().Closed })
+	if hf.payer.Info().Closed {
+		t.Fatal("x ended first: p1 could still have been paid")
+	}
+	after(20, func() bool { return x.h.PrepaidClosed("p1") })
+	if !hasEvent(hf.payer.Events(), "close_unpaid", "sat reconciled") {
+		t.Fatalf("what is unpaid is not logged\n%s", ppDump(hf.payer))
+	}
+	ns, err := StateNet(hf.pcfg.StatePath)
+	if err != nil || !ns.Closed || ns.DepositsOut != 0 {
+		t.Fatalf("the file cannot be replaced: %+v %v", ns, err)
+	}
+	l.audit(hf, false)
+}
+
+// A closed half that owes credit back says how much, and how its operator can
+// end the wait.
+func TestPrepaidWaitsForOwedCredit(t *testing.T) {
+	t.Parallel()
+	s := &Station{role: contract.RolePayee, snap: snapshot{Credits: []CreditRec{{Leg: 3, OwedSat: 900}}}}
+	if got := s.leftLocked(); !strings.Contains(got, "900 sat of credit of leg 3") || !strings.Contains(got, "-write-off-owed 3") {
+		t.Fatalf("waits for %q", got)
+	}
+	s.snap.Credits[0].OwedSat, s.snap.Credits[0].UnreturnedSat = 0, 900 // written off
+	if got := s.leftLocked(); got != "" {
+		t.Fatalf("still waits for %q", got)
+	}
+}
+
 // A half whose link is over steps on and writes nothing between blocks (the
 // header tip is on file).
 func TestPrepaidOverWritesNothing(t *testing.T) {

@@ -1076,10 +1076,12 @@ How the close of a link prepaid both ways runs:
   back in that time is still paid, or can still pay, with a next leg.
 - **A close can need one more leg**, to pay what is owed above the last one.
   While this station's wallet refuses it, `waiting` in the answer and the log
-  say `the close needs a leg of N sat and the wallet refuses`, and why. This
-  does not end by itself: the close goes on once the wallet pays (fund it, or
-  raise `wallet_budget` and restart). `the close needs a leg and none is
-  opened` is the same for a leg this station holds back, and says why.
+  say `the close needs a leg of N sat and the wallet refuses`, and why. The
+  close goes on once the wallet pays (fund it, or raise `wallet_budget` and
+  restart). `the close needs a leg and none is opened` is the same for a leg
+  this station holds back, and says why. A neighbor that stops sending
+  summaries, or the end of the contract, limits the wait: both halves then end
+  36 blocks later, and `close_unpaid` names what was not paid.
 - A close pays through the last period both stations reconciled. A half that
   closes with service unpaid logs `close_unpaid`: the satoshis reconciled and
   never paid, and those this station alone metered after that period.
@@ -1093,6 +1095,13 @@ How the close of a link prepaid both ways runs:
   settlement is mined loses it to the neighbor's refund at the lock time.
   While the halves are closed and something is left, `waiting` in the answer,
   and the log, say what. A repeated request then answers `200`.
+- Two waits end only when the chain, or the operator, ends them:
+
+  | `waiting` says | It ends |
+  | --- | --- |
+  | `this station's settlement of leg N ... is not sent to the chain`, or `is not mined to depth` | when the broadcaster takes it. Otherwise at the leg's refund lock time, once the neighbor's refund is mined to depth: what the settlement would have paid is then lost. Repair the broadcaster before that |
+  | `N sat of credit of leg L is not returned to the neighbor` | when the return is mined. There is no time limit, because the money is the neighbor's. The log says what the return lacks, often a wallet coin. Else stop the station and write the credit off with `bflow-claim -write-off-owed L -why ...`: an audit then reports it as not returned |
+
 - A settlement that is lost all the same is logged (`settlement_lost`), and
   `close_unpaid` is logged again with what it would have paid.
 - The contract's expiry closes both halves the same

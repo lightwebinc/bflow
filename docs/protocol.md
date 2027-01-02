@@ -200,7 +200,8 @@ but the two stations. What a link adds (`internal/station/prepaid.go`):
   at depth. With service unpaid it waits 36 blocks, in which a next leg can
   still pay the rest: also after a refund, once the payee has said that the
   refunded leg ended with nothing on it. A payer whose own wallet refuses
-  that leg does not end: it tries again at each step.
+  that leg tries again at each step, and ends the same way once the payee's
+  summary of a period is overdue or the contract is over.
 - *Over.* A closed half still has work: a payee's settlement must be mined
   before the payer's refund can be, and a payer's refund must be sent. The
   link is over once each is at depth and no credit return is unsent.
