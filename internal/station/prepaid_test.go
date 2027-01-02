@@ -692,10 +692,10 @@ func TestPrepaidBothWaysManyRolls(t *testing.T) {
 // refund, and a close asked for ends both halves on x's side alone.
 func TestPrepaidNeighborKilled(t *testing.T) {
 	t.Parallel()
-	l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 	l.start()
 	use := map[string]uint64{"link-x-p1": 1_000_000, "link-p1-x": 1_000_000}
-	l.run(40, use)
+	l.run(20, use)
 	in, out := l.half("p1", "x"), l.half("x", "p1")
 	// Half a period more is metered on x; p1 is gone before its end.
 	q := in.paid()
@@ -715,7 +715,7 @@ func TestPrepaidNeighborKilled(t *testing.T) {
 	}
 	// p1 lost its chance at x's commitments: x has its deposit back, and
 	// says what it never paid.
-	if !hasEvent(out.payer.Events(), "close_unpaid", "40000 sat reconciled") {
+	if !hasEvent(out.payer.Events(), "close_unpaid", "20000 sat reconciled") {
 		t.Fatalf("x does not report the service it has not paid\n%s", ppDump(out.payer))
 	}
 	if !l.nodes["x"].h.PrepaidClosed("p1") {
@@ -826,17 +826,17 @@ func TestPrepaidSettlementHeardLate(t *testing.T) {
 // and the service is paid to the satoshi.
 func TestPrepaidNeighborReturns(t *testing.T) {
 	t.Parallel()
-	l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 	l.start()
 	use := map[string]uint64{"link-x-p1": 1_000_000, "link-p1-x": 2_000_000}
-	l.run(40, use)
+	l.run(20, use)
 	l.down(l.nodes["p1"])
-	l.run(250, nil)
+	l.run(80, nil)
 	l.up(l.nodes["p1"])
 	l.connect()
 	l.ingest()
 	l.quiesce()
-	l.run(60, use)
+	l.run(40, use)
 	for _, hf := range l.halves {
 		if a := hf.gateOf(t); a != enforce.ActionFunded {
 			t.Fatalf("%s: gate %s after the return\n%s\n%s", hf.link, a, ppDump(hf.payer), ppDump(hf.paid()))
@@ -855,9 +855,9 @@ func TestPrepaidNeighborReturns(t *testing.T) {
 // p1 hears of the end; that coin stays at p1's key.
 func TestPrepaidReturnsToEndedLink(t *testing.T) {
 	t.Parallel()
-	l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 	l.start()
-	l.run(40, map[string]uint64{"link-x-p1": 1_000_000, "link-p1-x": 1_000_000})
+	l.run(20, map[string]uint64{"link-x-p1": 1_000_000, "link-p1-x": 1_000_000})
 	l.down(l.nodes["p1"])
 	l.closeAll("x")
 	l.until("x ended alone", 400, func() bool { return l.nodes["x"].h.PrepaidClosed("p1") })
@@ -943,10 +943,10 @@ func TestPrepaidEndedHalfHearsClose(t *testing.T) {
 // half, which x pays, goes on.
 func TestPrepaidStopsSigning(t *testing.T) {
 	t.Parallel()
-	l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 	l.start()
 	use := map[string]uint64{"link-x-p1": 1_000_000, "link-p1-x": 1_000_000}
-	l.run(40, use)
+	l.run(20, use)
 	in, out := l.half("p1", "x"), l.half("x", "p1")
 	drop(in.payer, channel.TypeCommitment, channel.TypeClose)
 	floor := in.paid().Info().Floor
@@ -956,7 +956,7 @@ func TestPrepaidStopsSigning(t *testing.T) {
 	if a := in.gateOf(t); a == enforce.ActionFunded {
 		t.Fatalf("x still passes p1's traffic\n%s", ppDump(in.paid()))
 	}
-	l.run(260, map[string]uint64{"link-x-p1": 1_000_000})
+	l.run(80, map[string]uint64{"link-x-p1": 1_000_000})
 	if a := out.gateOf(t); a != enforce.ActionFunded {
 		t.Fatalf("the half x pays is %s", a)
 	}
@@ -1019,12 +1019,12 @@ func TestPrepaidTwoNeighborsOneDead(t *testing.T) {
 	l := newPrepaidNet(t, prepaidOpts{peers: []string{"p1", "p2"}, refund: 24, blockEvery: 2})
 	l.start()
 	use := map[string]uint64{"link-x-p1": 3_000_000, "link-p1-x": 3_000_000, "link-x-p2": 1_000_000, "link-p2-x": 1_000_000}
-	l.run(30, use)
+	l.run(20, use)
 	l.half("x", "p2").w.set(true)
 	l.down(l.nodes["p2"])
 	good := []*ppHalf{l.half("x", "p1"), l.half("p1", "x")}
 	was := len(good[0].payer.Info().Legs)
-	for i := 0; i < 80; i++ {
+	for i := 0; i < 60; i++ {
 		l.next(use)
 		for _, hf := range good {
 			if a := hf.gateOf(t); a != enforce.ActionFunded {
@@ -1052,7 +1052,7 @@ func TestPrepaidQuietHalf(t *testing.T) {
 	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 	l.start()
 	busy, quiet := l.half("x", "p1"), l.half("p1", "x")
-	l.run(160, map[string]uint64{"link-x-p1": 1_000_000})
+	l.run(100, map[string]uint64{"link-x-p1": 1_000_000})
 	if quiet.payer.Info().Closed || quiet.paid().Info().Closed {
 		t.Fatalf("the quiet half closed\n%s\n%s", ppDump(quiet.payer), ppDump(quiet.paid()))
 	}

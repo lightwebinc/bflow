@@ -239,7 +239,7 @@ func (s *Station) pendingForLocked(leg uint32, a *channel.Accepted, reason strin
 	}
 	p = pendingTx{
 		Leg: leg, Seq: a.Commitment.Seq, Raw: hex.EncodeToString(tx.Bytes()), Reason: reason,
-		Cum: a.Commitment.CumulativeSat, Out0: a.Out0Sat(), Period: s.snap.SeqPeriod[a.Commitment.Seq],
+		Cum: a.Commitment.CumulativeSat, Out0: a.Out0Sat(), Period: s.acceptedPeriodLocked(a.Commitment.Seq),
 		SummaryHash: hex.EncodeToString(a.Summary.Hash[:]),
 	}
 	if c != nil && c.due > 0 {

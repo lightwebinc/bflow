@@ -248,6 +248,21 @@ recover:
 3. Open a new channel, with a new state file on both sides. Keep the old
    files as the record of the old channel.
 
+**When the payer opens no further leg.** A payer that could pay nothing on
+the next leg does not fund it. It logs `open_held` once with the reason, and
+goes on by itself when the cause is gone. There are two causes:
+
+- The deposit is too small for the best commitment already signed. Start the
+  payer again with the `-deposit` the log names.
+- The payee took no commitment on the last two legs. The next leg waits until
+  it takes one, or until one of the two deposits is back. Look for
+  `commitment_refused` in the payer's log.
+
+Releases up to v0.12.0 could lose a leg's base after light use on a large
+deposit, and then funded a new leg about every block. Upgrade and start the
+payer with the same state file: it puts the base right (`base_repaired`) and
+goes on. The deposits of the extra legs come back at their refund lock times.
+
 ### Admission
 
 The payee accepts any valid contract that names it and pins a schedule it
@@ -994,7 +1009,8 @@ How the close of a link prepaid both ways runs:
   While this station's wallet refuses it, `waiting` in the answer and the log
   say `the close needs a leg of N sat and the wallet refuses`, and why. This
   does not end by itself: the close goes on once the wallet pays (fund it, or
-  raise `wallet_budget` and restart).
+  raise `wallet_budget` and restart). `the close needs a leg and none is
+  opened` is the same for a leg this station holds back, and says why.
 - A close pays through the last period both stations reconciled. A half that
   closes with service unpaid logs `close_unpaid`: the satoshis reconciled and
   never paid, and those this station alone metered after that period.
@@ -1837,10 +1853,11 @@ are gauges.
 | `bflow_payee_no_meter{channel}` | `bflow-payee` | the same for each of its open channels |
 | `bflow_station_meter_silent{neighbor,channel,cause}` | `bflow-station` | 1 when the meter of an open channel has given no usable answer for longer than the stale hold, until it does. `cause` is `no_answer` or `records_refused` |
 | `bflow_payee_meter_silent{channel,cause}` | `bflow-payee` | the same for each of its open channels |
+| `bflow_station_open_held{neighbor,channel}` | `bflow-station` | 1 when this station opens no further leg to the neighbor, as it could pay nothing on it (`open_held` in the log), 0 otherwise. `bflow-payer` serves no metrics: watch its log |
 
 Alert on `payer="neighbor"` above 0 for longer than the contract's
 `settle_blocks`, on `closed_unrecorded_periods` above 0 for as long, and on
-any `no_meter` or `meter_silent` of 1.
+any `no_meter`, `meter_silent` or `open_held` of 1.
 
 ## Other files
 

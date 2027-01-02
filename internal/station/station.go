@@ -585,9 +585,9 @@ type Station struct {
 	// unpaid, unpaidRec sat of it reconciled.
 	unpaidSaid bool
 	unpaidRec  uint64
-	// closeNoWallet: the close of a paying half needs a leg, and the wallet
-	// refused it at the last step.
-	closeNoWallet string
+	// closeNoLeg: the close of a paying half needs a leg, and why the
+	// last step opened none (the wallet refused, or openHeldLocked).
+	closeNoLeg string
 	// savedClosed is the hash of the state file last written for a closed
 	// half: the same state is not written again.
 	savedClosed [sha256.Size]byte
@@ -1120,6 +1120,7 @@ func Restore(ctx context.Context, cfg Config) (_ *Station, err error) {
 			s.snap.AcceptedAt = fmtTime(s.now())
 		}
 		s.upgradeCloseLocked()
+		s.repairBasesLocked()
 		if c := s.snap.WalletCoin; c != nil {
 			// Said at every start: a coin that cannot build a leg (the
 			// policy changed under it, say) needs the operator.
@@ -3029,6 +3030,9 @@ type Info struct {
 	// (SilentCauses). A payee's gate is no better than throttled meanwhile.
 	MeterSilent      string `json:"meter_silent,omitempty"`
 	MeterSilentCause string `json:"meter_silent_cause,omitempty"`
+	// OpenHeld is why a payer opens no further leg: it could pay nothing on
+	// it ("" when one may be opened).
+	OpenHeld string `json:"open_held,omitempty"`
 	// Net-settle, this station's paying half: NetOwed is what the peer owes
 	// it in periods with no proof of payment here, NetOwing what this
 	// station owes in periods whose payment is not mined. A link may close
@@ -3112,6 +3116,7 @@ func (s *Station) infoLocked() Info {
 		in.Closing, in.CreditDueSat = s.snap.Closing != "" && !s.snap.Closed, creditDue(&s.snap)
 		in.BestSeq, in.BestCum = s.payer.Best()
 		in.ActiveLeg = s.payer.ActiveLeg()
+		in.OpenHeld = s.openHeldLocked()
 		in.Pending = len(s.snap.Pending) > 0 || len(s.snap.PendingSettled) > 0 || len(s.snap.PendingFunded) > 0 || s.snap.Reanchor != nil
 		for _, l := range s.snap.Legs {
 			if l.State == "opened" || l.State == "acked" {

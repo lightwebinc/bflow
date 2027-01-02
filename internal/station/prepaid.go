@@ -227,7 +227,7 @@ func (s *Station) closeDueLocked() bool {
 }
 
 func (s *Station) closeAskedPayerLocked(ctx context.Context) {
-	s.closeNoWallet = "" // found again below while it lasts
+	s.closeNoLeg = "" // found again below while it lasts
 	if s.snap.Status != StatusAccepted {
 		// Never accepted, or dead before its first leg: nothing to sign. A
 		// deposit that may be out comes back by its refund first.
@@ -575,14 +575,14 @@ func (h *Host) prepaidOver(n *hostNeighbor) (over bool, waits string) {
 	open := false
 	for _, st := range sts {
 		st.mu.Lock()
-		closed, left, wallet := st.snap.Closed, "", st.closeNoWallet
+		closed, left, noLeg := st.snap.Closed, "", st.closeNoLeg
 		if closed {
 			left = st.leftLocked()
 		}
 		st.mu.Unlock()
 		if !closed {
-			if wallet != "" {
-				return false, wallet
+			if noLeg != "" {
+				return false, noLeg
 			}
 			open = true
 		}
@@ -609,8 +609,8 @@ func (h *Host) PrepaidClosed(name string) bool {
 }
 
 // PrepaidWaits is what name, a prepaid link of which every half has closed,
-// still waits for, or why the close of an open half cannot go on (this
-// station's wallet refuses the leg it needs), or "". A station stopped before then may lose it.
+// still waits for, or why the close of an open half cannot go on (the
+// leg it needs is refused by this station's wallet, or not opened), or "". A station stopped before then may lose it.
 func (h *Host) PrepaidWaits(name string) string {
 	_, waits := h.prepaidNamed(name)
 	return waits

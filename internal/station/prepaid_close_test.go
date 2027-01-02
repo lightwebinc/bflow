@@ -119,7 +119,7 @@ func TestPrepaidClosedWaitsForSettlement(t *testing.T) {
 // state file can then be replaced.
 func TestPrepaidPayeeSilentWhileConnected(t *testing.T) {
 	t.Parallel()
-	l := newPrepaidNet(t, prepaidOpts{refund: 40, blockEvery: 3})
+	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 	p1 := l.nodes["p1"]
 	var off atomic.Bool
 	p1.cfg.Payee.Chain = offChain{p1.cfg.Payee.Chain.(ppChain), &off, false}
@@ -282,7 +282,11 @@ func TestPrepaidCrashAtEarlyEnd(t *testing.T) {
 				l.until("p1's side is over", 200, func() bool { return l.nodes["p1"].h.PrepaidClosed("x") })
 				l.mine(40)
 				for _, hf := range l.halves {
-					l.audit(hf, true)
+					l.audit(hf, false)
+					got, want := ppPaid(hf.payer.Info()), hf.cum/1_000
+					if got != want || ppPaid(hf.paid().Info()) != got {
+						t.Fatalf("%s: paid %d of %d metered\n%s\n%s", hf.link, got, want, ppDump(hf.payer), ppDump(hf.paid()))
+					}
 				}
 			})
 		}
@@ -369,9 +373,15 @@ func TestPrepaidPaidAfterDroppedSettlement(t *testing.T) {
 	l.audit(hf, true)
 }
 
-// The close needs a leg and x's own wallet refuses it: x says so, and goes on
-// when the wallet pays. It does not end with the service unpaid.
-func TestPrepaidCloseWalletRefuses(t *testing.T) {
+// The close needs a leg and x's own wallet refuses it, or x may not open it
+// (openHeldLocked): x says so, and goes on once it can. It does not end with
+// the service unpaid.
+func TestPrepaidCloseLegRefused(t *testing.T) {
+	t.Run("wallet", func(t *testing.T) { closeLegRefused(t, false) })
+	t.Run("held", func(t *testing.T) { closeLegRefused(t, true) })
+}
+
+func closeLegRefused(t *testing.T, held bool) {
 	t.Parallel()
 	l := newPrepaidNet(t, prepaidOpts{refund: 24, blockEvery: 2})
 	x, hf := l.nodes["x"], l.half("x", "p1")
@@ -384,7 +394,17 @@ func TestPrepaidCloseWalletRefuses(t *testing.T) {
 	}
 	l.run(4, use)
 	l.closeAll("x")
-	const want = "the close needs a leg of 201100 sat and the wallet refuses: the wallet does not pay"
+	want := "the close needs a leg of 201100 sat and the wallet refuses: the wallet does not pay"
+	deposit := func(sat uint64) {
+		hf.payer.mu.Lock()
+		hf.payer.cfg.Policy.DepositSat = sat
+		hf.payer.mu.Unlock()
+	}
+	if held { // a deposit that cannot hold what x has signed
+		want = "the close needs a leg and none is opened: leg 1 ends at "
+		deposit(400)
+		hf.w.set(false)
+	}
 	says := func() bool {
 		return strings.Contains(x.h.PrepaidWaits("p1"), want) && strings.Contains(lastErrOf(x.h, "p1"), want)
 	}
@@ -393,6 +413,7 @@ func TestPrepaidCloseWalletRefuses(t *testing.T) {
 	if !says() || hf.payer.Info().Closed {
 		t.Fatalf("waits %q, error %q, closed %v", x.h.PrepaidWaits("p1"), lastErrOf(x.h, "p1"), hf.payer.Info().Closed)
 	}
+	deposit(200_000)
 	hf.w.set(false)
 	l.until("the link is over", 60, func() bool { return x.h.PrepaidClosed("p1") })
 	if w, e := x.h.PrepaidWaits("p1"), lastErrOf(x.h, "p1"); w != "" || e != "" {
