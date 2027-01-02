@@ -406,7 +406,10 @@ best_commitment.cumulative_sat >= owed + lookahead_periods * expected_period_spe
 
 Owed is the station's own meter, including the period in progress, less the
 metering difference forgiven so far. Expected spend is the largest delta of
-the own meter, rated, over the last 3 periods.
+the payee's meter, rated, over the last 3 periods; the agent reads it from
+the payee's signed summaries. Use is rated at the price of its own period,
+and use reported late at the price it is billed at
+([protocol.md](protocol.md#enforcement)).
 
 The two meters of a path with ordinary loss differ a little every period.
 The prepay gates of the payee and the agent forgive that difference, up to
@@ -425,8 +428,9 @@ this it would add up until an honest payer's gate lapsed.
 - The gate never turns a throttle into a drop by itself. The
   `enforce.Escalator` decides from `delinquency_action` and writes an
   evidence record (`-escalations`).
-- A delinquent prepay or agent gate lifts only on a commitment above the
-  best one it held at escalation. A decaying spend estimate or a restart
+- A delinquent prepay or agent gate lifts on a commitment above the
+  best one it held at escalation, or when that best covers owed again with no
+  less lookahead than it had then (late use billed at a lower price). A decaying spend estimate or a restart
   does not lift it.
 - A net-settle gate recovers when its overdue amount is settled.
 
@@ -436,8 +440,10 @@ this it would add up until an honest payer's gate lapsed.
   not answer, or whose records for the channel are refused, as a stale
   control input: the gate serves on for `stale_windows` credit windows of
   failed polls (at least two periods and 15 seconds), then throttles
-  (`meter_silent`), until the meter answers or is taken out. An answer with no new record counts, so an idle
-  payer is not throttled. The predicate goes on underneath, and may still
+  (`meter_silent`), until the meter answers or is taken out. An answer with
+  no new record counts, so an idle payer is not throttled. The agent does the
+  same, and closes no period its meter was not asked for since it ended, so
+  use read late counts in its own period. The predicate goes on underneath, and may still
   lapse the channel on what was counted before.
 - A stale control input (the agent's tee, or a payee that cannot save)
   holds the last state for `stale_windows` credit windows, then throttles.
@@ -470,6 +476,10 @@ this it would add up until an honest payer's gate lapsed.
   `stale_windows` is 1 to 4 in a v4 contract and 1 in a v3 contract.
 - An agent whose payee key window is exhausted treats it as a stale input
   and evaluates nothing meanwhile.
+- An agent that has not caught up with the tee never decides against a
+  payer: it holds one period and `stale_windows` credit windows, then
+  throttles, never drops. One that waits for its own meter does the same,
+  unless the payee's signed reports alone show that the payer has not paid.
 
 **Funded-state feed.** Each payee and agent publishes its gate on a `Board`:
 `GET /v1/funded`, `?payer=<key>`, `?subject=<id>`, and a file

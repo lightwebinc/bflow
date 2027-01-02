@@ -49,7 +49,6 @@ import (
 	"github.com/lightwebinc/bflow/core/keys"
 	"github.com/lightwebinc/bflow/internal/enforce"
 	"github.com/lightwebinc/bflow/internal/labchain"
-	"github.com/lightwebinc/bflow/internal/meter"
 	"github.com/lightwebinc/bflow/internal/realchain"
 	"github.com/lightwebinc/bflow/internal/station"
 )
@@ -142,7 +141,7 @@ func run(args []string) int {
 	for _, ch := range chs {
 		ag, err := station.NewAgent(station.AgentConfig{
 			Payee: payee, Channel: ch, Schedules: sch, Tee: tee, Board: board, Tracker: tracker,
-			Escalator: esc, StaleAfter: *staleAfter,
+			Escalator: esc, StaleAfter: *staleAfter, Metered: *meterSpec != "none",
 			Log: func(e station.Event) { fmt.Fprintf(os.Stderr, "%s agent %.8s %-20s %s\n", e.At, ch, e.Kind, e.Detail) },
 		})
 		if err != nil {
@@ -211,20 +210,21 @@ const maxChannels = 256
 type follower struct {
 	ch       keys.ChannelID
 	ag       *station.Agent
-	am       meter.Adapter
+	am       *station.Poller
 	teeErr   string // last tee error logged
 	meterErr string // last meter error logged
 }
 
-// step follows one channel once, bounded by timeout. A meter that cannot be
+// step follows one channel once, its tee reads bounded by timeout; its meter
+// is polled on its own (station.Poller). A meter that cannot be
 // built for the channel's contract holds that channel throttled (never
 // funded: nothing owed could be verified) and is retried every tick; it
 // does not stop the agent or touch the other channels. Errors are logged
 // when they change.
 func (f *follower) step(ctx context.Context, timeout time.Duration, spec string) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	err := f.ag.Follow(ctx)
+	fctx, cancel := context.WithTimeout(ctx, timeout)
+	err := f.ag.Follow(fctx)
+	cancel()
 	f.teeErr = logChange("tee", f.ch, f.teeErr, err)
 	if f.am == nil && spec != "none" {
 		if c := f.ag.Contract(); c != nil {
@@ -237,17 +237,18 @@ func (f *follower) step(ctx context.Context, timeout time.Duration, spec string)
 				f.meterErr = logChange("meter (channel held throttled)", f.ch, f.meterErr, err)
 				return
 			}
-			f.am = am
+			f.am = station.NewPoller(am)
 			f.ag.SetHold("")
 		}
 	}
-	_, err = station.Feed(ctx, f.am, f.ag.Ingest)
-	if h, ok := f.am.(interface{ Held() error }); ok {
-		// An alarm the adapter reports once and still holds (records of
-		// this channel it cannot read): not "ok again" until it clears.
-		if held := h.Held(); held != nil {
-			err = held
-		}
+	if f.am == nil {
+		return
+	}
+	err = f.am.FeedAgent(ctx, f.ag)
+	// An alarm the adapter reports once and still holds (records of this
+	// channel it cannot read): not "ok again" until it clears.
+	if held := f.am.Held(); held != nil {
+		err = held
 	}
 	if err != nil || f.meterErr != "" {
 		f.meterErr = logChange("meter", f.ch, f.meterErr, err)

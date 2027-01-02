@@ -1861,6 +1861,9 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		if s.role == contract.RolePayee {
 			off = s.m.OffMarks(n)
 		}
+		if s.role == contract.RolePayee && !s.netSettleLocked() {
+			s.forgivenLocked() // as of the last close
+		}
 		spend := s.spendLocked(n)
 		leaves, err := s.m.Close(n)
 		if err != nil {
@@ -1870,11 +1873,10 @@ func (s *Station) closePeriodsLocked(ctx context.Context) {
 		s.journal(op{K: opMeterClose, N: n, Adj: adj, Marks: marks})
 		if s.role == contract.RolePayee {
 			spend()
-			if !s.netSettleLocked() {
-				s.snap.Forgiven.close(n, s.m.ClosedUnits())
-			}
 			if s.netSettleLocked() {
 				s.netOwnLocked(n)
+			} else if err := s.forgivenLocked().close(n, s.m.ClosedUnits(), s.c, s.sched); err != nil {
+				s.logLocked("error", "rate period %d: %v", n, err)
 			}
 		}
 		ms, err := summary.BuildMeterSummary(s.c, n, leaves)
@@ -2626,6 +2628,9 @@ func (s *Station) reconcileNextLocked() bool {
 		}
 		// The reconciled summary carries the period number as its seq; a
 		// commitment re-issues it under its own seq (summary.WithSeq).
+		if s.role == contract.RolePayee && !s.netSettleLocked() {
+			s.forgivenLocked() // as of the last reconciled period
+		}
 		res, err := s.reconcileSides(n, uint32(n), payerEnv, payeeEnv)
 		if err != nil {
 			s.logLocked("error", "reconcile period %d: %v", n, err)
@@ -2644,7 +2649,7 @@ func (s *Station) reconcileNextLocked() bool {
 		if s.role == contract.RolePayee && s.netSettleLocked() {
 			s.netMeterLocked(n, floor)
 		} else if s.role == contract.RolePayee {
-			s.snap.Forgiven.reconciled(n, res.Summary)
+			s.snap.Forgiven.reconciled(n, floor, res.Summary.Units())
 			s.snap.Forgiven.settle(n, s.c, s.sched)
 		}
 		if len(res.Flags) > 0 {
@@ -2744,11 +2749,70 @@ func (s *Station) latestLocked() (*summary.Summary, uint64) {
 }
 
 // owedLocked is owed(c): the payee's rating of its own meter, the period in
-// progress included. Across a segment boundary bflow takes the base from
-// the latest reconciled summary.
-func (s *Station) owedLocked() (uint64, error) { return s.owedOfLocked(s.m.Units()) }
+// progress included.
+func (s *Station) owedLocked() (uint64, error) { return s.ownSatLocked(s.m.Units()) }
 
-// owedOfLocked rates cumulative units of the payee's own meter.
+// ownSatLocked rates cumulative units of the payee's own meter, on a prepay
+// channel each period's use at its own price.
+func (s *Station) ownSatLocked(units map[string]uint64) (uint64, error) {
+	if s.netSettleLocked() {
+		return s.owedOfLocked(units)
+	}
+	return s.forgivenLocked().Rate.sat(units, s.c, s.sched)
+}
+
+// forgivenLocked is the prepay payee's rating of its own meter and what it
+// forgives. A state file from before the rating was kept starts it at the
+// latest reconciled period, with the use of each period since from this side's
+// own summaries.
+func (s *Station) forgivenLocked() *forgiveness {
+	f := &s.snap.Forgiven
+	if f.Rate.Base != nil {
+		return f
+	}
+	err := f.start(s.c, s.sched, s.rec.Last(), s.rec.Latest(), s.m.Closed(), s.m.ClosedUnits(), func(n uint64) map[string]uint64 {
+		ms, err := storedSummary(s.snap.Own[n], nil)
+		if err != nil {
+			return nil
+		}
+		leaves, err := summaryLeaves(ms)
+		if err != nil {
+			return nil
+		}
+		return meter.Deltas(leaves)
+	})
+	if err != nil {
+		s.logLocked("error", "rate this side's meter: %v", err)
+	}
+	return f
+}
+
+// summaryLeaves decodes the leaves of a METER_SUMMARY.
+func summaryLeaves(ms *summary.MeterSummary) ([]leaf.Leaf, error) {
+	out := make([]leaf.Leaf, 0, len(ms.Leaves))
+	for _, b := range ms.Leaves {
+		l, err := leaf.DecodeAny(b)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, nil
+}
+
+// unitsUse rates the use of period n, per rating dimension, at the price in
+// force in n.
+func unitsUse(c *contract.Contract, n uint64, use map[string]uint64, sched map[string]*summary.Schedule) (uint64, error) {
+	sc, err := segmentSchedule(c, segmentOf(c, n), sched)
+	if err != nil {
+		return 0, err
+	}
+	return summary.RateUnits(use, summary.SegmentBase{}, sc)
+}
+
+// owedOfLocked rates cumulative units of the payee's own meter in a
+// net-settle channel. Across a segment boundary bflow takes the base from the
+// latest reconciled summary.
 func (s *Station) owedOfLocked(units map[string]uint64) (uint64, error) {
 	ref, _, _ := s.c.ActiveSegment(s.now())
 	sc, ok := s.sched[ref]

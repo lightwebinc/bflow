@@ -154,6 +154,9 @@ type keyState struct {
 	// readings brought whose period was closed, and what a cumulative made up
 	// for readings that were lost.
 	late map[uint64][]uint64
+	// early is what readings from before the joined period's end brought
+	// (Join). It is not exported with the state.
+	early []uint64
 }
 
 // Meter keeps channel-local cumulatives per leaf key: they
@@ -200,6 +203,10 @@ type Meter struct {
 	// applied holds the off marks a payer has applied, per period of the
 	// last summary.OffWindow closed ones and the open one.
 	applied map[uint64]map[string]bool
+	// joinEnd is the end of period joinAt, which Join named, when joined.
+	joined  bool
+	joinAt  uint64
+	joinEnd time.Time
 	now     func() time.Time
 }
 
@@ -333,7 +340,7 @@ func (m *Meter) Ingest(r Reading) (bool, error) {
 	}
 	used := false
 	for _, s := range r.Leaves {
-		ok, err := m.sample(r, s, n, raw, inChannel)
+		ok, err := m.sample(r, s, n, raw, inChannel, m.joined && r.PeriodStart.Before(m.joinEnd))
 		if err != nil {
 			m.stats.SamplesRefused++
 			if errors.Is(err, ErrCapacity) {
@@ -522,7 +529,7 @@ func (m *Meter) MarkApplied(q uint64, subject string) {
 // Applied reports whether the off mark of subject for period q was applied.
 func (m *Meter) Applied(q uint64, subject string) bool { return m.applied[q][subject] }
 
-func (m *Meter) sample(r Reading, s Sample, n, raw uint64, inChannel bool) (bool, error) {
+func (m *Meter) sample(r Reading, s Sample, n, raw uint64, inChannel, early bool) (bool, error) {
 	l := s.Leaf
 	if l == nil {
 		return false, fmt.Errorf("%w: nil leaf", ErrReading)
@@ -616,6 +623,9 @@ func (m *Meter) sample(r Reading, s Sample, n, raw uint64, inChannel bool) (bool
 		}
 	}
 	st.pending[n] = p
+	if early {
+		st.early = addTo(st.early, add)
+	}
 	st.touched[n] = true
 	for i, u := range units {
 		was := add[i]
@@ -624,6 +634,11 @@ func (m *Meter) sample(r Reading, s Sample, n, raw uint64, inChannel bool) (bool
 		}
 		if was == 0 || first >= n {
 			continue
+		}
+		if m.joined && !early && first <= m.joinAt { // it makes up for lost ones
+			e := make([]uint64, len(units))
+			e[i] = was
+			st.early = addTo(st.early, e)
 		}
 		if q, ok := m.lateFrom[n]; !ok || first < q {
 			if m.lateFrom == nil {
@@ -775,18 +790,42 @@ func (m *Meter) Close(n uint64) ([]leaf.Leaf, error) {
 	return out, nil
 }
 
+// Join tells the meter that its user takes what was metered through period n
+// from elsewhere: Early then counts the use that readings from before n's end
+// still bring, and what a later cumulative makes up for lost ones.
+func (m *Meter) Join(n uint64) error {
+	_, end, err := summary.PeriodBounds(m.c, n)
+	if err != nil {
+		return err
+	}
+	m.joined, m.joinAt, m.joinEnd = true, n, end
+	return nil
+}
+
+// Early is the use, per rating dimension, that the readings taken since Join
+// brought of the time before the end of its period.
+func (m *Meter) Early() map[string]uint64 {
+	out := map[string]uint64{}
+	for _, st := range m.keys {
+		if st.early != nil {
+			addDims(out, st.tmpl, st.early)
+		}
+	}
+	return out
+}
+
 // Units returns the channel-local cumulative per rating dimension, including
 // the period in progress: the payee's own meter for the funded predicate's
 // owed(c). A sum that would overflow saturates.
-func (m *Meter) Units() map[string]uint64 { return m.units(math.MaxUint64, false) }
+func (m *Meter) Units() map[string]uint64 { return m.units(math.MaxUint64, 0) }
 
 // ClosedUnits is Units through the last closed period only, without the
 // period in progress.
-func (m *Meter) ClosedUnits() map[string]uint64 { return m.units(0, false) }
+func (m *Meter) ClosedUnits() map[string]uint64 { return m.units(0, 0) }
 
 // Through is Units through the end of period n, or of the last closed period
 // when that is later.
-func (m *Meter) Through(n uint64) map[string]uint64 { return m.units(n, false) }
+func (m *Meter) Through(n uint64) map[string]uint64 { return m.units(n, 0) }
 
 // Timely is Through(n) less the use of earlier periods that came late, and
 // over how many periods before n that use goes back (0: there is none).
@@ -796,41 +835,85 @@ func (m *Meter) Timely(n uint64) (units map[string]uint64, over uint64) {
 			over = max(over, n-first)
 		}
 	}
-	return m.units(n, true), over
+	return m.units(n, withoutLate), over
 }
 
-func (m *Meter) units(n uint64, timely bool) map[string]uint64 {
+// Used is Through(n) with the use of the closed periods that came late and is
+// counted in the open one.
+func (m *Meter) Used(n uint64) map[string]uint64 { return m.units(n, withLate) }
+
+// How units takes late use.
+const (
+	withoutLate = iota + 1 // leaves it out of the periods it is counted in
+	withLate               // adds that of the closed periods
+)
+
+func (m *Meter) units(n uint64, how int) map[string]uint64 {
 	out := map[string]uint64{}
 	for _, st := range m.keys {
 		if st.tmpl == nil {
 			continue
 		}
-		base := st.tmpl.Units()
-		units := make([]leaf.Unit, len(base))
-		for i, u := range base {
-			c := st.local[i]
-			for q, add := range st.pending {
-				if q <= n {
-					c = satAdd(c, add[i])
-				}
+		cum := append([]uint64(nil), st.local...)
+		for q, add := range st.pending {
+			if q <= n {
+				cum = addTo(cum, add)
 			}
-			for q, was := range st.late {
-				if timely && q <= n {
-					c -= min(was[i], c)
+		}
+		for q, was := range st.late {
+			switch {
+			case how == withoutLate && q <= n:
+				for i := range cum {
+					cum[i] -= min(was[i], cum[i])
 				}
+			case how == withLate && q > n && q == m.closed+1:
+				cum = addTo(cum, was)
 			}
-			units[i] = leaf.Unit{Name: u.Name, Cum: c}
 		}
-		s, e := st.tmpl.Period()
-		l, err := st.tmpl.With(nil, s, e, units)
-		if err != nil {
-			continue
-		}
-		for _, d := range l.Dims() {
-			out[d.Name] = satAdd(out[d.Name], d.Cum)
-		}
+		addDims(out, st.tmpl, cum)
 	}
 	return out
+}
+
+// Deltas is the use of one period per rating dimension, from the leaves of
+// its METER_SUMMARY.
+func Deltas(leaves []leaf.Leaf) map[string]uint64 {
+	out := map[string]uint64{}
+	for _, l := range leaves {
+		var d []uint64
+		for _, u := range l.Units() {
+			d = append(d, u.Delta)
+		}
+		addDims(out, l, d)
+	}
+	return out
+}
+
+// addDims adds to out the rating dimensions of l with cum as its units.
+func addDims(out map[string]uint64, l leaf.Leaf, cum []uint64) {
+	units := l.Units()
+	for i := range units {
+		units[i] = leaf.Unit{Name: units[i].Name, Cum: cum[i]}
+	}
+	s, e := l.Period()
+	w, err := l.With(nil, s, e, units)
+	if err != nil {
+		return
+	}
+	for _, d := range w.Dims() {
+		out[d.Name] = satAdd(out[d.Name], d.Cum)
+	}
+}
+
+// addTo adds add to sum, made on first use.
+func addTo(sum, add []uint64) []uint64 {
+	if sum == nil {
+		sum = make([]uint64, len(add))
+	}
+	for i := range add {
+		sum[i] = satAdd(sum[i], add[i])
+	}
+	return sum
 }
 
 func allZero(xs []uint64) bool {

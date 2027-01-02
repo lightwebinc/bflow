@@ -764,9 +764,7 @@ type snapshot struct {
 	NetWrittenOffPeer uint64        `json:"net_written_off_peer,omitempty"`
 	NetWrittenOffOwn  uint64        `json:"net_written_off_own,omitempty"`
 	Spend             enforce.Spend `json:"spend"`
-	// SpendLate is the use Spend leaves out, counted in later periods than
-	// its own. Paid is what the payer last signed over.
-	SpendLate      uint64              `json:"spend_late,omitempty"`
+	// Paid is what the payer last signed over.
 	Paid           *paidMark           `json:"paid,omitempty"`
 	LateUsed       time.Duration       `json:"late_used,omitempty"` // of the hold, without a commitment (backlogLocked)
 	Legs           map[uint32]*legInfo `json:"legs"`

@@ -1717,9 +1717,17 @@ payment on it would show as a gap between the chain and the cumulative.
 `internal/enforce`. **The funded predicate** is
 `best_commitment.cumulative_sat >= owed(own meter, the period in progress
 included) + lookahead_periods * expected_period_spend`, where expected
-spend is the largest delta of the own meter, rated, over the last 3 periods.
-Use counted in a later period than its own enters it as the average of the
-periods it is of.
+spend is the largest delta of the payee's meter, rated, over the last 3
+periods. Use counted in a later period than its own enters it as the average
+of the periods it is of. The agent reads it from the payee's signed
+summaries, and takes its own count of a period when that is less: a summary
+does not say that it holds use of earlier periods. Each period's use is rated
+at the price in force in that period, so a price change moves neither what is
+owed for earlier use nor the expected spend. Use the payer reports late is
+billed at the price in force when it settles. The gate follows the bill: once
+the price has changed, own sat is the settled floor plus what has not settled
+yet, each part at the price of the period it came in. So when everything has
+settled, owed is what was billed.
 
 **What the gate forgives.** The lower meter settles, and the gate reads the
 payee's own. On a path with ordinary loss the two differ a little every
@@ -1727,7 +1735,7 @@ period, so a prepay gate (the payee's and the agent's) takes `forgiven` off
 owed. It changes when period n reconciles:
 
 ```text
-gap(n)      = max(0, rate(own cumulative at the close of n) - settled floor(n))
+gap(n)      = max(0, own sat at the close of n - settled floor(n))
 forgiven(n) = min(forgiven(n-1) + own delta sat(n) * reconciliation_tolerance_bp / 10000, gap(n))
 ```
 
@@ -1746,12 +1754,13 @@ The most use a payer can have unpaid while its gate is funded is
 
 ```text
 prepay_cap_sat - lookahead_periods * expected_period_spend
-    + reconciliation_tolerance_bp / 10000 * rate(own cumulative at the last reconciled period)
+    + the sum, over the reconciled periods, of each period's allowance:
+      own delta sat(n) * reconciliation_tolerance_bp / 10000
 ```
 
 The first line is the exposure a prepay gate always had. The second is the
-tolerance of all the use on the channel, which the lower meter never bills
-(`TestMostFreeCarriage`). What flows before a lapsed gate is enforced comes
+tolerance of all the use on the channel, each period's at its own price,
+which the lower meter never bills (`TestMostFreeCarriage`). What flows before a lapsed gate is enforced comes
 on top, as before. Set the tolerance to the loss you accept giving away.
 After a stop of the payee, or an outage of its meter, the use of the periods it
 reported late comes on top too, until the payer signs over them or the wait of
@@ -1769,7 +1778,9 @@ the payee keeps the time used until the payer signs.
 
 A verified commitment that makes the predicate true restores `funded` at
 once. A delinquent prepay gate also needs a commitment above its best when
-it escalated. The gate never turns a throttle into a drop by itself: the
+it escalated, or a best that covers owed with no less lookahead than it had
+then. The second case is late use billed at a lower price: the payer then has
+nothing more to commit. The gate never turns a throttle into a drop by itself: the
 `Escalator` decides from `delinquency_action` and writes an evidence record
 (`notify` keeps the lapse action; `suspend` and `close` drop).
 
@@ -1779,7 +1790,10 @@ answer for `stale_windows` credit windows, and no less than two periods and 15
 seconds (none at all, or only records of the channel it must refuse), prepaid
 or net-settle, its gate throttles
 (`meter_silent`) until the meter answers, with new records or none. A
-restart does not start that time again once it has run out. A stale control
+restart does not start that time again once it has run out. The agent does
+the same with its own meter; it keeps no state, so its restart does start the
+time again, but the payee's account goes on counting against the payer
+(below). A stale control
 input (for the agent, the tee) holds the last state for `stale_windows`
 credit windows, then throttles a funded payer. Contract v4 `enforcement.stale_windows` is 1 to 4 and
 required; v3 holds one window. The payee's gate, the agent's gate and the
@@ -1791,6 +1805,43 @@ input: an agent without the payee key for a commitment's seq evaluates
 nothing until keys arrive, because judging its growing meter against an old
 commitment could drop a payer who paid. It holds, then throttles, never
 drops (`TestExhaustedKeyWindowHoldsThenThrottles`).
+
+**An agent that starts late.** The agent keeps no state, so every start is a
+late one. It decides nothing against a payer on incomplete information:
+
+- Until it has read the tee to its end, it holds the gate's state.
+- A period waits for its own meter by the payee's rules, until the meter has
+  read past the period's end. After one hold without progress, or 8 in all,
+  a payee closes it with what there is, as it has to bill. The agent bills
+  nothing: it throttles the payer, as with a silent meter, and waits on.
+- A meter with something new at every poll is past a period only once it reads
+  records of the next. So the agent takes up its own count one period behind;
+  the use of that period counts as the payee reported it until its own record
+  comes.
+- While it waits for its meter it goes by the payee's signed account: the
+  settled floor, and the use the payee reported since. A payer this does not
+  fund lapses. So the wait is not kept over restarts, and restarts put off
+  nothing that the payee has reported (`TestAgentRestartsPutOffNothing`).
+- After that it goes on holding while the payer's last commitment is over a
+  summary the payee has collected, which the agent cannot verify, or while
+  it cannot read the tee to its end. What it does know may still fund the
+  payer.
+- The hold is bounded as for any stale input: one period, then
+  `stale_windows` credit windows, counted from the agent's start or from the
+  last time it was up to date. Then the payer is throttled. It is never
+  dropped for the agent's backlog (`TestLateAgentHoldIsBounded`).
+- Legs settled over collected summaries are taken from the payer's signed
+  envelopes and the payee's signed `LEG_SETTLED` and leg descriptors.
+- Its own meter may lack earlier use. On joining, the agent counts as owed
+  at least what both parties reconciled and what the payee reported
+  since, and adds what it meters itself from there. History its meter
+  source delivers later replaces that, and is not taken as the use of one
+  period.
+- One case stays open. Without that history the agent cannot see use carried
+  before it joined that the payer has not reported yet. Until that use is
+  reported and reconciled, the agent's owed is too low by it, and its gate
+  can be funded while the payee's is not. The payee's own gate, which
+  metered that use, is right.
 
 **The funded-state feed** serves `GET /v1/funded`,
 `GET /v1/funded?payer=<key>` (strict key gate) and

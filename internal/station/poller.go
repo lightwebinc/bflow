@@ -24,6 +24,8 @@ type Poller struct {
 	read bool // the last Feed took an answer
 	// held: the alarm that stood after that answer (meter.UsageTee.Held).
 	held error
+	// stood is held after the last answer, until the next one.
+	stood error
 	// asked: when the poll out, and the one answered last, was made.
 	asked, answered time.Time
 	pos             meter.Position // after that answer

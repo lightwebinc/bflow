@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -210,6 +211,10 @@ type AgentConfig struct {
 	// when that is more, so the backlog always shrinks (as the station's
 	// Policy.CatchUpPeriods). The rest close in later calls.
 	CatchUpPeriods int
+	// Metered: the caller polls a meter and reports each poll
+	// (MeterAnswered). The agent closes no period before the first answer,
+	// so that the history a meter hands over counts in its own periods.
+	Metered bool
 	// StepInterval is how often the caller runs Follow (0: unknown, the
 	// bound is CatchUpPeriods alone).
 	StepInterval time.Duration
@@ -244,7 +249,7 @@ type Agent struct {
 	m         *meter.Meter
 	rec       *reconcile.Reconciler
 	gate      *enforce.Gate
-	spend     *enforce.Spend
+	spend     spentBy
 	forgiven  forgiveness
 	sched     map[string]*summary.Schedule
 	verifier  lane.Verifier
@@ -254,7 +259,7 @@ type Agent struct {
 	ownPages, peerPages pageCollector
 	results             map[uint64]*reconcile.Result
 	since               uint64
-	pendingR            []meter.Reading
+	waiting             readingHold // readings the meter cannot take yet
 	refused             map[string]uint64
 	events              []Event
 	keyGap              bool
@@ -289,6 +294,17 @@ type Agent struct {
 	// head and the parts so far).
 	ckptHead  string
 	ckptParts [][]byte
+	// gone: the tee read so far has collected records (teeGone) whose
+	// checkpoint has not come yet. A commitment over one of their summaries
+	// cannot be verified: skipped holds its cumulative, per leg and seq,
+	// until the payee's LEG_SETTLED of the leg names one.
+	gone    bool
+	skipped map[uint32]map[uint32]uint64
+	// use is the use of the periods the payee reported, per rating
+	// dimension, while they are not reconciled; reported is the last one.
+	use      map[uint64]map[string]uint64
+	reported uint64
+	agentMeter
 }
 
 // Settled reports whether the agent's channel no longer needs to hold its
@@ -307,9 +323,19 @@ func (a *Agent) SetHold(reason string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.hold = reason
-	if a.gate != nil && reason != a.held {
-		a.gate.SetHold(a.cfg.Now(), reason)
-		a.held = reason
+	a.holdLocked(a.cfg.Now())
+}
+
+// holdLocked puts the hold in force on the gate: the caller's, else that of a
+// silent meter (MeterAnswered).
+func (a *Agent) holdLocked(now time.Time) {
+	want := a.hold
+	if want == "" && a.silent != "" {
+		want = enforce.ReasonMeterSilent
+	}
+	if a.gate != nil && want != a.held {
+		a.gate.SetHold(now, want)
+		a.held = want
 	}
 }
 
@@ -347,7 +373,7 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	}
 	return &Agent{cfg: cfg, desc: dv, keys: map[uint32]*ec.PublicKey{}, lastSeq: map[string]uint64{},
 		own: map[uint64]json.RawMessage{}, peer: map[uint64]json.RawMessage{}, results: map[uint64]*reconcile.Result{},
-		refused: map[string]uint64{}, returned: map[chainhash.Hash]bool{}, forgiven: forgiveness{Prev: map[string]uint64{}}, told: map[uint32]channel.LegSettled{}, spend: enforce.NewSpend(enforce.DefaultSpendPeriods)}, nil
+		refused: map[string]uint64{}, returned: map[chainhash.Hash]bool{}, forgiven: forgiveness{Prev: new(uint64)}, told: map[uint32]channel.LegSettled{}, skipped: map[uint32]map[uint32]uint64{}, use: map[uint64]map[string]uint64{}}, nil
 }
 
 func (a *Agent) logLocked(kind, format string, args ...any) {
@@ -373,22 +399,6 @@ func (a *Agent) SetTee(t TeeSource) {
 	a.mu.Lock()
 	a.cfg.Tee = t
 	a.mu.Unlock()
-}
-
-// Ingest feeds a reading from the agent's own meter adapter. Before the
-// contract is known readings are held (bounded).
-func (a *Agent) Ingest(r meter.Reading) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.m == nil {
-		if len(a.pendingR) >= 4096 {
-			return fmt.Errorf("%w: no contract yet and the hold is full", ErrNotYet)
-		}
-		a.pendingR = append(a.pendingR, r)
-		return nil
-	}
-	_, err := a.m.Ingest(r)
-	return err
 }
 
 // Follow reads the tee once and applies it, then evaluates the gate. A tee
@@ -423,6 +433,7 @@ func (a *Agent) Follow(ctx context.Context) error {
 		}
 	}
 	var err error
+	ended := false // this call read the tee to its end
 	for page := 0; page < 64; page++ {
 		var resp *TeeResponse
 		if resp, err = src.Tee(ctx, a.cfg.Channel.String(), since); err != nil {
@@ -441,7 +452,7 @@ func (a *Agent) Follow(ctx context.Context) error {
 		if err != nil || len(resp.Records) == 0 || resp.Next >= resp.Last {
 			if err == nil {
 				a.mu.Lock()
-				a.caughtUp = true
+				a.caughtUp, ended = true, true
 				a.mu.Unlock()
 			}
 			break // a short page is the end of the tee
@@ -451,24 +462,34 @@ func (a *Agent) Follow(ctx context.Context) error {
 	defer a.mu.Unlock()
 	now := a.cfg.Now()
 	if a.gate != nil {
-		if a.hold != a.held {
-			a.gate.SetHold(now, a.hold)
-			a.held = a.hold
-		}
-		if err == nil && !a.keyGap {
-			a.gate.ControlSeen(now)
-		}
+		a.holdLocked(now)
 		a.gate.SetHeaderStale(a.hdr.staleSince(a.headerStale, now))
-		a.closePeriodsLocked()
-		if a.gap || a.keyGap {
+		closed := (a.answered || !a.cfg.Metered) && a.closePeriodsLocked()
+		if ended && closed && !a.behindLocked() && !a.gap && !a.keyGap {
+			a.joinLocked()
+		}
+		switch {
+		case a.gap || a.keyGap:
 			// It cannot verify commitments (the tee lacks records, or the
 			// payee's key window is exhausted), so it
 			// evaluates nothing, not even its last verified best against its
 			// growing meter: the timers alone run (stale, hold stale_windows
 			// credit windows, then throttle; never drop).
 			a.gate.Tick(now)
-		} else {
-			a.evaluateLocked(now)
+		case !a.joined && ended:
+			// It waits for its own meter, or closes the periods before. The
+			// payee's account of them is enough to act on a payer that has not
+			// paid, so that starting again and again puts off nothing.
+			a.evaluateReportedLocked(now)
+		case !a.joined:
+			// Still reading the channel's history: it knows neither what is
+			// owed nor what is paid.
+			a.gate.Tick(now)
+		default:
+			if ended && closed && !a.unseenLocked() {
+				a.gate.ControlSeen(now)
+			}
+			a.evaluateLocked(now, ended && closed)
 		}
 	}
 	return err
@@ -499,6 +520,8 @@ func (a *Agent) applyLocked(ctx context.Context, resp *TeeResponse) error {
 			a.onEnvLocked(ctx, r.Data, r.H)
 		case teeDesc:
 			a.onDescLocked(r.Data)
+		case teeGone:
+			a.gone = true
 		case teeCkpt:
 			a.onCkptLocked(r.Data)
 		}
@@ -571,6 +594,9 @@ func (a *Agent) onEnvLocked(ctx context.Context, data []byte, h uint32) {
 		}
 		if whole != nil {
 			dst[ms.Seq] = whole
+			if fromPayee {
+				a.reportedLocked(ms.Seq, whole)
+			}
 			a.reconcileLocked()
 		}
 	case channel.TypeCommitment:
@@ -700,7 +726,7 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 	if err != nil {
 		return err
 	}
-	m, err := meter.New(meter.Config{Contract: c, Now: a.cfg.Now})
+	m, err := meter.New(meter.Config{Contract: c, Now: a.cfg.Now, MaxAhead: payerMaxAhead})
 	if err != nil {
 		return err
 	}
@@ -730,16 +756,10 @@ func (a *Agent) bindLocked(c *contract.Contract) error {
 	})
 	a.gate.SetPrepayCap(c.Settlement.PrepayCapSat)
 	// A hold applies before the gate can reach the board (onDescLocked).
-	if a.hold != "" {
-		a.gate.SetHold(a.cfg.Now(), a.hold)
-		a.held = a.hold
-	}
+	a.holdLocked(a.cfg.Now())
 	// The gate goes on the board with the first funded leg (onDescLocked):
 	// an unfunded contract names no subject in the feed.
-	for _, r := range a.pendingR {
-		_, _ = a.m.Ingest(r)
-	}
-	a.pendingR = nil
+	a.waiting.feed(a.m, a.c, a.cfg.Now(), false)
 	return nil
 }
 
@@ -839,8 +859,11 @@ func (a *Agent) reconcileLocked() {
 		a.ownPages.forget(n)
 		a.peerPages.forget(n)
 		a.results[n] = res
-		a.forgiven.reconciled(n, res.Summary)
-		a.forgiven.settle(a.m.Closed(), a.c, a.sched)
+		delete(a.use, n)
+		if floor, err := a.rateLocked(res.Summary); err == nil {
+			a.forgiven.reconciled(n, floor, res.Summary.Units())
+			a.settleLocked()
+		}
 		delete(a.results, n-4)
 	}
 }
@@ -932,6 +955,15 @@ func (a *Agent) onCommitmentLocked(ctx context.Context, e *lane.Envelope, h uint
 		return
 	}
 	if _, err := a.payee.Accept(cm, sum, nil); err != nil {
+		if a.gone && errors.Is(err, channel.ErrSummary) {
+			// Over a summary the payee has collected: the payee verified it,
+			// and says in LEG_SETTLED which one it settled the leg with.
+			if a.skipped[cm.Leg] == nil {
+				a.skipped[cm.Leg] = map[uint32]uint64{}
+			}
+			a.skipped[cm.Leg][cm.Seq] = cm.CumulativeSat
+			return
+		}
 		a.refused[channel.Reason(err)]++
 		a.logLocked("refused", "commitment seq %d: %v", cm.Seq, err)
 		return
@@ -961,7 +993,9 @@ func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
 	// the credit it returned, and the next leg starts from the net.
 	var err error
 	b := a.payee.BestOnLeg(m.Leg)
-	if m.RefundSat == 0 && b != nil && b.Commitment.Seq == m.Seq {
+	if cum, ok := a.skipped[m.Leg][m.Seq]; ok {
+		a.settleSkippedLocked(m, cum)
+	} else if m.RefundSat == 0 && b != nil && b.Commitment.Seq == m.Seq {
 		_, err = a.payee.Freeze(m.Leg)
 		if id, ok := a.payee.FundingTxid(m.Leg + 1); err == nil && ok && id == m.Txid {
 			// A re-anchor: its output 1 is the next leg, and it paid the
@@ -982,12 +1016,32 @@ func (a *Agent) onLegSettledLocked(m *channel.LegSettled) {
 			a.logLocked("error", "leg %d settled: %v", m.Leg, err)
 		}
 	}
+	delete(a.skipped, m.Leg)
+	a.settledAtLocked()
+	a.logLocked("leg", "leg %d settled by seq %d (payee-signed LEG_SETTLED)", m.Leg, m.Seq)
+}
+
+// settleSkippedLocked ends the active leg at commitment m.Seq, which was over
+// a summary the payee has collected: cum is what the payer signed, in its own
+// envelope, and the payee signed that it settled the leg with it. A re-anchor
+// keeps the settled floor instead, which the next leg's descriptor carries.
+func (a *Agent) settleSkippedLocked(m *channel.LegSettled, cum uint64) {
+	net := cum - min(m.RefundSat, cum)
+	if id, ok := a.payee.FundingTxid(m.Leg + 1); ok && id == m.Txid {
+		net, _ = a.payee.Base(m.Leg + 1)
+	}
+	if err := a.payee.SettleUnseen(m.Leg, m.Seq, cum, net); err != nil {
+		a.logLocked("error", "leg %d settled: %v", m.Leg, err)
+	}
+}
+
+// settledAtLocked takes the settled floor as of the last leg's settlement.
+func (a *Agent) settledAtLocked() {
 	if lat := a.rec.Latest(); lat != nil {
 		if floor, err := a.rateLocked(lat); err == nil {
 			a.settledAt = satAdd(floor, a.late)
 		}
 	}
-	a.logLocked("leg", "leg %d settled by seq %d (payee-signed LEG_SETTLED)", m.Leg, m.Seq)
 }
 
 // settledAnewLocked mirrors a LEG_SETTLED that takes back what the one
@@ -1055,64 +1109,118 @@ func (a *Agent) closeBoundLocked() int {
 
 // closePeriodsLocked closes every period whose end plus grace has passed,
 // at most closeBoundLocked of them in one call (the rest in later calls),
-// so a long backlog never holds the lock unbounded. Closing is local
-// bookkeeping only: nothing is signed or paid here.
-func (a *Agent) closePeriodsLocked() {
+// so a long backlog never holds the lock unbounded, and reports whether none
+// it can close is left. A period waits for the meter as the payee's do
+// (meterAt.past), and longer: the agent bills nothing, so it has no need to
+// close one short (behindLocked). One whose meter cannot say how far it has
+// read waits until it was asked since the period ended. What is owed of it counts meanwhile as
+// far as it is read. Closing is local bookkeeping only: nothing is signed or
+// paid here.
+func (a *Agent) closePeriodsLocked() bool {
 	now := a.cfg.Now()
 	limit := a.closeBoundLocked()
 	for closed := 0; ; closed++ {
 		n := a.m.Closed() + 1
 		_, end, err := summary.PeriodBounds(a.c, n)
-		if err != nil || now.Before(end.Add(a.cfg.Grace)) || !end.Before(a.c.End().Add(time.Second)) {
-			return
+		if err != nil || now.Before(end.Add(a.cfg.Grace)) || !end.Before(a.c.End().Add(time.Second)) || !a.meterPastLocked(n, end) {
+			a.waiting.feed(a.m, a.c, now, true)
+			return true
 		}
 		if closed >= limit {
-			return
+			return false
 		}
+		use := closeSpend(a.c, a.m, n, a.sched)
 		if _, err := a.m.Close(n); err != nil {
-			return
+			a.logLocked("error", "close period %d: %v", n, err)
+			return false
 		}
-		if owed, err := a.owedLocked(); err == nil {
-			a.spend.Observe(owed)
+		sat, late, err := use()
+		if err == nil {
+			a.spend.own(n, sat)
 		}
-		a.forgiven.close(n, a.m.ClosedUnits())
-		a.forgiven.settle(n, a.c, a.sched)
+		a.ownCloseLocked(n, late)
+		a.waiting.feed(a.m, a.c, now, false)
 	}
 }
 
-func (a *Agent) owedLocked() (uint64, error) {
-	ref, _, _ := a.c.ActiveSegment(a.cfg.Now())
-	sc, ok := a.sched[ref]
-	if !ok {
-		return 0, ErrPolicy
+// unseenLocked reports whether the payer's last commitment on the active leg
+// is one this agent cannot verify, its summary collected. A payer's next
+// commitment ends it, and only a tee with collected records starts it.
+func (a *Agent) unseenLocked() bool {
+	var best uint32
+	if b := a.payee.Best(); b != nil {
+		best = b.Commitment.Seq
 	}
-	base := summary.SegmentBase{Units: map[string]uint64{}}
-	if lat := a.rec.Latest(); lat != nil && lat.RateScheduleRef == ref {
-		base = lat.SegmentBase
+	for seq := range a.skipped[a.payee.ActiveLeg()] {
+		if seq > best {
+			return true
+		}
 	}
-	return summary.RateUnits(a.m.Units(), base, sc)
+	return false
 }
 
-func (a *Agent) evaluateLocked(now time.Time) {
+// evaluateLocked runs the gate. An agent that has not read the tee to its end
+// (current is false), or has not seen the last commitment, never decides
+// against the payer: what it has is enough, or the last state holds on the
+// gate's timers.
+func (a *Agent) evaluateLocked(now time.Time, current bool) {
 	if a.payee.Closed() {
 		a.gate.Close(now)
 		return
 	}
 	owed, err := a.owedLocked()
 	if err != nil {
+		a.gate.Tick(now)
 		return
 	}
 	// Late owed returns are owed on top, and metering differences within the
 	// contract's tolerance are forgiven, as at the payee's own gate.
-	in := enforce.Inputs{OwedSat: satAdd(owed-min(a.forgiven.Sat, owed), a.late), LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected()), BestSat: a.payee.Enforceable()}
-	if a.payee.ActiveLeg() == 0 {
-		in.BestSat = min(in.BestSat, a.settledAt)
+	owed -= min(a.forgiven.Sat, owed)
+	if a.failing || a.wait != nil {
+		// Its own meter lags: what the payee reported counts.
+		if said, err := a.reportedOwedLocked(); err == nil {
+			owed = max(owed, said)
+		}
 	}
+	in := a.inputsLocked(owed)
 	before := a.gate.Status()
-	after := a.gate.Evaluate(now, in)
+	var after enforce.Status
+	if unseen := a.unseenLocked(); unseen || !current {
+		if current && enforce.Funded(in) {
+			a.gate.ControlSeen(now)
+		}
+		after = a.gate.EvaluateBehind(now, in)
+	} else {
+		after = a.gate.Evaluate(now, in)
+	}
 	if before.State != after.State || before.Action != after.Action {
 		a.logLocked("gate", "%s/%s -> %s/%s (best %d, owed %d, lookahead %d, stale %v)", before.State, before.Action, after.State, after.Action, in.BestSat, in.OwedSat, in.LookaheadSat, after.Stale)
 	}
+}
+
+// inputsLocked is the predicate's inputs with owed.
+func (a *Agent) inputsLocked(owed uint64) enforce.Inputs {
+	through := uint64(math.MaxUint64)
+	if a.joined && a.silent == "" {
+		through = a.m.Closed()
+	}
+	in := enforce.Inputs{OwedSat: satAdd(owed, a.late), LookaheadSat: enforce.TermsOf(a.c).Lookahead(a.spend.Expected(through)), BestSat: a.payee.Enforceable()}
+	if a.payee.ActiveLeg() == 0 {
+		in.BestSat = min(in.BestSat, a.settledAt)
+	}
+	return in
+}
+
+// evaluateReportedLocked runs the gate of an agent that has read the tee to
+// its end and not its own meter: a payer that the payee's account does not
+// fund is not served, and one it funds is on the gate's timers.
+func (a *Agent) evaluateReportedLocked(now time.Time) {
+	owed, err := a.reportedOwedLocked()
+	if err != nil || a.payee.Closed() || a.unseenLocked() {
+		a.gate.Tick(now)
+		return
+	}
+	a.gate.Evaluate(now, a.inputsLocked(owed))
 }
 
 // AgentInfo is a read-only view of an agent.
@@ -1189,6 +1297,7 @@ func (a *Agent) onCkptLocked(data []byte) {
 		return
 	}
 	if head.Through <= a.rec.Last() {
+		a.gone = false // it has read the periods collected
 		return
 	}
 	if string(p.Head) != a.ckptHead {
@@ -1230,8 +1339,17 @@ func (a *Agent) onCkptLocked(data []byte) {
 			delete(a.peer, n)
 		}
 	}
+	for n := range a.use {
+		if n <= head.Through {
+			delete(a.use, n)
+		}
+	}
 	a.ownPages.forget(head.Through)
 	a.peerPages.forget(head.Through)
+	a.gone = false
+	if a.payee.ActiveLeg() == 0 {
+		a.settledAtLocked()
+	}
 	for n := range a.results {
 		if n+4 <= head.Through {
 			delete(a.results, n)

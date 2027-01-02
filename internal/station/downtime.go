@@ -161,15 +161,19 @@ func (m *meterAt) read(n uint64, end time.Time, closed uint64) bool {
 func (s *Station) meterRead(answered bool, asked time.Time, pos meter.Position) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ended := s.c.Start() // none has
-	if _, end, err := summary.PeriodBounds(s.c, min(s.endedLocked(), lastPeriod(s.c))); err == nil {
-		ended = end
-	}
-	s.snap.MeterWait = s.meterAt.took(s.snap.MeterWait, pollAt{answered: answered, asked: asked, now: s.now(), pos: pos,
-		ended: ended, hold: SilentHold(s.c), period: s.c.Period()})
+	s.snap.MeterWait = s.meterAt.took(s.snap.MeterWait, pollOf(s.c, s.now(), answered, asked, pos))
 	if !s.meterAt.over {
 		s.forgetLocked("meter behind")
 	}
+}
+
+// pollOf is a poll, asked at the time asked, of a meter of c.
+func pollOf(c *contract.Contract, now time.Time, answered bool, asked time.Time, pos meter.Position) pollAt {
+	ended := c.Start() // none has
+	if _, end, err := summary.PeriodBounds(c, min(endedAt(c, now), lastPeriod(c))); err == nil {
+		ended = end
+	}
+	return pollAt{answered: answered, asked: asked, now: now, pos: pos, ended: ended, hold: SilentHold(c), period: c.Period()}
 }
 
 // meterPastLocked reports whether the meter holds what it will get of period
@@ -188,19 +192,26 @@ func (s *Station) meterPastLocked(n uint64, end time.Time, delay time.Duration) 
 func (s *Station) takes(r meter.Reading) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n, ok := summary.PeriodOf(s.c, r.PeriodEnd)
-	cur, _ := summary.PeriodOf(s.c, s.now())
-	return !ok || s.snap.Closed || n <= s.m.Closed()+1+s.m.MaxAhead() || n > cur+1 || r.PeriodEnd.After(s.c.End())
+	return s.snap.Closed || takesNow(r, s.m, s.c, s.now())
+}
+
+// takesNow is takes for meter m of a channel that is open.
+func takesNow(r meter.Reading, m *meter.Meter, c *contract.Contract, now time.Time) bool {
+	n, ok := summary.PeriodOf(c, r.PeriodEnd)
+	cur, _ := summary.PeriodOf(c, now)
+	return !ok || n <= m.Closed()+1+m.MaxAhead() || n > cur+1 || r.PeriodEnd.After(c.End())
 }
 
 // endedLocked is the last period that has ended.
-func (s *Station) endedLocked() uint64 {
-	now := s.now()
-	n, ok := summary.PeriodOf(s.c, now)
+func (s *Station) endedLocked() uint64 { return endedAt(s.c, s.now()) }
+
+// endedAt is the last period of c that has ended at now.
+func endedAt(c *contract.Contract, now time.Time) uint64 {
+	n, ok := summary.PeriodOf(c, now)
 	if !ok {
 		return 0
 	}
-	if _, end, err := summary.PeriodBounds(s.c, n); err != nil || now.Before(end) {
+	if _, end, err := summary.PeriodBounds(c, n); err != nil || now.Before(end) {
 		n--
 	}
 	return n
@@ -248,7 +259,7 @@ func (s *Station) backlogLocked(now time.Time, forgiven uint64) uint64 {
 		s.lateFrom = time.Time{}
 		return 0
 	}
-	owed, err := s.owedOfLocked(s.m.Through(s.lateThrough))
+	owed, err := s.ownSatLocked(s.m.Through(s.lateThrough))
 	if err != nil {
 		return 0
 	}
@@ -286,34 +297,55 @@ func (s *Station) signedLocked(n, floor uint64) {
 }
 
 // spendLocked prepares what the close of period n, which the caller makes
-// before it calls the result, adds to the expected spend: owed at the
-// period's end, from this side's own meter. Use of earlier periods that was
-// counted in n adds its share of one of those periods, not all of it.
+// before it calls the result, adds to the expected spend: the use of n on
+// this side's own meter (closeSpend).
 func (s *Station) spendLocked(n uint64) (observe func()) {
 	if s.role != contract.RolePayee {
 		return func() {}
 	}
-	units, over := s.m.Timely(n)
-	before, err := s.owedOfLocked(s.m.ClosedUnits())
-	timely, err2 := s.owedOfLocked(units)
+	if !s.netSettleLocked() {
+		s.forgivenLocked() // as of the last close
+	}
+	use := closeSpend(s.c, s.m, n, s.sched)
 	return func() {
-		owed, err3 := s.owedOfLocked(s.m.ClosedUnits())
-		if err != nil || err2 != nil || err3 != nil {
-			return
+		if sat, _, err := use(); err == nil {
+			s.snap.Spend.Add(sat)
 		}
-		s.snap.SpendLate = satAdd(s.snap.SpendLate, lateSpend(before, timely, owed, over))
-		s.snap.Spend.Observe(owed - min(s.snap.SpendLate, owed))
 	}
 }
 
-// lateSpend is what the expected spend leaves out of a period that closed
-// with owed, from before: owed would be timely without the use of over
-// earlier periods that was counted in it. That use adds its average of those
-// periods, if it is more than the period's own use.
-func lateSpend(before, timely, owed, over uint64) uint64 {
-	if over == 0 || owed <= timely {
-		return 0
+// closeSpend prepares what period n of m counts as in the expected spend, at
+// the price in force in n, and the use of earlier periods counted in it. The
+// caller closes n before it calls the result.
+func closeSpend(c *contract.Contract, m *meter.Meter, n uint64, sched map[string]*summary.Schedule) func() (sat uint64, late map[string]uint64, err error) {
+	before := m.ClosedUnits()
+	timely, over := m.Timely(n)
+	return func() (uint64, map[string]uint64, error) {
+		all := m.ClosedUnits()
+		late := less(all, timely)
+		if over == 0 {
+			sat, err := unitsUse(c, n, less(all, before), sched)
+			return sat, late, err
+		}
+		own, err := unitsUse(c, n, less(timely, before), sched)
+		if err != nil {
+			return 0, late, err
+		}
+		of, err := unitsUse(c, n, late, sched)
+		return lateSpend(own, of, over), late, err
 	}
-	own, late := timely-min(before, timely), owed-timely
-	return own + late - max(own, (late+over-1)/over)
+}
+
+// lateSpend is the use of a period that used own and had late, the use of
+// over earlier periods, counted in it: late adds its average of those
+// periods, if it is more than the period's own use.
+func lateSpend(own, late, over uint64) uint64 { return max(own, late/over+min(late%over, 1)) }
+
+// less is a - b.
+func less(a, b map[string]uint64) map[string]uint64 {
+	out := make(map[string]uint64, len(a))
+	for d, u := range a {
+		out[d] = u - min(b[d], u)
+	}
+	return out
 }

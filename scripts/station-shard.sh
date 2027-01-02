@@ -29,6 +29,11 @@ TestPrepaidTwoNeighborsOneDead
 TestPrepaidBothWaysManyRolls
 TestPrepaidCloseSignedOnSettledLeg
 TestPayeeComesBack
+TestLateAgentStillLapses
+TestAgentRestartsPutOffNothing
+TestLateAgentAfterCollection
+TestAgentJoinsOneBehind
+TestAgentMeterSilent
 TestEndedLegModel
 TestForgivenOverSettlements
 TestPrepaidQuietHalf

@@ -118,6 +118,9 @@ type Snapshot struct {
 	// Escalated: the floor a held stop is lifted above. Absent in older
 	// snapshots, which fall back to Inputs.BestSat.
 	EscBest *uint64 `json:"esc_best,omitempty"`
+	// EscLookahead is the lookahead at the escalation, set with EscBest.
+	// Absent in older snapshots: only a commitment lifts their stop.
+	EscLookahead *uint64 `json:"esc_lookahead,omitempty"`
 }
 
 // Gate is one channel's fast-path gate. Safe for concurrent use.
@@ -132,9 +135,12 @@ type Gate struct {
 	lastControl time.Time
 	escalated   bool
 	// escBest is the best commitment when the gate was escalated: a stop
-	// is lifted only by a commitment above it, never by a spend
-	// estimate that decays while the payer is quiet.
+	// is lifted by a commitment above it, or once what is owed has fallen
+	// (late use billed at a lower price) so far that the best covers it with
+	// escLook, the lookahead of that time: never by a spend estimate that
+	// decays while the payer is quiet.
 	escBest  uint64
+	escLook  *uint64
 	stale    bool
 	in       Inputs
 	capSat   uint64
@@ -199,6 +205,18 @@ func (g *Gate) Evaluate(now time.Time, in Inputs) Status {
 		cb(st)
 	}
 	return st
+}
+
+// EvaluateBehind is Evaluate for a party that has not caught up: inputs that
+// fund the payer count, any other decide nothing and the last state holds.
+// The caller does not call ControlSeen meanwhile, so the hold is the one of a
+// stale control input: staleAfter and then Terms.StaleHold since the last
+// time it did, or since the gate was made, then throttled, never dropped.
+func (g *Gate) EvaluateBehind(now time.Time, in Inputs) Status {
+	if Funded(in) {
+		return g.Evaluate(now, in)
+	}
+	return g.Tick(now)
 }
 
 // SetHeaderStale marks every control input stale from since: the party's
@@ -352,7 +370,8 @@ func (g *Gate) applyLocked(now time.Time, fresh bool) (Status, bool, func(Status
 	// Never while the control input is stale: the payer may have paid in
 	// the silence.
 	if g.state == StateLapsed && !g.stale && !g.escalated && !g.lapseSince.IsZero() && now.Sub(g.lapseSince) >= g.cfg.Terms.DelinquentAfter() {
-		g.escalated, g.escBest = true, g.in.BestSat
+		look := g.in.LookaheadSat
+		g.escalated, g.escBest, g.escLook = true, g.in.BestSat, &look
 		act := g.cfg.Terms.lapseAction()
 		if g.cfg.Escalator != nil {
 			ev := Evidence{
@@ -385,8 +404,19 @@ func (g *Gate) staleAfter() time.Duration {
 	return g.cfg.Terms.Period
 }
 
+// coveredLocked reports whether the best commitment funds the payer with no
+// less lookahead than at the escalation.
+func (g *Gate) coveredLocked() bool {
+	if g.escLook == nil {
+		return false
+	}
+	in := g.in
+	in.LookaheadSat = max(in.LookaheadSat, *g.escLook)
+	return Funded(in)
+}
+
 func (g *Gate) evaluateLocked(now time.Time) {
-	if Funded(g.in) && (!g.cfg.HoldStop || g.state != StateDelinquent || g.in.BestSat > g.escBest) {
+	if Funded(g.in) && (!g.cfg.HoldStop || g.state != StateDelinquent || g.in.BestSat > g.escBest || g.coveredLocked()) {
 		held := g.hold != "" && g.state == StateFunded && g.reason == g.hold
 		if !held && (g.state != StateFunded || g.action != ActionFunded) {
 			g.state, g.action, g.reason, g.since = StateFunded, ActionFunded, ReasonFunded, now
@@ -442,7 +472,7 @@ func (g *Gate) Snapshot() Snapshot {
 	}
 	if g.escalated {
 		b := g.escBest
-		s.EscBest = &b
+		s.EscBest, s.EscLookahead = &b, g.escLook
 	}
 	return s
 }
@@ -487,6 +517,7 @@ func (g *Gate) Restore(s Snapshot) error {
 	if s.EscBest != nil {
 		g.escBest = *s.EscBest
 	}
+	g.escLook = s.EscLookahead
 	if !ctl.IsZero() {
 		g.lastControl = ctl
 	}

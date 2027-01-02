@@ -107,8 +107,28 @@ func (q *Silence) Poll(now time.Time, err error, hold time.Duration) bool {
 	return q.quiet > hold
 }
 
+// Covers reports whether the meter has answered at t or later, so that what
+// it metered before t is counted: a period is not closed on a meter that was
+// not asked since it ended, its use would count in a later one. True before
+// the first poll.
+func (q *Silence) Covers(t time.Time) bool { return q.asked.IsZero() || !q.Since.Before(t) }
+
 // errNoAnswer: a poll of the meter is out and not answered.
 var errNoAnswer = errors.New("no answer yet")
+
+// metered is a party that a Poller feeds: a Station or an Agent.
+type metered interface {
+	now() time.Time
+	// takes reports whether it takes r now, take takes it.
+	takes(r meter.Reading) bool
+	take(r meter.Reading) error
+	// meterRead tells it how a poll of a meter that knows its position went,
+	// MeterAnswered how the polls before its next step did.
+	meterRead(answered bool, asked time.Time, pos meter.Position)
+	MeterAnswered(err error)
+}
+
+func (s *Station) take(r meter.Reading) error { _, err := s.Ingest(r); return err }
 
 // FeedStation is Feed into st, and tells st whether its meter answered. A
 // daemon calls it before every step of the channel, with no meter too
@@ -121,6 +141,23 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 		st.MeterNone()
 		return nil
 	}
+	return p.feedTo(ctx, st)
+}
+
+// FeedAgent is FeedStation for a verify-only agent that has read its
+// contract.
+func (p *Poller) FeedAgent(ctx context.Context, a *Agent) error {
+	if p == nil || p.a == nil || ctx.Err() != nil || a.Contract() == nil {
+		return nil
+	}
+	return p.feedTo(ctx, a)
+}
+
+// Held is the alarm that stood after the last answer FeedStation or FeedAgent
+// took.
+func (p *Poller) Held() error { return p.stood }
+
+func (p *Poller) feedTo(ctx context.Context, st metered) error {
 	p.now = st.now
 	read, good, held := false, false, error(nil)
 	// A station behind reads on, page after page, for about as long as it
@@ -128,7 +165,7 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 	for until, more := time.Now().Add(meterWait), true; more; {
 		if len(p.rest) > 0 {
 			for len(p.rest) > 0 && st.takes(p.rest[0]) {
-				_, _ = st.Ingest(p.rest[0])
+				_ = st.take(p.rest[0])
 				p.rest = p.rest[1:]
 			}
 			if p.can {
@@ -144,14 +181,14 @@ func (p *Poller) FeedStation(ctx context.Context, st *Station) error {
 				p.rest = append(p.rest, r)
 				return nil
 			}
-			_, err := st.Ingest(r)
-			return err
+			return st.take(r)
 		})
 		if ctx.Err() != nil {
 			return err // stopping: it says nothing about the meter
 		}
 		if p.read {
 			read, held, good = true, p.held, good || err == nil
+			p.stood = held
 		}
 		if p.can {
 			st.meterRead(p.read && err == nil, p.answered, p.at())
