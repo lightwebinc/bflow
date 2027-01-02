@@ -503,10 +503,16 @@ func (s *Station) openLegLocked(ctx context.Context, why string) {
 	}
 	if params.RefundLockTime < tip {
 		s.logOnceLocked("open policy", "error", "open leg: refund lock time overflows")
+		if why == whyCloseOwes {
+			s.closeNoLeg = fmt.Sprintf("the close needs a leg and none can open: %d refund blocks overflow the refund lock time", p.RefundBlocks)
+		}
 		return
 	}
 	if err := params.Check(); err != nil {
 		s.logOnceLocked("open policy", "error", "open leg: %v", err)
+		if why == whyCloseOwes {
+			s.closeNoLeg = fmt.Sprintf("the close needs a leg and none can open with the values set: %v", err)
+		}
 		return
 	}
 	if s.snap.WalletCoin == nil {
@@ -1422,12 +1428,7 @@ func (s *Station) closeIdlePayerLocked(reason string) error {
 	if err != nil {
 		return err
 	}
-	if last.AllBack {
-		// The payee settled by an older commitment whose headroom paid for
-		// periods reconciled since, and returned the rest: what it kept pays
-		// for service up to this side's own latest floor.
-		last.FloorSat = max(last.FloorSat, min(floor, last.BaseAfter))
-	}
+	last.paidFor(floor)
 	// Else what the payee kept above the floor the leg settled at may be on
 	// its way back: this side cannot tell that from service used before the
 	// settlement. It pays for no service, also when a later floor has used it
@@ -1483,6 +1484,16 @@ func creditDue(sn *snapshot) (sat uint64) {
 		}
 	}
 	return sat
+}
+
+// paidFor notes that service of used sat in all is paid for by what the payee
+// kept of the settled leg l, as far as that goes, when it returned all the
+// credit: it settled by an older commitment whose headroom covered periods
+// reconciled since.
+func (l *legInfo) paidFor(used uint64) {
+	if l.AllBack {
+		l.FloorSat = max(l.FloorSat, min(used, l.BaseAfter))
+	}
 }
 
 // allCreditBack reports whether refund, a verified return of credit (Atomic

@@ -355,6 +355,13 @@ func (s *Station) endLocked(why string) {
 	s.snap.Pending = nil
 	if s.role == contract.RolePayer {
 		s.snap.ClosedIdle = true // told with CLOSE on every new connection
+		if used, err := s.owedLocked(); err == nil {
+			for _, l := range s.sortedLegs() {
+				if l.State == "settled" {
+					l.paidFor(used) // no credit is due back for it
+				}
+			}
+		}
 		s.strandedLocked(s.snap.WalletCoin, "channel closed")
 		for i := len(s.ops) - 1; i >= 0; i-- {
 			if k := s.ops[i].K; k == opOpen || k == opReopen {
